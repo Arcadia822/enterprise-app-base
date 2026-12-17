@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Service Status</title>
+    <style>
+      :root {
+        --status-boot-bg: #f4f4f5;
+        --status-boot-fg: #18181b;
+        --status-boot-muted: #71717a;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --status-boot-bg: #111113;
+          --status-boot-fg: #f4f4f5;
+          --status-boot-muted: #a1a1aa;
+        }
+      }
+      html,
+      body,
+      #root {
+        height: 100%;
+        margin: 0;
+      }
+      body {
+        background: var(--status-boot-bg);
+        color: var(--status-boot-fg);
+        font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", sans-serif;
+        -webkit-font-smoothing: antialiased;
+      }
+      .status-boot-loader {
+        min-height: 100vh;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        color: var(--status-boot-muted);
+        font-size: 13px;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="root">
+      <div class="status-boot-loader" role="status" aria-live="polite">
+        Loading status…
+      </div>
+    </div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

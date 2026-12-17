@@ -1,0 +1,71 @@
+{
+  "schemaVersion": 1,
+  "signatureMaxTtlSeconds": 900,
+  "defaultSlicePathStyle": "version_prefix",
+  "rules": [
+    {
+      "id": "immutable-static",
+      "routeClass": "immutable_static",
+      "pathPrefixes": ["/assets/"],
+      "methods": ["GET", "HEAD"],
+      "originPool": "edge_static",
+      "headerPolicy": {
+        "cacheControl": "public, max-age=31536000, immutable",
+        "vary": ["Accept-Encoding"],
+        "stripRequestCookies": true,
+        "stripRequestAuthorization": true,
+        "stripResponseSetCookie": true,
+        "ignoreQueryForCacheKey": false,
+        "requireEdgeSignature": false
+      }
+    },
+    {
+      "id": "signed-slice",
+      "routeClass": "signed_slice",
+      "pathPrefixes": ["/slices/v=", "/slices/"],
+      "methods": ["GET", "HEAD"],
+      "originPool": "edge_slice_object",
+      "headerPolicy": {
+        "cacheControl": "public, max-age=60, s-maxage=86400, immutable",
+        "vary": ["Accept-Encoding"],
+        "stripRequestCookies": true,
+        "stripRequestAuthorization": true,
+        "stripResponseSetCookie": true,
+        "ignoreQueryForCacheKey": true,
+        "requireEdgeSignature": true
+      }
+    },
+    {
+      "id": "dynamic-api",
+      "routeClass": "dynamic_api",
+      "pathPrefixes": ["/api/", "/mcp", "/agent-guide/", "/healthz", "/readyz"],
+      "methods": ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+      "originPool": "origin_api",
+      "headerPolicy": {
+        "cacheControl": "private, no-store",
+        "vary": ["Origin", "Cookie", "Authorization"],
+        "stripRequestCookies": false,
+        "stripRequestAuthorization": false,
+        "stripResponseSetCookie": false,
+        "ignoreQueryForCacheKey": false,
+        "requireEdgeSignature": false
+      }
+    },
+    {
+      "id": "app-shell",
+      "routeClass": "app_shell",
+      "pathPrefixes": ["/"],
+      "methods": ["GET", "HEAD"],
+      "originPool": "edge_static",
+      "headerPolicy": {
+        "cacheControl": "no-cache, no-store, must-revalidate",
+        "vary": ["Accept-Encoding"],
+        "stripRequestCookies": true,
+        "stripRequestAuthorization": true,
+        "stripResponseSetCookie": true,
+        "ignoreQueryForCacheKey": false,
+        "requireEdgeSignature": false
+      }
+    }
+  ]
+}

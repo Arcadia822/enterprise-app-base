@@ -1,0 +1,63 @@
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: app-base-ingress
+  labels:
+    app.kubernetes.io/name: app-base-ingress
+    app.kubernetes.io/component: ingress
+  annotations:
+    traefik.ingress.kubernetes.io/router.entrypoints: websecure,web
+spec:
+  rules:
+    - host: app.example.internal
+      http:
+        paths:
+          - path: /api
+            pathType: Prefix
+            backend:
+              service:
+                name: app-base-api
+                port:
+                  name: http
+          - path: /mcp
+            pathType: Prefix
+            backend:
+              service:
+                name: app-base-api
+                port:
+                  name: http
+          - path: /agent-guide
+            pathType: Prefix
+            backend:
+              service:
+                name: app-base-api
+                port:
+                  name: http
+          - path: /slices
+            pathType: Prefix
+            backend:
+              service:
+                name: app-base-api
+                port:
+                  name: http
+          - path: /healthz
+            pathType: Exact
+            backend:
+              service:
+                name: app-base-api
+                port:
+                  name: http
+          - path: /readyz
+            pathType: Exact
+            backend:
+              service:
+                name: app-base-api
+                port:
+                  name: http
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: app-base-web
+                port:
+                  name: http

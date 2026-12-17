@@ -1,0 +1,34 @@
+{
+  "domainId": "template-demo",
+  "status": "template",
+  "spiVersion": "1.0",
+  "displayName": {
+    "zh": "示例业务域模板",
+    "en": "Starter Domain Template"
+  },
+  "defaultRoute": "overview",
+  "slices": ["summary_cube", "row_detail"],
+  "warmup": {
+    "schemaVersion": 1,
+    "defaultConcurrency": 4,
+    "defaultRetryAttempts": 2,
+    "tiers": [
+      {
+        "slice": "summary_cube",
+        "tier": 1,
+        "priority": 1,
+        "artifact": "ads/summary_cube.parquet",
+        "edgeCacheable": true,
+        "formats": ["parquet", "json"]
+      },
+      {
+        "slice": "row_detail",
+        "tier": 3,
+        "priority": 1,
+        "artifact": "dwd/active_rows.parquet",
+        "edgeCacheable": false,
+        "formats": ["parquet", "json"]
+      }
+    ]
+  }
+}

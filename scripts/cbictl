@@ -1,0 +1,738 @@
+#!/usr/bin/env python3
+"""cbictl — Standalone K3s HA Operations CLI for app-base.
+
+Strictly separated from business CLIs (pipeline.cli, apps/api/src/server.ts).
+Safety invariants:
+  - Never writes inside the git repository (all state lives under --home, default ~/.app-base).
+  - Never implicitly defaults to prod; every env-scoped command requires explicit --env preview|prod.
+  - Parses .env.k8s strictly as inert KEY=VALUE data (zero shell execution/source/eval).
+  - Redacts all secrets in stdout, stderr, logs, and receipts.
+  - Defaults all mutating commands to --dry-run; live mutations require BOTH --yes AND --reason "<text>".
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+from typing import Any
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+REPO_ROOT = SCRIPT_DIR.parent
+LIB_DIR = SCRIPT_DIR / "cbictl-lib"
+if str(LIB_DIR) not in sys.path:
+    sys.path.insert(0, str(LIB_DIR))
+
+from build_ops import ALL_COMPONENTS, run_build  # noqa: E402
+from db_ops import run_db_backup, run_db_migrate, run_db_rollback, run_db_status  # noqa: E402
+from k8s import (  # noqa: E402
+    ALLOWED_SCOPES,
+    OperationalError,
+    SafetyGuardError,
+    execute_rollout_action,
+    prepare_namespace_and_secrets,
+    validate_mutation_flags,
+)
+from profile import (  # noqa: E402
+    DEFAULT_REGISTRY,
+    ProfileNotFoundError,
+    list_profiles,
+    load_profile,
+    normalize_and_validate_profile,
+    parse_kv_file,
+    parse_set_assignments,
+    profile_path,
+    redact_profile_for_display,
+    save_profile,
+    validate_env_name,
+)
+from redact import extract_known_secrets, redact_text  # noqa: E402
+from release_ops import (  # noqa: E402
+    HARBOR_DEFAULT_PROJECT_ID,
+    HARBOR_DEFAULT_REGISTRY,
+    run_publish,
+    run_release,
+)
+from status_verify import run_status, run_verify  # noqa: E402
+
+EXIT_OK = 0
+EXIT_OP_ERROR = 1
+EXIT_USAGE_OR_GUARD = 2
+
+
+def _add_shared_flags(parser: argparse.ArgumentParser, *, suppress_defaults: bool = False) -> None:
+    default_home = argparse.SUPPRESS if suppress_defaults else Path(
+        os.environ.get("CBICTL_HOME", "~/.app-base")
+    ).expanduser()
+    default_env = argparse.SUPPRESS if suppress_defaults else None
+    default_json = argparse.SUPPRESS if suppress_defaults else False
+
+    parser.add_argument(
+        "--home",
+        type=Path,
+        default=default_home,
+        help="运维配置、构建清单与发布回执目录 (默认 ~/.app-base, 绝不写入 git 仓库)",
+    )
+    parser.add_argument(
+        "--env",
+        default=default_env,
+        help="目标环境 (preview|prod); 所有环境级命令必须显式指定, 永不隐式默认 prod",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        default=default_json,
+        help="以机器可读 JSON 格式输出",
+    )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    epilog = (
+        "安全规则:\n"
+        "  1. 所有环境级与变更命令必须显式指定 --env preview|prod (永不默认 prod)\n"
+        "  2. 所有集群/构建变更默认 --dry-run; 真实执行必须同时提供 --yes 与 --reason \"<审计原因>\"\n"
+        "  3. .env.k8s 按纯数据 KEY=VALUE 解析, 绝不执行 shell 代码; 所有密钥在输出、错误与回执中严格脱敏\n"
+        "  4. 镜像仅构建并推送至私有仓库 (默认 registry.example.internal), 零 GitHub Artifact 上传\n\n"
+        "退出码:\n"
+        "  0  成功\n"
+        "  1  运行时 / 集群 / 健康检查 / 摘要对账失败\n"
+        "  2  参数错误或安全护栏拒绝 (缺少 --env / --yes / --reason / 越权路径等)\n\n"
+        "示例:\n"
+        "  scripts/cbictl env create --env preview --file /path/to/preview.env.k8s\n"
+        "  scripts/cbictl env list\n"
+        "  scripts/cbictl env show --env preview\n"
+        "  scripts/cbictl build --env preview --component all --dry-run\n"
+        "  scripts/cbictl --env preview deploy --dry-run\n"
+        "  scripts/cbictl --env preview upgrade --yes --reason \"CBI-125 release\" --to-slot green\n"
+        "  scripts/cbictl --env preview status --json\n"
+        "  scripts/cbictl --env preview verify --json\n"
+    )
+    p = argparse.ArgumentParser(
+        prog="cbictl",
+        description="app-base 独立 K3s 高可用运维 CLI (与 pipeline.cli / apps/api 业务入口完全隔离)",
+        epilog=epilog,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    _add_shared_flags(p, suppress_defaults=False)
+
+    sub = p.add_subparsers(dest="command")
+
+    # help
+    help_p = sub.add_parser("help", help="显示全局或子命令帮助 (示例: cbictl help deploy)")
+    _add_shared_flags(help_p, suppress_defaults=True)
+    help_p.add_argument("subcommand", nargs="*", help="子命令路径 (如 env create / deploy)")
+
+    # env
+    env_p = sub.add_parser("env", help="管理 preview/prod 环境配置 (纯数据解析与严格脱敏)")
+    _add_shared_flags(env_p, suppress_defaults=True)
+    env_sub = env_p.add_subparsers(dest="env_command", required=True)
+
+    env_create = env_sub.add_parser(
+        "create",
+        help="从 .env.k8s 创建环境档案 (可选 --prepare-namespace, 默认 --dry-run)",
+    )
+    _add_shared_flags(env_create, suppress_defaults=True)
+    env_create.add_argument("env_pos", nargs="?", help="环境名 (preview|prod), 可用 --env 替代")
+    env_create.add_argument("--file", type=Path, required=True, help="纯数据 KEY=VALUE 配置文件路径")
+    env_create.add_argument(
+        "--prepare-namespace",
+        action="store_true",
+        help="准备 K3s Namespace 与 Secret (默认 --dry-run; 实写需 --yes --reason)",
+    )
+    env_create.add_argument("--yes", action="store_true", help="确认执行真实集群/覆盖变更")
+    env_create.add_argument("--dry-run", action="store_true", help="仅预演, 零集群/磁盘变更")
+    env_create.add_argument("--reason", default="", help="审计原因 (与 --yes 同时必填)")
+
+    env_list = env_sub.add_parser("list", help="列出 --home 下已登记的环境")
+    _add_shared_flags(env_list, suppress_defaults=True)
+
+    env_show = env_sub.add_parser("show", help="查看指定环境配置 (所有敏感键严格脱敏)")
+    _add_shared_flags(env_show, suppress_defaults=True)
+    env_show.add_argument("env_pos", nargs="?", help="环境名 (preview|prod), 可用 --env 替代")
+
+    env_cfg = env_sub.add_parser("configure", help="安全更新非代码 KV 配置 (支持 --dry-run)")
+    _add_shared_flags(env_cfg, suppress_defaults=True)
+    env_cfg.add_argument("env_pos", nargs="?", help="环境名 (preview|prod), 可用 --env 替代")
+    env_cfg.add_argument("--file", type=Path, help="包含待更新 KEY=VALUE 的配置文件")
+    env_cfg.add_argument(
+        "--set",
+        action="append",
+        default=[],
+        dest="set_items",
+        help="单条 KEY=VALUE 覆盖 (可重复)",
+    )
+    env_cfg.add_argument("--dry-run", action="store_true", help="仅校验并预览脱敏结果, 不写磁盘")
+    env_cfg.add_argument("--yes", action="store_true", help="确认覆盖 prod 环境档案")
+    env_cfg.add_argument("--reason", default="", help="审计原因 (覆盖 prod 环境时与 --yes 同时必填)")
+
+    # build
+    build_p = sub.add_parser(
+        "build",
+        help=f"本地/集群内构建镜像并推送至私有仓库 (默认 {DEFAULT_REGISTRY}, 零 GitHub Artifact)",
+    )
+    _add_shared_flags(build_p, suppress_defaults=True)
+    build_p.add_argument(
+        "--component",
+        default="all",
+        choices=("all", *ALL_COMPONENTS),
+        help="目标组件 (default: all)",
+    )
+    build_p.add_argument("--registry", default="", help=f"私有镜像仓库地址 (默认 {DEFAULT_REGISTRY})")
+    build_p.add_argument("--tag", default="", help="镜像标签 (默认 <env>-<git-sha>)")
+    build_p.add_argument("--builder", choices=("docker", "nerdctl"), default=None, help="容器构建工具")
+    build_p.add_argument("--dry-run", action="store_true", help="仅输出构建与推送计划 (默认)")
+    build_p.add_argument("--yes", action="store_true", help="确认执行构建并推送至私有仓库")
+    build_p.add_argument("--reason", default="", help="审计原因 (与 --yes 同时必填)")
+    build_p.add_argument("--manifest-out", type=Path, default=None, help="额外写出脱敏构建清单的路径")
+
+    # deploy / upgrade / rollback
+    for action in ("deploy", "upgrade", "rollback"):
+        act_p = sub.add_parser(
+            action,
+            help=f"K3s 零中断 {action} (默认 --dry-run; 实执行需 --yes --reason, 写入 deployment-receipt-v1.json)",
+        )
+        _add_shared_flags(act_p, suppress_defaults=True)
+        act_p.add_argument("--dry-run", action="store_true", help="仅预演, 不变更集群 (默认)")
+        act_p.add_argument("--yes", action="store_true", help="确认执行真实集群变更")
+        act_p.add_argument("--reason", default="", help="审计原因 (与 --yes 同时必填)")
+        act_p.add_argument("--to-slot", choices=("blue", "green"), default=None, help="可选蓝绿发布槽位")
+        act_p.add_argument("--scope", choices=ALLOWED_SCOPES, default="app", help="发布范围: app|status|etl (默认 app)")
+        act_p.add_argument("--image-tag", default="", help="可选镜像标签覆盖")
+        act_p.add_argument("--manifest-dir", type=Path, default=None, help="可选 Kustomize overlay 目录覆盖")
+        act_p.add_argument("--build-manifest", type=Path, default=None, help="可选构建清单路径 (锁定不可变 sha256 摘要)")
+        act_p.add_argument("--db-migrate-manifest", type=Path, default=None, help="可选前置 db migrate 回执路径 (含 db_schema_version 与 pre_migration_backup_id)")
+        act_p.add_argument("--backup-id", default="", help="可选已有预迁移 pg_dump 备份 ID")
+        act_p.add_argument("--backup-dir", type=Path, default=None, help="持久化数据库备份目录 (默认 CBI_PG_BACKUP_DIR 或 <home>/db-backups)")
+        act_p.add_argument("--timeout", type=int, default=180, help="rollout 等待超时秒数 (默认 180)")
+        act_p.add_argument("--receipt-out", type=Path, default=None, help="额外同步写出回执的目标路径")
+
+    # release
+    rel_p = sub.add_parser(
+        "release",
+        help="基于 Conventional Commits 自动推导 SemVer、生成 CHANGELOG.md 与 release-manifest.json (默认 --dry-run)",
+    )
+    _add_shared_flags(rel_p, suppress_defaults=True)
+    rel_p.add_argument("--version", default="", help="可选显式三段式 SemVer 覆盖 (如 1.2.3)")
+    rel_p.add_argument("--base-version", default="", help="可选基准版本号 (默认取最新 git tag 或 0.0.0)")
+    rel_p.add_argument("--from-ref", default="", help="可选起始 git ref")
+    rel_p.add_argument("--to-ref", default="HEAD", help="可选结束 git ref (默认 HEAD)")
+    rel_p.add_argument("--commits-file", type=Path, default=None, help="可选 JSON 提交列表文件 (用于离线/单测)")
+    rel_p.add_argument("--build-manifest", type=Path, default=None, help="可选构建清单路径 (写入组件摘要)")
+    rel_p.add_argument("--changelog-out", type=Path, default=None, help="可选 CHANGELOG.md 输出路径")
+    rel_p.add_argument("--manifest-out", type=Path, default=None, help="可选 release-manifest.json 输出路径")
+    rel_p.add_argument("--tag-git", action="store_true", help="同时创建本地 annotated git tag v<version>")
+    rel_p.add_argument("--dry-run", action="store_true", help="仅预演版本号与变更日志 (默认)")
+    rel_p.add_argument("--yes", action="store_true", help="确认写出发布产物")
+    rel_p.add_argument("--reason", default="", help="审计原因 (与 --yes 同时必填)")
+
+    # publish
+    pub_p = sub.add_parser(
+        "publish",
+        help=f"通过纯 stdlib Registry v2 API 推送并校验镜像至内网仓库 ({DEFAULT_REGISTRY}) 与/或 Harbor ({HARBOR_DEFAULT_REGISTRY}, project_id:{HARBOR_DEFAULT_PROJECT_ID})",
+    )
+    _add_shared_flags(pub_p, suppress_defaults=True)
+    pub_p.add_argument("--target", choices=("internal", "harbor", "both"), default="harbor", help="推送目标 (default: harbor)")
+    pub_p.add_argument("--component", default="api", help="组件名 (如 api|web|pipeline|status-page)")
+    pub_p.add_argument("--registry", default="", help=f"内网仓库地址 (默认 {DEFAULT_REGISTRY})")
+    pub_p.add_argument("--harbor-registry", default=HARBOR_DEFAULT_REGISTRY, help=f"Harbor 仓库地址 (默认 {HARBOR_DEFAULT_REGISTRY})")
+    pub_p.add_argument("--harbor-project-id", type=int, default=HARBOR_DEFAULT_PROJECT_ID, help=f"Harbor 项目 ID (默认 {HARBOR_DEFAULT_PROJECT_ID})")
+    pub_p.add_argument("--tag", required=True, help="源镜像标签")
+    pub_p.add_argument("--dest-tag", default="", help="可选目标镜像标签 (默认与 --tag 相同, 可用于同时发布 SemVer vX.Y.Z)")
+    pub_p.add_argument("--archive", type=Path, default=None, help="可选本地 OCI 归档 (.tar/.tar.gz); 省略时直接从内网 Registry v2 同步至 Harbor")
+    pub_p.add_argument("--ca-file", default="", help="可选自定义 CA 证书路径")
+    pub_p.add_argument("--force", action="store_true", help="允许覆盖远端同 tag 但摘要不同的镜像")
+    pub_p.add_argument("--dry-run", action="store_true", help="仅校验本地归档与远端 HEAD 摘要 (默认)")
+    pub_p.add_argument("--yes", action="store_true", help="确认推送镜像")
+    pub_p.add_argument("--reason", default="", help="审计原因 (与 --yes 同时必填)")
+
+    # db
+    db_p = sub.add_parser(
+        "db",
+        help="PostgreSQL 发布期高权限运维 (app-base-db-admin + app-base-pg-backups): status|backup|migrate|rollback",
+    )
+    _add_shared_flags(db_p, suppress_defaults=True)
+    db_sub = db_p.add_subparsers(dest="db_command", required=True)
+
+    db_status_p = db_sub.add_parser("status", help="只读查看 control.schema_migrations 校验和、待迁移脚本与备份快照")
+    _add_shared_flags(db_status_p, suppress_defaults=True)
+    db_status_p.add_argument("--backup-dir", type=Path, default=None, help="持久化备份目录 (默认 CBI_PG_BACKUP_DIR 或 <home>/db-backups)")
+
+    db_backup_p = db_sub.add_parser("backup", help="执行 pg_dump --format=custom 备份快照 (默认 --dry-run; 实写需 --yes --reason)")
+    _add_shared_flags(db_backup_p, suppress_defaults=True)
+    db_backup_p.add_argument("--backup-id", default="", help="可选自定义备份 ID")
+    db_backup_p.add_argument("--backup-dir", type=Path, default=None, help="持久化备份目录 (默认 CBI_PG_BACKUP_DIR 或 <home>/db-backups)")
+    db_backup_p.add_argument("--meta-out", type=Path, default=None, help="可选同步写出备份元数据的路径")
+    db_backup_p.add_argument("--dry-run", action="store_true", help="仅预演 (默认)")
+    db_backup_p.add_argument("--yes", action="store_true", help="确认执行 pg_dump")
+    db_backup_p.add_argument("--reason", default="", help="审计原因 (与 --yes 同时必填)")
+
+    db_migrate_p = db_sub.add_parser("migrate", help="强制先 pg_dump --format=custom 备份再校验 sha256 并执行 db/migrations/*.sql")
+    _add_shared_flags(db_migrate_p, suppress_defaults=True)
+    db_migrate_p.add_argument("--backup-id", default="", help="可选已通过校验的前置备份 ID (省略时自动先执行 pg_dump)")
+    db_migrate_p.add_argument("--backup-dir", type=Path, default=None, help="持久化备份目录 (默认 CBI_PG_BACKUP_DIR 或 <home>/db-backups)")
+    db_migrate_p.add_argument("--meta-out", type=Path, default=None, help="可选同步写出迁移回执的路径")
+    db_migrate_p.add_argument("--dry-run", action="store_true", help="仅预演 (默认)")
+    db_migrate_p.add_argument("--yes", action="store_true", help="确认执行备份与迁移")
+    db_migrate_p.add_argument("--reason", default="", help="审计原因 (与 --yes 同时必填)")
+
+    db_rollback_p = db_sub.add_parser(
+        "rollback",
+        help="破坏性 pg_restore 快照恢复 (必须同时提供 --backup-id --confirm-data-loss --yes --reason)",
+    )
+    _add_shared_flags(db_rollback_p, suppress_defaults=True)
+    db_rollback_p.add_argument("--backup-id", default="", help="待恢复的 pg_dump 备份 ID (必填)")
+    db_rollback_p.add_argument("--backup-dir", type=Path, default=None, help="持久化备份目录 (默认 CBI_PG_BACKUP_DIR 或 <home>/db-backups)")
+    db_rollback_p.add_argument("--confirm-data-loss", action="store_true", help="明确确认备份点之后的数据丢失风险 (实执行必填)")
+    db_rollback_p.add_argument("--dry-run", action="store_true", help="仅校验备份完整性并预演 (默认)")
+    db_rollback_p.add_argument("--yes", action="store_true", help="确认执行 pg_restore")
+    db_rollback_p.add_argument("--reason", default="", help="审计原因 (与 --yes 同时必填)")
+
+    # status
+    status_p = sub.add_parser(
+        "status",
+        help="只读巡检 K3s 副本/槽位/Ingress/ETL/StatusPage 与 VictoriaMetrics/GlitchTip 健康",
+    )
+    _add_shared_flags(status_p, suppress_defaults=True)
+
+    # verify
+    verify_p = sub.add_parser(
+        "verify",
+        help="端到端只读校验 (/api/health, /api/status, Web, StatusPage 与私有仓库镜像摘要一致性)",
+    )
+    _add_shared_flags(verify_p, suppress_defaults=True)
+    verify_p.add_argument(
+        "--expected-digest",
+        action="append",
+        default=[],
+        help="预期摘要覆盖 component=sha256:... (可重复)",
+    )
+    verify_p.add_argument(
+        "--build-manifest",
+        type=Path,
+        default=None,
+        help="可选构建清单路径 (校验运行中 Pod 与当前流水线构建摘要一致)",
+    )
+    verify_p.add_argument("--harbor-verify", action="store_true", help="同时通过 Registry v2 API 校验公司 Harbor 摘要一致")
+    verify_p.add_argument("--harbor-registry", default=HARBOR_DEFAULT_REGISTRY, help=f"Harbor 地址 (默认 {HARBOR_DEFAULT_REGISTRY})")
+    verify_p.add_argument("--harbor-project-id", type=int, default=HARBOR_DEFAULT_PROJECT_ID, help=f"Harbor 项目 ID (默认 {HARBOR_DEFAULT_PROJECT_ID})")
+    verify_p.add_argument("--ca-file", default="", help="可选自定义 CA 证书路径")
+
+    return p
+
+
+def _resolve_env_arg(args: argparse.Namespace) -> str:
+    flag_env = getattr(args, "env", None)
+    pos_env = getattr(args, "env_pos", None)
+    if flag_env and pos_env and flag_env != pos_env:
+        raise SafetyGuardError(f"--env {flag_env!r} 与位置参数 {pos_env!r} 不一致")
+    chosen = flag_env or pos_env
+    return validate_env_name(chosen)
+
+
+def _format_human(command: str, data: Any) -> str:
+    if command == "env:list":
+        profiles = data.get("environments") or []
+        if not profiles:
+            return f"未发现已登记环境 (home={data.get('home')})"
+        lines = [
+            f"{'ENV':<10} {'NAMESPACE':<14} {'CONTEXT':<20} {'REGISTRY':<24} {'REPLICAS':<8} {'STRATEGY':<12}",
+            "-" * 92,
+        ]
+        for p in profiles:
+            lines.append(
+                f"{str(p.get('env') or ''):<10} "
+                f"{str(p.get('namespace') or ''):<14} "
+                f"{str(p.get('context') or ''):<20} "
+                f"{str(p.get('registry') or ''):<24} "
+                f"{str(p.get('replicas') or ''):<8} "
+                f"{str(p.get('strategy') or ''):<12}"
+            )
+        return "\n".join(lines)
+
+    if command == "status":
+        lines = [
+            f"Environment : {data.get('env')} (namespace={data.get('namespace')}, context={data.get('context')})",
+            f"Active Slot : {data.get('active_slot')} | Registry: {data.get('registry')}",
+            f"Pods Ready  : {data['pods']['ready']}/{data['pods']['total']} | Healthy: {data.get('healthy')}",
+            "",
+            "Workloads:",
+        ]
+        for w in data.get("workloads") or []:
+            lines.append(
+                f"  - {w.get('name')}: {w.get('ready')}/{w.get('desired')} ready "
+                f"(strategy={w.get('strategy')}, slot={w.get('slot') or 'none'})"
+            )
+        if data.get("ingresses"):
+            lines.append("\nIngresses:")
+            for ing in data["ingresses"]:
+                paths = ", ".join(p.get("path", "/") for p in ing.get("paths") or [])
+                lines.append(f"  - {ing.get('name')}: host={ing.get('host')} tls={ing.get('tls')} paths=[{paths}]")
+        obs = data.get("observability") or {}
+        lines.append("\nObservability:")
+        vm = obs.get("victoriametrics") or {}
+        gt = obs.get("glitchtip") or {}
+        sp = obs.get("statuspage") or {}
+        lines.append(
+            f"  - VictoriaMetrics : configured={vm.get('configured')} reachable={vm.get('reachable')} status={vm.get('http_status')}"
+        )
+        lines.append(
+            f"  - GlitchTip       : configured={gt.get('configured')} host={gt.get('host')} reachable={gt.get('reachable')} status={gt.get('http_status')}"
+        )
+        lines.append(
+            f"  - StatusPage      : configured={sp.get('configured')} reachable={sp.get('reachable')} status={sp.get('http_status')}"
+        )
+        return "\n".join(lines)
+
+    if command == "verify":
+        lines = [
+            f"Verify Env : {data.get('env')} (namespace={data.get('namespace')}, slot={data.get('active_slot')}, ok={data.get('ok')})",
+            "Checks:",
+        ]
+        for chk in data.get("checks") or []:
+            mark = "PASS" if chk.get("ok") else "FAIL"
+            extra = f" ({chk['error']})" if chk.get("error") else ""
+            lines.append(f"  [{mark}] {chk.get('name')}{extra}")
+        return "\n".join(lines)
+
+    return json.dumps(data, ensure_ascii=False, indent=2)
+
+
+def _emit(command: str, data: Any, *, as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+    else:
+        print(_format_human(command, data))
+
+
+def main(argv: list[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    p = build_parser()
+
+    if not raw_argv:
+        p.print_help()
+        return EXIT_OK
+
+    if raw_argv[0] in ("help", "-h", "--help"):
+        if len(raw_argv) == 1:
+            p.print_help()
+            return EXIT_OK
+        try:
+            p.parse_args([*raw_argv[1:], "--help"])
+        except SystemExit as exc:
+            return int(exc.code) if isinstance(exc.code, int) else EXIT_OK
+        return EXIT_OK
+
+    args = p.parse_args(raw_argv)
+    if args.command == "help":
+        if not args.subcommand:
+            p.print_help()
+            return EXIT_OK
+        try:
+            p.parse_args([*args.subcommand, "--help"])
+        except SystemExit as exc:
+            return int(exc.code) if isinstance(exc.code, int) else EXIT_OK
+        return EXIT_OK
+
+    home: Path = args.home
+    as_json: bool = bool(getattr(args, "json", False))
+    active_secrets: list[str] = []
+
+    try:
+        if args.command == "env":
+            if args.env_command == "list":
+                result = {"home": str(home), "environments": list_profiles(home)}
+                _emit("env:list", result, as_json=as_json)
+                return EXIT_OK
+
+            env_name = _resolve_env_arg(args)
+
+            if args.env_command == "create":
+                raw_kv = parse_kv_file(args.file)
+                active_secrets.extend(extract_known_secrets(raw_kv))
+                profile = normalize_and_validate_profile(env_name, raw_kv)
+
+                # Always enforce mutual flag consistency (--yes / --reason / --dry-run).
+                already_exists = profile_path(home, env_name).exists()
+                require_guard = args.prepare_namespace or (env_name == "prod" and already_exists) or args.yes or bool((args.reason or "").strip())
+                is_dry = bool(args.dry_run)
+                if require_guard:
+                    is_dry = validate_mutation_flags(
+                        yes=args.yes,
+                        dry_run=args.dry_run,
+                        reason=args.reason,
+                        action_label=f"env create --env {env_name}",
+                    )
+
+                prep_result: dict[str, Any] | None = None
+                if args.prepare_namespace:
+                    prep_result = prepare_namespace_and_secrets(
+                        profile,
+                        yes=args.yes,
+                        dry_run=args.dry_run,
+                        reason=args.reason,
+                    )
+
+                saved_path: str | None = None
+                if not is_dry:
+                    saved_path = str(save_profile(home, profile))
+
+                result = {
+                    "ok": True,
+                    "command": "env create",
+                    "dry_run": is_dry,
+                    "profile_saved": saved_path is not None,
+                    "profile_path": saved_path,
+                    "profile": redact_profile_for_display(profile),
+                    **({"namespace_preparation": prep_result} if prep_result is not None else {}),
+                }
+                _emit("env:create", result, as_json=as_json)
+                return EXIT_OK
+
+            if args.env_command == "show":
+                profile = load_profile(home, env_name)
+                active_secrets.extend(extract_known_secrets(dict(profile.get("env_vars") or {})))
+                result = redact_profile_for_display(profile)
+                _emit("env:show", result, as_json=as_json)
+                return EXIT_OK
+
+            if args.env_command == "configure":
+                if not args.file and not args.set_items:
+                    raise SafetyGuardError("env configure 需要提供 --file <path> 或至少一个 --set KEY=VALUE")
+                existing = load_profile(home, env_name)
+                active_secrets.extend(extract_known_secrets(dict(existing.get("env_vars") or {})))
+                merged_kv = dict(existing.get("env_vars") or {})
+                updates: dict[str, str] = {}
+                if args.file:
+                    updates.update(parse_kv_file(args.file))
+                if args.set_items:
+                    updates.update(parse_set_assignments(args.set_items))
+                active_secrets.extend(extract_known_secrets(updates))
+                merged_kv.update(updates)
+                updated_profile = normalize_and_validate_profile(env_name, merged_kv)
+
+                is_dry = bool(args.dry_run)
+                if env_name == "prod" or args.yes or bool((args.reason or "").strip()):
+                    is_dry = validate_mutation_flags(
+                        yes=args.yes,
+                        dry_run=args.dry_run,
+                        reason=args.reason,
+                        action_label=f"env configure --env {env_name}",
+                    )
+
+                saved_path = None if is_dry else str(save_profile(home, updated_profile))
+                result = {
+                    "ok": True,
+                    "command": "env configure",
+                    "dry_run": is_dry,
+                    "updated_keys": sorted(updates.keys()),
+                    "profile_saved": saved_path is not None,
+                    "profile_path": saved_path,
+                    "profile": redact_profile_for_display(updated_profile),
+                }
+                _emit("env:configure", result, as_json=as_json)
+                return EXIT_OK
+
+        elif args.command == "build":
+            env_name = validate_env_name(args.env)
+            profile: dict[str, Any] | None = None
+            try:
+                profile = load_profile(home, env_name)
+                active_secrets.extend(extract_known_secrets(dict(profile.get("env_vars") or {})))
+            except ProfileNotFoundError:
+                profile = None
+            result = run_build(
+                repo_root=REPO_ROOT,
+                home=home,
+                component=args.component,
+                env_name=env_name,
+                profile=profile,
+                registry=args.registry or None,
+                tag=args.tag or None,
+                builder=args.builder,
+                yes=args.yes,
+                dry_run=args.dry_run,
+                reason=args.reason,
+                manifest_out=args.manifest_out,
+            )
+            _emit("build", result, as_json=as_json)
+            return EXIT_OK
+
+        elif args.command in ("deploy", "upgrade", "rollback"):
+            env_name = validate_env_name(args.env)
+            profile = load_profile(home, env_name)
+            active_secrets.extend(extract_known_secrets(dict(profile.get("env_vars") or {})))
+            result = execute_rollout_action(
+                repo_root=REPO_ROOT,
+                home=home,
+                profile=profile,
+                action=args.command,
+                yes=args.yes,
+                dry_run=args.dry_run,
+                reason=args.reason,
+                to_slot=args.to_slot,
+                image_tag=args.image_tag or None,
+                manifest_dir=args.manifest_dir,
+                build_manifest=args.build_manifest,
+                db_migrate_manifest=args.db_migrate_manifest,
+                backup_id=args.backup_id or None,
+                backup_dir=args.backup_dir,
+                scope=args.scope,
+                timeout=args.timeout,
+                receipt_out=args.receipt_out,
+            )
+            _emit(args.command, result, as_json=as_json)
+            return EXIT_OK
+
+        elif args.command == "release":
+            env_name = validate_env_name(args.env) if args.env is not None else None
+            result = run_release(
+                repo_root=REPO_ROOT,
+                home=home,
+                env_name=env_name,
+                explicit_version=args.version or None,
+                base_version_override=args.base_version or None,
+                from_ref=args.from_ref or None,
+                to_ref=args.to_ref,
+                commits_file=args.commits_file,
+                build_manifest=args.build_manifest,
+                changelog_out=args.changelog_out,
+                manifest_out=args.manifest_out,
+                tag_git=args.tag_git,
+                yes=args.yes,
+                dry_run=args.dry_run,
+                reason=args.reason,
+            )
+            _emit("release", result, as_json=as_json)
+            return EXIT_OK
+
+        elif args.command == "publish":
+            env_name = validate_env_name(args.env) if args.env is not None else None
+            profile_reg = DEFAULT_REGISTRY
+            if env_name:
+                try:
+                    prof = load_profile(home, env_name)
+                    active_secrets.extend(extract_known_secrets(dict(prof.get("env_vars") or {})))
+                    profile_reg = str(prof.get("registry") or DEFAULT_REGISTRY)
+                except ProfileNotFoundError:
+                    pass
+            result = run_publish(
+                home=home,
+                env_name=env_name,
+                target=args.target,
+                component=args.component,
+                internal_registry=args.registry or profile_reg,
+                harbor_registry=args.harbor_registry,
+                harbor_project_id=args.harbor_project_id,
+                tag=args.tag,
+                dest_tag=args.dest_tag or None,
+                archive=args.archive,
+                ca_file=args.ca_file,
+                force=args.force,
+                yes=args.yes,
+                dry_run=args.dry_run,
+                reason=args.reason,
+                known_secrets=active_secrets,
+            )
+            _emit("publish", result, as_json=as_json)
+            return EXIT_OK
+
+        elif args.command == "db":
+            env_name = validate_env_name(args.env)
+            profile = load_profile(home, env_name)
+            active_secrets.extend(extract_known_secrets(dict(profile.get("env_vars") or {})))
+            if args.db_command == "status":
+                result = run_db_status(repo_root=REPO_ROOT, home=home, profile=profile, backup_dir=args.backup_dir)
+                _emit("db:status", result, as_json=as_json)
+                return EXIT_OK if result.get("ok") else EXIT_OP_ERROR
+            if args.db_command == "backup":
+                result = run_db_backup(
+                    repo_root=REPO_ROOT,
+                    home=home,
+                    profile=profile,
+                    backup_id=args.backup_id or None,
+                    backup_dir=args.backup_dir,
+                    yes=args.yes,
+                    dry_run=args.dry_run,
+                    reason=args.reason,
+                    meta_out=args.meta_out,
+                )
+                _emit("db:backup", result, as_json=as_json)
+                return EXIT_OK
+            if args.db_command == "migrate":
+                result = run_db_migrate(
+                    repo_root=REPO_ROOT,
+                    home=home,
+                    profile=profile,
+                    existing_backup_id=args.backup_id or None,
+                    backup_dir=args.backup_dir,
+                    yes=args.yes,
+                    dry_run=args.dry_run,
+                    reason=args.reason,
+                    meta_out=args.meta_out,
+                )
+                _emit("db:migrate", result, as_json=as_json)
+                return EXIT_OK
+            if args.db_command == "rollback":
+                result = run_db_rollback(
+                    home=home,
+                    profile=profile,
+                    backup_id=args.backup_id or None,
+                    backup_dir=args.backup_dir,
+                    confirm_data_loss=args.confirm_data_loss,
+                    yes=args.yes,
+                    dry_run=args.dry_run,
+                    reason=args.reason,
+                )
+                _emit("db:rollback", result, as_json=as_json)
+                return EXIT_OK
+
+        elif args.command == "status":
+            env_name = validate_env_name(args.env)
+            profile = load_profile(home, env_name)
+            active_secrets.extend(extract_known_secrets(dict(profile.get("env_vars") or {})))
+            result = run_status(profile)
+            _emit("status", result, as_json=as_json)
+            return EXIT_OK
+
+        elif args.command == "verify":
+            env_name = validate_env_name(args.env)
+            profile = load_profile(home, env_name)
+            active_secrets.extend(extract_known_secrets(dict(profile.get("env_vars") or {})))
+            result = run_verify(
+                home=home,
+                profile=profile,
+                expected_digests_cli=args.expected_digest,
+                build_manifest=args.build_manifest,
+                harbor_verify=args.harbor_verify,
+                harbor_registry=args.harbor_registry,
+                harbor_project_id=args.harbor_project_id,
+                ca_file=args.ca_file,
+            )
+            _emit("verify", result, as_json=as_json)
+            return EXIT_OK if result.get("ok") else EXIT_OP_ERROR
+
+        p.print_help()
+        return EXIT_USAGE_OR_GUARD
+
+    except (SafetyGuardError, ValueError) as exc:
+        safe_err = redact_text(str(exc), active_secrets)
+        err_payload = {"ok": False, "error": safe_err, "exit_code": EXIT_USAGE_OR_GUARD}
+        if as_json:
+            print(json.dumps(err_payload, ensure_ascii=False, indent=2), file=sys.stderr)
+        else:
+            print(f"错误: {safe_err}", file=sys.stderr)
+        return EXIT_USAGE_OR_GUARD
+    except (OperationalError, OSError) as exc:
+        safe_err = redact_text(str(exc), active_secrets)
+        err_payload = {"ok": False, "error": safe_err, "exit_code": EXIT_OP_ERROR}
+        if as_json:
+            print(json.dumps(err_payload, ensure_ascii=False, indent=2), file=sys.stderr)
+        else:
+            print(f"执行失败: {safe_err}", file=sys.stderr)
+        return EXIT_OP_ERROR
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

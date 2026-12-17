@@ -1,0 +1,21 @@
+{
+  "name": "@local-bi/mcp-bridge",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "bi-mcp-bridge": "./bin/bi-mcp-bridge.mjs"
+  },
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@local-bi/contracts": "workspace:*",
+    "@local-bi/platform-core": "workspace:*",
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.0"
+  }
+}

@@ -1,0 +1,62 @@
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: app-base-ingress
+spec:
+  rules:
+    - host: preview.example.internal
+      http:
+        paths:
+          - path: /api
+            pathType: Prefix
+            backend:
+              service:
+                name: app-base-api
+                port:
+                  name: http
+          - path: /mcp
+            pathType: Prefix
+            backend:
+              service:
+                name: app-base-api
+                port:
+                  name: http
+          - path: /agent-guide
+            pathType: Prefix
+            backend:
+              service:
+                name: app-base-api
+                port:
+                  name: http
+          - path: /slices
+            pathType: Prefix
+            backend:
+              service:
+                name: app-base-api
+                port:
+                  name: http
+          - path: /healthz
+            pathType: Exact
+            backend:
+              service:
+                name: app-base-api
+                port:
+                  name: http
+          - path: /readyz
+            pathType: Exact
+            backend:
+              service:
+                name: app-base-api
+                port:
+                  name: http
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: app-base-web
+                port:
+                  name: http
+  tls:
+    - hosts:
+        - preview.example.internal
+      secretName: app-base-preview-tls

@@ -1,0 +1,25 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: bi-pipeline-config
+  labels:
+    app.kubernetes.io/name: bi-pipeline-config
+    app.kubernetes.io/component: etl-config
+data:
+  BI_ACTIVE_DOMAIN: "template-demo"
+  LAKE_ROOT: "/data/lake"
+  ETL_SCHEDULE_TIMEZONE: "Asia/Shanghai"
+  ETL_SCHEDULE_WINDOW_ID: "1900"
+  ETL_SCHEDULE_BATCH_START: "19:00"
+  ETL_SCHEDULE_REPORT_DISPATCH: "19:00"
+  ETL_LOCK_TTL_SECONDS: "3600"
+  OBJECT_STORAGE_DRIVER: "tos"
+  OBJECT_STORAGE_ENDPOINT: "https://s3.example.internal"
+  OBJECT_STORAGE_REGION: "cn-beijing"
+  OBJECT_STORAGE_SIGNING_PROTOCOL: "aws4"
+  OBJECT_STORAGE_SIGNING_SERVICE: "s3"
+  OBJECT_STORAGE_ADDRESSING_STYLE: "virtual-hosted"
+  OBJECT_STORAGE_ALLOW_INSECURE_HTTP: "false"
+  LAKE_ARTIFACT_FORMAT: "both"
+  LAKE_PARQUET_COMPRESSION: "uncompressed"
+  VICTORIA_METRICS_ENDPOINT: "http://victoria-metrics.monitoring.svc.cluster.local:8428"

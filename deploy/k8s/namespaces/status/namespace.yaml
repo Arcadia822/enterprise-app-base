@@ -1,0 +1,7 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: status
+  labels:
+    app.kubernetes.io/part-of: app-base
+    app-base.example.internal/tier: observability

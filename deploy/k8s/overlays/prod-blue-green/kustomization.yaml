@@ -1,0 +1,19 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: bi-prod
+
+resources:
+  - ../prod
+
+components:
+  - ../../components/blue-green
+
+patches:
+  - path: replicas-patch.yaml
+
+images:
+  - name: registry.example.internal/app-base/api
+    newTag: prod
+  - name: registry.example.internal/app-base/web
+    newTag: prod

@@ -1,0 +1,8 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: app-base-config
+data:
+  CERBOS_RUNTIME_ENV: "preview"
+  AUTH_ALLOWED_ORIGINS: "https://preview.example.internal"
+  FEISHU_REDIRECT_URI: "https://preview.example.internal/api/auth/feishu/callback"

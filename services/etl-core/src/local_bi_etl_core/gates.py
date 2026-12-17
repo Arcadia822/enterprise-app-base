@@ -1,0 +1,727 @@
+from __future__ import annotations
+
+import datetime as dt
+from dataclasses import dataclass, replace
+from typing import Any, Iterable, Mapping, Sequence
+
+from feishu_bitable_kit import BindingValidationSummary, FieldBindingRegistry
+
+from .protocols import (
+    GateEvaluationContext,
+    GateOutcome,
+    GatePolicyConfig,
+    GateSeverity,
+    GateStage,
+    QualityGate,
+)
+
+TZ_UTC8 = dt.timezone(dt.timedelta(hours=8))
+
+
+@dataclass(frozen=True)
+class Gate3DriftConfig:
+    max_drop_ratio: float = 0.20
+    max_spike_multiplier: float = 3.0
+    weekday_window: int = 7
+    recent_fallback_window: int = 7
+    min_baseline_rows: int = 1
+    match_is_synthetic: bool = True
+    check_total_rows: bool = True
+
+
+@dataclass(frozen=True)
+class Gate4MappingConfig:
+    required_key: str
+    min_ratio: float = 0.99
+    label: str = ""
+    severity: GateSeverity = "blocking"
+
+
+def _parse_iso_dt_utc8(raw: Any) -> dt.datetime | None:
+    if isinstance(raw, dt.datetime):
+        parsed = raw
+    elif isinstance(raw, str) and raw.strip():
+        text = raw.strip()
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        try:
+            parsed = dt.datetime.fromisoformat(text)
+        except ValueError:
+            return None
+    else:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=TZ_UTC8)
+    return parsed.astimezone(TZ_UTC8)
+
+
+def _extract_field(row: Mapping[str, Any], col: str) -> Any:
+    fields = row.get("fields")
+    if isinstance(fields, Mapping) and col in fields:
+        return fields[col]
+    return row.get(col)
+
+
+def _is_missing_val(val: Any) -> bool:
+    if val is None:
+        return True
+    if isinstance(val, str) and not val.strip():
+        return True
+    return False
+
+
+def _normalize_key_component(val: Any) -> Any:
+    if isinstance(val, list):
+        return tuple(_normalize_key_component(item) for item in val)
+    if isinstance(val, Mapping):
+        return tuple(sorted((str(k), _normalize_key_component(v)) for k, v in val.items()))
+    return val
+
+
+def evaluate_gate1_sources(
+    source_tables: dict[str, list[dict[str, Any]]],
+    required_tables: Iterable[str],
+) -> GateOutcome:
+    req_list = list(required_tables)
+    missing = [name for name in req_list if name not in source_tables]
+    empty = [name for name in req_list if name in source_tables and len(source_tables[name]) == 0]
+    passed = not missing and not empty
+    detail = "all source tables ready" if passed else f"missing={missing}, empty={empty}"
+    issues: list[dict[str, Any]] = []
+    for name in missing:
+        issues.append({"kind": "missing_table", "table": name})
+    for name in empty:
+        issues.append({"kind": "empty_table", "table": name})
+    return GateOutcome(
+        gate_name="gate1_sources",
+        passed=passed,
+        detail=detail,
+        metrics={"table_count": len(source_tables)},
+        stage="pre_transform",
+        severity="blocking",
+        issues=issues,
+    )
+
+
+def evaluate_gate2_contracts(
+    source_tables: dict[str, list[dict[str, Any]]],
+    required_columns_by_table: dict[str, list[str]],
+) -> GateOutcome:
+    violations: list[str] = []
+    issues: list[dict[str, Any]] = []
+    for table_slug, cols in required_columns_by_table.items():
+        rows = source_tables.get(table_slug) or []
+        if not rows:
+            continue
+        sample = rows[0].get("fields", rows[0])
+        for col in cols:
+            if col not in sample:
+                violations.append(f"{table_slug}.{col}")
+                issues.append({"kind": "missing_column", "table": table_slug, "column": col})
+    passed = len(violations) == 0
+    return GateOutcome(
+        gate_name="gate2_contracts",
+        passed=passed,
+        detail="contracts valid" if passed else f"missing columns: {violations}",
+        metrics={"violation_count": len(violations)},
+        stage="pre_transform",
+        severity="blocking",
+        issues=issues,
+    )
+
+
+def evaluate_gate2_field_bindings(
+    registry: FieldBindingRegistry,
+    live_fields_by_table: Mapping[str, list[dict[str, Any]]],
+    *,
+    require_live_type: bool = False,
+) -> tuple[GateOutcome, BindingValidationSummary]:
+    """Validate live table field metadata against immutable field_id bindings."""
+    summary = registry.validate_all_tables(
+        live_fields_by_table,
+        require_live_type=require_live_type,
+    )
+    if summary.passed:
+        if summary.warnings:
+            detail = f"contracts valid ({len(summary.warnings)} warnings)"
+        else:
+            detail = "contracts valid"
+    else:
+        preview = "; ".join(
+            f"{v.table_id}.{v.field_id}:{v.code}" for v in summary.violations[:5]
+        )
+        if len(summary.violations) > 5:
+            preview += f" (+{len(summary.violations) - 5} more)"
+        detail = f"binding violations ({len(summary.violations)}): {preview}"
+
+    issues = [v.to_dict() for v in summary.violations]
+    outcome = GateOutcome(
+        gate_name="gate2_contracts",
+        passed=summary.passed,
+        detail=detail,
+        metrics=summary.to_metrics(),
+        stage="pre_transform",
+        severity="blocking",
+        issues=issues,
+    )
+    return outcome, summary
+
+
+def evaluate_gate4_mapping(
+    rows: list[dict[str, Any]],
+    *,
+    required_key: str,
+    min_ratio: float = 0.99,
+) -> GateOutcome:
+    if not rows:
+        return GateOutcome(
+            gate_name="gate4_mapping",
+            passed=True,
+            detail="no rows to map",
+            metrics={"ratio": 1.0},
+            stage="post_transform",
+            severity="blocking",
+        )
+    mapped = sum(1 for r in rows if bool(r.get(required_key)))
+    ratio = mapped / len(rows)
+    passed = ratio >= min_ratio
+    issues: list[dict[str, Any]] = []
+    if not passed:
+        issues.append({
+            "kind": "mapping_coverage_below_threshold",
+            "required_key": required_key,
+            "mapped": mapped,
+            "total": len(rows),
+            "ratio": round(ratio, 6),
+            "min_ratio": min_ratio,
+        })
+    return GateOutcome(
+        gate_name="gate4_mapping",
+        passed=passed,
+        detail=f"mapped={mapped}/{len(rows)} ({ratio:.4f})",
+        metrics={"ratio": ratio, "mapped": mapped, "total": len(rows)},
+        stage="post_transform",
+        severity="blocking",
+        issues=issues,
+    )
+
+
+@dataclass(frozen=True)
+class _NormalizedAuditEntry:
+    batch_id: str
+    started_dt: dt.datetime
+    row_counts: dict[str, int]
+
+
+def _extract_audit_attr(audit: Any, name: str, default: Any = None) -> Any:
+    if isinstance(audit, Mapping):
+        return audit.get(name, default)
+    return getattr(audit, name, default)
+
+
+def evaluate_gate3_row_drift(
+    current_row_counts: Mapping[str, int],
+    historical_audits: Sequence[Any],
+    *,
+    config: Gate3DriftConfig | None = None,
+    reference_time: dt.datetime | None = None,
+    is_synthetic: bool = True,
+    current_batch_id: str | None = None,
+) -> GateOutcome:
+    """Compare current source row counts against prior PASSED non-dry-run baseline batches."""
+    cfg = config or Gate3DriftConfig()
+    ref_dt = _parse_iso_dt_utc8(reference_time) or dt.datetime.now(TZ_UTC8)
+
+    eligible: list[_NormalizedAuditEntry] = []
+    for audit in historical_audits:
+        status = _extract_audit_attr(audit, "status")
+        if status != "PASSED":
+            continue
+        gate_summary = _extract_audit_attr(audit, "gate_summary") or {}
+        if not isinstance(gate_summary, Mapping):
+            gate_summary = {}
+        if gate_summary.get("dryRun") is True:
+            continue
+        batch_id = str(_extract_audit_attr(audit, "batch_id") or "")
+        if current_batch_id is not None and batch_id == current_batch_id:
+            continue
+        if cfg.match_is_synthetic and bool(gate_summary.get("isSynthetic", True)) != bool(is_synthetic):
+            continue
+        started_dt = _parse_iso_dt_utc8(_extract_audit_attr(audit, "started_at"))
+        if started_dt is None:
+            continue
+        raw_counts = _extract_audit_attr(audit, "row_counts") or {}
+        if not isinstance(raw_counts, Mapping):
+            continue
+        parsed_counts: dict[str, int] = {}
+        for k, v in raw_counts.items():
+            if isinstance(v, bool):
+                continue
+            try:
+                parsed_counts[str(k)] = int(v)
+            except (TypeError, ValueError):
+                continue
+        eligible.append(
+            _NormalizedAuditEntry(
+                batch_id=batch_id,
+                started_dt=started_dt,
+                row_counts=parsed_counts,
+            )
+        )
+
+    eligible.sort(key=lambda item: (item.started_dt, item.batch_id), reverse=True)
+
+    target_weekday = ref_dt.weekday()
+    same_weekday = [item for item in eligible if item.started_dt.weekday() == target_weekday][: cfg.weekday_window]
+    if same_weekday:
+        baseline_batches = same_weekday
+        baseline_mode = "weekday_rolling_mean"
+    elif eligible:
+        baseline_batches = eligible[: cfg.recent_fallback_window]
+        baseline_mode = "recent_fallback"
+    else:
+        baseline_batches = []
+        baseline_mode = "cold_start"
+
+    if not baseline_batches:
+        return GateOutcome(
+            gate_name="gate3_row_drift",
+            passed=True,
+            detail="cold start: no prior PASSED baseline batches",
+            metrics={
+                "baseline_mode": "cold_start",
+                "baseline_batches": 0,
+                "checked_keys": 0,
+                "violations_count": 0,
+                "tables": {},
+            },
+            stage="pre_transform",
+            severity="blocking",
+            issues=[],
+        )
+
+    monitored_keys = sorted(
+        k
+        for k in current_row_counts
+        if k.startswith("source.") or (cfg.check_total_rows and k == "source_total")
+    )
+    issues: list[dict[str, Any]] = []
+    tables_metrics: dict[str, dict[str, Any]] = {}
+
+    for key in monitored_keys:
+        hist_vals = [b.row_counts[key] for b in baseline_batches if key in b.row_counts]
+        if not hist_vals:
+            continue
+        baseline_mean = sum(hist_vals) / len(hist_vals)
+        if baseline_mean <= 0:
+            continue
+        current_val = int(current_row_counts[key])
+        tables_metrics[key] = {
+            "current_rows": current_val,
+            "baseline_mean": round(baseline_mean, 4),
+            "baseline_samples": len(hist_vals),
+        }
+
+        if current_val == 0 and baseline_mean > 0:
+            issues.append({
+                "kind": "zero_row_collapse",
+                "key": key,
+                "current_rows": current_val,
+                "baseline_mean": round(baseline_mean, 4),
+                "baseline_samples": len(hist_vals),
+            })
+        elif baseline_mean >= cfg.min_baseline_rows:
+            drop_ratio = (baseline_mean - current_val) / baseline_mean
+            if drop_ratio > cfg.max_drop_ratio:
+                issues.append({
+                    "kind": "row_count_drop",
+                    "key": key,
+                    "current_rows": current_val,
+                    "baseline_mean": round(baseline_mean, 4),
+                    "drop_ratio": round(drop_ratio, 6),
+                    "max_drop_ratio": cfg.max_drop_ratio,
+                    "baseline_samples": len(hist_vals),
+                })
+
+        if baseline_mean >= cfg.min_baseline_rows and current_val > baseline_mean * cfg.max_spike_multiplier:
+            issues.append({
+                "kind": "row_count_spike",
+                "key": key,
+                "current_rows": current_val,
+                "baseline_mean": round(baseline_mean, 4),
+                "multiplier": round(current_val / baseline_mean, 6),
+                "max_spike_multiplier": cfg.max_spike_multiplier,
+                "baseline_samples": len(hist_vals),
+            })
+
+    passed = len(issues) == 0
+    if passed:
+        detail = f"row drift ok ({baseline_mode}, batches={len(baseline_batches)}, checked={len(tables_metrics)})"
+    else:
+        preview = "; ".join(f"{item['key']}:{item['kind']}" for item in issues[:5])
+        if len(issues) > 5:
+            preview += f" (+{len(issues) - 5} more)"
+        detail = f"row drift violations ({len(issues)}): {preview}"
+
+    return GateOutcome(
+        gate_name="gate3_row_drift",
+        passed=passed,
+        detail=detail,
+        metrics={
+            "baseline_mode": baseline_mode,
+            "baseline_batches": len(baseline_batches),
+            "checked_keys": len(tables_metrics),
+            "violations_count": len(issues),
+            "tables": tables_metrics,
+        },
+        stage="pre_transform",
+        severity="blocking",
+        issues=issues,
+    )
+
+
+class Gate1SourcesGate:
+    """Core Gate 1: verifies expected upstream tables exist, are non-empty, and optionally within freshness SLA."""
+
+    gate_name = "gate1_sources"
+    stage: GateStage = "pre_transform"
+
+    def __init__(
+        self,
+        policy: GatePolicyConfig | None = None,
+        *,
+        severity: GateSeverity = "blocking",
+    ) -> None:
+        self._policy = policy
+        self.severity: GateSeverity = severity
+
+    def evaluate(self, ctx: GateEvaluationContext) -> GateOutcome:
+        required = (
+            self._policy.required_tables
+            if self._policy is not None and self._policy.required_tables is not None
+            else ctx.expected_tables
+        )
+        base = evaluate_gate1_sources(ctx.lake_ctx.source_tables, required)
+        issues = list(base.issues)
+        metrics = dict(base.metrics)
+
+        max_age = self._policy.max_source_age_seconds if self._policy is not None else None
+        if max_age is not None and ctx.snapshots:
+            ref_dt = _parse_iso_dt_utc8(ctx.reference_time) or dt.datetime.now(TZ_UTC8)
+            stale_count = 0
+            for slug in required:
+                snap = ctx.snapshots.get(slug)
+                if snap is None:
+                    continue
+                fetched_dt = _parse_iso_dt_utc8(snap.fetched_at)
+                if fetched_dt is None:
+                    continue
+                age_sec = (ref_dt - fetched_dt).total_seconds()
+                if age_sec > max_age:
+                    stale_count += 1
+                    issues.append({
+                        "kind": "stale_source",
+                        "table": slug,
+                        "age_seconds": round(age_sec, 3),
+                        "max_source_age_seconds": max_age,
+                    })
+            metrics["stale_table_count"] = stale_count
+
+        passed = base.passed and len(issues) == 0
+        detail = base.detail
+        if base.passed and issues:
+            detail = f"source freshness violations ({len(issues)})"
+        return GateOutcome(
+            gate_name=self.gate_name,
+            passed=passed,
+            detail=detail,
+            metrics=metrics,
+            stage=self.stage,
+            severity=self.severity,
+            issues=issues,
+        )
+
+
+class Gate2ContractsGate:
+    """Core Gate 2: validates field bindings and optional null/PK/referential constraints."""
+
+    gate_name = "gate2_contracts"
+    stage: GateStage = "pre_transform"
+
+    def __init__(
+        self,
+        policy: GatePolicyConfig | None = None,
+        *,
+        severity: GateSeverity = "blocking",
+    ) -> None:
+        self._policy = policy
+        self.severity: GateSeverity = severity
+        self.last_schema_validation: BindingValidationSummary | None = None
+
+    def evaluate_with_summary(
+        self,
+        ctx: GateEvaluationContext,
+    ) -> tuple[GateOutcome, BindingValidationSummary | None]:
+        issues: list[dict[str, Any]] = []
+        metrics: dict[str, Any] = {}
+        detail = "contracts valid"
+        passed = True
+        schema_validation: BindingValidationSummary | None = None
+
+        if ctx.registry is not None:
+            fields_by_slug = (
+                {slug: snap.fields for slug, snap in ctx.snapshots.items()}
+                if ctx.snapshots is not None
+                else {}
+            )
+            slug_map = ctx.table_slug_to_id or ctx.registry.table_slug_to_id
+            live_fields_by_table_id = {
+                slug_map[slug]: fields
+                for slug, fields in fields_by_slug.items()
+                if slug in slug_map
+            }
+            binding_outcome, schema_validation = evaluate_gate2_field_bindings(
+                ctx.registry,
+                live_fields_by_table_id,
+                require_live_type=ctx.require_live_type,
+            )
+            passed = binding_outcome.passed
+            detail = binding_outcome.detail
+            metrics.update(binding_outcome.metrics)
+            issues.extend(binding_outcome.issues)
+
+        self.last_schema_validation = schema_validation
+
+        policy_issues = self._evaluate_policy_checks(ctx.lake_ctx.source_tables)
+        if policy_issues:
+            issues.extend(policy_issues)
+            passed = False
+            metrics["policy_violation_count"] = len(policy_issues)
+            if detail == "contracts valid" or detail.startswith("contracts valid ("):
+                preview = "; ".join(
+                    f"{item.get('table', item.get('child_table', '?'))}:{item['kind']}"
+                    for item in policy_issues[:5]
+                )
+                detail = f"contract policy violations ({len(policy_issues)}): {preview}"
+
+        outcome = GateOutcome(
+            gate_name=self.gate_name,
+            passed=passed,
+            detail=detail,
+            metrics=metrics,
+            stage=self.stage,
+            severity=self.severity,
+            issues=issues,
+        )
+        return outcome, schema_validation
+
+    def _evaluate_policy_checks(self, source_tables: Mapping[str, list[dict[str, Any]]]) -> list[dict[str, Any]]:
+        if self._policy is None:
+            return []
+        issues: list[dict[str, Any]] = []
+
+        for table_slug, cols in self._policy.not_null_columns.items():
+            rows = source_tables.get(table_slug) or []
+            for idx, row in enumerate(rows):
+                for col in cols:
+                    val = _extract_field(row, col)
+                    if _is_missing_val(val):
+                        issues.append({
+                            "kind": "null_value",
+                            "table": table_slug,
+                            "column": col,
+                            "row_index": idx,
+                        })
+
+        for table_slug, pk_cols in self._policy.primary_key_columns.items():
+            if not pk_cols:
+                continue
+            rows = source_tables.get(table_slug) or []
+            seen: set[tuple[Any, ...]] = set()
+            for idx, row in enumerate(rows):
+                raw_parts = [_extract_field(row, col) for col in pk_cols]
+                if any(_is_missing_val(part) for part in raw_parts):
+                    issues.append({
+                        "kind": "null_primary_key",
+                        "table": table_slug,
+                        "columns": list(pk_cols),
+                        "row_index": idx,
+                    })
+                    continue
+                norm_key = tuple(_normalize_key_component(part) for part in raw_parts)
+                if norm_key in seen:
+                    issues.append({
+                        "kind": "duplicate_primary_key",
+                        "table": table_slug,
+                        "columns": list(pk_cols),
+                        "key": [str(part) for part in raw_parts],
+                        "row_index": idx,
+                    })
+                else:
+                    seen.add(norm_key)
+
+        for child_table, fk_col, parent_table, pk_col in self._policy.referential_checks:
+            parent_rows = source_tables.get(parent_table) or []
+            parent_keys = {
+                _normalize_key_component(_extract_field(r, pk_col))
+                for r in parent_rows
+                if not _is_missing_val(_extract_field(r, pk_col))
+            }
+            child_rows = source_tables.get(child_table) or []
+            for idx, row in enumerate(child_rows):
+                fk_val = _extract_field(row, fk_col)
+                if _is_missing_val(fk_val):
+                    continue
+                if _normalize_key_component(fk_val) not in parent_keys:
+                    issues.append({
+                        "kind": "referential_integrity",
+                        "child_table": child_table,
+                        "fk_column": fk_col,
+                        "parent_table": parent_table,
+                        "pk_column": pk_col,
+                        "fk_value": str(fk_val),
+                        "row_index": idx,
+                    })
+
+        return issues
+
+    def evaluate(self, ctx: GateEvaluationContext) -> GateOutcome:
+        outcome, _ = self.evaluate_with_summary(ctx)
+        return outcome
+
+
+class Gate3RowDriftGate:
+    """Core Gate 3: historical row-count drift & zero-row collapse guard."""
+
+    gate_name = "gate3_row_drift"
+    stage: GateStage = "pre_transform"
+
+    def __init__(
+        self,
+        config: Gate3DriftConfig | None = None,
+        *,
+        severity: GateSeverity = "blocking",
+    ) -> None:
+        self._config = config or Gate3DriftConfig()
+        self.severity: GateSeverity = severity
+
+    def evaluate(self, ctx: GateEvaluationContext) -> GateOutcome:
+        outcome = evaluate_gate3_row_drift(
+            ctx.current_row_counts,
+            ctx.historical_audits,
+            config=self._config,
+            reference_time=ctx.reference_time,
+            is_synthetic=ctx.lake_ctx.is_synthetic,
+            current_batch_id=ctx.batch_id,
+        )
+        return replace(outcome, severity=self.severity)
+
+
+class Gate4MappingGate:
+    """Core Gate 4: post-transform dimension/attribution mapping completeness gate."""
+
+    gate_name = "gate4_mapping"
+    stage: GateStage = "post_transform"
+
+    def __init__(
+        self,
+        mapping_checks: Sequence[Gate4MappingConfig] = (),
+        *,
+        severity: GateSeverity = "blocking",
+    ) -> None:
+        self._checks = tuple(mapping_checks)
+        self.severity: GateSeverity = severity
+
+    def evaluate(self, ctx: GateEvaluationContext) -> GateOutcome:
+        active_rows = ctx.lake_ctx.dwd_result.active_rows if ctx.lake_ctx.dwd_result is not None else []
+        if not self._checks:
+            if active_rows and "attribution_dept" in active_rows[0]:
+                outcome = evaluate_gate4_mapping(active_rows, required_key="attribution_dept")
+                return replace(outcome, stage=self.stage, severity=self.severity)
+            return GateOutcome(
+                gate_name=self.gate_name,
+                passed=True,
+                detail="no mapping checks applicable",
+                metrics={"ratio": 1.0},
+                stage=self.stage,
+                severity=self.severity,
+            )
+
+        issues: list[dict[str, Any]] = []
+        check_metrics: dict[str, Any] = {}
+        worst_severity: GateSeverity = self.severity
+        all_passed = True
+        details: list[str] = []
+
+        for chk in self._checks:
+            res = evaluate_gate4_mapping(
+                active_rows,
+                required_key=chk.required_key,
+                min_ratio=chk.min_ratio,
+            )
+            key_label = chk.label or chk.required_key
+            check_metrics[key_label] = dict(res.metrics)
+            details.append(f"{key_label}: {res.detail}")
+            if not res.passed:
+                all_passed = False
+                for item in res.issues:
+                    issues.append({**item, "label": key_label, "severity": chk.severity})
+
+        if issues and not any(i.get("severity") == "blocking" for i in issues):
+            worst_severity = "warning"
+        elif issues:
+            worst_severity = "blocking"
+
+        first_ratio = next((m.get("ratio", 1.0) for m in check_metrics.values()), 1.0)
+        return GateOutcome(
+            gate_name=self.gate_name,
+            passed=all_passed,
+            detail="; ".join(details),
+            metrics={"ratio": first_ratio, "checks": check_metrics},
+            stage=self.stage,
+            severity=worst_severity,
+            issues=issues,
+        )
+
+
+class GateRunner:
+    """Extensible registry and stage-scoped runner for core and domain quality gates."""
+
+    def __init__(self, gates: Sequence[QualityGate] = ()) -> None:
+        self._gates: list[QualityGate] = []
+        self.register_many(gates)
+
+    def register(self, gate: QualityGate) -> None:
+        self._gates.append(gate)
+
+    def register_many(self, gates: Sequence[QualityGate]) -> None:
+        for gate in gates:
+            self.register(gate)
+
+    def list_gates(self, stage: GateStage | None = None) -> list[QualityGate]:
+        if stage is None:
+            return list(self._gates)
+        return [g for g in self._gates if g.stage == stage]
+
+    def run_stage(self, stage: GateStage, ctx: GateEvaluationContext) -> list[GateOutcome]:
+        return [gate.evaluate(ctx) for gate in self.list_gates(stage)]
+
+    @staticmethod
+    def has_blocking_failure(outcomes: Sequence[GateOutcome]) -> bool:
+        return any((not outcome.passed) and outcome.severity == "blocking" for outcome in outcomes)
+
+
+__all__ = [
+    "Gate1SourcesGate",
+    "Gate2ContractsGate",
+    "Gate3DriftConfig",
+    "Gate3RowDriftGate",
+    "Gate4MappingConfig",
+    "Gate4MappingGate",
+    "GateRunner",
+    "evaluate_gate1_sources",
+    "evaluate_gate2_contracts",
+    "evaluate_gate2_field_bindings",
+    "evaluate_gate3_row_drift",
+    "evaluate_gate4_mapping",
+]

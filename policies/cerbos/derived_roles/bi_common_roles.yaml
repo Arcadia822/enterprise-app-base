@@ -1,0 +1,29 @@
+apiVersion: api.cerbos.dev/v1
+derivedRoles:
+  name: bi_common_roles
+  definitions:
+    - name: active_platform_admin
+      parentRoles:
+        - platform_admin
+      condition:
+        match:
+          expr: P.attr.status == "active"
+
+    - name: active_platform_user
+      parentRoles:
+        - platform_user
+      condition:
+        match:
+          expr: P.attr.status == "active"
+
+    - name: synthetic_dev_actor
+      parentRoles:
+        - platform_admin
+        - platform_user
+      condition:
+        match:
+          all:
+            of:
+              - expr: P.attr.status == "active"
+              - expr: P.attr.is_synthetic == true
+              - expr: P.attr.env == "dev"

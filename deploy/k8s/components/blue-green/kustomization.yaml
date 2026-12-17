@@ -1,0 +1,12 @@
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+
+# Optional Blue/Green slot component for cbictl --to-slot blue|green cutover.
+# Replaces unslotted Deployments with paired blue & green Deployments labeled
+# app.kubernetes.io/slot: blue|green. Traffic cutover is owned atomically by cbictl.
+resources:
+  - api-blue-green.yaml
+  - web-blue-green.yaml
+
+patches:
+  - path: delete-unslotted.yaml

@@ -1,0 +1,31 @@
+[project]
+name = "enterprise-app-base"
+version = "0.1.0"
+description = "Domain-agnostic enterprise application and analytics foundation"
+requires-python = ">=3.12"
+
+[tool.uv.workspace]
+members = [
+  "packages/feishu-bitable",
+  "services/etl-core",
+  "services/pipeline",
+]
+
+[tool.importlinter]
+root_packages = [
+  "feishu_bitable_kit",
+  "local_bi_etl_core",
+  "pipeline",
+]
+
+[[tool.importlinter.contracts]]
+name = "Feishu bitable kit stays independent of ETL core and domains"
+type = "forbidden"
+source_modules = ["feishu_bitable_kit"]
+forbidden_modules = ["local_bi_etl_core", "pipeline", "domains"]
+
+[[tool.importlinter.contracts]]
+name = "ETL core never imports domain packs"
+type = "forbidden"
+source_modules = ["local_bi_etl_core"]
+forbidden_modules = ["domains", "pipeline"]

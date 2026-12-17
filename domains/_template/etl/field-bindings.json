@@ -1,0 +1,99 @@
+{
+  "generated_at": "2026-12-10T00:00:00+08:00",
+  "tenant": "template-synthetic-sandbox",
+  "bases": [
+    {
+      "base_slug": "template_demo_work_items",
+      "base_name": "Starter Operations Work Items (Synthetic)",
+      "app_token": "appTplSynthetic001",
+      "tables": [
+        {
+          "table_slug": "work_items",
+          "table_name": "Work Items",
+          "table_id": "tblTplWorkItems",
+          "sync_mode": "INCREMENTAL_3D",
+          "field_count": 7
+        }
+      ]
+    }
+  ],
+  "bindings": [
+    {
+      "app_token": "appTplSynthetic001",
+      "base_slug": "template_demo_work_items",
+      "table_id": "tblTplWorkItems",
+      "table_slug": "work_items",
+      "field_id": "fldTplSourceId",
+      "field_name": "SourceID",
+      "field_type": 1,
+      "etl_contract": "CRITICAL",
+      "canonical_column": "source_key"
+    },
+    {
+      "app_token": "appTplSynthetic001",
+      "base_slug": "template_demo_work_items",
+      "table_id": "tblTplWorkItems",
+      "table_slug": "work_items",
+      "field_id": "fldTplDepartment",
+      "field_name": "Department",
+      "field_type": 3,
+      "etl_contract": "CRITICAL",
+      "canonical_column": "attribution_dept"
+    },
+    {
+      "app_token": "appTplSynthetic001",
+      "base_slug": "template_demo_work_items",
+      "table_id": "tblTplWorkItems",
+      "table_slug": "work_items",
+      "field_id": "fldTplCategory",
+      "field_name": "Category",
+      "field_type": 3,
+      "etl_contract": "CRITICAL",
+      "canonical_column": "category"
+    },
+    {
+      "app_token": "appTplSynthetic001",
+      "base_slug": "template_demo_work_items",
+      "table_id": "tblTplWorkItems",
+      "table_slug": "work_items",
+      "field_id": "fldTplStatus",
+      "field_name": "Status",
+      "field_type": 3,
+      "etl_contract": "CRITICAL",
+      "canonical_column": "status"
+    },
+    {
+      "app_token": "appTplSynthetic001",
+      "base_slug": "template_demo_work_items",
+      "table_id": "tblTplWorkItems",
+      "table_slug": "work_items",
+      "field_id": "fldTplBizDate",
+      "field_name": "BizDate",
+      "field_type": 5,
+      "etl_contract": "CRITICAL",
+      "canonical_column": "biz_date"
+    },
+    {
+      "app_token": "appTplSynthetic001",
+      "base_slug": "template_demo_work_items",
+      "table_id": "tblTplWorkItems",
+      "table_slug": "work_items",
+      "field_id": "fldTplMetricValue",
+      "field_name": "MetricValue",
+      "field_type": 2,
+      "etl_contract": "CRITICAL",
+      "canonical_column": "metric_value"
+    },
+    {
+      "app_token": "appTplSynthetic001",
+      "base_slug": "template_demo_work_items",
+      "table_id": "tblTplWorkItems",
+      "table_slug": "work_items",
+      "field_id": "fldTplOwnerName",
+      "field_name": "OwnerName",
+      "field_type": 1,
+      "etl_contract": "OPTIONAL",
+      "canonical_column": "owner_name"
+    }
+  ]
+}

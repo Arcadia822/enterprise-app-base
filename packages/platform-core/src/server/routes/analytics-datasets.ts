@@ -1,0 +1,2957 @@
+import { createHash } from 'node:crypto';
+import {
+  existsSync,
+  lstatSync,
+  realpathSync,
+} from 'node:fs';
+import { readFile } from 'node:fs/promises';
+
+import {
+  join,
+  sep,
+} from 'node:path';
+
+import {
+  ApiDomainExtension,
+  AuthUserIdentity,
+  CerbosPrincipal,
+  DatasetManifestResponse,
+  DatasetTaxonomyManifest,
+  DetailDrilldownScope,
+  DrilldownResponse,
+  EffectiveDataSourcePermission,
+  EffectivePermissionsResponse,
+  ErrorCode,
+  type DataSourcePolicySet,
+  SliceManifestItem,
+} from '@local-bi/contracts';
+
+import {
+  parseCookieHeader,
+} from '../../auth/cookies.ts';
+
+import {
+  isStalePolicyRevisionPermHash,
+  signEdgeSliceUrl,
+  verifyEdgeSliceRequest,
+} from '../../auth/edge-signature.ts';
+import {
+  buildEdgeSliceResponseHeaders,
+} from '../../dcdn/routing-policy.ts';
+
+import {
+  isGuestSession,
+} from '../../auth/guest-session.ts';
+
+import {
+  verifySameOriginPost,
+} from '../../auth/middleware.ts';
+
+import {
+  createDefaultPermissionsConfig,
+  isExpressionLikeDataSourceRule,
+  normalizePermissionsPolicyConfig,
+} from '../../auth/permissions-resolver.ts';
+import {
+  excludeRowColumns,
+  extractPrincipalDataSourcePermissions,
+  hasActiveDataSourceExpressions,
+  hasScopedDataSourcePolicy,
+  projectRowToAllowedColumns,
+  resolveAllowedColumnsForSlice,
+} from '../../auth/data-source-expression.ts';
+
+import {
+  computeUserPermHash,
+  type PlatformSession,
+} from '../../auth/session-store.ts';
+import {
+  CerbosUnavailableError,
+  compileCerbosPlanToDuckDbWhere,
+  filterRowsByCerbosPlan,
+  intersectCerbosPlans,
+  intersectCompiledWhere,
+  InvalidDrilldownFilterError,
+  V3PermissionsPdp,
+  type CerbosPlanInput,
+  type CompiledDuckDbWhere,
+} from '../../cerbos/index.ts';
+
+import {
+  ObjectNotFoundError,
+  ObjectStorageError,
+  UnsafeStorageKeyError,
+} from '../../lake/object-storage.ts';
+import {
+  ManifestIntegrityError,
+  type LakeArtifactEntry,
+} from '../../lake/release-pointer.ts';
+
+import {
+  readJsonBody,
+  sendError,
+  sendJson,
+  sendJsonWithEtag,
+  computeWeakEtag,
+  matchesIfNoneMatch,
+  mergeVaryHeader,
+} from '../http-helpers.ts';
+import {
+  buildStemPairedArtifacts,
+  isLayer2SliceDescriptor,
+  parseJsonSliceRows,
+  resolveManifestSliceArtifact,
+  SlicePrunerUnavailableError,
+  stripArtifactExtension,
+} from '../sanitizers.ts';
+import type { PlatformRouteRequest } from './types.ts';
+
+export async function handleAnalyticsDatasetRoutes(input: PlatformRouteRequest): Promise<boolean> {
+  const { rt, req, res, method, path, parsedUrl, rawUrl } = input;
+  const {
+    options,
+    domainExtension,
+    lakeRoot,
+    domainSlices,
+    domainColumnWhitelists,
+    domainMcpTools,
+    authConfig,
+    nowMs,
+    controlPlaneStore,
+    auditLogger,
+    objectStorage,
+    pointerAdapter,
+    sessionStore,
+    sessionBridge,
+    orgSyncService,
+    hasDomainPermissionsCatalog,
+    defaultMenus,
+    cerbosActive,
+    pdp,
+    authorizer,
+    sessionCookieName,
+    edgeSignatureTtlSeconds,
+    edgeSigningKey,
+    dcdnConfig,
+    dcdnPolicy,
+    dcdnMetrics,
+    sliceSecurityHeaders,
+    computeEffectiveSliceWhereHash,
+    computeSlicePolicyHash,
+    getPrunedSliceCache,
+    setPrunedSliceCache,
+    getPermissionsCatalog,
+    resolveIdentityWithRbacAdmin,
+    buildEffectivePrincipal,
+    readLakeArtifactBytesIfExists,
+    extractInternalEffectivePermissions,
+    findDataSourceCatalogHookForSlice,
+    compileEffectiveWhereWithDataSourceExpressions,
+    filterJsonRowsWithDataSourceExpressions,
+    pruneConditionalSliceBytes,
+    readActivePointer,
+    syncControlPlaneEpoch,
+    authenticateWithControlPlane,
+    enforceLoginAllowlistForSession,
+    requireAuth,
+    verifyObjectStorageSliceAgainstManifest,
+  } = rt;
+
+  let fellThrough = false;
+  const dispatch = async (): Promise<void> => {
+    if (method === 'GET' && path === '/api/meta/domain') {
+      const authed = await requireAuth(req, res);
+      if (!authed) {
+        return;
+      }
+
+      sendJson(res, 200, {
+        ok: true,
+        domainId: domainExtension.domainId,
+        slices: domainSlices,
+        mcpTools: domainMcpTools,
+        ...(domainExtension.drilldownConfig !== undefined
+          ? { drilldownConfig: domainExtension.drilldownConfig }
+          : {}),
+      });
+      return;
+    }
+
+    if (method === 'GET' && path === '/api/datasets/manifest') {
+      const authed = await requireAuth(req, res);
+      if (!authed) {
+        return;
+      }
+
+      if (authed.epochState.killSwitchActive) {
+        sendError(
+          res,
+          403,
+          'KILL_SWITCH_ACTIVE',
+          'Emergency kill-switch is active; slice manifest signing is halted',
+          'PURGE_LOCAL_CACHE',
+        );
+        return;
+      }
+
+      const rawRequestedFormat = parsedUrl.searchParams.get('format');
+      let requestedFormat: 'parquet' | 'json' | null = null;
+      if (rawRequestedFormat !== null && rawRequestedFormat.trim() !== '') {
+        const normalizedFormat = rawRequestedFormat.trim().toLowerCase();
+        if (normalizedFormat !== 'parquet' && normalizedFormat !== 'json') {
+          sendError(res, 400, 'SLICE_NOT_FOUND', 'Unsupported manifest format; expected parquet or json');
+          return;
+        }
+        requestedFormat = normalizedFormat;
+      }
+
+      const pointer = await readActivePointer();
+      const manifest = await pointerAdapter.readActiveManifestAsync(domainExtension.domainId);
+      const dataVersion = pointer?.activeVersion ?? 'uninitialized';
+      const storageBackend = pointer?.storageBackend ?? pointerAdapter.getStorageBackend();
+      const currentSec = Math.floor(nowMs() / 1000);
+      const manifestPolicyRevision = authed.epochState.policyRevision;
+      const manifestPermHash = authed.session.permHash;
+      const byArtifact = new Map(
+        (manifest?.artifacts ?? []).map((item) => [item.name, item]),
+      );
+      const normalizeArtifactStem = (p: string): string => p.replace(/\.(parquet|json)$/i, '');
+      const byArtifactPath = new Map<string, LakeArtifactEntry>();
+      for (const item of manifest?.artifacts ?? []) {
+        byArtifactPath.set(item.path, item);
+        byArtifactPath.set(normalizeArtifactStem(item.path), item);
+        if (item.alternates?.parquet?.path) {
+          byArtifactPath.set(item.alternates.parquet.path, item);
+        }
+        if (item.alternates?.json?.path) {
+          byArtifactPath.set(item.alternates.json.path, item);
+        }
+      }
+      const findLakeArtifact = (
+        desc: NonNullable<ApiDomainExtension['slices']>[number],
+      ): LakeArtifactEntry | undefined =>
+        byArtifact.get(desc.name) ??
+        byArtifactPath.get(desc.lakeArtifact) ??
+        byArtifactPath.get(normalizeArtifactStem(desc.lakeArtifact));
+
+      if (cerbosActive && authorizer) {
+        const built = await buildEffectivePrincipal(authed.session, {
+          policyRevision: manifestPolicyRevision,
+        });
+        if (!built.allowed) {
+          sendError(res, 403, 'FORBIDDEN', 'User account is inactive in organization directory');
+          return;
+        }
+
+        try {
+          const authzResult = await authorizer.evaluateManifestAuthz(
+            built.principal,
+            domainSlices,
+            domainColumnWhitelists,
+            defaultMenus,
+          );
+          const catalog = getPermissionsCatalog();
+          const dsPerms = extractPrincipalDataSourcePermissions(built.principal);
+          const effectivePerms = extractInternalEffectivePermissions(built.principal);
+          const isManagedNonAdmin =
+            Boolean(effectivePerms) &&
+            !built.principal.roles.includes('platform_admin') &&
+            built.principal.attr.custom?.isGuest !== true;
+          const authzBySlice = new Map(authzResult.slices.map((item) => [item.name, item]));
+          const slices: SliceManifestItem[] = [];
+          const cacheExpiresAtMs = nowMs() + edgeSignatureTtlSeconds * 1000;
+          for (const desc of domainSlices) {
+            const sliceAuthz = authzBySlice.get(desc.name);
+            if (
+              !sliceAuthz ||
+              !sliceAuthz.allowed ||
+              (sliceAuthz.layer === 'layer2_row' && sliceAuthz.compiledWhere.sql.trim() === '1 = 0')
+            ) {
+              continue;
+            }
+            const catalogHookDs = isManagedNonAdmin
+              ? findDataSourceCatalogHookForSlice(desc.name)
+              : undefined;
+            const catalogHookDenied =
+              Boolean(catalogHookDs?.authorizeAccess) &&
+              !catalogHookDs!.authorizeAccess!({
+                principal: built.principal,
+                effectivePermissions: effectivePerms,
+              });
+            if (catalogHookDenied && sliceAuthz.layer === 'layer2_row') {
+              continue;
+            }
+            const colPerms = resolveAllowedColumnsForSlice(dsPerms, {
+              catalog,
+              dataSourceCatalog: domainExtension.dataSourceCatalog,
+              sliceName: desc.name,
+              targetKind: desc.targetKind,
+              principal: built.principal,
+              effectivePermissions: effectivePerms,
+            });
+            if (colPerms.denied) {
+              continue;
+            }
+            const lakeArtifact = findLakeArtifact(desc);
+            if (
+              desc.optionalInLegacyManifest === true &&
+              manifest !== null &&
+              Array.isArray(manifest.artifacts) &&
+              manifest.artifacts.length > 0 &&
+              !lakeArtifact
+            ) {
+              continue;
+            }
+            const resolved = resolveManifestSliceArtifact(
+              desc,
+              lakeArtifact,
+              requestedFormat,
+            );
+            let outRowCount = resolved.rowCount;
+            let outByteSize = resolved.byteSize;
+            let outSha256 = resolved.sha256;
+
+            const needsV3TargetRls =
+              pdp instanceof V3PermissionsPdp &&
+              !pdp.hasDeclarativePolicyForResource(desc.targetKind) &&
+              !built.principal.roles.includes('platform_admin') &&
+              built.principal.attr.custom?.isGuest !== true;
+            const hasActiveExpr =
+              hasActiveDataSourceExpressions(dsPerms, {
+                catalog,
+                sliceName: desc.name,
+                targetKind: desc.targetKind,
+                layer: sliceAuthz.layer,
+              }) ||
+              hasScopedDataSourcePolicy(dsPerms, {
+                catalog,
+                sliceName: desc.name,
+                targetKind: desc.targetKind,
+                layer: sliceAuthz.layer,
+                principal: built.principal,
+              }) ||
+              (needsV3TargetRls &&
+                sliceAuthz.layer === 'layer2_row' &&
+                Boolean(dsPerms) &&
+                Object.values(dsPerms!).some(
+                  (perm) =>
+                    !perm ||
+                    !perm.allowed ||
+                    perm.mode !== 'all',
+                ));
+            const hasHookFilter =
+              Boolean(catalogHookDs?.filterRowsByPrincipal) ||
+              Boolean(
+                catalogHookDs?.getParquetValueRemaps &&
+                  catalogHookDs.getParquetValueRemaps({
+                    principal: built.principal,
+                    effectivePermissions: effectivePerms,
+                  }).length > 0,
+              ) ||
+              catalogHookDenied;
+
+            if (
+              sliceAuthz.layer === 'layer2_row' ||
+              hasActiveExpr ||
+              colPerms.restricted ||
+              hasHookFilter
+            ) {
+              const targetStem = stripArtifactExtension(resolved.artifactPath);
+              const sharedPeers =
+                sliceAuthz.layer === 'layer2_row'
+                  ? domainSlices.filter(
+                      (s) =>
+                        isLayer2SliceDescriptor(s) &&
+                        (s.lakeArtifact === resolved.artifactPath ||
+                          stripArtifactExtension(s.lakeArtifact) === targetStem),
+                    )
+                  : [desc];
+              let baseCerbosWhere =
+                authzResult.baseSliceWheres?.[desc.name] ?? sliceAuthz.compiledWhere;
+              let effectivePlan: CerbosPlanInput = authzResult.plans?.[desc.name] ?? {
+                kind: 'KIND_ALWAYS_DENIED',
+              };
+              for (const peerDesc of sharedPeers) {
+                if (peerDesc.name === desc.name) {
+                  continue;
+                }
+                const peerAuthz = authzBySlice.get(peerDesc.name);
+                if (!peerAuthz || !peerAuthz.allowed) {
+                  baseCerbosWhere = { allowed: false, sql: '1 = 0', params: [] };
+                  effectivePlan = { kind: 'KIND_ALWAYS_DENIED' };
+                  break;
+                }
+                baseCerbosWhere = intersectCompiledWhere(
+                  baseCerbosWhere,
+                  authzResult.baseSliceWheres?.[peerDesc.name] ?? peerAuthz.compiledWhere,
+                );
+                effectivePlan = intersectCerbosPlans(
+                  effectivePlan,
+                  authzResult.plans?.[peerDesc.name] ?? { kind: 'KIND_ALWAYS_DENIED' },
+                );
+              }
+              let effectiveWhere = catalogHookDenied
+                ? { allowed: true, sql: '1 = 0', params: [] }
+                : baseCerbosWhere;
+              if (!catalogHookDenied && (hasActiveExpr || hasHookFilter)) {
+                effectiveWhere = compileEffectiveWhereWithDataSourceExpressions({
+                  baseWhere: baseCerbosWhere,
+                  targetKind: desc.targetKind,
+                  sliceName: desc.name,
+                  layer: sliceAuthz.layer,
+                  principal: built.principal,
+                  forceDomainCompile: hasHookFilter,
+                });
+              }
+              if (
+                (!hasHookFilter || hasActiveExpr) &&
+                (!effectiveWhere.allowed || effectiveWhere.sql.trim() === '1 = 0')
+              ) {
+                continue;
+              }
+              const sqlTrimmed = effectiveWhere.sql.trim();
+              const isConditional =
+                hasActiveExpr ||
+                colPerms.restricted ||
+                hasHookFilter ||
+                sqlTrimmed !== '1 = 1' ||
+                effectiveWhere.params.length > 0;
+              const dsExprHash = computeSlicePolicyHash({
+                dsPerms,
+                hasActiveExpr,
+                allowedColumns: colPerms.allowedColumns,
+                excludedColumns: colPerms.excludedColumns,
+                hasHookFilter,
+                effectivePermissions: effectivePerms,
+              });
+              const whereHash = computeEffectiveSliceWhereHash(effectiveWhere, dsExprHash);
+              const cacheKey = `${domainExtension.domainId}:${dataVersion}:${manifestPermHash}:${resolved.artifactPath}`;
+
+              if (!isConditional) {
+                setPrunedSliceCache(cacheKey, {
+                  bytes: null,
+                  rowCount: outRowCount,
+                  byteSize: outByteSize,
+                  sha256: outSha256,
+                  layer: sliceAuthz.layer,
+                  allowed: true,
+                  conditional: false,
+                  targetKind: desc.targetKind,
+                  sliceName: desc.name,
+                  compiledWhere: effectiveWhere,
+                  baseCerbosWhere,
+                  whereHash,
+                  ...(dsExprHash !== undefined ? { dataSourceExpressionsHash: dsExprHash } : {}),
+                  ...(colPerms.allowedColumns ? { allowedColumns: colPerms.allowedColumns } : {}),
+                  ...(colPerms.excludedColumns
+                    ? { excludedColumns: colPerms.excludedColumns }
+                    : {}),
+                  ...(effectivePerms ? { effectivePermissions: effectivePerms } : {}),
+                  principal: built.principal,
+                  ...(dsPerms ? { dataSourcePermissions: dsPerms } : {}),
+                  plan: effectivePlan,
+                  policyRevision: authed.epochState.policyRevision,
+                  expiresAtMs: cacheExpiresAtMs,
+                });
+              } else {
+                const existing = getPrunedSliceCache(
+                  cacheKey,
+                  authed.epochState.policyRevision,
+                  whereHash,
+                );
+                if (existing && existing.allowed && existing.conditional && existing.bytes !== null) {
+                  outRowCount = existing.rowCount;
+                  outByteSize = existing.byteSize;
+                  outSha256 = existing.sha256;
+                } else {
+                  const readRes = await readLakeArtifactBytesIfExists(
+                    domainExtension.domainId,
+                    dataVersion,
+                    resolved.artifactPath,
+                  );
+                  if (!readRes.ok) {
+                    sendError(res, readRes.statusCode, readRes.code, readRes.message);
+                    return;
+                  }
+                  if (readRes.found) {
+                    const pruned = await pruneConditionalSliceBytes({
+                      artifactPath: resolved.artifactPath,
+                      rawBytes: readRes.bytes,
+                      targetKind: desc.targetKind,
+                      plan: effectivePlan,
+                      compiledWhere: effectiveWhere,
+                      baseCerbosWhere,
+                      viewName: desc.name,
+                      principal: built.principal,
+                      sliceName: desc.name,
+                      layer: sliceAuthz.layer,
+                      ...(dsPerms ? { dataSourcePermissions: dsPerms } : {}),
+                      ...(colPerms.allowedColumns
+                        ? { allowedColumns: colPerms.allowedColumns }
+                        : {}),
+                      ...(colPerms.excludedColumns
+                        ? { excludedColumns: colPerms.excludedColumns }
+                        : {}),
+                      ...(effectivePerms ? { effectivePermissions: effectivePerms } : {}),
+                    });
+                    outRowCount = pruned.rowCount;
+                    outByteSize = pruned.byteSize;
+                    outSha256 = pruned.sha256;
+                    setPrunedSliceCache(cacheKey, {
+                      bytes: pruned.bytes,
+                      rowCount: outRowCount,
+                      byteSize: outByteSize,
+                      sha256: outSha256,
+                      layer: sliceAuthz.layer,
+                      allowed: true,
+                      conditional: true,
+                      targetKind: desc.targetKind,
+                      sliceName: desc.name,
+                      compiledWhere: effectiveWhere,
+                      baseCerbosWhere,
+                      whereHash,
+                      ...(dsExprHash !== undefined ? { dataSourceExpressionsHash: dsExprHash } : {}),
+                      ...(colPerms.allowedColumns
+                        ? { allowedColumns: colPerms.allowedColumns }
+                        : {}),
+                      ...(colPerms.excludedColumns
+                        ? { excludedColumns: colPerms.excludedColumns }
+                        : {}),
+                      ...(effectivePerms ? { effectivePermissions: effectivePerms } : {}),
+                      principal: built.principal,
+                      ...(dsPerms ? { dataSourcePermissions: dsPerms } : {}),
+                      plan: effectivePlan,
+                      policyRevision: authed.epochState.policyRevision,
+                      expiresAtMs: cacheExpiresAtMs,
+                    });
+                  } else {
+                    setPrunedSliceCache(cacheKey, {
+                      bytes: null,
+                      rowCount: outRowCount,
+                      byteSize: outByteSize,
+                      sha256: outSha256,
+                      layer: sliceAuthz.layer,
+                      allowed: true,
+                      conditional: true,
+                      targetKind: desc.targetKind,
+                      sliceName: desc.name,
+                      compiledWhere: effectiveWhere,
+                      baseCerbosWhere,
+                      whereHash,
+                      ...(dsExprHash !== undefined ? { dataSourceExpressionsHash: dsExprHash } : {}),
+                      ...(colPerms.allowedColumns
+                        ? { allowedColumns: colPerms.allowedColumns }
+                        : {}),
+                      ...(colPerms.excludedColumns
+                        ? { excludedColumns: colPerms.excludedColumns }
+                        : {}),
+                      ...(effectivePerms ? { effectivePermissions: effectivePerms } : {}),
+                      principal: built.principal,
+                      ...(dsPerms ? { dataSourcePermissions: dsPerms } : {}),
+                      plan: effectivePlan,
+                      policyRevision: authed.epochState.policyRevision,
+                      expiresAtMs: cacheExpiresAtMs,
+                    });
+                  }
+                }
+              }
+            }
+
+            const signed = signEdgeSliceUrl({
+              domainId: domainExtension.domainId,
+              dataVersion,
+              artifactPath: resolved.artifactPath,
+              securityEpoch: authed.session.securityEpoch,
+              permHash: manifestPermHash,
+              policyRevision: manifestPolicyRevision,
+              ttlSeconds: edgeSignatureTtlSeconds,
+              signingKey: edgeSigningKey,
+              nowSec: currentSec,
+              pathStyle: dcdnConfig.edgeSlicePathStyle,
+            });
+            slices.push({
+              name: desc.name,
+              wave: desc.wave,
+              rowCount: outRowCount,
+              byteSize: outByteSize,
+              sha256: outSha256,
+              url: signed.url,
+              format: resolved.format,
+              authzLayer: sliceAuthz.layer,
+              expiresAt: signed.expiresAt,
+              ...(desc.warmupTier !== undefined ? { warmupTier: desc.warmupTier } : {}),
+              ...(desc.edgeCacheable !== undefined ? { edgeCacheable: desc.edgeCacheable } : {}),
+            });
+          }
+
+          await auditLogger.logEvent({
+            actorUserId: authed.session.user.userId,
+            eventAction: 'MANIFEST_ISSUED',
+            channel: 'WEB',
+            resourceKind: 'bi_dashboard',
+            permHash: authed.session.permHash,
+            decision: 'ALLOW',
+            detail: {
+              domainId: domainExtension.domainId,
+              sliceCount: slices.length,
+              securityEpoch: authed.session.securityEpoch,
+              storageBackend,
+            },
+          });
+
+          const resolvedIsSynthetic = manifest?.isSynthetic ?? pointer?.isSynthetic;
+          const resolvedSourceMode = manifest?.sourceMode ?? pointer?.sourceMode;
+          const response: DatasetManifestResponse = {
+            domainId: domainExtension.domainId,
+            dataVersion,
+            permHash: manifestPermHash,
+            generatedAt: manifest?.generatedAt ?? new Date(0).toISOString(),
+            slices,
+            uiPermissions: authzResult.layer1,
+            securityEpoch: authed.session.securityEpoch,
+            policyRevision: manifestPolicyRevision,
+            storageBackend,
+            ...(resolvedIsSynthetic !== undefined ? { isSynthetic: resolvedIsSynthetic } : {}),
+            ...(resolvedSourceMode !== undefined ? { sourceMode: resolvedSourceMode } : {}),
+            ...(manifest?.taxonomyManifest
+              ? {
+                  taxonomyUrl: '/api/datasets/taxonomy',
+                  taxonomySha256: manifest.taxonomyManifest.sha256,
+                }
+              : {}),
+          };
+          const sigWindow = Math.floor(
+            currentSec / Math.max(1, Math.floor(edgeSignatureTtlSeconds / 2)),
+          );
+          const manifestEtag = computeWeakEtag(
+            JSON.stringify({
+              endpoint: 'datasets_manifest_cerbos',
+              userId: authed.session.user.userId,
+              effectiveDeptId: built.principal.attr.deptId ?? '',
+              effectiveRoles: built.principal.roles,
+              domainId: response.domainId,
+              dataVersion: response.dataVersion,
+              permHash: response.permHash,
+              policyRevision: response.policyRevision,
+              securityEpoch: response.securityEpoch,
+              isSynthetic: response.isSynthetic ?? null,
+              sourceMode: response.sourceMode ?? null,
+              requestedFormat: requestedFormat ?? '',
+              storageBackend: response.storageBackend,
+              taxonomySha256: response.taxonomySha256 ?? '',
+              sigWindow,
+              uiPermissions: response.uiPermissions,
+              slices: response.slices.map((s) => [
+                s.name,
+                s.wave,
+                s.sha256,
+                s.byteSize,
+                s.rowCount,
+                s.format,
+              ]),
+            }),
+          );
+          sendJsonWithEtag(req, res, 200, response, manifestEtag);
+          return;
+        } catch (error) {
+          if (error instanceof CerbosUnavailableError) {
+            sendError(res, 503, 'CERBOS_UNAVAILABLE', error.message);
+            return;
+          }
+          if (error instanceof SlicePrunerUnavailableError) {
+            sendError(res, 503, 'SLICE_PRUNER_UNAVAILABLE', error.message);
+            return;
+          }
+          if (error instanceof InvalidDrilldownFilterError) {
+            sendError(res, 400, 'INVALID_DRILLDOWN_FILTER', error.message);
+            return;
+          }
+          throw error;
+        }
+      }
+
+      const slices: SliceManifestItem[] = domainSlices.map((desc) => {
+        const resolved = resolveManifestSliceArtifact(
+          desc,
+          findLakeArtifact(desc),
+          requestedFormat,
+        );
+        const signed = signEdgeSliceUrl({
+          domainId: domainExtension.domainId,
+          dataVersion,
+          artifactPath: resolved.artifactPath,
+          securityEpoch: authed.session.securityEpoch,
+          permHash: manifestPermHash,
+          policyRevision: manifestPolicyRevision,
+          ttlSeconds: edgeSignatureTtlSeconds,
+          signingKey: edgeSigningKey,
+          nowSec: currentSec,
+          pathStyle: dcdnConfig.edgeSlicePathStyle,
+        });
+        return {
+          name: desc.name,
+          wave: desc.wave,
+          rowCount: resolved.rowCount,
+          byteSize: resolved.byteSize,
+          sha256: resolved.sha256,
+          url: signed.url,
+          format: resolved.format,
+          expiresAt: signed.expiresAt,
+          ...(desc.warmupTier !== undefined ? { warmupTier: desc.warmupTier } : {}),
+          ...(desc.edgeCacheable !== undefined ? { edgeCacheable: desc.edgeCacheable } : {}),
+        };
+      });
+
+      const resolvedIsSynthetic = manifest?.isSynthetic ?? pointer?.isSynthetic;
+      const resolvedSourceMode = manifest?.sourceMode ?? pointer?.sourceMode;
+      const response: DatasetManifestResponse = {
+        domainId: domainExtension.domainId,
+        dataVersion,
+        permHash: manifestPermHash,
+        generatedAt: manifest?.generatedAt ?? new Date(0).toISOString(),
+        slices,
+        securityEpoch: authed.session.securityEpoch,
+        policyRevision: manifestPolicyRevision,
+        storageBackend,
+        ...(resolvedIsSynthetic !== undefined ? { isSynthetic: resolvedIsSynthetic } : {}),
+        ...(resolvedSourceMode !== undefined ? { sourceMode: resolvedSourceMode } : {}),
+        ...(manifest?.taxonomyManifest
+          ? {
+              taxonomyUrl: '/api/datasets/taxonomy',
+              taxonomySha256: manifest.taxonomyManifest.sha256,
+            }
+          : {}),
+      };
+      const sigWindow = Math.floor(
+        currentSec / Math.max(1, Math.floor(edgeSignatureTtlSeconds / 2)),
+      );
+      const manifestEtag = computeWeakEtag(
+        JSON.stringify({
+          endpoint: 'datasets_manifest_plain',
+          userId: authed.session.user.userId,
+          domainId: response.domainId,
+          dataVersion: response.dataVersion,
+          permHash: response.permHash,
+          policyRevision: response.policyRevision,
+          securityEpoch: response.securityEpoch,
+          isSynthetic: response.isSynthetic ?? null,
+          sourceMode: response.sourceMode ?? null,
+          requestedFormat: requestedFormat ?? '',
+          storageBackend: response.storageBackend,
+          taxonomySha256: response.taxonomySha256 ?? '',
+          sigWindow,
+          slices: response.slices.map((s) => [
+            s.name,
+            s.wave,
+            s.sha256,
+            s.byteSize,
+            s.rowCount,
+            s.format,
+          ]),
+        }),
+      );
+      sendJsonWithEtag(req, res, 200, response, manifestEtag);
+      return;
+    }
+
+    if (method === 'GET' && path === '/api/datasets/taxonomy') {
+      const authed = await requireAuth(req, res);
+      if (!authed) {
+        return;
+      }
+
+      if (authed.epochState.killSwitchActive) {
+        sendError(
+          res,
+          403,
+          'KILL_SWITCH_ACTIVE',
+          'Emergency kill-switch is active; dataset taxonomy reads are halted',
+          'PURGE_LOCAL_CACHE',
+        );
+        return;
+      }
+
+      if (cerbosActive) {
+        const built = await buildEffectivePrincipal(authed.session, {
+          policyRevision: authed.epochState.policyRevision,
+        });
+        if (!built.allowed) {
+          sendError(res, 403, 'FORBIDDEN', 'User account is inactive in organization directory');
+          return;
+        }
+      }
+
+      try {
+        const taxonomy: DatasetTaxonomyManifest | null =
+          await pointerAdapter.readActiveTaxonomyAsync(domainExtension.domainId);
+        if (!taxonomy) {
+          sendError(
+            res,
+            404,
+            'SLICE_NOT_FOUND',
+            'Dataset taxonomy manifest not found for active release',
+          );
+          return;
+        }
+
+        await auditLogger.logEvent({
+          actorUserId: authed.session.user.userId,
+          eventAction: 'TAXONOMY_READ',
+          channel: 'WEB',
+          resourceKind: 'bi_dashboard',
+          permHash: authed.session.permHash,
+          decision: 'ALLOW',
+          detail: {
+            domainId: domainExtension.domainId,
+            dataVersion: taxonomy.dataVersion,
+            securityEpoch: authed.session.securityEpoch,
+            storageBackend: taxonomy.storageBackend ?? pointerAdapter.getStorageBackend(),
+          },
+        });
+
+        const taxonomyEtag = computeWeakEtag(
+          JSON.stringify({
+            endpoint: 'datasets_taxonomy',
+            userId: authed.session.user.userId,
+            policyRevision: authed.epochState.policyRevision,
+            securityEpoch: authed.session.securityEpoch,
+            domainId: domainExtension.domainId,
+            dataVersion: taxonomy.dataVersion,
+            generatedAt: taxonomy.generatedAt,
+            taxonomy,
+          }),
+        );
+        sendJsonWithEtag(req, res, 200, taxonomy, taxonomyEtag);
+        return;
+      } catch (error) {
+        if (error instanceof ManifestIntegrityError || error instanceof UnsafeStorageKeyError) {
+          sendError(res, 503, 'MANIFEST_INTEGRITY_ERROR', error.message);
+          return;
+        }
+        if (error instanceof ObjectStorageError) {
+          sendError(res, 503, 'OBJECT_STORAGE_UNAVAILABLE', error.message);
+          return;
+        }
+        throw error;
+      }
+    }
+
+    const rawPath = rawUrl.split('?')[0] ?? '/';
+    const isSliceRoute =
+      path === '/slices' ||
+      path.startsWith('/slices/') ||
+      rawPath === '/slices' ||
+      rawPath.startsWith('/slices/');
+    if (isSliceRoute) {
+      const logSliceDenied = async (input: {
+        readonly actorUserId: string | null;
+        readonly permHash: string | null;
+        readonly reason: string;
+        readonly code: ErrorCode;
+        readonly domainId: string | null;
+        readonly dataVersion: string | null;
+        readonly artifactPath: string | null;
+      }): Promise<void> => {
+        await auditLogger.logEvent({
+          actorUserId: input.actorUserId,
+          eventAction: 'SLICE_ACCESS_DENIED',
+          channel: 'WEB',
+          resourceKind: 'lake_slice',
+          permHash: input.permHash,
+          decision: 'DENY',
+          detail: {
+            reason: input.reason,
+            code: input.code,
+            domainId: input.domainId,
+            dataVersion: input.dataVersion,
+            artifactPath: input.artifactPath,
+          },
+        });
+      };
+
+      const hasNonEmptyHeader = (val: string | readonly string[] | undefined): boolean => {
+        if (typeof val === 'string') {
+          return val.trim().length > 0;
+        }
+        if (Array.isArray(val)) {
+          return val.some((entry) => typeof entry === 'string' && entry.trim().length > 0);
+        }
+        return false;
+      };
+      const hasAnyCookieOrAuthHeader =
+        hasNonEmptyHeader(req.headers.cookie) ||
+        hasNonEmptyHeader(req.headers.cookie2) ||
+        hasNonEmptyHeader(req.headers.authorization) ||
+        hasNonEmptyHeader(req.headers['proxy-authorization']) ||
+        hasNonEmptyHeader(req.headers['x-session-token']);
+
+      if (method !== 'GET' && method !== 'HEAD') {
+        dcdnMetrics.record({
+          timestampMs: nowMs(),
+          method,
+          pathStyle: 'unknown',
+          domainId: null,
+          dataVersion: null,
+          artifactPath: rawPath,
+          outcome: 'deny',
+          code: 'DCDN_ROUTE_REJECTED',
+          reason: 'method_not_allowed',
+          cachePolicy: 'bypass-private',
+        });
+        await logSliceDenied({
+          actorUserId: null,
+          permHash: null,
+          reason: 'method_not_allowed',
+          code: 'DCDN_ROUTE_REJECTED',
+          domainId: null,
+          dataVersion: null,
+          artifactPath: rawPath,
+        });
+        sendError(
+          res,
+          405,
+          'DCDN_ROUTE_REJECTED',
+          `Method ${method} is not allowed on slice routes`,
+          undefined,
+          sliceSecurityHeaders,
+        );
+        return;
+      }
+
+      const epochState = await syncControlPlaneEpoch();
+      const effectiveEpoch = Math.max(epochState.globalEpoch, sessionStore.currentSecurityEpoch);
+      const registeredArtifacts = buildStemPairedArtifacts(domainSlices);
+      const activePointer = dcdnConfig.enforceActiveVersion
+        ? await readActivePointer()
+        : null;
+      const expectedDataVersion = dcdnConfig.enforceActiveVersion
+        ? activePointer?.activeVersion && activePointer.activeVersion !== 'uninitialized'
+          ? activePointer.activeVersion
+          : 'uninitialized'
+        : undefined;
+
+      const verifyResult = await verifyEdgeSliceRequest({
+        method,
+        rawUrl,
+        currentSecurityEpoch: effectiveEpoch,
+        killSwitchActive: epochState.killSwitchActive,
+        signingKey: edgeSigningKey,
+        expectedDomainId: domainExtension.domainId,
+        expectedDataVersion,
+        registeredArtifacts,
+        nowSec: Math.floor(nowMs() / 1000),
+      });
+
+      if (!verifyResult.ok) {
+        dcdnMetrics.record({
+          timestampMs: nowMs(),
+          method,
+          pathStyle: verifyResult.pathStyle,
+          domainId: verifyResult.domainId,
+          dataVersion: verifyResult.dataVersion,
+          artifactPath: verifyResult.artifactPath,
+          outcome: 'deny',
+          code: verifyResult.code,
+          reason: verifyResult.reason,
+          cachePolicy: 'bypass-private',
+        });
+        await logSliceDenied({
+          actorUserId: null,
+          permHash: null,
+          reason: verifyResult.reason,
+          code: verifyResult.code,
+          domainId: verifyResult.domainId,
+          dataVersion: verifyResult.dataVersion,
+          artifactPath: verifyResult.artifactPath,
+        });
+        const errorHeaders =
+          dcdnConfig.enabled || verifyResult.pathStyle === 'version_prefix'
+            ? buildEdgeSliceResponseHeaders({
+                cacheableAtEdge: false,
+                hasRequestAuthOrCookie: hasAnyCookieOrAuthHeader,
+                isError: true,
+                policy: dcdnPolicy,
+                ...(verifyResult.dataVersion ? { dataVersion: verifyResult.dataVersion } : {}),
+              })
+            : sliceSecurityHeaders;
+        sendError(
+          res,
+          verifyResult.statusCode,
+          verifyResult.code,
+          verifyResult.message,
+          verifyResult.action,
+          errorHeaders,
+        );
+        return;
+      }
+
+      const reqDomainId = verifyResult.domainId;
+      const reqDataVersion = verifyResult.dataVersion;
+      const artifactRelPath = verifyResult.artifactPath;
+      const dcdnActiveForRequest =
+        dcdnConfig.enabled || verifyResult.pathStyle === 'version_prefix';
+      const sigResult = {
+        ok: true as const,
+        ep: verifyResult.ep,
+        exp: verifyResult.exp,
+        permHash: verifyResult.permHash,
+        pr: verifyResult.pr,
+      };
+      const getErrorHeaders = (): Record<string, string> =>
+        dcdnActiveForRequest
+          ? buildEdgeSliceResponseHeaders({
+              cacheableAtEdge: false,
+              hasRequestAuthOrCookie: hasAnyCookieOrAuthHeader,
+              isError: true,
+              policy: dcdnPolicy,
+              dataVersion: reqDataVersion,
+              canonicalCacheKey: verifyResult.canonicalPath,
+            })
+          : sliceSecurityHeaders;
+      const recordPostVerifyDeny = (code: ErrorCode, reason: string): void => {
+        dcdnMetrics.record({
+          timestampMs: nowMs(),
+          method,
+          pathStyle: verifyResult.pathStyle,
+          domainId: reqDomainId,
+          dataVersion: reqDataVersion,
+          artifactPath: artifactRelPath,
+          outcome: 'deny',
+          code,
+          reason,
+          cachePolicy: 'bypass-private',
+        });
+      };
+      const writeSliceSuccessResponse = (
+        bytes: Uint8Array,
+        contentType: string,
+        cacheableAtEdge: boolean,
+      ): void => {
+        const baseResponseHeaders = dcdnActiveForRequest
+          ? buildEdgeSliceResponseHeaders({
+              cacheableAtEdge,
+              hasRequestAuthOrCookie: hasAnyCookieOrAuthHeader,
+              isError: false,
+              policy: dcdnPolicy,
+              dataVersion: reqDataVersion,
+              canonicalCacheKey: verifyResult.canonicalPath,
+            })
+          : sliceSecurityHeaders;
+        const responseHeaders: Record<string, string> = { ...baseResponseHeaders };
+        if (!cacheableAtEdge || hasAnyCookieOrAuthHeader) {
+          responseHeaders.vary = mergeVaryHeader(
+            mergeVaryHeader(responseHeaders.vary ?? responseHeaders.Vary, 'Cookie'),
+            'Authorization',
+          );
+          if ('Vary' in responseHeaders) {
+            delete responseHeaders.Vary;
+          }
+        }
+        const payloadSha256 = createHash('sha256').update(bytes).digest('hex');
+        const sliceEtag = computeWeakEtag(
+          JSON.stringify({
+            endpoint: 'slice',
+            domainId: reqDomainId,
+            dataVersion: reqDataVersion,
+            artifactPath: artifactRelPath,
+            permHash: sigResult.permHash,
+            policyRevision: epochState.policyRevision,
+            userId: optionalActorUserId ?? '',
+            sha256: payloadSha256,
+          }),
+        );
+        const cachePolicy =
+          dcdnActiveForRequest && cacheableAtEdge && !hasAnyCookieOrAuthHeader
+            ? 'edge-immutable'
+            : 'bypass-private';
+        dcdnMetrics.record({
+          timestampMs: nowMs(),
+          method,
+          pathStyle: verifyResult.pathStyle,
+          domainId: reqDomainId,
+          dataVersion: reqDataVersion,
+          artifactPath: artifactRelPath,
+          outcome: 'allow',
+          cachePolicy,
+        });
+        if (matchesIfNoneMatch(req.headers['if-none-match'], sliceEtag)) {
+          res.writeHead(304, {
+            etag: sliceEtag,
+            ...responseHeaders,
+          });
+          res.end();
+          return;
+        }
+        res.writeHead(200, {
+          'content-type': contentType,
+          'content-length': String(bytes.byteLength),
+          etag: sliceEtag,
+          ...responseHeaders,
+        });
+        if (method === 'HEAD') {
+          res.end();
+        } else {
+          res.end(bytes);
+        }
+      };
+
+      const reqCookies = parseCookieHeader(req.headers.cookie);
+      const hasSessionCookie =
+        reqCookies[sessionCookieName] !== undefined && reqCookies[sessionCookieName]!.length > 0;
+      const hasAuthHeader =
+        typeof req.headers.authorization === 'string' && req.headers.authorization.trim().length > 0;
+      let optionalActorUserId: string | null = null;
+      let optionalSession: PlatformSession | null = null;
+
+      if (hasSessionCookie || hasAuthHeader) {
+        const { auth, epochState: authedEpoch } = await authenticateWithControlPlane(req);
+        if (!auth.ok) {
+          const denyCode: ErrorCode =
+            auth.code === 'KILL_SWITCH_ACTIVE' ? 'KILL_SWITCH_ACTIVE' : 'SESSION_REVOKED';
+          recordPostVerifyDeny(denyCode, auth.code);
+          await logSliceDenied({
+            actorUserId: auth.session?.user.userId ?? null,
+            permHash: sigResult.permHash,
+            reason: auth.code,
+            code: denyCode,
+            domainId: reqDomainId,
+            dataVersion: reqDataVersion,
+            artifactPath: artifactRelPath,
+          });
+          sendError(
+            res,
+            403,
+            denyCode,
+            auth.message,
+            'PURGE_LOCAL_CACHE',
+            getErrorHeaders(),
+          );
+          return;
+        }
+        optionalSession = auth.session;
+        optionalActorUserId = auth.session.user.userId;
+        const effectiveIdentity = orgSyncService.resolveEffectiveIdentity(auth.session.user);
+        if (!effectiveIdentity.allowed) {
+          sessionStore.revokeUserSessions(optionalActorUserId);
+          await controlPlaneStore.revokeUserSessions(optionalActorUserId, 'ORG_USER_INACTIVE');
+          await sessionBridge?.flush();
+          recordPostVerifyDeny('SESSION_REVOKED', effectiveIdentity.reason ?? 'user_inactive');
+          await logSliceDenied({
+            actorUserId: optionalActorUserId,
+            permHash: sigResult.permHash,
+            reason: effectiveIdentity.reason ?? 'user_inactive',
+            code: 'SESSION_REVOKED',
+            domainId: reqDomainId,
+            dataVersion: reqDataVersion,
+            artifactPath: artifactRelPath,
+          });
+          sendError(
+            res,
+            403,
+            'SESSION_REVOKED',
+            'User account is inactive in organization directory',
+            'PURGE_LOCAL_CACHE',
+            getErrorHeaders(),
+          );
+          return;
+        }
+        if (!(await enforceLoginAllowlistForSession(res, auth.session, getErrorHeaders()))) {
+          recordPostVerifyDeny('LOGIN_NOT_ALLOWED', 'excluded_by_login_allowlist');
+          return;
+        }
+        const livePolicyRevision = Math.max(
+          epochState.policyRevision,
+          authedEpoch.policyRevision,
+          sessionStore.policyRevision ?? authedEpoch.policyRevision,
+        );
+        const liveRbacSlice = isGuestSession(auth.session)
+          ? { identity: auth.session.user, isAssignedAdmin: false, isAdmin: false }
+          : await resolveIdentityWithRbacAdmin(effectiveIdentity.identity);
+        const slicePermHashUser = isGuestSession(auth.session)
+          ? auth.session.user
+          : liveRbacSlice.isAdmin
+            ? liveRbacSlice.identity
+            : effectiveIdentity.identity;
+        const sliceRoleMatchesSession =
+          auth.session.user.roles.includes('platform_admin') === liveRbacSlice.isAdmin;
+        const livePermHash =
+          isGuestSession(auth.session) ||
+          (livePolicyRevision === authedEpoch.policyRevision &&
+            sliceRoleMatchesSession &&
+            auth.session.user.departmentId === slicePermHashUser.departmentId)
+            ? auth.session.permHash
+            : computeUserPermHash(slicePermHashUser, livePolicyRevision);
+        if (
+          livePermHash !== sigResult.permHash ||
+          (sigResult.pr !== undefined && sigResult.pr < livePolicyRevision)
+        ) {
+          const sameUserHashVariants: AuthUserIdentity[] = isGuestSession(auth.session)
+            ? [auth.session.user]
+            : [
+                slicePermHashUser,
+                auth.session.user,
+                { ...effectiveIdentity.identity, roles: ['platform_user'] },
+                { ...effectiveIdentity.identity, roles: ['platform_admin'] },
+              ];
+          const isStalePolicyRevision =
+            (livePermHash === sigResult.permHash &&
+              sigResult.pr !== undefined &&
+              sigResult.pr < livePolicyRevision) ||
+            sameUserHashVariants.some((variant) =>
+              isStalePolicyRevisionPermHash({
+                candidatePermHash: sigResult.permHash,
+                currentPolicyRevision: livePolicyRevision,
+                signedPolicyRevision: sigResult.pr,
+                computePermHashForRevision: (rev) => computeUserPermHash(variant, rev),
+              }),
+            );
+          if (isStalePolicyRevision) {
+            recordPostVerifyDeny('POLICY_REVISION_STALE', 'policy_revision_stale');
+            await logSliceDenied({
+              actorUserId: optionalActorUserId,
+              permHash: sigResult.permHash,
+              reason: 'policy_revision_stale',
+              code: 'POLICY_REVISION_STALE',
+              domainId: reqDomainId,
+              dataVersion: reqDataVersion,
+              artifactPath: artifactRelPath,
+            });
+            sendError(
+              res,
+              409,
+              'POLICY_REVISION_STALE',
+              'Edge slice permission hash belongs to a superseded policy revision',
+              'RELOAD_POLICY',
+              getErrorHeaders(),
+              {
+                policyRevision: livePolicyRevision,
+                permHash: livePermHash,
+              },
+            );
+            return;
+          }
+          recordPostVerifyDeny('SESSION_REVOKED', 'perm_hash_mismatch');
+          await logSliceDenied({
+            actorUserId: optionalActorUserId,
+            permHash: sigResult.permHash,
+            reason: 'perm_hash_mismatch',
+            code: 'SESSION_REVOKED',
+            domainId: reqDomainId,
+            dataVersion: reqDataVersion,
+            artifactPath: artifactRelPath,
+          });
+          sendError(
+            res,
+            403,
+            'SESSION_REVOKED',
+            'Edge slice permission hash does not match active session',
+            'PURGE_LOCAL_CACHE',
+            getErrorHeaders(),
+          );
+          return;
+        }
+      } else if (sigResult.pr !== undefined && sigResult.pr < epochState.policyRevision) {
+        recordPostVerifyDeny('POLICY_REVISION_STALE', 'policy_revision_stale');
+        await logSliceDenied({
+          actorUserId: null,
+          permHash: sigResult.permHash,
+          reason: 'policy_revision_stale',
+          code: 'POLICY_REVISION_STALE',
+          domainId: reqDomainId,
+          dataVersion: reqDataVersion,
+          artifactPath: artifactRelPath,
+        });
+        sendError(
+          res,
+          409,
+          'POLICY_REVISION_STALE',
+          'Edge slice signature belongs to a superseded policy revision',
+          'RELOAD_POLICY',
+          getErrorHeaders(),
+          {
+            policyRevision: epochState.policyRevision,
+          },
+        );
+        return;
+      }
+
+      const targetStem = stripArtifactExtension(artifactRelPath);
+      const matchingDescriptors = domainSlices.filter(
+        (s) =>
+          s.lakeArtifact === artifactRelPath || stripArtifactExtension(s.lakeArtifact) === targetStem,
+      );
+      const matchingLayer2 = matchingDescriptors.filter(isLayer2SliceDescriptor);
+      let isLayer1Cacheable =
+        matchingLayer2.length === 0 &&
+        !matchingDescriptors.some((d) => d.edgeCacheable === false);
+      const sliceContentType = artifactRelPath.endsWith('.parquet')
+        ? 'application/vnd.apache.parquet'
+        : 'application/json; charset=utf-8';
+
+      if (cerbosActive && authorizer) {
+        const cacheKey = `${reqDomainId}:${reqDataVersion}:${sigResult.permHash}:${artifactRelPath}`;
+        const catalog = getPermissionsCatalog();
+        let builtForSlice:
+          | {
+              readonly allowed: boolean;
+              readonly principal: CerbosPrincipal;
+              readonly reason?: 'user_inactive';
+            }
+          | null = null;
+        let matchingExprDescriptors: NonNullable<ApiDomainExtension['slices']>[number][] = [];
+        let matchingRestrictedDescriptors: NonNullable<ApiDomainExtension['slices']>[number][] = [];
+        let dsPermsForSlice: Readonly<Record<string, EffectiveDataSourcePermission>> | null = null;
+        let effectivePermsForSlice: EffectivePermissionsResponse | null = null;
+        let isManagedNonAdminForSlice = false;
+        let resolvedAllowedColumnsForSlice: readonly string[] | null = null;
+        let resolvedExcludedColumnsForSlice: readonly string[] | null = null;
+        let hasHookFilterForSlice = false;
+
+        if (optionalSession !== null) {
+          builtForSlice = await buildEffectivePrincipal(optionalSession);
+          if (!builtForSlice.allowed) {
+            if (matchingLayer2.length > 0) {
+              recordPostVerifyDeny('FORBIDDEN', 'user_inactive');
+              await logSliceDenied({
+                actorUserId: optionalActorUserId,
+                permHash: sigResult.permHash,
+                reason: 'user_inactive',
+                code: 'FORBIDDEN',
+                domainId: reqDomainId,
+                dataVersion: reqDataVersion,
+                artifactPath: artifactRelPath,
+              });
+              sendError(
+                res,
+                403,
+                'FORBIDDEN',
+                'User account is inactive in organization directory',
+                undefined,
+                getErrorHeaders(),
+              );
+              return;
+            }
+          } else {
+            dsPermsForSlice = extractPrincipalDataSourcePermissions(builtForSlice.principal);
+            effectivePermsForSlice = extractInternalEffectivePermissions(builtForSlice.principal);
+            isManagedNonAdminForSlice =
+              Boolean(effectivePermsForSlice) &&
+              !builtForSlice.principal.roles.includes('platform_admin') &&
+              builtForSlice.principal.attr.custom?.isGuest !== true;
+            matchingExprDescriptors = matchingDescriptors.filter(
+              (d) =>
+                hasActiveDataSourceExpressions(dsPermsForSlice, {
+                  catalog,
+                  sliceName: d.name,
+                  targetKind: d.targetKind,
+                  layer: isLayer2SliceDescriptor(d) ? 'layer2_row' : 'layer1_summary',
+                }) ||
+                hasScopedDataSourcePolicy(dsPermsForSlice, {
+                  catalog,
+                  sliceName: d.name,
+                  targetKind: d.targetKind,
+                  layer: isLayer2SliceDescriptor(d) ? 'layer2_row' : 'layer1_summary',
+                  principal: builtForSlice!.principal,
+                }),
+            );
+            for (const d of matchingDescriptors) {
+              const hookDs = isManagedNonAdminForSlice
+                ? findDataSourceCatalogHookForSlice(d.name)
+                : undefined;
+              const hookDenied =
+                Boolean(hookDs?.authorizeAccess) &&
+                !hookDs!.authorizeAccess!({
+                  principal: builtForSlice.principal,
+                  effectivePermissions: effectivePermsForSlice,
+                });
+              if (hookDenied && isLayer2SliceDescriptor(d)) {
+                recordPostVerifyDeny('FORBIDDEN', 'policy_denied');
+                await logSliceDenied({
+                  actorUserId: optionalActorUserId,
+                  permHash: sigResult.permHash,
+                  reason: 'policy_denied',
+                  code: 'FORBIDDEN',
+                  domainId: reqDomainId,
+                  dataVersion: reqDataVersion,
+                  artifactPath: artifactRelPath,
+                });
+                sendError(
+                  res,
+                  403,
+                  'FORBIDDEN',
+                  'Slice access denied by data source authorization policy',
+                  undefined,
+                  getErrorHeaders(),
+                );
+                return;
+              }
+              const colPerms = resolveAllowedColumnsForSlice(dsPermsForSlice, {
+                catalog,
+                dataSourceCatalog: domainExtension.dataSourceCatalog,
+                sliceName: d.name,
+                targetKind: d.targetKind,
+                principal: builtForSlice.principal,
+                effectivePermissions: effectivePermsForSlice,
+              });
+              if (colPerms.denied) {
+                recordPostVerifyDeny('FORBIDDEN', 'no_readable_fields');
+                await logSliceDenied({
+                  actorUserId: optionalActorUserId,
+                  permHash: sigResult.permHash,
+                  reason: 'no_readable_fields',
+                  code: 'FORBIDDEN',
+                  domainId: reqDomainId,
+                  dataVersion: reqDataVersion,
+                  artifactPath: artifactRelPath,
+                });
+                sendError(
+                  res,
+                  403,
+                  'FORBIDDEN',
+                  'Slice access denied because no readable fields are permitted',
+                  undefined,
+                  getErrorHeaders(),
+                );
+                return;
+              }
+              if (colPerms.restricted && colPerms.allowedColumns) {
+                resolvedAllowedColumnsForSlice =
+                  resolvedAllowedColumnsForSlice === null
+                    ? colPerms.allowedColumns
+                    : resolvedAllowedColumnsForSlice.filter((c) =>
+                        colPerms.allowedColumns!.some((o) => o.toLowerCase() === c.toLowerCase()),
+                      );
+                matchingRestrictedDescriptors.push(d);
+              }
+              if (colPerms.restricted && colPerms.excludedColumns && colPerms.excludedColumns.length > 0) {
+                resolvedExcludedColumnsForSlice =
+                  resolvedExcludedColumnsForSlice === null
+                    ? [...colPerms.excludedColumns]
+                    : Array.from(new Set([...resolvedExcludedColumnsForSlice, ...colPerms.excludedColumns]));
+                if (!matchingRestrictedDescriptors.includes(d)) {
+                  matchingRestrictedDescriptors.push(d);
+                }
+              }
+              if (
+                hookDs?.filterRowsByPrincipal ||
+                (hookDs?.getParquetValueRemaps &&
+                  hookDs.getParquetValueRemaps({
+                    principal: builtForSlice.principal,
+                    effectivePermissions: effectivePermsForSlice,
+                  }).length > 0) ||
+                hookDenied
+              ) {
+                hasHookFilterForSlice = true;
+                if (!matchingRestrictedDescriptors.includes(d)) {
+                  matchingRestrictedDescriptors.push(d);
+                }
+              }
+            }
+          }
+        }
+
+        const cachedWithoutSession =
+          optionalSession === null && matchingLayer2.length === 0
+            ? getPrunedSliceCache(cacheKey, epochState.policyRevision)
+            : null;
+        let hasSavedExpressionRuleForLayer1Slice = false;
+        if (
+          optionalSession === null &&
+          matchingLayer2.length === 0 &&
+          cachedWithoutSession === null &&
+          matchingDescriptors.length > 0
+        ) {
+          const rawSavedConfig = await controlPlaneStore.getPermissionsConfig(
+            domainExtension.domainId,
+          );
+          const effectiveLayer1Config = rawSavedConfig
+            ? normalizePermissionsPolicyConfig(rawSavedConfig, catalog)
+            : !domainExtension.cerbos && hasDomainPermissionsCatalog
+              ? createDefaultPermissionsConfig(catalog)
+              : null;
+          if (effectiveLayer1Config) {
+            const savedConfig = effectiveLayer1Config;
+            if (matchingDescriptors.some((d) => Boolean(findDataSourceCatalogHookForSlice(d.name)))) {
+              hasSavedExpressionRuleForLayer1Slice = true;
+            }
+            const targetedDsKeys = new Set<string>();
+            for (const ds of catalog.dataSources) {
+              if (
+                matchingDescriptors.some(
+                  (d) =>
+                    (ds.sliceNames && ds.sliceNames.includes(d.name)) ||
+                    (ds.targetKinds && ds.targetKinds.includes(d.targetKind)),
+                )
+              ) {
+                targetedDsKeys.add(ds.key);
+              }
+            }
+            const dsMetaByKey = new Map(catalog.dataSources.map((ds) => [ds.key, ds] as const));
+            const dsPolicies = savedConfig.dataSourcePolicies;
+            const checkPolicySet = (
+              set: Partial<DataSourcePolicySet> | undefined,
+            ): boolean => {
+              if (!set) return false;
+              for (const dsKey of targetedDsKeys) {
+                const rule = set[dsKey];
+                if (
+                  rule &&
+                  (isExpressionLikeDataSourceRule(rule, dsMetaByKey.get(dsKey), catalog) ||
+                    ('fieldPermissions' in rule && rule.fieldPermissions?.mode === 'custom') ||
+                    ('enabled' in rule &&
+                      (rule.enabled === false || rule.recordScope?.kind !== 'all')) ||
+                    ('mode' in rule && rule.mode !== 'all'))
+                ) {
+                  return true;
+                }
+              }
+              return false;
+            };
+            const configuredRules = savedConfig.rules ?? [];
+            const hasV3Layer1Enforcement =
+              targetedDsKeys.size > 0 &&
+              (configuredRules.length === 0 ||
+                !configuredRules.some((rule) => rule.enabled !== false) ||
+                configuredRules.some((rule) => !rule.sourceOrigin));
+            if (
+              hasV3Layer1Enforcement ||
+              checkPolicySet(dsPolicies.defaultRules) ||
+              Object.values(dsPolicies.roleRules ?? {}).some((set) => checkPolicySet(set)) ||
+              Object.values(dsPolicies.deptRules ?? {}).some((set) => checkPolicySet(set)) ||
+              Object.values(dsPolicies.userOverrides ?? {}).some((set) => checkPolicySet(set)) ||
+              configuredRules.some(
+                (rule) => rule.enabled !== false && checkPolicySet(rule.dataSourcePolicies),
+              )
+            ) {
+              hasSavedExpressionRuleForLayer1Slice = true;
+            }
+          }
+        }
+        const shouldEnforcePrune =
+          matchingLayer2.length > 0 ||
+          matchingExprDescriptors.length > 0 ||
+          matchingRestrictedDescriptors.length > 0 ||
+          (cachedWithoutSession !== null && cachedWithoutSession.conditional) ||
+          hasSavedExpressionRuleForLayer1Slice;
+
+        if (shouldEnforcePrune) {
+          const activeDescriptors =
+            matchingLayer2.length > 0
+              ? matchingLayer2
+              : matchingExprDescriptors.length > 0
+                ? matchingExprDescriptors
+                : matchingRestrictedDescriptors.length > 0
+                  ? matchingRestrictedDescriptors
+                  : matchingDescriptors.slice(0, 1);
+          const anyActiveExpr =
+            matchingExprDescriptors.length > 0 ||
+            matchingRestrictedDescriptors.length > 0 ||
+            Boolean(cachedWithoutSession?.dataSourceExpressionsHash);
+          if (anyActiveExpr) {
+            isLayer1Cacheable = false;
+          }
+
+          let sliceAllowed = false;
+          let isConditional = true;
+          let sliceLayer: 'layer1_summary' | 'layer2_row' =
+            matchingLayer2.length > 0 ? 'layer2_row' : 'layer1_summary';
+          let targetKind = activeDescriptors[0]?.targetKind ?? '';
+          let primarySliceName = activeDescriptors[0]?.name;
+          let baseCerbosWhere: CompiledDuckDbWhere = { allowed: false, sql: '1 = 0', params: [] };
+          let effectiveWhere: CompiledDuckDbWhere = { allowed: false, sql: '1 = 0', params: [] };
+          let dsExprHash: string | undefined;
+          let effectiveWhereHash = computeEffectiveSliceWhereHash(effectiveWhere);
+          let effectivePlan: CerbosPlanInput = { kind: 'KIND_ALWAYS_DENIED' };
+          let cachedBytes: Uint8Array | null = null;
+          let effectivePrincipal: CerbosPrincipal | undefined = builtForSlice?.principal;
+          let effectiveDsPerms: Readonly<Record<string, EffectiveDataSourcePermission>> | undefined =
+            dsPermsForSlice ?? undefined;
+          let effectiveAllowedColumns: readonly string[] | null | undefined =
+            resolvedAllowedColumnsForSlice;
+          let effectiveExcludedColumns: readonly string[] | null | undefined =
+            resolvedExcludedColumnsForSlice;
+          let effectivePermsResolved: EffectivePermissionsResponse | null | undefined =
+            effectivePermsForSlice;
+
+          if (optionalSession !== null && builtForSlice) {
+            if (!builtForSlice.allowed) {
+              recordPostVerifyDeny('FORBIDDEN', 'user_inactive');
+              await logSliceDenied({
+                actorUserId: optionalActorUserId,
+                permHash: sigResult.permHash,
+                reason: 'user_inactive',
+                code: 'FORBIDDEN',
+                domainId: reqDomainId,
+                dataVersion: reqDataVersion,
+                artifactPath: artifactRelPath,
+              });
+              sendError(
+                res,
+                403,
+                'FORBIDDEN',
+                'User account is inactive in organization directory',
+                undefined,
+                getErrorHeaders(),
+              );
+              return;
+            }
+
+            try {
+              const authzResult = await authorizer.evaluateManifestAuthz(
+                builtForSlice.principal,
+                activeDescriptors,
+                domainColumnWhitelists,
+                defaultMenus,
+              );
+              const allAllowed =
+                authzResult.slices.length === activeDescriptors.length &&
+                authzResult.slices.every(
+                  (s) => s.allowed && s.compiledWhere.sql.trim() !== '1 = 0',
+                );
+              if (!allAllowed) {
+                recordPostVerifyDeny('FORBIDDEN', 'cerbos_layer2_denied');
+                await logSliceDenied({
+                  actorUserId: optionalActorUserId,
+                  permHash: sigResult.permHash,
+                  reason: 'cerbos_layer2_denied',
+                  code: 'FORBIDDEN',
+                  domainId: reqDomainId,
+                  dataVersion: reqDataVersion,
+                  artifactPath: artifactRelPath,
+                });
+                sendError(
+                  res,
+                  403,
+                  'FORBIDDEN',
+                  'Layer 2 slice access denied by authorization policy',
+                  undefined,
+                  getErrorHeaders(),
+                );
+                return;
+              }
+
+              baseCerbosWhere =
+                authzResult.baseSliceWheres?.[activeDescriptors[0]!.name] ??
+                authzResult.slices[0]!.compiledWhere;
+              effectivePlan = authzResult.plans?.[activeDescriptors[0]!.name] ?? {
+                kind: 'KIND_ALWAYS_DENIED',
+              };
+              for (let idx = 1; idx < activeDescriptors.length; idx += 1) {
+                const desc = activeDescriptors[idx]!;
+                const summary = authzResult.slices[idx]!;
+                baseCerbosWhere = intersectCompiledWhere(
+                  baseCerbosWhere,
+                  authzResult.baseSliceWheres?.[desc.name] ?? summary.compiledWhere,
+                );
+                effectivePlan = intersectCerbosPlans(
+                  effectivePlan,
+                  authzResult.plans?.[desc.name] ?? { kind: 'KIND_ALWAYS_DENIED' },
+                );
+              }
+              effectiveWhere = baseCerbosWhere;
+              for (const desc of activeDescriptors) {
+                const descLayer: 'layer1_summary' | 'layer2_row' = isLayer2SliceDescriptor(desc)
+                  ? 'layer2_row'
+                  : 'layer1_summary';
+                const descNeedsV3Rls =
+                  pdp instanceof V3PermissionsPdp &&
+                  !pdp.hasDeclarativePolicyForResource(desc.targetKind) &&
+                  descLayer === 'layer2_row' &&
+                  !builtForSlice.principal.roles.includes('platform_admin') &&
+                  builtForSlice.principal.attr.custom?.isGuest !== true;
+                const descHasExpr =
+                  hasActiveDataSourceExpressions(dsPermsForSlice, {
+                    catalog,
+                    sliceName: desc.name,
+                    targetKind: desc.targetKind,
+                    layer: descLayer,
+                  }) ||
+                  hasScopedDataSourcePolicy(dsPermsForSlice, {
+                    catalog,
+                    sliceName: desc.name,
+                    targetKind: desc.targetKind,
+                    layer: descLayer,
+                    principal: builtForSlice.principal,
+                  }) ||
+                  descNeedsV3Rls;
+                const descHasHook =
+                  isManagedNonAdminForSlice &&
+                  Boolean(findDataSourceCatalogHookForSlice(desc.name)?.filterRowsByPrincipal);
+                if (descHasExpr || descHasHook) {
+                  effectiveWhere = compileEffectiveWhereWithDataSourceExpressions({
+                    baseWhere: effectiveWhere,
+                    targetKind: desc.targetKind,
+                    sliceName: desc.name,
+                    layer: descLayer,
+                    principal: builtForSlice.principal,
+                    forceDomainCompile: descHasHook,
+                  });
+                }
+              }
+              if (
+                (!hasHookFilterForSlice || matchingExprDescriptors.length > 0) &&
+                (!effectiveWhere.allowed || effectiveWhere.sql.trim() === '1 = 0')
+              ) {
+                recordPostVerifyDeny('FORBIDDEN', 'policy_denied');
+                await logSliceDenied({
+                  actorUserId: optionalActorUserId,
+                  permHash: sigResult.permHash,
+                  reason: 'policy_denied',
+                  code: 'FORBIDDEN',
+                  domainId: reqDomainId,
+                  dataVersion: reqDataVersion,
+                  artifactPath: artifactRelPath,
+                });
+                sendError(
+                  res,
+                  403,
+                  'FORBIDDEN',
+                  'Slice access denied by data source permission policy',
+                  undefined,
+                  getErrorHeaders(),
+                );
+                return;
+              }
+
+              sliceAllowed = true;
+              const sqlTrimmed = effectiveWhere.sql.trim();
+              isConditional =
+                anyActiveExpr ||
+                resolvedAllowedColumnsForSlice !== null ||
+                (resolvedExcludedColumnsForSlice !== null && resolvedExcludedColumnsForSlice.length > 0) ||
+                hasHookFilterForSlice ||
+                sqlTrimmed !== '1 = 1' ||
+                effectiveWhere.params.length > 0;
+              dsExprHash = computeSlicePolicyHash({
+                dsPerms: dsPermsForSlice,
+                hasActiveExpr: matchingExprDescriptors.length > 0,
+                allowedColumns: resolvedAllowedColumnsForSlice,
+                excludedColumns: resolvedExcludedColumnsForSlice,
+                hasHookFilter: hasHookFilterForSlice,
+                effectivePermissions: effectivePermsForSlice,
+              });
+              effectiveWhereHash = computeEffectiveSliceWhereHash(effectiveWhere, dsExprHash);
+
+              const cached = getPrunedSliceCache(
+                cacheKey,
+                epochState.policyRevision,
+                effectiveWhereHash,
+              );
+              if (cached && cached.allowed && cached.bytes !== null) {
+                cachedBytes = cached.bytes;
+              }
+            } catch (error) {
+              if (error instanceof CerbosUnavailableError) {
+                recordPostVerifyDeny('CERBOS_UNAVAILABLE', 'cerbos_unavailable');
+                sendError(
+                  res,
+                  503,
+                  'CERBOS_UNAVAILABLE',
+                  error.message,
+                  undefined,
+                  getErrorHeaders(),
+                );
+                return;
+              }
+              throw error;
+            }
+          } else {
+            const cached =
+              cachedWithoutSession ?? getPrunedSliceCache(cacheKey, epochState.policyRevision);
+            if (!cached || !cached.allowed) {
+              recordPostVerifyDeny('FORBIDDEN', 'layer2_authz_cache_miss_or_denied');
+              await logSliceDenied({
+                actorUserId: null,
+                permHash: sigResult.permHash,
+                reason: 'layer2_authz_cache_miss_or_denied',
+                code: 'FORBIDDEN',
+                domainId: reqDomainId,
+                dataVersion: reqDataVersion,
+                artifactPath: artifactRelPath,
+              });
+              sendError(
+                res,
+                403,
+                'FORBIDDEN',
+                'Layer 2 slice requires active manifest authorization',
+                undefined,
+                getErrorHeaders(),
+              );
+              return;
+            }
+            sliceAllowed = true;
+            isConditional = cached.conditional;
+            sliceLayer = cached.layer;
+            targetKind = cached.targetKind;
+            primarySliceName = cached.sliceName ?? primarySliceName;
+            effectiveWhere = cached.compiledWhere;
+            baseCerbosWhere = cached.baseCerbosWhere ?? cached.compiledWhere;
+            dsExprHash = cached.dataSourceExpressionsHash;
+            effectiveWhereHash = cached.whereHash;
+            effectivePlan = cached.plan;
+            cachedBytes = cached.bytes;
+            effectivePrincipal = cached.principal;
+            effectiveDsPerms = cached.dataSourcePermissions;
+            effectiveAllowedColumns = cached.allowedColumns;
+            effectiveExcludedColumns = cached.excludedColumns;
+            effectivePermsResolved = cached.effectivePermissions;
+            if (cached.dataSourceExpressionsHash) {
+              isLayer1Cacheable = false;
+            }
+          }
+
+          if (sliceAllowed && isConditional) {
+            if (cachedBytes !== null) {
+              writeSliceSuccessResponse(cachedBytes, sliceContentType, false);
+              return;
+            }
+
+            const readRes = await readLakeArtifactBytesIfExists(
+              reqDomainId,
+              reqDataVersion,
+              artifactRelPath,
+            );
+            if (!readRes.ok) {
+              recordPostVerifyDeny(readRes.code, readRes.reason);
+              await logSliceDenied({
+                actorUserId: optionalActorUserId,
+                permHash: sigResult.permHash,
+                reason: readRes.reason,
+                code: readRes.code,
+                domainId: reqDomainId,
+                dataVersion: reqDataVersion,
+                artifactPath: artifactRelPath,
+              });
+              sendError(
+                res,
+                readRes.statusCode,
+                readRes.code,
+                readRes.message,
+                undefined,
+                getErrorHeaders(),
+              );
+              return;
+            }
+            if (!readRes.found) {
+              recordPostVerifyDeny('SLICE_NOT_FOUND', 'slice_file_not_found');
+              await logSliceDenied({
+                actorUserId: optionalActorUserId,
+                permHash: sigResult.permHash,
+                reason: 'slice_file_not_found',
+                code: 'SLICE_NOT_FOUND',
+                domainId: reqDomainId,
+                dataVersion: reqDataVersion,
+                artifactPath: artifactRelPath,
+              });
+              sendError(
+                res,
+                404,
+                'SLICE_NOT_FOUND',
+                'Slice artifact file not found',
+                undefined,
+                getErrorHeaders(),
+              );
+              return;
+            }
+
+            try {
+              const pruned = await pruneConditionalSliceBytes({
+                artifactPath: artifactRelPath,
+                rawBytes: readRes.bytes,
+                targetKind,
+                plan: effectivePlan,
+                compiledWhere: effectiveWhere,
+                baseCerbosWhere,
+                viewName: primarySliceName,
+                principal: effectivePrincipal,
+                sliceName: primarySliceName,
+                layer: sliceLayer,
+                dataSourcePermissions: effectiveDsPerms,
+                ...(effectiveAllowedColumns ? { allowedColumns: effectiveAllowedColumns } : {}),
+                ...(effectiveExcludedColumns && effectiveExcludedColumns.length > 0
+                  ? { excludedColumns: effectiveExcludedColumns }
+                  : {}),
+                ...(effectivePermsResolved
+                  ? { effectivePermissions: effectivePermsResolved }
+                  : {}),
+              });
+              setPrunedSliceCache(cacheKey, {
+                bytes: pruned.bytes,
+                rowCount: pruned.rowCount,
+                byteSize: pruned.byteSize,
+                sha256: pruned.sha256,
+                layer: sliceLayer,
+                allowed: true,
+                conditional: true,
+                targetKind,
+                ...(primarySliceName !== undefined ? { sliceName: primarySliceName } : {}),
+                compiledWhere: effectiveWhere,
+                baseCerbosWhere,
+                whereHash: effectiveWhereHash,
+                ...(dsExprHash !== undefined ? { dataSourceExpressionsHash: dsExprHash } : {}),
+                ...(effectiveAllowedColumns ? { allowedColumns: effectiveAllowedColumns } : {}),
+                ...(effectiveExcludedColumns && effectiveExcludedColumns.length > 0
+                  ? { excludedColumns: effectiveExcludedColumns }
+                  : {}),
+                ...(effectivePermsResolved
+                  ? { effectivePermissions: effectivePermsResolved }
+                  : {}),
+                ...(effectivePrincipal ? { principal: effectivePrincipal } : {}),
+                ...(effectiveDsPerms ? { dataSourcePermissions: effectiveDsPerms } : {}),
+                plan: effectivePlan,
+                policyRevision: epochState.policyRevision,
+                expiresAtMs: nowMs() + edgeSignatureTtlSeconds * 1000,
+              });
+              writeSliceSuccessResponse(pruned.bytes, sliceContentType, false);
+              return;
+            } catch (error) {
+              if (error instanceof SlicePrunerUnavailableError) {
+                recordPostVerifyDeny('SLICE_PRUNER_UNAVAILABLE', 'slice_pruner_unavailable');
+                sendError(
+                  res,
+                  503,
+                  'SLICE_PRUNER_UNAVAILABLE',
+                  error.message,
+                  undefined,
+                  getErrorHeaders(),
+                );
+                return;
+              }
+              if (error instanceof InvalidDrilldownFilterError) {
+                recordPostVerifyDeny('INVALID_DRILLDOWN_FILTER', 'invalid_drilldown_filter');
+                sendError(
+                  res,
+                  400,
+                  'INVALID_DRILLDOWN_FILTER',
+                  error.message,
+                  undefined,
+                  getErrorHeaders(),
+                );
+                return;
+              }
+              throw error;
+            }
+          }
+        }
+      }
+
+      if (objectStorage) {
+        try {
+          const objectBytes = await pointerAdapter.readSliceObjectAsync(
+            reqDomainId,
+            reqDataVersion,
+            artifactRelPath,
+          );
+          await verifyObjectStorageSliceAgainstManifest(
+            reqDomainId,
+            reqDataVersion,
+            artifactRelPath,
+            objectBytes,
+          );
+          const contentType = artifactRelPath.endsWith('.parquet')
+            ? 'application/vnd.apache.parquet'
+            : 'application/json; charset=utf-8';
+          writeSliceSuccessResponse(objectBytes, contentType, isLayer1Cacheable);
+          return;
+        } catch (error) {
+          if (error instanceof ObjectNotFoundError) {
+            recordPostVerifyDeny('SLICE_NOT_FOUND', 'storage_object_not_found');
+            await logSliceDenied({
+              actorUserId: optionalActorUserId,
+              permHash: sigResult.permHash,
+              reason: 'storage_object_not_found',
+              code: 'SLICE_NOT_FOUND',
+              domainId: reqDomainId,
+              dataVersion: reqDataVersion,
+              artifactPath: artifactRelPath,
+            });
+            sendError(
+              res,
+              404,
+              'SLICE_NOT_FOUND',
+              'Slice artifact object not found',
+              undefined,
+              getErrorHeaders(),
+            );
+            return;
+          }
+          if (error instanceof ManifestIntegrityError) {
+            recordPostVerifyDeny('MANIFEST_INTEGRITY_ERROR', 'slice_integrity_mismatch');
+            await logSliceDenied({
+              actorUserId: optionalActorUserId,
+              permHash: sigResult.permHash,
+              reason: 'slice_integrity_mismatch',
+              code: 'MANIFEST_INTEGRITY_ERROR',
+              domainId: reqDomainId,
+              dataVersion: reqDataVersion,
+              artifactPath: artifactRelPath,
+            });
+            sendError(
+              res,
+              503,
+              'MANIFEST_INTEGRITY_ERROR',
+              error.message,
+              undefined,
+              getErrorHeaders(),
+            );
+            return;
+          }
+          if (error instanceof UnsafeStorageKeyError) {
+            recordPostVerifyDeny('FORBIDDEN', 'unsafe_storage_key');
+            await logSliceDenied({
+              actorUserId: optionalActorUserId,
+              permHash: sigResult.permHash,
+              reason: 'unsafe_storage_key',
+              code: 'FORBIDDEN',
+              domainId: reqDomainId,
+              dataVersion: reqDataVersion,
+              artifactPath: artifactRelPath,
+            });
+            sendError(
+              res,
+              403,
+              'FORBIDDEN',
+              'Unsafe slice storage key rejected',
+              undefined,
+              getErrorHeaders(),
+            );
+            return;
+          }
+          recordPostVerifyDeny('OBJECT_STORAGE_UNAVAILABLE', 'object_storage_unavailable');
+          sendError(
+            res,
+            503,
+            'OBJECT_STORAGE_UNAVAILABLE',
+            'Object storage failed to fetch slice artifact',
+            undefined,
+            getErrorHeaders(),
+          );
+          return;
+        }
+      }
+
+      const rawVersionDir = join(lakeRoot, domainExtension.domainId, 'lake', `v=${reqDataVersion}`);
+      if (!existsSync(rawVersionDir)) {
+        recordPostVerifyDeny('SLICE_NOT_FOUND', 'version_dir_not_found');
+        await logSliceDenied({
+          actorUserId: optionalActorUserId,
+          permHash: sigResult.permHash,
+          reason: 'version_dir_not_found',
+          code: 'SLICE_NOT_FOUND',
+          domainId: reqDomainId,
+          dataVersion: reqDataVersion,
+          artifactPath: artifactRelPath,
+        });
+        sendError(
+          res,
+          404,
+          'SLICE_NOT_FOUND',
+          'Slice version directory not found',
+          undefined,
+          getErrorHeaders(),
+        );
+        return;
+      }
+
+      let versionDirStat;
+      try {
+        versionDirStat = lstatSync(rawVersionDir);
+      } catch {
+        recordPostVerifyDeny('SLICE_NOT_FOUND', 'version_dir_stat_failed');
+        await logSliceDenied({
+          actorUserId: optionalActorUserId,
+          permHash: sigResult.permHash,
+          reason: 'version_dir_stat_failed',
+          code: 'SLICE_NOT_FOUND',
+          domainId: reqDomainId,
+          dataVersion: reqDataVersion,
+          artifactPath: artifactRelPath,
+        });
+        sendError(
+          res,
+          404,
+          'SLICE_NOT_FOUND',
+          'Slice version directory not found',
+          undefined,
+          getErrorHeaders(),
+        );
+        return;
+      }
+
+      if (versionDirStat.isSymbolicLink() || !versionDirStat.isDirectory()) {
+        recordPostVerifyDeny('FORBIDDEN', 'version_dir_symlink_rejected');
+        await logSliceDenied({
+          actorUserId: optionalActorUserId,
+          permHash: sigResult.permHash,
+          reason: 'version_dir_symlink_rejected',
+          code: 'FORBIDDEN',
+          domainId: reqDomainId,
+          dataVersion: reqDataVersion,
+          artifactPath: artifactRelPath,
+        });
+        sendError(
+          res,
+          403,
+          'FORBIDDEN',
+          'Symlink slice directory rejected',
+          undefined,
+          getErrorHeaders(),
+        );
+        return;
+      }
+
+      const baseDir = realpathSync(rawVersionDir);
+      const artifactParts = artifactRelPath.split('/');
+      let curPath = baseDir;
+      for (let idx = 0; idx < artifactParts.length; idx += 1) {
+        curPath = join(curPath, artifactParts[idx]!);
+        let entryStat;
+        try {
+          entryStat = lstatSync(curPath);
+        } catch {
+          recordPostVerifyDeny('SLICE_NOT_FOUND', 'slice_file_not_found');
+          await logSliceDenied({
+            actorUserId: optionalActorUserId,
+            permHash: sigResult.permHash,
+            reason: 'slice_file_not_found',
+            code: 'SLICE_NOT_FOUND',
+            domainId: reqDomainId,
+            dataVersion: reqDataVersion,
+            artifactPath: artifactRelPath,
+          });
+          sendError(
+            res,
+            404,
+            'SLICE_NOT_FOUND',
+            'Slice artifact file not found',
+            undefined,
+            getErrorHeaders(),
+          );
+          return;
+        }
+
+        if (entryStat.isSymbolicLink()) {
+          recordPostVerifyDeny('FORBIDDEN', 'symlink_rejected');
+          await logSliceDenied({
+            actorUserId: optionalActorUserId,
+            permHash: sigResult.permHash,
+            reason: 'symlink_rejected',
+            code: 'FORBIDDEN',
+            domainId: reqDomainId,
+            dataVersion: reqDataVersion,
+            artifactPath: artifactRelPath,
+          });
+          sendError(
+            res,
+            403,
+            'FORBIDDEN',
+            'Symlink slice path rejected',
+            undefined,
+            getErrorHeaders(),
+          );
+          return;
+        }
+
+        if (idx === artifactParts.length - 1 && !entryStat.isFile()) {
+          recordPostVerifyDeny('FORBIDDEN', 'not_a_regular_file');
+          await logSliceDenied({
+            actorUserId: optionalActorUserId,
+            permHash: sigResult.permHash,
+            reason: 'not_a_regular_file',
+            code: 'FORBIDDEN',
+            domainId: reqDomainId,
+            dataVersion: reqDataVersion,
+            artifactPath: artifactRelPath,
+          });
+          sendError(
+            res,
+            403,
+            'FORBIDDEN',
+            'Slice artifact must be a regular file',
+            undefined,
+            getErrorHeaders(),
+          );
+          return;
+        }
+      }
+
+      const resolvedTarget = realpathSync(curPath);
+      if (!resolvedTarget.startsWith(baseDir + sep)) {
+        recordPostVerifyDeny('FORBIDDEN', 'realpath_escape_rejected');
+        await logSliceDenied({
+          actorUserId: optionalActorUserId,
+          permHash: sigResult.permHash,
+          reason: 'realpath_escape_rejected',
+          code: 'FORBIDDEN',
+          domainId: reqDomainId,
+          dataVersion: reqDataVersion,
+          artifactPath: artifactRelPath,
+        });
+        sendError(
+          res,
+          403,
+          'FORBIDDEN',
+          'Slice path escapes version directory',
+          undefined,
+          getErrorHeaders(),
+        );
+        return;
+      }
+
+      const fileBytes = await readFile(resolvedTarget);
+      const contentType = artifactRelPath.endsWith('.parquet')
+        ? 'application/vnd.apache.parquet'
+        : 'application/json; charset=utf-8';
+      writeSliceSuccessResponse(fileBytes, contentType, isLayer1Cacheable);
+      return;
+    }
+
+    if (method === 'POST' && path === '/api/analytics/drilldown') {
+      const originCheck = verifySameOriginPost(req, authConfig.allowedOrigins, { cookieSecure: authConfig.cookieSecure });
+      if (!originCheck.ok) {
+        sendError(res, 403, 'INVALID_CSRF_ORIGIN', 'Cross-origin request rejected');
+        return;
+      }
+
+      const authed = await requireAuth(req, res);
+      if (!authed) {
+        return;
+      }
+
+      if (cerbosActive && authorizer) {
+        let body: Record<string, unknown>;
+        try {
+          body = await readJsonBody(req);
+        } catch {
+          sendError(res, 400, 'INVALID_DRILLDOWN_FILTER', 'Invalid JSON request body');
+          return;
+        }
+
+        let sliceDesc: NonNullable<ApiDomainExtension['slices']>[number] | undefined;
+        if (body.sliceName !== undefined) {
+          if (typeof body.sliceName !== 'string' || body.sliceName.trim().length === 0) {
+            sendError(res, 400, 'INVALID_DRILLDOWN_FILTER', 'Invalid drilldown sliceName');
+            return;
+          }
+          const requestedSliceName = body.sliceName.trim();
+          sliceDesc = domainSlices.find((s) => s.name === requestedSliceName);
+          if (!sliceDesc) {
+            sendError(
+              res,
+              400,
+              'INVALID_DRILLDOWN_FILTER',
+              `Unknown drilldown sliceName "${requestedSliceName}"`,
+            );
+            return;
+          }
+          const isDeclaredDetailSlice = getPermissionsCatalog().dataSources.some(
+            (ds) => ds.sliceNames?.includes(sliceDesc!.name) && !(ds.targetKinds && ds.targetKinds.length > 0),
+          );
+          if (!isLayer2SliceDescriptor(sliceDesc) && !isDeclaredDetailSlice) {
+            sendError(
+              res,
+              400,
+              'INVALID_DRILLDOWN_FILTER',
+              `Drilldown sliceName "${requestedSliceName}" is not a layer2_row slice`,
+            );
+            return;
+          }
+          if (body.targetKind !== undefined && body.targetKind !== sliceDesc.targetKind) {
+            sendError(
+              res,
+              400,
+              'INVALID_DRILLDOWN_FILTER',
+              `Drilldown targetKind "${String(body.targetKind)}" does not match slice "${requestedSliceName}"`,
+            );
+            return;
+          }
+        }
+
+        const hardLimit = sliceDesc?.maxRowsHardLimit ?? 200;
+        let limit = Math.min(200, hardLimit);
+        if (body.limit !== undefined) {
+          if (typeof body.limit !== 'number' || !Number.isFinite(body.limit)) {
+            sendError(res, 400, 'INVALID_DRILLDOWN_FILTER', 'Invalid drilldown limit');
+            return;
+          }
+          limit = Math.min(Math.max(1, Math.floor(body.limit)), hardLimit);
+        }
+
+        let offset = 0;
+        if (body.offset !== undefined) {
+          if (typeof body.offset !== 'number' || !Number.isFinite(body.offset) || body.offset < 0) {
+            sendError(res, 400, 'INVALID_DRILLDOWN_FILTER', 'Invalid drilldown offset');
+            return;
+          }
+          offset = Math.floor(body.offset);
+        }
+
+        const includeRows = body.includeRows !== false;
+
+        let targetKind: string;
+        if (body.targetKind === undefined) {
+          targetKind = sliceDesc?.targetKind ?? Object.keys(domainColumnWhitelists)[0] ?? 'default';
+        } else if (
+          typeof body.targetKind === 'string' &&
+          Object.hasOwn(domainColumnWhitelists, body.targetKind)
+        ) {
+          targetKind = body.targetKind;
+        } else {
+          sendError(
+            res,
+            400,
+            'INVALID_DRILLDOWN_FILTER',
+            `Unknown drilldown targetKind "${String(body.targetKind)}"`,
+          );
+          return;
+        }
+
+        const matchedDataSource = getPermissionsCatalog().dataSources.find((ds) => {
+          if (sliceDesc && ds.sliceNames?.includes(sliceDesc.name)) {
+            return true;
+          }
+          return !sliceDesc && (ds.targetKinds?.includes(targetKind) ?? false);
+        });
+        const built = await buildEffectivePrincipal(authed.session, {
+          activeDrilldownDataSourceKey: matchedDataSource?.key,
+        });
+        if (!built.allowed) {
+          sendError(res, 403, 'FORBIDDEN', 'User account is inactive in organization directory');
+          return;
+        }
+
+        const isGuestCaller = isGuestSession(authed.session);
+        const isAdminCaller = !isGuestCaller && built.principal.roles.includes('platform_admin');
+        const dsPerms = built.principal.attr.custom?.dataSourcePermissions as
+          | Readonly<Record<string, EffectiveDataSourcePermission>>
+          | undefined;
+        if (!isGuestCaller && !isAdminCaller && dsPerms && typeof dsPerms === 'object') {
+          if (matchedDataSource && dsPerms[matchedDataSource.key]?.allowed === false) {
+            await auditLogger.logEvent({
+              actorUserId: authed.session.user.userId,
+              eventAction: 'DRILLDOWN_DENIED',
+              channel: 'WEB',
+              resourceKind: targetKind,
+              permHash: authed.session.permHash,
+              decision: 'DENY',
+              detail: {
+                reason: 'data_source_denied',
+                dataSourceKey: matchedDataSource.key,
+              },
+            });
+            sendJson(res, 403, {
+              ok: false,
+              code: 'FORBIDDEN',
+              message: 'Drilldown denied by data source permission policy',
+              whereSql: '1 = 0',
+              params: [],
+              scopeMode: 'denied',
+              reason: 'policy_denied',
+              rows: [],
+              totalCount: 0,
+              truncated: false,
+            });
+            return;
+          }
+        }
+
+        try {
+          const result = await authorizer.evaluateDrilldownAuthz(
+            built.principal,
+            targetKind,
+            domainColumnWhitelists,
+            {
+              isPublicDashboard: body.isPublicDashboard === true,
+              clientPlan: body.plan as CerbosPlanInput | undefined,
+            },
+          );
+
+          if (result.publicDrilldownBlocked) {
+            await auditLogger.logEvent({
+              actorUserId: authed.session.user.userId,
+              eventAction: 'DRILLDOWN_DENIED',
+              channel: 'WEB',
+              resourceKind: targetKind,
+              permHash: authed.session.permHash,
+              decision: 'DENY',
+              detail: { reason: 'public_dashboard_disabled' },
+            });
+            sendJson(res, 403, {
+              ok: false,
+              code: 'PUBLIC_DRILLDOWN_DISABLED',
+              message: 'Row-level drilldown is disabled on public dashboards',
+              scopeMode: 'denied',
+              reason: 'public_drilldown_blocked',
+              rows: [],
+              totalCount: 0,
+              truncated: false,
+            });
+            return;
+          }
+
+          if (!result.allowed) {
+            await auditLogger.logEvent({
+              actorUserId: authed.session.user.userId,
+              eventAction: 'DRILLDOWN_DENIED',
+              channel: 'WEB',
+              resourceKind: targetKind,
+              permHash: authed.session.permHash,
+              decision: 'DENY',
+              detail: { reason: 'policy_denied' },
+            });
+            sendJson(res, 403, {
+              ok: false,
+              code: 'FORBIDDEN',
+              message: 'Drilldown denied by authorization policy',
+              whereSql: '1 = 0',
+              params: [],
+              scopeMode: 'denied',
+              reason: 'policy_denied',
+              rows: [],
+              totalCount: 0,
+              truncated: false,
+            });
+            return;
+          }
+
+          const catalog = getPermissionsCatalog();
+          const extractedDsPerms = extractPrincipalDataSourcePermissions(built.principal);
+          const drilldownEffectivePerms = extractInternalEffectivePermissions(built.principal);
+          const drilldownColPerms = resolveAllowedColumnsForSlice(extractedDsPerms, {
+            activeDataSourceKey: matchedDataSource?.key,
+            catalog,
+            dataSourceCatalog: domainExtension.dataSourceCatalog,
+            sliceName: sliceDesc?.name,
+            targetKind,
+            principal: built.principal,
+            effectivePermissions: drilldownEffectivePerms,
+          });
+          if (drilldownColPerms.denied) {
+            await auditLogger.logEvent({
+              actorUserId: authed.session.user.userId,
+              eventAction: 'DRILLDOWN_DENIED',
+              channel: 'WEB',
+              resourceKind: targetKind,
+              permHash: authed.session.permHash,
+              decision: 'DENY',
+              detail: {
+                reason: 'no_readable_fields',
+                ...(matchedDataSource ? { dataSourceKey: matchedDataSource.key } : {}),
+              },
+            });
+            sendJson(res, 403, {
+              ok: false,
+              code: 'FORBIDDEN',
+              message: 'Drilldown denied because no readable fields are permitted',
+              whereSql: '1 = 0',
+              params: [],
+              scopeMode: 'denied',
+              reason: 'policy_denied',
+              rows: [],
+              totalCount: 0,
+              truncated: false,
+            });
+            return;
+          }
+          const drilldownNeedsV3Rls =
+            pdp instanceof V3PermissionsPdp &&
+            !pdp.hasDeclarativePolicyForResource(targetKind) &&
+            !built.principal.roles.includes('platform_admin') &&
+            built.principal.attr.custom?.isGuest !== true &&
+            Boolean(extractedDsPerms) &&
+            Object.values(extractedDsPerms!).some((perm) => !perm || !perm.allowed || perm.mode !== 'all');
+          const hasActiveExpr =
+            hasActiveDataSourceExpressions(extractedDsPerms, {
+              catalog,
+              activeDataSourceKey: matchedDataSource?.key,
+              sliceName: sliceDesc?.name,
+              targetKind,
+              layer: 'layer2_row',
+            }) ||
+            hasScopedDataSourcePolicy(extractedDsPerms, {
+              catalog,
+              activeDataSourceKey: matchedDataSource?.key,
+              sliceName: sliceDesc?.name,
+              targetKind,
+              layer: 'layer2_row',
+              principal: built.principal,
+            }) ||
+            drilldownNeedsV3Rls;
+          const drilldownBaseWhere = result.basePlanWhere ?? result.compiledWhere;
+          let effectiveWhere = hasActiveExpr
+            ? compileEffectiveWhereWithDataSourceExpressions({
+                baseWhere: drilldownBaseWhere,
+                targetKind,
+                sliceName: sliceDesc?.name,
+                layer: 'layer2_row',
+                activeDataSourceKey: matchedDataSource?.key,
+                principal: built.principal,
+              })
+            : result.compiledWhere;
+
+          if (!effectiveWhere.allowed || effectiveWhere.sql.trim() === '1 = 0') {
+            await auditLogger.logEvent({
+              actorUserId: authed.session.user.userId,
+              eventAction: 'DRILLDOWN_DENIED',
+              channel: 'WEB',
+              resourceKind: targetKind,
+              permHash: authed.session.permHash,
+              decision: 'DENY',
+              detail: {
+                reason: 'policy_denied',
+                ...(matchedDataSource ? { dataSourceKey: matchedDataSource.key } : {}),
+              },
+            });
+            sendJson(res, 403, {
+              ok: false,
+              code: 'FORBIDDEN',
+              message: 'Drilldown denied by authorization policy',
+              whereSql: '1 = 0',
+              params: [],
+              scopeMode: 'denied',
+              reason: 'policy_denied',
+              rows: [],
+              totalCount: 0,
+              truncated: false,
+            });
+            return;
+          }
+
+          const isTargetDsWildcard =
+            matchedDataSource && dsPerms && dsPerms[matchedDataSource.key]
+              ? dsPerms[matchedDataSource.key]!.allowedValues.includes('*')
+              : built.principal.attr.allowed_dept_ids.includes('*');
+          const isAllScope =
+            !hasActiveExpr &&
+            (built.principal.roles.includes('platform_admin') ||
+              isTargetDsWildcard ||
+              result.plan.kind === 'KIND_ALWAYS_ALLOWED' ||
+              result.plan.kind === 'ALWAYS_ALLOWED');
+          const scopeMode: DetailDrilldownScope = isAllScope ? 'all' : 'scoped';
+
+          let rows: readonly unknown[] = [];
+          let totalCount = 0;
+          let truncated = false;
+
+          if (includeRows) {
+            const pointer = await readActivePointer();
+            const manifest = await pointerAdapter.readActiveManifestAsync(domainExtension.domainId);
+            const dataVersion = pointer?.activeVersion ?? 'uninitialized';
+
+            if (dataVersion !== 'uninitialized') {
+              const artifacts = manifest?.artifacts ?? [];
+              const candidates: Array<{
+                readonly path: string;
+                readonly sliceName?: string;
+              }> = [];
+              const candidatePathsSeen = new Set<string>();
+              const addCandidate = (p: string | undefined, candidateSliceName?: string): void => {
+                if (p && !candidatePathsSeen.has(p)) {
+                  candidatePathsSeen.add(p);
+                  candidates.push({
+                    path: p,
+                    ...(candidateSliceName !== undefined ? { sliceName: candidateSliceName } : {}),
+                  });
+                }
+              };
+              const addStemFromManifest = (
+                stemOrPath: string,
+                candidateSliceName?: string,
+              ): void => {
+                const stem = stripArtifactExtension(stemOrPath);
+                for (const item of artifacts) {
+                  if (item.path === stemOrPath || stripArtifactExtension(item.path) === stem) {
+                    const resolvedName = candidateSliceName ?? item.name;
+                    if (options.slicePruner) {
+                      addCandidate(item.alternates?.parquet?.path, resolvedName);
+                      if (item.format === 'parquet') {
+                        addCandidate(item.path, resolvedName);
+                      }
+                      addCandidate(item.alternates?.json?.path, resolvedName);
+                      if (item.format === 'json') {
+                        addCandidate(item.path, resolvedName);
+                      }
+                    } else {
+                      addCandidate(item.alternates?.json?.path, resolvedName);
+                      if (item.format === 'json') {
+                        addCandidate(item.path, resolvedName);
+                      }
+                      addCandidate(item.alternates?.parquet?.path, resolvedName);
+                      if (item.format === 'parquet') {
+                        addCandidate(item.path, resolvedName);
+                      }
+                    }
+                  }
+                }
+              };
+              const addStemFallbacks = (
+                artifactPath: string,
+                candidateSliceName?: string,
+              ): void => {
+                const stem = stripArtifactExtension(artifactPath);
+                if (options.slicePruner) {
+                  addCandidate(`${stem}.parquet`, candidateSliceName);
+                  addCandidate(`${stem}.json`, candidateSliceName);
+                } else {
+                  addCandidate(`${stem}.json`, candidateSliceName);
+                  addCandidate(`${stem}.parquet`, candidateSliceName);
+                }
+              };
+
+              if (sliceDesc) {
+                const byName = artifacts.find((a) => a.name === sliceDesc.name);
+                if (byName) {
+                  addStemFromManifest(byName.path, sliceDesc.name);
+                }
+                addStemFromManifest(sliceDesc.lakeArtifact, sliceDesc.name);
+                addStemFallbacks(sliceDesc.lakeArtifact, sliceDesc.name);
+              } else {
+                if (matchedDataSource?.sliceNames && matchedDataSource.sliceNames.length > 0) {
+                  for (const preferredSliceName of matchedDataSource.sliceNames) {
+                    const s = domainSlices.find(
+                      (desc) => desc.name === preferredSliceName && desc.targetKind === targetKind,
+                    );
+                    if (s) {
+                      const byName = artifacts.find((a) => a.name === s.name);
+                      if (byName) {
+                        addStemFromManifest(byName.path, s.name);
+                      }
+                      addStemFromManifest(s.lakeArtifact, s.name);
+                      addStemFallbacks(s.lakeArtifact, s.name);
+                    }
+                  }
+                }
+                const lakeGlob = domainExtension.drilldownConfig?.lakeGlob;
+                if (lakeGlob) {
+                  if (!lakeGlob.includes('*')) {
+                    addStemFromManifest(lakeGlob);
+                    addStemFallbacks(lakeGlob);
+                  } else {
+                    const globRegex = new RegExp(
+                      `^${lakeGlob.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*')}$`,
+                    );
+                    for (const item of artifacts) {
+                      if (globRegex.test(item.path)) {
+                        addStemFromManifest(item.path, item.name);
+                      }
+                    }
+                  }
+                }
+                for (const s of domainSlices) {
+                  if (isLayer2SliceDescriptor(s) && s.targetKind === targetKind) {
+                    const byName = artifacts.find((a) => a.name === s.name);
+                    if (byName) {
+                      addStemFromManifest(byName.path, s.name);
+                    }
+                    addStemFromManifest(s.lakeArtifact, s.name);
+                    addStemFallbacks(s.lakeArtifact, s.name);
+                  }
+                }
+              }
+
+              let sawParquetWithoutPruner = false;
+              let sawDeniedCandidate = false;
+              let executed = false;
+
+              for (const candidate of candidates) {
+                const candidatePath = candidate.path;
+                const candidateSliceName = candidate.sliceName ?? sliceDesc?.name;
+                const readRes = await readLakeArtifactBytesIfExists(
+                  domainExtension.domainId,
+                  dataVersion,
+                  candidatePath,
+                );
+                if (!readRes.ok) {
+                  sendError(res, readRes.statusCode, readRes.code, readRes.message);
+                  return;
+                }
+                if (!readRes.found) {
+                  continue;
+                }
+
+                const candidateWhere =
+                  hasActiveExpr && candidateSliceName !== sliceDesc?.name
+                    ? compileEffectiveWhereWithDataSourceExpressions({
+                        baseWhere: drilldownBaseWhere,
+                        targetKind,
+                        sliceName: candidateSliceName,
+                        layer: 'layer2_row',
+                        activeDataSourceKey: matchedDataSource?.key,
+                        principal: built.principal,
+                      })
+                    : effectiveWhere;
+
+                if (
+                  hasActiveExpr &&
+                  (!candidateWhere.allowed || candidateWhere.sql.trim() === '1 = 0')
+                ) {
+                  sawDeniedCandidate = true;
+                  continue;
+                }
+
+                if (candidatePath.endsWith('.parquet')) {
+                  if (!options.slicePruner) {
+                    sawParquetWithoutPruner = true;
+                    continue;
+                  }
+                  let parquetWhere = candidateWhere;
+                  if (
+                    hasActiveExpr &&
+                    typeof options.slicePruner.inspectParquetColumns === 'function'
+                  ) {
+                    const availableColumns = await options.slicePruner.inspectParquetColumns(
+                      readRes.bytes,
+                    );
+                    parquetWhere = compileEffectiveWhereWithDataSourceExpressions({
+                      baseWhere: drilldownBaseWhere,
+                      targetKind,
+                      sliceName: candidateSliceName,
+                      layer: 'layer2_row',
+                      activeDataSourceKey: matchedDataSource?.key,
+                      principal: built.principal,
+                      availableColumns,
+                    });
+                    if (!parquetWhere.allowed || parquetWhere.sql.trim() === '1 = 0') {
+                      sawDeniedCandidate = true;
+                      continue;
+                    }
+                  }
+                  let queryRes: {
+                    readonly rows: readonly Record<string, unknown>[];
+                    readonly totalCount: number;
+                  };
+                  try {
+                    queryRes = await options.slicePruner.queryParquetRows({
+                      bytes: readRes.bytes,
+                      compiledWhere: parquetWhere,
+                      limit,
+                      offset,
+                      ...(drilldownColPerms.allowedColumns
+                        ? { allowedColumns: drilldownColPerms.allowedColumns }
+                        : {}),
+                      ...(drilldownColPerms.excludedColumns &&
+                      drilldownColPerms.excludedColumns.length > 0
+                        ? { excludedColumns: drilldownColPerms.excludedColumns }
+                        : {}),
+                    });
+                  } catch (error) {
+                    if (error instanceof InvalidDrilldownFilterError) {
+                      throw error;
+                    }
+                    throw new SlicePrunerUnavailableError('Failed to execute Parquet drilldown query');
+                  }
+                  effectiveWhere = parquetWhere;
+                  rows = queryRes.rows;
+                  totalCount = queryRes.totalCount;
+                  truncated = offset + rows.length < totalCount;
+                  executed = true;
+                  break;
+                }
+
+                let rawRows: Record<string, unknown>[];
+                try {
+                  rawRows = parseJsonSliceRows(readRes.bytes).rows;
+                } catch (error) {
+                  if (error instanceof InvalidDrilldownFilterError) {
+                    throw error;
+                  }
+                  throw new SlicePrunerUnavailableError('Failed to parse JSON drilldown slice');
+                }
+                const combinedPlan = intersectCerbosPlans(
+                  result.plan,
+                  body.plan as CerbosPlanInput | undefined,
+                );
+                const cerbosFiltered = filterRowsByCerbosPlan(
+                  combinedPlan,
+                  targetKind,
+                  domainColumnWhitelists,
+                  rawRows,
+                  { maxDepth: 32, maxNodes: 512 },
+                );
+                const filtered = hasActiveExpr
+                  ? filterJsonRowsWithDataSourceExpressions({
+                      rows: cerbosFiltered,
+                      targetKind,
+                      sliceName: candidateSliceName,
+                      layer: 'layer2_row',
+                      activeDataSourceKey: matchedDataSource?.key,
+                      principal: built.principal,
+                      dataSourcePermissions: extractedDsPerms ?? undefined,
+                    })
+                  : cerbosFiltered;
+                let projected = drilldownColPerms.allowedColumns
+                  ? filtered
+                      .map((row) =>
+                        projectRowToAllowedColumns(row, drilldownColPerms.allowedColumns!),
+                      )
+                      .filter((row) => Object.keys(row).length > 0)
+                  : filtered;
+                if (
+                  drilldownColPerms.excludedColumns &&
+                  drilldownColPerms.excludedColumns.length > 0
+                ) {
+                  projected = projected.map((row) =>
+                    excludeRowColumns(row, drilldownColPerms.excludedColumns!),
+                  );
+                }
+                effectiveWhere = candidateWhere;
+                totalCount = projected.length;
+                rows = projected.slice(offset, offset + limit);
+                truncated = offset + rows.length < totalCount;
+                executed = true;
+                break;
+              }
+
+              if (!executed && sawParquetWithoutPruner) {
+                sendError(
+                  res,
+                  503,
+                  'SLICE_PRUNER_UNAVAILABLE',
+                  'Parquet drilldown query requires ServerSlicePruner to be configured',
+                );
+                return;
+              }
+              if (!executed && sawDeniedCandidate) {
+                await auditLogger.logEvent({
+                  actorUserId: authed.session.user.userId,
+                  eventAction: 'DRILLDOWN_DENIED',
+                  channel: 'WEB',
+                  resourceKind: targetKind,
+                  permHash: authed.session.permHash,
+                  decision: 'DENY',
+                  detail: { reason: 'data_source_expression_denied' },
+                });
+                sendJson(res, 403, {
+                  ok: false,
+                  code: 'FORBIDDEN',
+                  message: 'Drilldown denied by data source expression policy',
+                  whereSql: '1 = 0',
+                  params: [],
+                  scopeMode: 'denied',
+                  reason: 'policy_denied',
+                  rows: [],
+                  totalCount: 0,
+                  truncated: false,
+                });
+                return;
+              }
+            }
+          }
+
+          await auditLogger.logEvent({
+            actorUserId: authed.session.user.userId,
+            eventAction: 'DRILLDOWN_EVAL',
+            channel: 'WEB',
+            resourceKind: targetKind,
+            permHash: authed.session.permHash,
+            decision: 'ALLOW',
+            detail: { whereSql: effectiveWhere.sql, scopeMode, totalCount },
+          });
+
+          const response: DrilldownResponse = {
+            ok: true,
+            domainId: domainExtension.domainId,
+            targetKind,
+            layer: 'layer2_row',
+            allowed: true,
+            whereSql: effectiveWhere.sql,
+            params: effectiveWhere.params,
+            permHash: authed.session.permHash,
+            rows,
+            totalCount,
+            truncated,
+            scopeMode,
+          };
+          sendJson(res, 200, response);
+          return;
+        } catch (error) {
+          if (error instanceof CerbosUnavailableError) {
+            sendError(res, 503, 'CERBOS_UNAVAILABLE', error.message);
+            return;
+          }
+          if (error instanceof SlicePrunerUnavailableError) {
+            sendError(res, 503, 'SLICE_PRUNER_UNAVAILABLE', error.message);
+            return;
+          }
+          if (error instanceof InvalidDrilldownFilterError) {
+            sendError(res, 400, 'INVALID_DRILLDOWN_FILTER', error.message);
+            return;
+          }
+          sendError(
+            res,
+            400,
+            'INVALID_DRILLDOWN_FILTER',
+            'Invalid drilldown filter',
+          );
+          return;
+        }
+      }
+
+      try {
+        const body = await readJsonBody(req);
+        if (body.isPublicDashboard === true) {
+          sendError(
+            res,
+            403,
+            'PUBLIC_DRILLDOWN_DISABLED',
+            'Row-level drilldown is disabled on public dashboards',
+          );
+          return;
+        }
+
+        let targetKind: string;
+        if (body.targetKind === undefined) {
+          targetKind = Object.keys(domainColumnWhitelists)[0] ?? 'default';
+        } else if (
+          typeof body.targetKind === 'string' &&
+          Object.hasOwn(domainColumnWhitelists, body.targetKind)
+        ) {
+          targetKind = body.targetKind;
+        } else {
+          sendError(
+            res,
+            400,
+            'INVALID_DRILLDOWN_FILTER',
+            'Unknown drilldown targetKind',
+          );
+          return;
+        }
+
+        const plan: CerbosPlanInput =
+          body.plan && typeof body.plan === 'object'
+            ? (body.plan as CerbosPlanInput)
+            : { kind: 'KIND_ALWAYS_ALLOWED' };
+
+        const compiled = compileCerbosPlanToDuckDbWhere(
+          plan,
+          targetKind,
+          domainColumnWhitelists,
+        );
+
+        sendJson(res, 200, {
+          ok: true,
+          domainId: domainExtension.domainId,
+          targetKind,
+          allowed: compiled.allowed,
+          whereSql: compiled.sql,
+          params: compiled.params,
+          rows: [],
+        });
+      } catch (error) {
+        sendJson(res, 400, {
+          ok: false,
+          code: 'INVALID_DRILLDOWN_FILTER',
+          message:
+            error instanceof InvalidDrilldownFilterError
+              ? error.message
+              : 'Invalid drilldown filter',
+        });
+      }
+      return;
+    }
+    fellThrough = true;
+  };
+
+  await dispatch();
+  return !fellThrough || res.headersSent || res.writableEnded;
+}

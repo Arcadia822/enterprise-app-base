@@ -1,0 +1,103 @@
+{
+  "schema_version": "1.0.0",
+  "organization": {
+    "company_name_zh": "示例模板组织（合成数据）",
+    "company_name_en": "Starter Template Org (Synthetic)",
+    "clean_room": true,
+    "synthetic_seed": 20261201
+  },
+  "bases": [
+    {
+      "base_slug": "template_demo_work_items",
+      "base_name": "Starter Operations Work Items (Synthetic)",
+      "description": "Domain-agnostic 1-table starter schema for onboarding a new BI domain.",
+      "tables": [
+        {
+          "table_slug": "work_items",
+          "table_name": "Work Items",
+          "sync_mode": "INCREMENTAL_3D",
+          "create_order": 1,
+          "fields": [
+            {
+              "field_key": "source_id",
+              "field_name": "SourceID",
+              "type": 1,
+              "type_name": "Text",
+              "etl_contract": "CRITICAL",
+              "canonical_column": "source_key"
+            },
+            {
+              "field_key": "department",
+              "field_name": "Department",
+              "type": 3,
+              "type_name": "SingleSelect",
+              "property": {
+                "options": [
+                  { "name": "DEPT_NORTH" },
+                  { "name": "DEPT_SOUTH" }
+                ]
+              },
+              "etl_contract": "CRITICAL",
+              "canonical_column": "attribution_dept"
+            },
+            {
+              "field_key": "category",
+              "field_name": "Category",
+              "type": 3,
+              "type_name": "SingleSelect",
+              "property": {
+                "options": [
+                  { "name": "OPS" },
+                  { "name": "SUPPORT" }
+                ]
+              },
+              "etl_contract": "CRITICAL",
+              "canonical_column": "category"
+            },
+            {
+              "field_key": "status",
+              "field_name": "Status",
+              "type": 3,
+              "type_name": "SingleSelect",
+              "property": {
+                "options": [
+                  { "name": "OPEN" },
+                  { "name": "CLOSED" },
+                  { "name": "ARCHIVED" }
+                ]
+              },
+              "etl_contract": "CRITICAL",
+              "canonical_column": "status"
+            },
+            {
+              "field_key": "biz_date",
+              "field_name": "BizDate",
+              "type": 5,
+              "type_name": "DateTime",
+              "property": { "date_formatter": "yyyy/MM/dd", "auto_fill": false },
+              "etl_contract": "CRITICAL",
+              "canonical_column": "biz_date"
+            },
+            {
+              "field_key": "metric_value",
+              "field_name": "MetricValue",
+              "type": 2,
+              "type_name": "Number",
+              "property": { "formatter": "0.00" },
+              "etl_contract": "CRITICAL",
+              "canonical_column": "metric_value"
+            },
+            {
+              "field_key": "owner_name",
+              "field_name": "OwnerName",
+              "type": 1,
+              "type_name": "Text",
+              "etl_contract": "OPTIONAL",
+              "canonical_column": "owner_name"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

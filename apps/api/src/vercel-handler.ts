@@ -1,0 +1,301 @@
+import { existsSync } from 'node:fs';
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createDuckDbNodeSlicePruner } from '@local-bi/analytics-core/server';
+import {
+  createControlPlaneStoreFromConfig,
+  createPlatformRequestHandler,
+  resolveAuthConfigFromEnv,
+  resolveDcdnConfigFromEnv,
+  type ControlPlaneStore,
+  type ControlPlaneStoreHandle,
+  type CreateControlPlaneStoreOptions,
+  type PlatformRequestHandler,
+} from '@local-bi/platform-core';
+import {
+  DEFAULT_API_DOMAIN_ID,
+  assertSupportedApiDomain,
+  getBundledDefaultDomainId,
+  getRegisteredApiDomainExtension,
+  resolveApiDomainExtensionAsync,
+} from './domain-registry.ts';
+
+const moduleDir = dirname(fileURLToPath(import.meta.url));
+
+export interface CreateVercelHandlerOverrides {
+  readonly env?: Record<string, string | undefined>;
+  readonly lakeRoot?: string;
+  readonly duckdbDistDir?: string;
+  readonly domainId?: string;
+  readonly controlPlaneStore?: ControlPlaneStore;
+  readonly pgPoolFactory?: CreateControlPlaneStoreOptions['poolFactory'];
+}
+
+export function restoreVercelRequestUrl(rawUrl: string | undefined): string {
+  const input = rawUrl && rawUrl.length > 0 ? rawUrl : '/';
+  const qIndex = input.indexOf('?');
+  if (qIndex < 0) {
+    return input;
+  }
+
+  const rawQuery = input.slice(qIndex + 1);
+  const rawSegments = rawQuery.split('&');
+  let rawPathParam: string | null = null;
+  const remainingParts: string[] = [];
+
+  for (const segment of rawSegments) {
+    if (!segment) {
+      continue;
+    }
+    const eqIndex = segment.indexOf('=');
+    const rawKey = eqIndex >= 0 ? segment.slice(0, eqIndex) : segment;
+    const rawVal = eqIndex >= 0 ? segment.slice(eqIndex + 1) : '';
+    let decodedKey: string;
+    try {
+      decodedKey = decodeURIComponent(rawKey);
+    } catch {
+      decodedKey = rawKey;
+    }
+    if (decodedKey === '__path' && rawPathParam === null) {
+      rawPathParam = rawVal;
+      continue;
+    }
+    remainingParts.push(segment);
+  }
+
+  if (rawPathParam === null) {
+    return input;
+  }
+
+  const embeddedQueryIndex = rawPathParam.indexOf('?');
+  const encodedPathOnly =
+    embeddedQueryIndex >= 0 ? rawPathParam.slice(0, embeddedQueryIndex) : rawPathParam;
+  const embeddedRawQuery =
+    embeddedQueryIndex >= 0 ? rawPathParam.slice(embeddedQueryIndex + 1) : '';
+
+  let decodedPath: string;
+  try {
+    decodedPath = decodeURIComponent(encodedPathOnly);
+  } catch {
+    decodedPath = encodedPathOnly;
+  }
+  const safePath = decodedPath.replace(/\?/g, '%3F').replace(/#/g, '%23');
+  const leadingSlashPath = safePath.startsWith('/') ? safePath : `/${safePath}`;
+  // Prevent protocol-relative `//host/...` from overriding origin when parsed against a base URL.
+  const normalizedPath = leadingSlashPath.replace(/^\/{2,}/, '/');
+
+  const queryParts = [
+    ...(embeddedRawQuery.length > 0 ? [embeddedRawQuery] : []),
+    ...remainingParts,
+  ];
+  return queryParts.length > 0 ? `${normalizedPath}?${queryParts.join('&')}` : normalizedPath;
+}
+
+function resolveDefaultLakeRoot(): string {
+  return resolve(process.cwd(), '.local-lake');
+}
+
+function resolveDefaultDuckDbDistDir(): string | undefined {
+  const candidates = [
+    resolve(moduleDir, '../_duckdb'),
+    resolve(process.cwd(), 'api/_duckdb'),
+  ];
+  for (const candidate of candidates) {
+    if (existsSync(join(candidate, 'duckdb-node-blocking.cjs'))) {
+      return candidate;
+    }
+  }
+  return undefined;
+}
+
+export function createVercelHandler(
+  overrides?: CreateVercelHandlerOverrides,
+): PlatformRequestHandler {
+  const rawEnv = overrides?.env ?? process.env;
+  const env: Record<string, string | undefined> = rawEnv.OBJECT_STORAGE_DRIVER?.trim()
+    ? rawEnv
+    : { ...rawEnv, OBJECT_STORAGE_DRIVER: 'local' };
+
+  const domainId = (
+    overrides?.domainId?.trim() ||
+    env.BI_ACTIVE_DOMAIN?.trim() ||
+    env.VITE_BI_DOMAIN?.trim() ||
+    getBundledDefaultDomainId() ||
+    DEFAULT_API_DOMAIN_ID
+  ).trim();
+  const domainsRoot = env.BI_DOMAINS_DIR?.trim() ? resolve(env.BI_DOMAINS_DIR.trim()) : undefined;
+  const lakeRoot = overrides?.lakeRoot
+    ? resolve(overrides.lakeRoot)
+    : env.LAKE_ROOT
+      ? resolve(env.LAKE_ROOT)
+      : resolveDefaultLakeRoot();
+  const duckdbDistDir =
+    overrides?.duckdbDistDir !== undefined
+      ? overrides.duckdbDistDir.trim()
+        ? resolve(overrides.duckdbDistDir)
+        : undefined
+      : resolveDefaultDuckDbDistDir();
+
+  if (env.VERCEL === '1' && !duckdbDistDir) {
+    throw new Error(
+      'Bundled DuckDB WASM Node assets (api/_duckdb/duckdb-node-blocking.cjs) were not found in the Vercel deployment package',
+    );
+  }
+
+  assertSupportedApiDomain(domainId, domainsRoot);
+
+  const authConfig = resolveAuthConfigFromEnv(env);
+  const dcdnConfig = resolveDcdnConfigFromEnv(env);
+  const slicePruner = createDuckDbNodeSlicePruner(
+    duckdbDistDir ? { distDir: duckdbDistDir } : undefined,
+  );
+
+  let controlPlaneHandle: ControlPlaneStoreHandle | null = null;
+  let controlPlaneOption: { readonly store?: ControlPlaneStore; readonly statePath?: string | null };
+  if (overrides?.controlPlaneStore) {
+    controlPlaneOption = { store: overrides.controlPlaneStore };
+  } else if (authConfig.controlPlane.driver === 'postgres') {
+    controlPlaneHandle = createControlPlaneStoreFromConfig({
+      config: authConfig.controlPlane,
+      tokenEncryptionSecret: authConfig.sessionSecret,
+      ...(overrides?.pgPoolFactory ? { poolFactory: overrides.pgPoolFactory } : {}),
+      pgPoolOptions: {
+        max: 5,
+        applicationName: `local-bi-vercel:${domainId}`,
+      },
+    });
+    controlPlaneOption = { store: controlPlaneHandle.store };
+  } else if (authConfig.controlPlane.driver === 'file') {
+    controlPlaneHandle = createControlPlaneStoreFromConfig({
+      config: authConfig.controlPlane,
+      defaultStatePath: join(lakeRoot, '_platform', 'control-plane-state.json'),
+      tokenEncryptionSecret: authConfig.sessionSecret,
+    });
+    controlPlaneOption = { store: controlPlaneHandle.store };
+  } else {
+    controlPlaneOption = { statePath: null };
+  }
+
+  const buildPlatformHandler = (
+    domainExtension: Awaited<ReturnType<typeof resolveApiDomainExtensionAsync>>,
+  ): PlatformRequestHandler =>
+    createPlatformRequestHandler({
+      domainExtension,
+      lakeRoot,
+      slicePruner,
+      auth: { config: authConfig },
+      cerbos: { config: authConfig.cerbos },
+      controlPlane: controlPlaneOption,
+      dcdn: {
+        enabled: dcdnConfig.enabled,
+        edgeSlicePathStyle: dcdnConfig.edgeSlicePathStyle,
+        enforceActiveVersion: dcdnConfig.enforceActiveVersion,
+      },
+      reports: {
+        schedulerEnabled: false,
+        cronEnv: env,
+        aiEnv: env,
+        deliveryEnv: env,
+      },
+      ...(authConfig.domainDatabaseUrl
+        ? {
+            domainDb: {
+              pgUrl: authConfig.domainDatabaseUrl,
+            },
+          }
+        : {}),
+    });
+
+  const preloaded = !domainsRoot ? getRegisteredApiDomainExtension(domainId) : null;
+  let resolvedHandler: PlatformRequestHandler | null = preloaded
+    ? buildPlatformHandler(preloaded)
+    : null;
+  let pendingHandlerPromise: Promise<PlatformRequestHandler> | null = null;
+
+  const ensureHandler = async (): Promise<PlatformRequestHandler> => {
+    if (resolvedHandler) {
+      return resolvedHandler;
+    }
+    if (!pendingHandlerPromise) {
+      pendingHandlerPromise = resolveApiDomainExtensionAsync(
+        domainId,
+        domainsRoot ? { domainsRoot } : undefined,
+      )
+        .then((ext) => {
+          resolvedHandler = buildPlatformHandler(ext);
+          return resolvedHandler;
+        })
+        .catch((err) => {
+          pendingHandlerPromise = null;
+          throw err;
+        });
+    }
+    return pendingHandlerPromise;
+  };
+
+  const vercelHandler: PlatformRequestHandler = async (
+    req: IncomingMessage,
+    res: ServerResponse,
+  ): Promise<void> => {
+    if (controlPlaneHandle && controlPlaneHandle.driver === 'postgres') {
+      try {
+        await controlPlaneHandle.ensureReady();
+      } catch (err) {
+        console.error(
+          `[vercel-handler] PostgreSQL control-plane readiness failed (${controlPlaneHandle.redactedPgUrl ?? 'postgres'}): ${err instanceof Error ? err.message : String(err)}`,
+        );
+        if (!res.headersSent) {
+          res.statusCode = 503;
+          res.setHeader('content-type', 'application/json; charset=utf-8');
+          res.setHeader('cache-control', 'no-store');
+          res.end(
+            JSON.stringify({
+              ok: false,
+              code: 'CONTROL_PLANE_UNAVAILABLE',
+              message: 'Control-plane store is unavailable',
+            }),
+          );
+        }
+        return;
+      }
+    }
+    req.url = restoreVercelRequestUrl(req.url);
+    let platformHandler: PlatformRequestHandler;
+    try {
+      platformHandler = await ensureHandler();
+    } catch (error) {
+      if (!res.headersSent) {
+        const payload = JSON.stringify({
+          ok: false,
+          code: 'DOMAIN_INIT_ERROR',
+          message: error instanceof Error ? error.message : 'Failed to initialize domain handler',
+        });
+        res.statusCode = 500;
+        res.setHeader('content-type', 'application/json; charset=utf-8');
+        res.end(payload);
+      }
+      return;
+    }
+    await platformHandler(req, res);
+  };
+
+  vercelHandler.close = async (): Promise<void> => {
+    await resolvedHandler?.close?.();
+    await controlPlaneHandle?.close?.();
+  };
+
+  return vercelHandler;
+}
+
+let cachedDefaultHandler: PlatformRequestHandler | null = null;
+
+export default async function handler(
+  req: IncomingMessage,
+  res: ServerResponse,
+): Promise<void> {
+  if (!cachedDefaultHandler) {
+    cachedDefaultHandler = createVercelHandler();
+  }
+  await cachedDefaultHandler(req, res);
+}

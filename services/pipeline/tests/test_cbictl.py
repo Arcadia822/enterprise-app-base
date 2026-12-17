@@ -1,0 +1,1668 @@
+"""Hermetic tests for scripts/cbictl and deploy/k8s HA manifests."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import io
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+CBICTL = REPO_ROOT / "scripts" / "cbictl"
+K8S_ROOT = REPO_ROOT / "deploy" / "k8s"
+DOCKER_ROOT = REPO_ROOT / "deploy" / "docker"
+
+SAMPLE_DIGEST_API = "sha256:" + "a" * 64
+SAMPLE_DIGEST_WEB = "sha256:" + "b" * 64
+SAMPLE_DIGEST_OTHER = "sha256:" + "f" * 64
+
+
+def _load_yaml_docs(text: str) -> list[Any]:
+    """Parse multi-document YAML hermetically using Bun.YAML (project runtime) or Ruby fallback."""
+    if shutil.which("bun"):
+        script = (
+            "const fs = require('node:fs');"
+            "const raw = fs.readFileSync(0, 'utf8');"
+            "const parts = raw.split(/^---\\s*$/m).map(s => s.trim()).filter(Boolean);"
+            "const docs = [];"
+            "for (const part of parts) {"
+            "  const parsed = Bun.YAML.parse(part);"
+            "  if (parsed !== null && parsed !== undefined) docs.push(parsed);"
+            "}"
+            "process.stdout.write(JSON.stringify(docs));"
+        )
+        proc = subprocess.run(
+            ["bun", "-e", script],
+            input=text,
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=15,
+        )
+        return json.loads(proc.stdout)
+
+    if shutil.which("ruby"):
+        proc = subprocess.run(
+            [
+                "ruby",
+                "-ryaml",
+                "-rjson",
+                "-e",
+                "docs = []; YAML.load_stream($stdin.read) { |d| docs << d unless d.nil? }; puts JSON.generate(docs)",
+            ],
+            input=text,
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=15,
+        )
+        return json.loads(proc.stdout)
+
+    raise unittest.SkipTest("Neither bun nor ruby is installed for YAML parsing")
+
+
+def _write_executable(path: Path, content: str) -> Path:
+    path.write_text(content, encoding="utf-8")
+    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    return path
+
+
+def _make_stub_kubectl(
+    td: Path,
+    *,
+    active_slot: str | None = None,
+    web_slot: str | None = None,
+    fail_web_patch: bool = False,
+    max_unavailable: int = 0,
+    pod_image_api: str | None = None,
+    pod_digest_api: str = SAMPLE_DIGEST_API,
+    pod_image_web: str | None = None,
+    pod_digest_web: str = SAMPLE_DIGEST_WEB,
+    include_standby_pod: bool = False,
+) -> tuple[Path, Path]:
+    """Create a hermetic stub kubectl that records all invocations, staged kustomizations, & stdin."""
+    log_file = td / "kubectl-invocations.jsonl"
+    state_file = td / "kubectl-state.json"
+    state_file.write_text(
+        json.dumps(
+            {
+                "api_slot": active_slot,
+                "web_slot": active_slot if web_slot is None else web_slot,
+                "fail_web_patch": fail_web_patch,
+                "max_unavailable": max_unavailable,
+                "pod_image_api": pod_image_api or "registry.example.internal/app-base/api:preview-abc",
+                "pod_digest_api": pod_digest_api,
+                "pod_image_web": pod_image_web or "registry.example.internal/app-base/web:preview-abc",
+                "pod_digest_web": pod_digest_web,
+                "include_standby_pod": include_standby_pod,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    script = f"""#!{sys.executable}
+import json, sys
+from pathlib import Path
+
+log_file = Path({str(log_file)!r})
+state_file = Path({str(state_file)!r})
+state = json.loads(state_file.read_text(encoding="utf-8"))
+argv = sys.argv[1:]
+stdin_data = ""
+staged_kustomization = ""
+if "-f" in argv and "-" in argv:
+    stdin_data = sys.stdin.read()
+if "-k" in argv:
+    k_idx = argv.index("-k")
+    if k_idx + 1 < len(argv):
+        kp = Path(argv[k_idx + 1]) / "kustomization.yaml"
+        if kp.is_file():
+            staged_kustomization = kp.read_text(encoding="utf-8")
+
+with log_file.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"argv": argv, "stdin": stdin_data, "staged_kustomization": staged_kustomization}}) + "\\n")
+
+ns = "bi-preview"
+clean = []
+i = 0
+while i < len(argv):
+    tok = argv[i]
+    if tok == "-n" and i + 1 < len(argv):
+        ns = argv[i + 1]
+        i += 2
+        continue
+    if tok.startswith("--kubeconfig=") or tok.startswith("--context=") or tok.startswith("--request-timeout="):
+        i += 1
+        continue
+    if tok in ("--kubeconfig", "--context"):
+        i += 2
+        continue
+    clean.append(tok)
+    i += 1
+
+cmd = clean[0] if clean else ""
+sub = clean[1] if len(clean) > 1 else ""
+target = clean[2] if len(clean) > 2 else ""
+
+if cmd == "get":
+    if sub == "service" and target in ("app-base-api", "app-base-web"):
+        sel = {{"app.kubernetes.io/name": target}}
+        slot = state["api_slot"] if target == "app-base-api" else state["web_slot"]
+        if slot:
+            sel["app.kubernetes.io/slot"] = slot
+        print(json.dumps({{"metadata": {{"name": target}}, "spec": {{"selector": sel}}}}))
+        sys.exit(0)
+    if sub == "deployment":
+        print(json.dumps({{
+            "metadata": {{"name": target, "namespace": ns}},
+            "spec": {{
+                "replicas": 2,
+                "strategy": {{
+                    "type": "RollingUpdate",
+                    "rollingUpdate": {{"maxUnavailable": state["max_unavailable"], "maxSurge": 1}}
+                }}
+            }},
+            "status": {{"readyReplicas": 2, "availableReplicas": 2}}
+        }}))
+        sys.exit(0)
+    if sub == "deployments":
+        if ns == "status":
+            items = [{{
+                "metadata": {{"name": "app-base-status-page", "namespace": "status", "labels": {{}}}},
+                "spec": {{
+                    "replicas": 2,
+                    "strategy": {{"type": "RollingUpdate", "rollingUpdate": {{"maxUnavailable": 0, "maxSurge": 1}}}},
+                    "template": {{"spec": {{"containers": [{{"image": "registry.example.internal/app-base/status-page:latest"}}]}}}},
+                }},
+                "status": {{"readyReplicas": 2, "availableReplicas": 2}}
+            }}]
+        else:
+            api_slot = state.get("api_slot")
+            if api_slot in ("blue", "green"):
+                other = "green" if api_slot == "blue" else "blue"
+                items = [
+                    {{
+                        "metadata": {{"name": f"app-base-api-{{api_slot}}", "namespace": ns, "labels": {{"app.kubernetes.io/slot": api_slot}}}},
+                        "spec": {{"replicas": 2, "strategy": {{"type": "RollingUpdate", "rollingUpdate": {{"maxUnavailable": 0, "maxSurge": 1}}}}, "template": {{"spec": {{"containers": [{{"image": state["pod_image_api"]}}]}}}}}},
+                        "status": {{"readyReplicas": 2, "availableReplicas": 2}}
+                    }},
+                    {{
+                        "metadata": {{"name": f"app-base-web-{{api_slot}}", "namespace": ns, "labels": {{"app.kubernetes.io/slot": api_slot}}}},
+                        "spec": {{"replicas": 2, "strategy": {{"type": "RollingUpdate", "rollingUpdate": {{"maxUnavailable": 0, "maxSurge": 1}}}}, "template": {{"spec": {{"containers": [{{"image": state["pod_image_web"]}}]}}}}}},
+                        "status": {{"readyReplicas": 2, "availableReplicas": 2}}
+                    }},
+                    {{
+                        "metadata": {{"name": f"app-base-api-{{other}}", "namespace": ns, "labels": {{"app.kubernetes.io/slot": other}}}},
+                        "spec": {{"replicas": 0, "strategy": {{"type": "RollingUpdate", "rollingUpdate": {{"maxUnavailable": 0, "maxSurge": 1}}}}, "template": {{"spec": {{"containers": [{{"image": state["pod_image_api"]}}]}}}}}},
+                        "status": {{"readyReplicas": 0, "availableReplicas": 0}}
+                    }},
+                ]
+            else:
+                items = [
+                    {{
+                        "metadata": {{"name": "app-base-api", "namespace": ns, "labels": {{}}}},
+                        "spec": {{"replicas": 2, "strategy": {{"type": "RollingUpdate", "rollingUpdate": {{"maxUnavailable": state["max_unavailable"], "maxSurge": 1}}}}, "template": {{"spec": {{"containers": [{{"image": state["pod_image_api"]}}]}}}}}},
+                        "status": {{"readyReplicas": 2, "availableReplicas": 2}}
+                    }},
+                    {{
+                        "metadata": {{"name": "app-base-web", "namespace": ns, "labels": {{}}}},
+                        "spec": {{"replicas": 2, "strategy": {{"type": "RollingUpdate", "rollingUpdate": {{"maxUnavailable": state["max_unavailable"], "maxSurge": 1}}}}, "template": {{"spec": {{"containers": [{{"image": state["pod_image_web"]}}]}}}}}},
+                        "status": {{"readyReplicas": 2, "availableReplicas": 2}}
+                    }},
+                ]
+        print(json.dumps({{"items": items}}))
+        sys.exit(0)
+    if sub == "ingress":
+        print(json.dumps({{"items": [{{
+            "metadata": {{"name": "app-base-ingress", "namespace": ns}},
+            "spec": {{
+                "tls": [{{"hosts": ["preview.example.internal"]}}],
+                "rules": [{{
+                    "host": "preview.example.internal",
+                    "http": {{"paths": [
+                        {{"path": "/api", "backend": {{"service": {{"name": "app-base-api"}}}}}},
+                        {{"path": "/", "backend": {{"service": {{"name": "app-base-web"}}}}}}
+                    ]}}
+                }}]
+            }}
+        }}]}}))
+        sys.exit(0)
+    if sub == "cronjobs":
+        print(json.dumps({{"items": [
+            {{"metadata": {{"name": "app-base-daily-batch"}}, "spec": {{"schedule": "0 19 * * *", "suspend": False}}, "status": {{"lastScheduleTime": "2026-12-17T11:00:00Z"}}}},
+            {{"metadata": {{"name": "app-base-report-push"}}, "spec": {{"schedule": "15 19 * * *", "suspend": False}}, "status": {{"lastScheduleTime": "2026-12-17T11:15:00Z"}}}},
+        ]}}))
+        sys.exit(0)
+    if sub == "pods":
+        api_slot = state.get("api_slot")
+        api_labels = {{"app.kubernetes.io/component": "api"}}
+        web_labels = {{"app.kubernetes.io/component": "web"}}
+        if api_slot in ("blue", "green"):
+            api_labels["app.kubernetes.io/slot"] = api_slot
+            web_labels["app.kubernetes.io/slot"] = api_slot
+        pod_list = [
+            {{
+                "metadata": {{"name": "app-base-api-0", "labels": api_labels}},
+                "status": {{"containerStatuses": [{{"name": "api", "ready": True, "image": state["pod_image_api"], "imageID": "docker-pullable://" + state["pod_image_api"] + "@" + state["pod_digest_api"]}}]}}
+            }},
+            {{
+                "metadata": {{"name": "app-base-web-0", "labels": web_labels}},
+                "status": {{"containerStatuses": [{{"name": "web", "ready": True, "image": state["pod_image_web"], "imageID": "docker-pullable://" + state["pod_image_web"] + "@" + state["pod_digest_web"]}}]}}
+            }},
+        ]
+        if state.get("include_standby_pod") and api_slot in ("blue", "green"):
+            other = "green" if api_slot == "blue" else "blue"
+            pod_list.append({{
+                "metadata": {{"name": f"app-base-api-{{other}}-old", "labels": {{"app.kubernetes.io/component": "api", "app.kubernetes.io/slot": other}}}},
+                "status": {{"containerStatuses": [{{"name": "api", "ready": True, "image": state["pod_image_api"], "imageID": "docker-pullable://" + state["pod_image_api"] + "@" + {SAMPLE_DIGEST_OTHER!r}}}]}}
+            }})
+        print(json.dumps({{"items": pod_list}}))
+        sys.exit(0)
+
+if cmd == "patch" and sub == "service":
+    if target == "app-base-web" and state.get("fail_web_patch"):
+        print("simulated web patch failure", file=sys.stderr)
+        sys.exit(1)
+    for idx, tok in enumerate(clean):
+        if tok == "-p" and idx + 1 < len(clean):
+            patch_obj = json.loads(clean[idx + 1])
+            slot = ((patch_obj.get("spec") or {{}}).get("selector") or {{}}).get("app.kubernetes.io/slot")
+            if slot:
+                if target == "app-base-api":
+                    state["api_slot"] = slot
+                elif target == "app-base-web":
+                    state["web_slot"] = slot
+                state_file.write_text(json.dumps(state), encoding="utf-8")
+    print(f"service/{{target}} patched")
+    sys.exit(0)
+
+print(f"ok: {{' '.join(clean)}}")
+sys.exit(0)
+"""
+    stub = _write_executable(td / "stub-kubectl", script)
+    return stub, log_file
+
+
+def _make_stub_builder(td: Path) -> tuple[Path, Path]:
+    """Create a hermetic stub docker/nerdctl binary returning deterministic sha256 digests."""
+    log_file = td / "builder-invocations.jsonl"
+    script = f"""#!{sys.executable}
+import json, sys
+from pathlib import Path
+
+log_file = Path({str(log_file)!r})
+argv = sys.argv[1:]
+with log_file.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"argv": argv}}) + "\\n")
+
+if argv and argv[0] == "push":
+    ref = argv[1]
+    digest = {SAMPLE_DIGEST_API!r} if "/api:" in ref else {SAMPLE_DIGEST_WEB!r}
+    print(f"latest: digest: {{digest}} size: 1234")
+    sys.exit(0)
+print("ok")
+sys.exit(0)
+"""
+    stub = _write_executable(td / "stub-docker", script)
+    return stub, log_file
+
+
+def _make_stub_pg_tools(td: Path, *, checksum_drift: bool = False) -> tuple[dict[str, str], Path]:
+    """Create hermetic stub psql, pg_dump, and pg_restore binaries tracking exact invocation order."""
+    order_log = td / "pg-order.jsonl"
+    applied_file = td / "pg-applied.json"
+    applied_file.write_text(json.dumps({}), encoding="utf-8")
+
+    psql_script = f"""#!{sys.executable}
+import json, os, re, sys
+from pathlib import Path
+
+order_log = Path({str(order_log)!r})
+applied_file = Path({str(applied_file)!r})
+sql = sys.stdin.read()
+with order_log.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{
+        "tool": "psql",
+        "argv": sys.argv[1:],
+        "pghost": os.environ.get("PGHOST"),
+        "pgport": os.environ.get("PGPORT"),
+        "pgdatabase": os.environ.get("PGDATABASE"),
+        "pguser": os.environ.get("PGUSER"),
+        "sql_head": sql[:120],
+    }}) + "\\n")
+
+applied = json.loads(applied_file.read_text(encoding="utf-8"))
+if {checksum_drift!r} and not applied:
+    applied["0001_extensions_and_schemas"] = "0" * 64
+
+if "SELECT version, checksum FROM control.schema_migrations" in sql:
+    for k in sorted(applied.keys()):
+        print(f"{{k}}|{{applied[k]}}")
+    sys.exit(0)
+
+for m in re.finditer(r"INSERT INTO control\\.schema_migrations \\(version, checksum\\) VALUES \\('([^']+)', '([^']+)'\\)", sql):
+    applied[m.group(1)] = m.group(2)
+applied_file.write_text(json.dumps(applied), encoding="utf-8")
+sys.exit(0)
+"""
+
+    pg_dump_script = f"""#!{sys.executable}
+import json, sys
+from pathlib import Path
+
+order_log = Path({str(order_log)!r})
+argv = sys.argv[1:]
+with order_log.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"tool": "pg_dump", "argv": argv}}) + "\\n")
+
+out_path = None
+for tok in argv:
+    if tok.startswith("--file="):
+        out_path = Path(tok.split("=", 1)[1])
+if out_path is None:
+    print("missing --file", file=sys.stderr)
+    sys.exit(1)
+out_path.write_bytes(b"PGDMP_CUSTOM_HERMETIC_SNAPSHOT_V1")
+sys.exit(0)
+"""
+
+    pg_restore_script = f"""#!{sys.executable}
+import json, sys
+from pathlib import Path
+
+order_log = Path({str(order_log)!r})
+argv = sys.argv[1:]
+with order_log.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"tool": "pg_restore", "argv": argv}}) + "\\n")
+sys.exit(0)
+"""
+
+    psql_bin = _write_executable(td / "stub-psql", psql_script)
+    dump_bin = _write_executable(td / "stub-pg-dump", pg_dump_script)
+    restore_bin = _write_executable(td / "stub-pg-restore", pg_restore_script)
+    return {
+        "CBICTL_PSQL_BIN": str(psql_bin),
+        "CBICTL_PG_DUMP_BIN": str(dump_bin),
+        "CBICTL_PG_RESTORE_BIN": str(restore_bin),
+    }, order_log
+
+
+def _make_sample_oci_archive(td: Path) -> tuple[Path, str]:
+    """Create a valid minimal OCI layout .tar.gz archive and return (path, manifest_digest)."""
+    cfg_bytes = json.dumps({"architecture": "amd64", "os": "linux"}).encode("utf-8")
+    cfg_hex = hashlib.sha256(cfg_bytes).hexdigest()
+    layer_bytes = b"hermetic-oci-layer-payload"
+    layer_hex = hashlib.sha256(layer_bytes).hexdigest()
+    manifest_bytes = json.dumps(
+        {
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": {
+                "mediaType": "application/vnd.oci.image.config.v1+json",
+                "digest": f"sha256:{cfg_hex}",
+                "size": len(cfg_bytes),
+            },
+            "layers": [
+                {
+                    "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+                    "digest": f"sha256:{layer_hex}",
+                    "size": len(layer_bytes),
+                }
+            ],
+        }
+    ).encode("utf-8")
+    manifest_hex = hashlib.sha256(manifest_bytes).hexdigest()
+    manifest_digest = f"sha256:{manifest_hex}"
+    index_bytes = json.dumps(
+        {
+            "schemaVersion": 2,
+            "manifests": [
+                {
+                    "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                    "digest": manifest_digest,
+                    "size": len(manifest_bytes),
+                }
+            ],
+        }
+    ).encode("utf-8")
+
+    archive_path = td / "api-sample.oci.tar.gz"
+    with tarfile.open(archive_path, "w:gz") as tf:
+        for rel, data in (
+            ("index.json", index_bytes),
+            (f"blobs/sha256/{manifest_hex}", manifest_bytes),
+            (f"blobs/sha256/{cfg_hex}", cfg_bytes),
+            (f"blobs/sha256/{layer_hex}", layer_bytes),
+        ):
+            info = tarfile.TarInfo(name=rel)
+            info.size = len(data)
+            tf.addfile(info, io.BytesIO(data))
+    return archive_path, manifest_digest
+
+
+class _MockRegistryV2Server:
+    """Ephemeral loopback Docker Registry v2 / Harbor server with optional Bearer auth."""
+
+    def __init__(self, *, require_bearer: bool = False) -> None:
+        self.require_bearer = require_bearer
+        self.blobs: dict[str, bytes] = {}
+        self.manifests: dict[tuple[str, str], tuple[str, str, bytes]] = {}
+        self._uploads: dict[str, str] = {}
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: Any) -> None:
+                return
+
+            def _check_auth(self) -> bool:
+                if not outer.require_bearer:
+                    return True
+                auth = self.headers.get("Authorization", "")
+                if auth == "Bearer hermetic-token-123":
+                    return True
+                self.send_response(401)
+                self.send_header(
+                    "WWW-Authenticate",
+                    f'Bearer realm="http://127.0.0.1:{outer.port}/service/token",service="harbor-registry",scope="repository:app-base/api:pull,push"',
+                )
+                self.end_headers()
+                return False
+
+            def do_HEAD(self) -> None:
+                if not self._check_auth():
+                    return
+                m = re.match(r"^/v2/(.+)/manifests/([^/]+)$", self.path)
+                if m:
+                    key = (m.group(1), m.group(2))
+                    if key in outer.manifests:
+                        digest, media_type, body = outer.manifests[key]
+                        self.send_response(200)
+                        self.send_header("Docker-Content-Digest", digest)
+                        self.send_header("Content-Type", media_type)
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        return
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                mb = re.match(r"^/v2/(.+)/blobs/(sha256:[0-9a-f]{64})$", self.path)
+                if mb:
+                    self.send_response(200 if mb.group(2) in outer.blobs else 404)
+                    self.end_headers()
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def do_GET(self) -> None:
+                if self.path.startswith("/service/token"):
+                    auth = self.headers.get("Authorization", "")
+                    if not auth.startswith("Basic "):
+                        self.send_response(401)
+                        self.end_headers()
+                        return
+                    body = json.dumps({"token": "hermetic-token-123"}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if not self._check_auth():
+                    return
+                m = re.match(r"^/v2/(.+)/manifests/([^/]+)$", self.path)
+                if m:
+                    key = (m.group(1), m.group(2))
+                    if key in outer.manifests:
+                        digest, media_type, body = outer.manifests[key]
+                        self.send_response(200)
+                        self.send_header("Docker-Content-Digest", digest)
+                        self.send_header("Content-Type", media_type)
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                        return
+                mb = re.match(r"^/v2/(.+)/blobs/(sha256:[0-9a-f]{64})$", self.path)
+                if mb and mb.group(2) in outer.blobs:
+                    body = outer.blobs[mb.group(2)]
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def do_POST(self) -> None:
+                if not self._check_auth():
+                    return
+                m = re.match(r"^/v2/(.+)/blobs/uploads/$", self.path)
+                if m:
+                    uid = str(len(outer._uploads) + 1)
+                    outer._uploads[uid] = m.group(1)
+                    self.send_response(202)
+                    self.send_header("Location", f"/v2/{m.group(1)}/blobs/uploads/{uid}")
+                    self.end_headers()
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def do_PUT(self) -> None:
+                if not self._check_auth():
+                    return
+                length = int(self.headers.get("Content-Length", "0"))
+                body = self.rfile.read(length) if length > 0 else b""
+                if "/blobs/uploads/" in self.path and "digest=" in self.path:
+                    digest = self.path.split("digest=", 1)[1].split("&", 1)[0]
+                    digest = digest.replace("%3A", ":").replace("%3a", ":")
+                    outer.blobs[digest] = body
+                    self.send_response(201)
+                    self.send_header("Docker-Content-Digest", digest)
+                    self.end_headers()
+                    return
+                m = re.match(r"^/v2/(.+)/manifests/([^/]+)$", self.path)
+                if m:
+                    digest = f"sha256:{hashlib.sha256(body).hexdigest()}"
+                    ctype = self.headers.get("Content-Type", "application/vnd.oci.image.manifest.v1+json")
+                    outer.manifests[(m.group(1), m.group(2))] = (digest, ctype, body)
+                    self.send_response(201)
+                    self.send_header("Docker-Content-Digest", digest)
+                    self.end_headers()
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.host, self.port = self._server.server_address
+        self.address = f"127.0.0.1:{self.port}"
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+
+    def __enter__(self) -> "_MockRegistryV2Server":
+        self._thread.start()
+        return self
+
+    def __exit__(self, *args: Any) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+        self._thread.join(timeout=5)
+
+
+class _MockOpsHttpServer:
+    """Ephemeral loopback HTTP server simulating API, Web, StatusPage, VM, GlitchTip, and Registry v2."""
+
+    def __init__(self, *, api_health_404: bool = False, registry_digests: dict[str, str] | None = None) -> None:
+        self.api_health_404 = api_health_404
+        self.registry_digests = registry_digests or {
+            "app-base/api": SAMPLE_DIGEST_API,
+            "app-base/web": SAMPLE_DIGEST_WEB,
+        }
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: Any) -> None:
+                return
+
+            def do_HEAD(self) -> None:
+                m = re.match(r"^/v2/(.+)/manifests/([^/]+)$", self.path)
+                if m and m.group(1) in outer.registry_digests:
+                    self.send_response(200)
+                    self.send_header("Docker-Content-Digest", outer.registry_digests[m.group(1)])
+                    self.end_headers()
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def do_GET(self) -> None:
+                if self.path == "/api/health":
+                    if outer.api_health_404:
+                        self.send_response(404)
+                        self.end_headers()
+                        return
+                    self._send_json(200, {"ok": True, "status": "ok"})
+                elif self.path in ("/healthz", "/readyz"):
+                    self._send_json(200, {"ok": True, "status": "ok", "releaseExists": True, "activeVersion": "v20261217"})
+                elif self.path == "/api/status":
+                    self._send_json(200, {"ok": True, "overallStatus": "healthy"})
+                elif self.path == "/health":
+                    self._send_json(200, {"status": "ok"})
+                elif self.path == "/_health/":
+                    self._send_json(200, {"status": "ok"})
+                elif self.path == "/":
+                    body = b"<!doctype html><html><body>app-base</body></html>"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def _send_json(self, code: int, payload: dict[str, Any]) -> None:
+                body = json.dumps(payload).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.host, self.port = self._server.server_address
+        self.base_url = f"http://{self.host}:{self.port}"
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+
+    def __enter__(self) -> "_MockOpsHttpServer":
+        self._thread.start()
+        return self
+
+    def __exit__(self, *args: Any) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+        self._thread.join(timeout=5)
+
+
+class TestCbictlAndOpsDeliverables(unittest.TestCase):
+    def _run_cli(
+        self,
+        args: list[str],
+        *,
+        home: Path,
+        extra_env: dict[str, str] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        env = {
+            "PATH": os.environ.get("PATH", ""),
+            "HOME": str(home),
+            "LANG": "C.UTF-8",
+            "CBICTL_ACTOR": "test-operator",
+        }
+        if extra_env:
+            env.update(extra_env)
+        return subprocess.run(
+            [str(CBICTL), "--home", str(home), *args],
+            cwd=str(REPO_ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+
+    def _write_env_file(
+        self,
+        td: Path,
+        *,
+        namespace: str = "bi-preview",
+        replicas: int = 2,
+        base_url: str = "http://127.0.0.1:18080",
+        registry: str = "registry.example.internal",
+        extra_lines: list[str] | None = None,
+    ) -> Path:
+        kc = td / "kubeconfig.yaml"
+        kc.write_text("apiVersion: v1\nkind: Config\n", encoding="utf-8")
+        lines = [
+            "# hermetic test env",
+            f"CBI_KUBECONFIG={kc}",
+            "CBI_CONTEXT=k3s-app-base # inline comment should be stripped",
+            f"CBI_NAMESPACE={namespace}",
+            f"CBI_REGISTRY={registry}",
+            f"CBI_REPLICAS={replicas} # inline comment",
+            f"CBI_APP_BASE_URL={base_url}",
+            f"CBI_API_BASE_URL={base_url}",
+            f"CBI_STATUSPAGE_URL={base_url}",
+            f"CBI_VICTORIAMETRICS_URL={base_url}",
+            f"GLITCHTIP_DSN=http://supersecretpublickey123@{base_url.removeprefix('http://')}/42",
+            "AUTH_SESSION_SECRET=very-sensitive-session-secret-999999",
+            "FEISHU_APP_SECRET=feishu-top-secret-888888",
+            "CERBOS_ADMIN_PASS=cerbos-admin-pass-555555",
+            "REPORT_WEBHOOK_URL=https://hooks.internal/services/hook-secret-444444",
+            "DATABASE_URL=postgres://bi_admin:pgpass777@db.internal:5432/bi",
+            "CONTROL_PLANE_ADMIN_PG_URL=postgres://pg_migrator:adminpass999@db.internal:5432/bi",
+            "OBJECT_STORAGE_SECRET_ACCESS_KEY=minio-secret-key-666666",
+        ]
+        if extra_lines:
+            lines.extend(extra_lines)
+        env_file = td / f"{namespace}.env.k8s"
+        env_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return env_file
+
+    def test_01_help_env_required_and_home_repo_boundary(self) -> None:
+        self.assertTrue(os.access(CBICTL, os.X_OK), "scripts/cbictl must be executable")
+        with tempfile.TemporaryDirectory() as raw_td:
+            home = Path(raw_td) / "cbictl-home"
+            res = self._run_cli(["help"], home=home)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            for cmd in ("env", "build", "deploy", "upgrade", "rollback", "release", "publish", "db", "status", "verify"):
+                self.assertIn(cmd, res.stdout)
+
+            # Nested help
+            res_deploy = self._run_cli(["help", "deploy"], home=home)
+            self.assertEqual(res_deploy.returncode, 0)
+            self.assertIn("--to-slot", res_deploy.stdout)
+            self.assertIn("--reason", res_deploy.stdout)
+            self.assertIn("--scope", res_deploy.stdout)
+
+            # Missing --env must fail closed on ALL env-scoped commands including build (never default to prod!)
+            for cmd in ("build", "deploy", "upgrade", "rollback", "status", "verify"):
+                bad = self._run_cli([cmd, "--json"], home=home)
+                self.assertEqual(bad.returncode, 2, f"{cmd} without --env should fail closed: {bad.stdout} {bad.stderr}")
+
+            # Invalid --env value must fail closed
+            bad_env = self._run_cli(["--env", "staging", "status", "--json"], home=home)
+            self.assertEqual(bad_env.returncode, 2)
+
+            # --home inside git repo MUST be rejected fail-closed!
+            in_repo_home = REPO_ROOT / ".tmp-illegal-home"
+            bad_home = self._run_cli(["env", "list", "--json"], home=in_repo_home)
+            self.assertEqual(bad_home.returncode, 2)
+            self.assertFalse(in_repo_home.exists())
+
+            # Symlink --home MUST be rejected fail-closed!
+            real_dir = Path(raw_td) / "real-home"
+            real_dir.mkdir()
+            sym_home = Path(raw_td) / "sym-home"
+            sym_home.symlink_to(real_dir)
+            bad_sym = self._run_cli(["env", "list", "--json"], home=sym_home)
+            self.assertEqual(bad_sym.returncode, 2)
+
+    def test_02_env_create_zero_code_execution_redaction_and_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as raw_td:
+            td = Path(raw_td)
+            home = td / "cbictl-home"
+            pwn_a = td / "pwned_subshell"
+            pwn_b = td / "pwned_backtick"
+            pwn_c = td / "pwned_secret"
+
+            env_file = self._write_env_file(
+                td,
+                extra_lines=[
+                    f"BENIGN_MARKER=$(touch {pwn_a})",
+                    f"BACKTICK_MARKER=`touch {pwn_b}`",
+                    f"CUSTOM_API_TOKEN=$(touch {pwn_c})",
+                ],
+            )
+
+            # Symlink --file rejected fail-closed
+            sym_env = td / "sym.env.k8s"
+            sym_env.symlink_to(env_file)
+            self.assertEqual(
+                self._run_cli(["env", "create", "--env", "preview", "--file", str(sym_env)], home=home).returncode,
+                2,
+            )
+
+            # --yes without --reason rejected even without --prepare-namespace
+            self.assertEqual(
+                self._run_cli(["env", "create", "--env", "preview", "--file", str(env_file), "--yes"], home=home).returncode,
+                2,
+            )
+
+            # Create env profile
+            create_res = self._run_cli(
+                ["env", "create", "--env", "preview", "--file", str(env_file), "--json"],
+                home=home,
+            )
+            self.assertEqual(create_res.returncode, 0, create_res.stderr)
+            self.assertFalse(pwn_a.exists(), "Command substitution $(...) was executed!")
+            self.assertFalse(pwn_b.exists(), "Backtick command substitution was executed!")
+            self.assertFalse(pwn_c.exists(), "Secret command substitution was executed!")
+
+            # Zero secret leakage in stdout (including CERBOS_ADMIN_PASS & REPORT_WEBHOOK_URL)
+            for secret in (
+                "supersecretpublickey123",
+                "very-sensitive-session-secret-999999",
+                "feishu-top-secret-888888",
+                "cerbos-admin-pass-555555",
+                "hook-secret-444444",
+                "pgpass777",
+                "minio-secret-key-666666",
+            ):
+                self.assertNotIn(secret, create_res.stdout)
+
+            # env show strictly redacts secrets and preserves parsed inline-comment stripped metadata
+            show_res = self._run_cli(["env", "show", "--env", "preview", "--json"], home=home)
+            self.assertEqual(show_res.returncode, 0, show_res.stderr)
+            shown = json.loads(show_res.stdout)
+            self.assertEqual(shown["context"], "k3s-app-base")
+            self.assertEqual(shown["replicas"], 2)
+            for k in (
+                "AUTH_SESSION_SECRET",
+                "FEISHU_APP_SECRET",
+                "CERBOS_ADMIN_PASS",
+                "REPORT_WEBHOOK_URL",
+                "GLITCHTIP_DSN",
+                "DATABASE_URL",
+                "OBJECT_STORAGE_SECRET_ACCESS_KEY",
+                "CUSTOM_API_TOKEN",
+            ):
+                self.assertEqual(shown["env_vars"][k], "[REDACTED]", f"{k} must be redacted")
+            self.assertEqual(shown["env_vars"]["BENIGN_MARKER"], f"$(touch {pwn_a})")
+
+            # Direct unit check of redact_text on underscored keys, quoted values, JSON, and base64
+            sys.path.insert(0, str(REPO_ROOT / "scripts" / "cbictl-lib"))
+            from redact import redact_text
+
+            b64_secret = base64.b64encode(b"my-top-secret-val").decode("ascii")
+            sample = f'FEISHU_APP_SECRET=abc123 secret="quoted-val" {{"token": "json-tok"}} raw={b64_secret}'
+            scrubbed = redact_text(sample, ["my-top-secret-val"])
+            for leaked in ("abc123", "quoted-val", "json-tok", b64_secret):
+                self.assertNotIn(leaked, scrubbed)
+
+            # Reject system namespace, non-default unallowlisted namespace, cross-env namespace, leading '-' context
+            for bad_ns in ("kube-system", "default", "bi-prod", "bi-custom-unlisted"):
+                bf = self._write_env_file(td, namespace=bad_ns, replicas=2)
+                self.assertEqual(
+                    self._run_cli(["env", "create", "--env", "preview", "--file", str(bf)], home=home).returncode,
+                    2,
+                    f"preview should reject namespace {bad_ns}",
+                )
+
+            # Reject export statements and prod replicas < 2
+            bad_export = td / "export.env.k8s"
+            bad_export.write_text("export CBI_NAMESPACE=bi-preview\n", encoding="utf-8")
+            self.assertEqual(self._run_cli(["env", "create", "--env", "preview", "--file", str(bad_export)], home=home).returncode, 2)
+
+            low_ha = self._write_env_file(td, namespace="bi-prod", replicas=1)
+            self.assertEqual(self._run_cli(["env", "create", "--env", "prod", "--file", str(low_ha)], home=home).returncode, 2)
+
+            # Overwriting existing prod profile via env configure requires --yes --reason (defaults to dry-run)
+            prod_file = self._write_env_file(td, namespace="bi-prod", replicas=3)
+            self.assertEqual(self._run_cli(["env", "create", "--env", "prod", "--file", str(prod_file)], home=home).returncode, 0)
+            cfg_prod_default = self._run_cli(["env", "configure", "--env", "prod", "--set", "CBI_REPLICAS=4", "--json"], home=home)
+            self.assertEqual(cfg_prod_default.returncode, 0)
+            self.assertTrue(json.loads(cfg_prod_default.stdout)["dry_run"])
+            self.assertEqual(json.loads(self._run_cli(["env", "show", "--env", "prod", "--json"], home=home).stdout)["replicas"], 3)
+            self.assertEqual(
+                self._run_cli(["env", "configure", "--env", "prod", "--set", "CBI_REPLICAS=4", "--yes"], home=home).returncode,
+                2,
+            )
+            cfg_prod_live = self._run_cli(
+                ["env", "configure", "--env", "prod", "--set", "CBI_REPLICAS=4", "--yes", "--reason", "scale prod", "--json"],
+                home=home,
+            )
+            self.assertEqual(cfg_prod_live.returncode, 0, cfg_prod_live.stderr)
+            self.assertEqual(json.loads(cfg_prod_live.stdout)["profile"]["replicas"], 4)
+
+    def test_03_env_prepare_namespace_guard_and_stdin_secrets(self) -> None:
+        with tempfile.TemporaryDirectory() as raw_td:
+            td = Path(raw_td)
+            home = td / "cbictl-home"
+            stub_kubectl, klog = _make_stub_kubectl(td)
+            env_file = self._write_env_file(td)
+
+            dry_res = self._run_cli(
+                ["env", "create", "--env", "preview", "--file", str(env_file), "--prepare-namespace", "--json"],
+                home=home,
+                extra_env={"CBICTL_KUBECTL_BIN": str(stub_kubectl)},
+            )
+            self.assertEqual(dry_res.returncode, 0, dry_res.stderr)
+            self.assertTrue(json.loads(dry_res.stdout)["namespace_preparation"]["dry_run"])
+            self.assertFalse(klog.exists())
+
+            no_reason = self._run_cli(
+                ["env", "create", "--env", "preview", "--file", str(env_file), "--prepare-namespace", "--yes", "--json"],
+                home=home,
+                extra_env={"CBICTL_KUBECTL_BIN": str(stub_kubectl)},
+            )
+            self.assertEqual(no_reason.returncode, 2)
+
+            live_res = self._run_cli(
+                [
+                    "env", "create", "--env", "preview", "--file", str(env_file),
+                    "--prepare-namespace", "--yes", "--reason", "bootstrap preview", "--json",
+                ],
+                home=home,
+                extra_env={"CBICTL_KUBECTL_BIN": str(stub_kubectl)},
+            )
+            self.assertEqual(live_res.returncode, 0, live_res.stderr)
+            self.assertNotIn("very-sensitive-session-secret-999999", live_res.stdout)
+            calls = [json.loads(line) for line in klog.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(len(calls), 2)
+            # Verify --kubeconfig= and --context= hardening
+            self.assertTrue(any(tok.startswith("--kubeconfig=") for tok in calls[0]["argv"]))
+            self.assertTrue(any(tok.startswith("--context=") for tok in calls[0]["argv"]))
+            for call in calls:
+                self.assertNotIn("very-sensitive-session-secret-999999", " ".join(call["argv"]))
+            secret_doc = json.loads(calls[1]["stdin"])
+            self.assertEqual(secret_doc["kind"], "Secret")
+            self.assertIn("CERBOS_ADMIN_PASS", secret_doc["stringData"])
+            self.assertIn("REPORT_WEBHOOK_URL", secret_doc["stringData"])
+
+    def test_04_build_private_registry_allowlist_and_manifest_out(self) -> None:
+        with tempfile.TemporaryDirectory() as raw_td:
+            td = Path(raw_td)
+            home = td / "cbictl-home"
+            stub_docker, dlog = _make_stub_builder(td)
+
+            # Default --dry-run requires --env and targets registry.example.internal
+            dry_res = self._run_cli(
+                ["build", "--env", "preview", "--component", "all", "--builder", "docker", "--json"],
+                home=home,
+                extra_env={"CBICTL_DOCKER_BIN": str(stub_docker)},
+            )
+            self.assertEqual(dry_res.returncode, 0, dry_res.stderr)
+            dry_obj = json.loads(dry_res.stdout)
+            self.assertTrue(dry_obj["dry_run"])
+            self.assertEqual(dry_obj["registry"], "registry.example.internal")
+            self.assertFalse(dry_obj["github_artifact_upload"])
+            self.assertEqual([c["component"] for c in dry_obj["components"]], ["api", "web", "pipeline", "status-page"])
+            self.assertFalse(dlog.exists())
+
+            # Reject public/external registries (ghcr.io, docker.io, quay.io, public IP)
+            for bad_reg in ("ghcr.io/evil", "docker.io/library", "quay.io/org", "8.8.8.8:5000"):
+                res = self._run_cli(
+                    ["build", "--env", "preview", "--component", "api", "--registry", bad_reg, "--dry-run", "--json"],
+                    home=home,
+                )
+                self.assertEqual(res.returncode, 2, f"Expected exit 2 for external registry {bad_reg}")
+
+            # Live build captures digests and writes --manifest-out
+            manifest_out = td / "build-manifest.json"
+            live_res = self._run_cli(
+                [
+                    "build", "--env", "preview", "--component", "api",
+                    "--builder", "docker", "--manifest-out", str(manifest_out),
+                    "--yes", "--reason", "test build", "--json",
+                ],
+                home=home,
+                extra_env={"CBICTL_DOCKER_BIN": str(stub_docker)},
+            )
+            self.assertEqual(live_res.returncode, 0, live_res.stderr)
+            live_obj = json.loads(live_res.stdout)
+            self.assertEqual(live_obj["components"][0]["digest"], SAMPLE_DIGEST_API)
+            self.assertTrue(manifest_out.is_file())
+            self.assertTrue((home / "builds" / "latest-preview.json").is_file())
+
+    def test_05_single_revision_apply_blue_green_split_brain_and_receipt(self) -> None:
+        with _MockOpsHttpServer() as srv, tempfile.TemporaryDirectory() as raw_td:
+            td = Path(raw_td)
+            home = td / "cbictl-home"
+            stub_kubectl, klog = _make_stub_kubectl(td, active_slot="blue")
+            pg_env, pg_log = _make_stub_pg_tools(td)
+            env_file = self._write_env_file(
+                td,
+                base_url=srv.base_url,
+                extra_lines=["CBI_STRATEGY=blue-green", "CBI_DEFAULT_SLOT=blue"],
+            )
+            self.assertEqual(
+                self._run_cli(["env", "create", "--env", "preview", "--file", str(env_file)], home=home).returncode,
+                0,
+            )
+
+            # Defaults to --dry-run; honors CBI_STRATEGY=blue-green without explicit --to-slot
+            dry_dep = self._run_cli(
+                ["--env", "preview", "deploy", "--json"],
+                home=home,
+                extra_env={"CBICTL_KUBECTL_BIN": str(stub_kubectl), **pg_env},
+            )
+            self.assertEqual(dry_dep.returncode, 0, dry_dep.stderr)
+            self.assertEqual(json.loads(dry_dep.stdout)["slot"], "blue")
+            self.assertFalse(klog.exists())
+
+            # Fail-closed guards: --yes without --reason, --reason without --yes, --yes+--dry-run, invalid --image-tag
+            for bad_args in (
+                ["--env", "preview", "deploy", "--yes"],
+                ["--env", "preview", "deploy", "--yes", "--reason", "   "],
+                ["--env", "preview", "deploy", "--reason", "audit only"],
+                ["--env", "preview", "deploy", "--yes", "--dry-run", "--reason", "both"],
+                ["--env", "preview", "deploy", "--image-tag", "bad/tag;rm"],
+            ):
+                res = self._run_cli(bad_args, home=home, extra_env={"CBICTL_KUBECTL_BIN": str(stub_kubectl), **pg_env})
+                self.assertEqual(res.returncode, 2, f"Expected exit 2 for {bad_args}")
+
+            # Symlink --receipt-out must be rejected BEFORE resolve()!
+            target_file = td / "real-target.txt"
+            target_file.write_text("DO_NOT_OVERWRITE", encoding="utf-8")
+            sym_receipt = td / "sym-receipt.json"
+            sym_receipt.symlink_to(target_file)
+            sym_res = self._run_cli(
+                [
+                    "--env", "preview", "upgrade", "--to-slot", "green",
+                    "--yes", "--reason", "symlink test", "--receipt-out", str(sym_receipt), "--json",
+                ],
+                home=home,
+                extra_env={"CBICTL_KUBECTL_BIN": str(stub_kubectl), **pg_env},
+            )
+            self.assertNotEqual(sym_res.returncode, 0)
+            self.assertEqual(target_file.read_text(encoding="utf-8"), "DO_NOT_OVERWRITE")
+
+            # Live Blue/Green upgrade (runs pre-migration pg_dump -> db migrate -> single atomic apply -k, NO kubectl set image!)
+            out_dir = td / "shared-out"
+            out_dir.mkdir(mode=0o755)
+            extra_receipt = out_dir / "ci-receipt.json"
+            klog.unlink(missing_ok=True)
+            up_res = self._run_cli(
+                [
+                    "--env", "preview", "upgrade",
+                    "--image-tag", "sha-deadbeef",
+                    "--yes", "--reason", "CBI-125 blue-green test",
+                    "--receipt-out", str(extra_receipt),
+                    "--json",
+                ],
+                home=home,
+                extra_env={"CBICTL_KUBECTL_BIN": str(stub_kubectl), **pg_env},
+            )
+            self.assertEqual(up_res.returncode, 0, up_res.stderr)
+            # Parent dir permissions of --receipt-out must NOT be clobbered to 0700!
+            self.assertEqual(stat.S_IMODE(out_dir.stat().st_mode), 0o755)
+            receipt = json.loads(up_res.stdout)
+            self.assertEqual(receipt["slot"], "green")
+            self.assertEqual(receipt["previous_slot"], "blue")
+            self.assertEqual(receipt["outcome"], "succeeded")
+            # Addendum #2: deployment-receipt-v1.json MUST contain db_schema_version & pre_migration_backup_id!
+            self.assertTrue(receipt["db_schema_version"].startswith("0011_"))
+            self.assertTrue(receipt["pre_migration_backup_id"].startswith("pg-preview-"))
+            self.assertNotIn("adminpass999", Path(receipt["receipt_path"]).read_text(encoding="utf-8"))
+
+            entries = [json.loads(line) for line in klog.read_text(encoding="utf-8").splitlines()]
+            # Verify NO `kubectl set image` was run (single atomic revision!)
+            self.assertFalse(any("set" in e["argv"] and "image" in e["argv"] for e in entries))
+            apply_entries = [e for e in entries if "apply" in e["argv"] and "-k" in e["argv"]]
+            self.assertEqual(len(apply_entries), 1)
+            self.assertIn("omit-other-slot.yaml", apply_entries[0]["staged_kustomization"])
+            self.assertIn('newTag: "sha-deadbeef"', apply_entries[0]["staged_kustomization"])
+
+            # Verify rollout status gate ran BEFORE Service selector patch
+            rollout_idxs = [i for i, e in enumerate(entries) if "rollout" in e["argv"] and "status" in e["argv"]]
+            patch_idxs = [i for i, e in enumerate(entries) if "patch" in e["argv"] and "service" in e["argv"]]
+            self.assertLess(max(rollout_idxs), min(patch_idxs))
+
+            # Split-brain rollback protection: if web service patch fails, api service selector is reverted to previous_slot!
+            td_sb = td / "split_brain"
+            td_sb.mkdir()
+            sb_kubectl, _ = _make_stub_kubectl(td_sb, active_slot="blue", fail_web_patch=True)
+            sb_res = self._run_cli(
+                ["--env", "preview", "upgrade", "--to-slot", "green", "--yes", "--reason", "test split revert", "--json"],
+                home=home,
+                extra_env={"CBICTL_KUBECTL_BIN": str(sb_kubectl), **pg_env},
+            )
+            self.assertEqual(sb_res.returncode, 1)
+            sb_state = json.loads((td_sb / "kubectl-state.json").read_text(encoding="utf-8"))
+            self.assertEqual(sb_state["api_slot"], "blue", "api Service selector must revert to blue on web patch failure")
+
+            # Live Rolling -> Blue/Green transition MUST NOT apply bootstrap-service-slot.yaml during apply -k!
+            td_r2bg = td / "rolling_to_bg"
+            td_r2bg.mkdir()
+            r2bg_kubectl, r2bg_log = _make_stub_kubectl(td_r2bg, active_slot=None)
+            r2bg_res = self._run_cli(
+                ["--env", "preview", "upgrade", "--to-slot", "green", "--yes", "--reason", "rolling to bg", "--json"],
+                home=home,
+                extra_env={"CBICTL_KUBECTL_BIN": str(r2bg_kubectl), **pg_env},
+            )
+            self.assertEqual(r2bg_res.returncode, 0, r2bg_res.stderr)
+            r2bg_entries = [json.loads(l) for l in r2bg_log.read_text(encoding="utf-8").splitlines()]
+            r2bg_apply = next(e for e in r2bg_entries if "apply" in e["argv"] and "-k" in e["argv"])
+            self.assertNotIn("bootstrap-service-slot.yaml", r2bg_apply["staged_kustomization"])
+
+            # --scope status and --scope etl dry-run previews work cleanly
+            for scope_name in ("status", "etl"):
+                sc_res = self._run_cli(
+                    ["--env", "preview", "deploy", "--scope", scope_name, "--dry-run", "--json"],
+                    home=home,
+                    extra_env={"CBICTL_KUBECTL_BIN": str(stub_kubectl), **pg_env},
+                )
+                self.assertEqual(sc_res.returncode, 0, sc_res.stderr)
+                self.assertEqual(json.loads(sc_res.stdout)["details"]["scope"], scope_name)
+
+    def test_06_status_and_verify_blue_green_standby_isolation_and_digest_parity(self) -> None:
+        with _MockOpsHttpServer() as srv, tempfile.TemporaryDirectory() as raw_td:
+            td = Path(raw_td)
+            home = td / "cbictl-home"
+            reg_host = f"127.0.0.1:{srv.port}"
+            # Include a standby-slot pod carrying an older digest (SAMPLE_DIGEST_OTHER); verify MUST ignore standby slot!
+            stub_kubectl, _ = _make_stub_kubectl(
+                td,
+                active_slot="blue",
+                pod_image_api=f"{reg_host}/app-base/api:preview-abc",
+                pod_digest_api=SAMPLE_DIGEST_API,
+                pod_image_web=f"{reg_host}/app-base/web:preview-abc",
+                pod_digest_web=SAMPLE_DIGEST_WEB,
+                include_standby_pod=True,
+            )
+            env_file = self._write_env_file(td, base_url=srv.base_url, registry=reg_host)
+            self.assertEqual(
+                self._run_cli(["env", "create", "--env", "preview", "--file", str(env_file)], home=home).returncode,
+                0,
+            )
+
+            # status: healthy=True even when standby slot has replicas=0!
+            st_json = self._run_cli(
+                ["--env", "preview", "status", "--json"],
+                home=home,
+                extra_env={"CBICTL_KUBECTL_BIN": str(stub_kubectl)},
+            )
+            self.assertEqual(st_json.returncode, 0, st_json.stderr)
+            st_obj = json.loads(st_json.stdout)
+            self.assertTrue(st_obj["healthy"])
+            self.assertEqual(st_obj["active_slot"], "blue")
+            self.assertTrue(st_obj["observability"]["victoriametrics"]["reachable"])
+            self.assertTrue(st_obj["observability"]["glitchtip"]["reachable"])
+            self.assertTrue(st_obj["observability"]["statuspage"]["reachable"])
+            self.assertNotIn("supersecretpublickey123", st_json.stdout)
+
+            # verify with --build-manifest: PASS even though standby green pod has old digest!
+            bm = td / "build.json"
+            bm.write_text(
+                json.dumps(
+                    {
+                        "components": [
+                            {"component": "api", "digest": SAMPLE_DIGEST_API},
+                            {"component": "web", "digest": SAMPLE_DIGEST_WEB},
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            ver_ok = self._run_cli(
+                ["--env", "preview", "verify", "--build-manifest", str(bm), "--json"],
+                home=home,
+                extra_env={"CBICTL_KUBECTL_BIN": str(stub_kubectl)},
+            )
+            self.assertEqual(ver_ok.returncode, 0, ver_ok.stdout + ver_ok.stderr)
+            ver_obj = json.loads(ver_ok.stdout)
+            self.assertTrue(ver_obj["ok"])
+            self.assertEqual(ver_obj["active_slot"], "blue")
+
+            # verify FAIL when expected digest mismatches active slot
+            ver_mismatch = self._run_cli(
+                ["--env", "preview", "verify", "--expected-digest", f"api={SAMPLE_DIGEST_OTHER}", "--json"],
+                home=home,
+                extra_env={"CBICTL_KUBECTL_BIN": str(stub_kubectl)},
+            )
+            self.assertEqual(ver_mismatch.returncode, 1)
+
+            # status & verify detect split-brain (api=blue, web=green)
+            td_split = td / "split_detect"
+            td_split.mkdir()
+            split_kubectl, _ = _make_stub_kubectl(td_split, active_slot="blue", web_slot="green")
+            st_split = self._run_cli(
+                ["--env", "preview", "status", "--json"],
+                home=home,
+                extra_env={"CBICTL_KUBECTL_BIN": str(split_kubectl)},
+            )
+            self.assertFalse(json.loads(st_split.stdout)["healthy"])
+            self.assertEqual(json.loads(st_split.stdout)["active_slot"], "split:blue/green")
+
+    def test_07_k8s_ha_docker_and_kustomize_invariants(self) -> None:
+        # 1) Validate Dockerfiles & api-entrypoint.mjs syntax
+        api_df = (DOCKER_ROOT / "Dockerfile.api").read_text(encoding="utf-8")
+        self.assertIn("node:22-bookworm-slim", api_df)
+        self.assertIn("pnpm install --frozen-lockfile", api_df)
+        self.assertIn("apps/web/package.json", api_df)
+        self.assertIn("api-entrypoint.mjs", api_df)
+        if shutil.which("node"):
+            self.assertEqual(
+                subprocess.run(["node", "--check", str(DOCKER_ROOT / "api-entrypoint.mjs")], check=False).returncode,
+                0,
+            )
+        web_conf = (DOCKER_ROOT / "nginx-web.conf").read_text(encoding="utf-8")
+        self.assertIn("try_files $uri $uri/ /index.html;", web_conf)
+        self.assertIn("application/wasm", web_conf)
+        self.assertIn("location = /metrics", web_conf)
+
+        # 2) Every YAML under deploy/k8s must parse cleanly
+        yaml_files = sorted(K8S_ROOT.rglob("*.yaml"))
+        self.assertGreaterEqual(len(yaml_files), 18)
+        for yf in yaml_files:
+            docs = _load_yaml_docs(yf.read_text(encoding="utf-8"))
+            self.assertTrue(docs, f"{yf} rendered empty YAML")
+
+        if not shutil.which("kubectl"):
+            return
+
+        # 3) Validate rendered Kustomize overlays (NO 3-node RollingUpdate deadlock!)
+        for overlay_name, expected_ns, expected_min_replicas in (
+            ("preview", "bi-preview", 2),
+            ("prod", "bi-prod", 3),
+        ):
+            rendered = subprocess.check_output(
+                ["kubectl", "kustomize", str(K8S_ROOT / "overlays" / overlay_name)],
+                text=True,
+                timeout=30,
+            )
+            docs = _load_yaml_docs(rendered)
+            deployments = [d for d in docs if d.get("kind") == "Deployment"]
+            pdbs = [d for d in docs if d.get("kind") == "PodDisruptionBudget"]
+            ingresses = [d for d in docs if d.get("kind") == "Ingress"]
+            cms = [d for d in docs if d.get("kind") == "ConfigMap"]
+            pvcs = [d for d in docs if d.get("kind") == "PersistentVolumeClaim"]
+            self.assertGreaterEqual(len(deployments), 2)
+            self.assertGreaterEqual(len(pdbs), 2)
+            self.assertEqual(len(ingresses), 1)
+            # Addendum #3: exact TOS Object Storage & CONTROL_PLANE_AUTO_MIGRATE=false + app-base-pg-backups PVC
+            app_cm = next(c for c in cms if c["metadata"]["name"] == "app-base-config")
+            self.assertEqual(app_cm["data"]["CONTROL_PLANE_AUTO_MIGRATE"], "false")
+            self.assertEqual(app_cm["data"]["OBJECT_STORAGE_DRIVER"], "tos")
+            self.assertEqual(app_cm["data"]["OBJECT_STORAGE_ENDPOINT"], "https://s3.example.internal")
+            self.assertEqual(app_cm["data"]["OBJECT_STORAGE_SIGNING_SERVICE"], "s3")
+            self.assertEqual(app_cm["data"]["OBJECT_STORAGE_ADDRESSING_STYLE"], "virtual-hosted")
+            self.assertIn("app-base-pg-backups", {p["metadata"]["name"] for p in pvcs})
+            ing_paths = {p["path"] for p in ingresses[0]["spec"]["rules"][0]["http"]["paths"]}
+            for required_path in ("/api", "/mcp", "/agent-guide", "/slices", "/healthz", "/readyz", "/"):
+                self.assertIn(required_path, ing_paths)
+
+            for pdb in pdbs:
+                self.assertEqual(pdb["metadata"]["namespace"], expected_ns)
+                self.assertGreaterEqual(pdb["spec"]["minAvailable"], 1)
+
+            for dep in deployments:
+                self.assertEqual(dep["metadata"]["namespace"], expected_ns)
+                self.assertGreaterEqual(dep["spec"]["replicas"], expected_min_replicas)
+                strat = dep["spec"]["strategy"]
+                self.assertEqual(strat["type"], "RollingUpdate")
+                self.assertEqual(strat["rollingUpdate"]["maxUnavailable"], 0)
+                self.assertEqual(strat["rollingUpdate"]["maxSurge"], 1)
+
+                tpl = dep["spec"]["template"]
+                ann = tpl["metadata"]["annotations"]
+                self.assertEqual(ann.get("prometheus.io/scrape"), "true")
+
+                pod_spec = tpl["spec"]
+                self.assertEqual(pod_spec["terminationGracePeriodSeconds"], 30)
+                anti = pod_spec["affinity"]["podAntiAffinity"]
+                self.assertIn("kubernetes.io/hostname", json.dumps(anti))
+                # Must NOT use hard requiredDuringSchedulingIgnoredDuringExecution (which deadlocks 3-node maxSurge=1)
+                self.assertNotIn("requiredDuringSchedulingIgnoredDuringExecution", anti)
+                if overlay_name == "prod":
+                    spreads = pod_spec["topologySpreadConstraints"]
+                    self.assertEqual(spreads[0]["maxSkew"], 1)
+                    self.assertEqual(spreads[0]["topologyKey"], "kubernetes.io/hostname")
+                    self.assertEqual(spreads[0]["whenUnsatisfiable"], "DoNotSchedule")
+
+                container = pod_spec["containers"][0]
+                self.assertTrue(container["image"].startswith("registry.example.internal/app-base/"))
+                self.assertIn("readinessProbe", container)
+                self.assertIn("livenessProbe", container)
+                self.assertIn("preStop", container["lifecycle"])
+                env_by_name = {e["name"]: e for e in container.get("env", [])}
+                self.assertIn("secretKeyRef", env_by_name["SENTRY_DSN"]["valueFrom"])
+                self.assertIn("secretKeyRef", env_by_name["GLITCHTIP_DSN"]["valueFrom"])
+
+        # 4) Blue/Green prod overlay: unslotted Deployments deleted, all 4 slotted Deployments have replicas=3 & GlitchTip secretKeyRef
+        bg_docs = _load_yaml_docs(
+            subprocess.check_output(["kubectl", "kustomize", str(K8S_ROOT / "overlays" / "prod-blue-green")], text=True, timeout=30)
+        )
+        bg_deps = [d for d in bg_docs if d.get("kind") == "Deployment"]
+        bg_names = {d["metadata"]["name"] for d in bg_deps}
+        self.assertEqual(
+            bg_names,
+            {"app-base-api-blue", "app-base-api-green", "app-base-web-blue", "app-base-web-green"},
+        )
+        for dep in bg_deps:
+            self.assertEqual(dep["spec"]["replicas"], 3)
+            c = dep["spec"]["template"]["spec"]["containers"][0]
+            env_names = {e["name"] for e in c.get("env", [])}
+            self.assertIn("SENTRY_DSN", env_names)
+            self.assertIn("GLITCHTIP_DSN", env_names)
+            self.assertIn("resources", c)
+
+        # 5) Standalone `status` and `bi-etl` namespaces (LAKE_ROOT=/data/lake + bi-lake-pvc)
+        status_docs = _load_yaml_docs(
+            subprocess.check_output(["kubectl", "kustomize", str(K8S_ROOT / "namespaces" / "status")], text=True, timeout=30)
+        )
+        status_deps = [d for d in status_docs if d.get("kind") == "Deployment"]
+        self.assertEqual(len(status_deps), 1)
+        self.assertEqual(status_deps[0]["metadata"]["namespace"], "status")
+
+        etl_docs = _load_yaml_docs(
+            subprocess.check_output(["kubectl", "kustomize", str(K8S_ROOT / "namespaces" / "bi-etl")], text=True, timeout=30)
+        )
+        etl_pvcs = [d for d in etl_docs if d.get("kind") == "PersistentVolumeClaim"]
+        etl_cms = [d for d in etl_docs if d.get("kind") == "ConfigMap"]
+        etl_cjs = [d for d in etl_docs if d.get("kind") == "CronJob"]
+        self.assertEqual(len(etl_pvcs), 1)
+        self.assertEqual(etl_pvcs[0]["metadata"]["name"], "bi-lake-pvc")
+        self.assertEqual(etl_cms[0]["data"]["LAKE_ROOT"], "/data/lake")
+        self.assertEqual(etl_cms[0]["data"]["OBJECT_STORAGE_DRIVER"], "tos")
+        self.assertEqual(etl_cms[0]["data"]["OBJECT_STORAGE_ENDPOINT"], "https://s3.example.internal")
+        self.assertEqual(etl_cms[0]["data"]["OBJECT_STORAGE_SIGNING_SERVICE"], "s3")
+        self.assertEqual(etl_cms[0]["data"]["OBJECT_STORAGE_ADDRESSING_STYLE"], "virtual-hosted")
+
+        # 6) Addendum #2: validate deploy/k8s/base/db-migrate-job.yaml (app-base-db-admin + app-base-pg-backups + pg_dump initContainer)
+        db_job_docs = _load_yaml_docs((K8S_ROOT / "base" / "db-migrate-job.yaml").read_text(encoding="utf-8"))
+        self.assertEqual(len(db_job_docs), 1)
+        db_job = db_job_docs[0]
+        self.assertEqual(db_job["kind"], "Job")
+        pod_spec = db_job["spec"]["template"]["spec"]
+        init_c = pod_spec["initContainers"][0]
+        main_c = pod_spec["containers"][0]
+        init_cmd = " ".join(init_c["command"])
+        self.assertIn("pg_dump", init_cmd)
+        self.assertIn("--format=custom", init_cmd)
+        self.assertIn("PGHOST", init_cmd)
+        self.assertIn("PGPASSWORD", init_cmd)
+        self.assertEqual(init_c["env"][0]["valueFrom"]["secretKeyRef"]["name"], "app-base-db-admin")
+        self.assertEqual(main_c["env"][0]["valueFrom"]["secretKeyRef"]["name"], "app-base-db-admin")
+        self.assertEqual(pod_spec["volumes"][0]["persistentVolumeClaim"]["claimName"], "app-base-pg-backups")
+        self.assertEqual(len(etl_cjs), 2)
+        for cj in etl_cjs:
+            self.assertEqual(cj["metadata"]["namespace"], "bi-etl")
+            tpl_meta = cj["spec"]["jobTemplate"]["spec"]["template"]["metadata"]
+            self.assertEqual(tpl_meta["annotations"]["prometheus.io/scrape"], "false")
+            args = cj["spec"]["jobTemplate"]["spec"]["template"]["spec"]["containers"][0]["args"]
+            self.assertIn("--lake-root", args)
+            self.assertIn("/data/lake", args)
+
+    def test_08_deploy_layout_and_cli_help_parity(self) -> None:
+        for rel_path in (
+            "scripts/cbictl",
+            "deploy/docker/Dockerfile.api",
+            "deploy/docker/api-entrypoint.mjs",
+            "deploy/docker/Dockerfile.web",
+            "deploy/docker/nginx-web.conf",
+            "deploy/docker/Dockerfile.pipeline",
+            "deploy/docker/Dockerfile.status-page",
+            "deploy/docker/nginx-status.conf",
+            "deploy/k8s/base",
+            "deploy/k8s/base/db-migrate-job.yaml",
+            "deploy/k8s/base/pg-backups-pvc.yaml",
+            "deploy/k8s/overlays/preview",
+            "deploy/k8s/overlays/prod",
+            "deploy/k8s/overlays/preview-blue-green",
+            "deploy/k8s/overlays/prod-blue-green",
+            "deploy/k8s/components/blue-green",
+            "deploy/k8s/namespaces/status",
+            "deploy/k8s/namespaces/bi-etl",
+        ):
+            self.assertTrue((REPO_ROOT / rel_path).exists(), f"Deploy asset path missing in repo: {rel_path}")
+
+        with tempfile.TemporaryDirectory() as raw_td:
+            home = Path(raw_td) / "h"
+            top_help = self._run_cli(["help"], home=home).stdout
+            for subcmd in ("help", "env", "build", "deploy", "upgrade", "rollback", "release", "publish", "db", "status", "verify"):
+                self.assertIn(subcmd, top_help)
+            deploy_help = self._run_cli(["help", "deploy"], home=home).stdout
+            for flag in ("--env", "--home", "--json", "--dry-run", "--yes", "--reason", "--to-slot", "--scope", "--build-manifest", "--db-migrate-manifest", "--receipt-out"):
+                self.assertIn(flag, deploy_help)
+            build_help = self._run_cli(["help", "build"], home=home).stdout
+            for flag in ("--component", "--registry", "--tag", "--builder", "--manifest-out", "--dry-run", "--yes", "--reason"):
+                self.assertIn(flag, build_help)
+            verify_help = self._run_cli(["help", "verify"], home=home).stdout
+            for flag in ("--expected-digest", "--build-manifest", "--harbor-verify", "--harbor-registry", "--harbor-project-id"):
+                self.assertIn(flag, verify_help)
+            db_rb_help = self._run_cli(["help", "db", "rollback"], home=home).stdout
+            for flag in ("--backup-id", "--confirm-data-loss", "--yes", "--reason"):
+                self.assertIn(flag, db_rb_help)
+
+    def test_10_semantic_release_changelog_and_harbor_v2_publish(self) -> None:
+        with _MockRegistryV2Server(require_bearer=True) as harbor, _MockRegistryV2Server(require_bearer=False) as internal, tempfile.TemporaryDirectory() as raw_td:
+            td = Path(raw_td)
+            home = td / "cbictl-home"
+
+            # 1) Conventional Commits -> patch / minor / major derivation + CHANGELOG.md + release-manifest.json
+            for label, commits, expected_ver, expected_bump in (
+                ("patch", [{"sha": "1111111", "subject": "fix(api): guard null pointer"}], "1.2.4", "patch"),
+                ("minor", [{"sha": "2222222", "subject": "feat(web): add drilldown export"}], "1.3.0", "minor"),
+                ("major", [{"sha": "3333333", "subject": "feat(auth)!: drop legacy cookie", "body": "BREAKING CHANGE: new cookie format"}], "2.0.0", "major"),
+            ):
+                cf = td / f"commits-{label}.json"
+                cf.write_text(json.dumps(commits), encoding="utf-8")
+                rel_dry = self._run_cli(
+                    ["release", "--base-version", "1.2.3", "--commits-file", str(cf), "--dry-run", "--json"],
+                    home=home,
+                )
+                self.assertEqual(rel_dry.returncode, 0, rel_dry.stderr)
+                obj = json.loads(rel_dry.stdout)
+                self.assertEqual(obj["version"], expected_ver)
+                self.assertEqual(obj["bump"], expected_bump)
+                self.assertEqual(obj["registries"]["harbor"]["registry"], "registry.example.internal/app-base")
+                self.assertEqual(obj["registries"]["harbor"]["project_id"], 1)
+                self.assertFalse(obj["github_artifact_upload"])
+                self.assertFalse(obj["github_repo_variables_used"])
+
+            # Live release writes CHANGELOG.md and release-manifest.json
+            cf_live = td / "commits-minor.json"
+            cl_out = td / "CHANGELOG.md"
+            rm_out = td / "release-manifest.json"
+            rel_live = self._run_cli(
+                [
+                    "release", "--env", "prod", "--base-version", "1.2.3",
+                    "--commits-file", str(cf_live),
+                    "--changelog-out", str(cl_out), "--manifest-out", str(rm_out),
+                    "--yes", "--reason", "cut v1.3.0", "--json",
+                ],
+                home=home,
+            )
+            self.assertEqual(rel_live.returncode, 0, rel_live.stderr)
+            self.assertTrue(cl_out.is_file())
+            self.assertIn("## v1.3.0", cl_out.read_text(encoding="utf-8"))
+            self.assertTrue(rm_out.is_file())
+            self.assertEqual(json.loads(rm_out.read_text(encoding="utf-8"))["version"], "1.3.0")
+
+            # 2) Pure stdlib Registry v2 OCI archive push to BOTH internal & Bearer-authenticated Harbor
+            archive, expected_digest = _make_sample_oci_archive(td)
+            # Without Harbor password, live push fails closed (exit 2)
+            no_cred = self._run_cli(
+                [
+                    "publish", "--target", "harbor", "--component", "api",
+                    "--harbor-registry", f"{harbor.address}/app-base", "--harbor-project-id", "1",
+                    "--tag", "v1.3.0", "--archive", str(archive),
+                    "--yes", "--reason", "no creds", "--json",
+                ],
+                home=home,
+            )
+            self.assertEqual(no_cred.returncode, 2)
+
+            pub_both = self._run_cli(
+                [
+                    "publish", "--target", "both", "--component", "api",
+                    "--registry", f"{internal.address}/app-base",
+                    "--harbor-registry", f"{harbor.address}/app-base", "--harbor-project-id", "1",
+                    "--tag", "v1.3.0", "--archive", str(archive),
+                    "--yes", "--reason", "publish v1.3.0", "--json",
+                ],
+                home=home,
+                extra_env={"CBICTL_HARBOR_USER": "robot$cbi", "CBICTL_HARBOR_PASSWORD": "harbor-secret-pwd"},
+            )
+            self.assertEqual(pub_both.returncode, 0, pub_both.stderr)
+            pub_obj = json.loads(pub_both.stdout)
+            self.assertEqual(pub_obj["manifest_digest"], expected_digest)
+            self.assertEqual(len(pub_obj["targets"]), 2)
+            self.assertTrue(all(t["verified"] for t in pub_obj["targets"]))
+            self.assertNotIn("harbor-secret-pwd", pub_both.stdout)
+
+            # Re-pushing identical digest is idempotent
+            pub_idem = self._run_cli(
+                [
+                    "publish", "--target", "harbor", "--component", "api",
+                    "--harbor-registry", f"{harbor.address}/app-base", "--harbor-project-id", "1",
+                    "--tag", "v1.3.0", "--archive", str(archive),
+                    "--yes", "--reason", "idempotent check", "--json",
+                ],
+                home=home,
+                extra_env={"CBICTL_HARBOR_USER": "robot$cbi", "CBICTL_HARBOR_PASSWORD": "harbor-secret-pwd"},
+            )
+            self.assertEqual(pub_idem.returncode, 0, pub_idem.stderr)
+            self.assertTrue(json.loads(pub_idem.stdout)["targets"][0]["idempotent"])
+
+            # Cross-registry replication of OCI Image Index (multi-arch BuildKit manifest list) with --dest-tag SemVer!
+            child_cfg = json.dumps({"architecture": "amd64", "os": "linux"}).encode("utf-8")
+            child_cfg_d = f"sha256:{hashlib.sha256(child_cfg).hexdigest()}"
+            child_layer = b"multiarch-layer-bytes"
+            child_layer_d = f"sha256:{hashlib.sha256(child_layer).hexdigest()}"
+            child_manifest = json.dumps({
+                "schemaVersion": 2,
+                "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                "config": {"mediaType": "application/vnd.oci.image.config.v1+json", "digest": child_cfg_d, "size": len(child_cfg)},
+                "layers": [{"mediaType": "application/vnd.oci.image.layer.v1.tar+gzip", "digest": child_layer_d, "size": len(child_layer)}],
+            }).encode("utf-8")
+            child_manifest_d = f"sha256:{hashlib.sha256(child_manifest).hexdigest()}"
+            index_manifest = json.dumps({
+                "schemaVersion": 2,
+                "mediaType": "application/vnd.oci.image.index.v1+json",
+                "manifests": [{"mediaType": "application/vnd.oci.image.manifest.v1+json", "digest": child_manifest_d, "size": len(child_manifest)}],
+            }).encode("utf-8")
+            index_d = f"sha256:{hashlib.sha256(index_manifest).hexdigest()}"
+            internal.blobs[child_cfg_d] = child_cfg
+            internal.blobs[child_layer_d] = child_layer
+            internal.manifests[("app-base/api", child_manifest_d)] = (child_manifest_d, "application/vnd.oci.image.manifest.v1+json", child_manifest)
+            internal.manifests[("app-base/api", "sha-multiarch")] = (index_d, "application/vnd.oci.image.index.v1+json", index_manifest)
+
+            pub_idx = self._run_cli(
+                [
+                    "publish", "--target", "harbor", "--component", "api",
+                    "--registry", f"{internal.address}/app-base",
+                    "--harbor-registry", f"{harbor.address}/app-base", "--harbor-project-id", "1",
+                    "--tag", "sha-multiarch", "--dest-tag", "v1.3.0-idx",
+                    "--yes", "--reason", "sync oci index", "--json",
+                ],
+                home=home,
+                extra_env={"CBICTL_HARBOR_USER": "robot$cbi", "CBICTL_HARBOR_PASSWORD": "harbor-secret-pwd"},
+            )
+            self.assertEqual(pub_idx.returncode, 0, pub_idx.stderr)
+            pub_idx_obj = json.loads(pub_idx.stdout)
+            self.assertEqual(pub_idx_obj["tag"], "v1.3.0-idx")
+            self.assertEqual(pub_idx_obj["targets"][0]["child_manifest_count"], 1)
+            self.assertIn(("app-base/api", child_manifest_d), harbor.manifests)
+            self.assertIn(("app-base/api", "v1.3.0-idx"), harbor.manifests)
+
+    def test_11_db_status_backup_migrate_and_confirm_data_loss_rollback(self) -> None:
+        with _MockOpsHttpServer() as srv, tempfile.TemporaryDirectory() as raw_td:
+            td = Path(raw_td)
+            home = td / "cbictl-home"
+            env_file = self._write_env_file(td, base_url=srv.base_url)
+            self.assertEqual(self._run_cli(["env", "create", "--env", "preview", "--file", str(env_file)], home=home).returncode, 0)
+            pg_env, pg_log = _make_stub_pg_tools(td)
+
+            # 1) db status shows all 11 pending migrations
+            st1 = self._run_cli(["--env", "preview", "db", "status", "--json"], home=home, extra_env=pg_env)
+            self.assertEqual(st1.returncode, 0, st1.stderr)
+            st1_obj = json.loads(st1.stdout)
+            self.assertGreaterEqual(st1_obj["pending_count"], 11)
+            self.assertTrue(st1_obj["checksum_verified"])
+            self.assertFalse(st1_obj["runtime_auto_migrate"])
+            self.assertEqual(st1_obj["admin_secret_name"], "app-base-db-admin")
+            self.assertEqual(st1_obj["backup_pvc"], "app-base-pg-backups")
+
+            # 2) db migrate defaults to dry-run (zero pg_dump/psql writes)
+            pg_log.unlink(missing_ok=True)
+            mig_dry = self._run_cli(["--env", "preview", "db", "migrate", "--json"], home=home, extra_env=pg_env)
+            self.assertEqual(mig_dry.returncode, 0, mig_dry.stderr)
+            self.assertTrue(json.loads(mig_dry.stdout)["dry_run"])
+            self.assertFalse(pg_log.exists())
+
+            # 3) Live db migrate executes pg_dump --format=custom STRICTLY BEFORE applying SQL migrations!
+            mig_live = self._run_cli(
+                ["--env", "preview", "db", "migrate", "--yes", "--reason", "release migration", "--json"],
+                home=home,
+                extra_env=pg_env,
+            )
+            self.assertEqual(mig_live.returncode, 0, mig_live.stderr)
+            mig_obj = json.loads(mig_live.stdout)
+            backup_id = mig_obj["pre_migration_backup_id"]
+            self.assertTrue(backup_id.startswith("pg-preview-"))
+            self.assertTrue(mig_obj["db_schema_version"].startswith("0011_"))
+            self.assertTrue(mig_obj["checksum_verified"])
+            self.assertNotIn("adminpass999", mig_live.stdout)
+
+            pg_calls = [json.loads(l) for l in pg_log.read_text(encoding="utf-8").splitlines()]
+            dump_idx = next(i for i, c in enumerate(pg_calls) if c["tool"] == "pg_dump")
+            insert_idx = next(i for i, c in enumerate(pg_calls) if c["tool"] == "psql" and "BEGIN;" in c["sql_head"])
+            self.assertLess(dump_idx, insert_idx, "pg_dump --format=custom MUST execute BEFORE DDL migration!")
+            self.assertIn("--format=custom", pg_calls[dump_idx]["argv"])
+            # Verify discrete libpq env vars (NOT raw postgres:// URI in PGDATABASE!) & zero password in argv
+            self.assertEqual(pg_calls[insert_idx]["pghost"], "db.internal")
+            self.assertEqual(pg_calls[insert_idx]["pgport"], "5432")
+            self.assertEqual(pg_calls[insert_idx]["pgdatabase"], "bi")
+            self.assertEqual(pg_calls[insert_idx]["pguser"], "pg_migrator")
+            self.assertNotIn("adminpass999", " ".join(pg_calls[dump_idx]["argv"]))
+
+            # Persistent --backup-dir survives ephemeral --home deletion (CI PVC parity)
+            pvc_dir = td / "pvc-backups"
+            ephemeral_home = td / "ephemeral-home"
+            self.assertEqual(self._run_cli(["env", "create", "--env", "preview", "--file", str(env_file)], home=ephemeral_home).returncode, 0)
+            bk_pvc = self._run_cli(
+                [
+                    "--env", "preview", "db", "backup",
+                    "--backup-id", "pg-preview-pvc-1",
+                    "--backup-dir", str(pvc_dir),
+                    "--yes", "--reason", "pvc test", "--json",
+                ],
+                home=ephemeral_home,
+                extra_env=pg_env,
+            )
+            self.assertEqual(bk_pvc.returncode, 0, bk_pvc.stderr)
+            shutil.rmtree(ephemeral_home)
+            # Re-verify & reuse persisted backup from a brand new --home!
+            new_home = td / "fresh-home"
+            self.assertEqual(self._run_cli(["env", "create", "--env", "preview", "--file", str(env_file)], home=new_home).returncode, 0)
+            mig_pvc = self._run_cli(
+                [
+                    "--env", "preview", "db", "migrate",
+                    "--backup-id", "pg-preview-pvc-1",
+                    "--backup-dir", str(pvc_dir),
+                    "--yes", "--reason", "reuse pvc backup", "--json",
+                ],
+                home=new_home,
+                extra_env=pg_env,
+            )
+            self.assertEqual(mig_pvc.returncode, 0, mig_pvc.stderr)
+            self.assertEqual(json.loads(mig_pvc.stdout)["pre_migration_backup_id"], "pg-preview-pvc-1")
+
+            # 4) Checksum drift detection fails closed (exit 1)!
+            td_drift = td / "drift"
+            td_drift.mkdir()
+            drift_env, _ = _make_stub_pg_tools(td_drift, checksum_drift=True)
+            st_drift = self._run_cli(["--env", "preview", "db", "status", "--json"], home=home, extra_env=drift_env)
+            self.assertEqual(st_drift.returncode, 1)
+            self.assertFalse(json.loads(st_drift.stdout)["checksum_verified"])
+            mig_drift = self._run_cli(
+                ["--env", "preview", "db", "migrate", "--yes", "--reason", "should fail on drift", "--json"],
+                home=home,
+                extra_env=drift_env,
+            )
+            self.assertEqual(mig_drift.returncode, 1)
+
+            # 5) db rollback fail-closed guards (--backup-id, --confirm-data-loss, --yes, --reason ALL mandatory!)
+            for bad_rb in (
+                ["--env", "preview", "db", "rollback", "--yes", "--reason", "missing backup id"],
+                ["--env", "preview", "db", "rollback", "--backup-id", backup_id, "--yes", "--reason", "missing confirm flag"],
+                ["--env", "preview", "db", "rollback", "--backup-id", backup_id, "--confirm-data-loss", "--yes"],
+                ["--env", "preview", "db", "rollback", "--backup-id", backup_id, "--confirm-data-loss", "--reason", "missing yes"],
+            ):
+                res = self._run_cli(bad_rb, home=home, extra_env=pg_env)
+                self.assertEqual(res.returncode, 2, f"Expected fail-closed exit 2 for {bad_rb}")
+
+            # Live db rollback succeeds ONLY when all 4 flags are provided
+            rb_ok = self._run_cli(
+                [
+                    "--env", "preview", "db", "rollback",
+                    "--backup-id", backup_id,
+                    "--confirm-data-loss",
+                    "--yes", "--reason", "INC-777 point-in-time restore",
+                    "--json",
+                ],
+                home=home,
+                extra_env=pg_env,
+            )
+            self.assertEqual(rb_ok.returncode, 0, rb_ok.stderr)
+            rb_obj = json.loads(rb_ok.stdout)
+            self.assertTrue(rb_obj["confirm_data_loss"])
+            self.assertTrue(rb_obj["executed"])
+            self.assertNotIn("adminpass999", rb_ok.stdout)
+
+            # 6) Standard `cbictl rollback` NEVER invokes pg_restore (application/slot rollback ONLY!)
+            stub_kubectl, _ = _make_stub_kubectl(td, active_slot="green")
+            pg_log.unlink(missing_ok=True)
+            app_rb = self._run_cli(
+                ["--env", "preview", "rollback", "--yes", "--reason", "app-only rollback", "--json"],
+                home=home,
+                extra_env={"CBICTL_KUBECTL_BIN": str(stub_kubectl), **pg_env},
+            )
+            self.assertEqual(app_rb.returncode, 0, app_rb.stderr)
+            self.assertFalse(pg_log.exists(), "Standard cbictl rollback MUST NEVER invoke pg_restore or mutate DB!")
+            self.assertFalse(json.loads(app_rb.stdout)["details"]["db_rollback_performed"])
+
+
+if __name__ == "__main__":
+    unittest.main()

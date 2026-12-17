@@ -1,0 +1,57 @@
+{
+  "schemaVersion": 1,
+  "window": {
+    "windowId": "1900",
+    "timezone": "Asia/Shanghai",
+    "utcOffset": "+08:00",
+    "batchStartHhmm": "19:00",
+    "reportDispatchHhmm": "19:00"
+  },
+  "lock": {
+    "ttlSeconds": 3600
+  },
+  "jobs": {
+    "dailyBatch": {
+      "name": "bi-daily-batch",
+      "schedule": "0 19 * * *",
+      "timeZone": "Asia/Shanghai",
+      "command": [
+        "python3",
+        "-m",
+        "pipeline.cli",
+        "daily-run"
+      ]
+    },
+    "reportPush": {
+      "name": "bi-daily-report-push",
+      "schedule": "15 19 * * *",
+      "timeZone": "Asia/Shanghai",
+      "command": [
+        "python3",
+        "-m",
+        "pipeline.cli",
+        "push-report"
+      ]
+    }
+  },
+  "postCutoverWarmup": {
+    "enabledByDefault": false,
+    "flag": "--warmup",
+    "subcommand": "warmup-slices",
+    "pathStyle": "version_prefix",
+    "httpMethod": "GET",
+    "edgeOnly": true,
+    "defaultConcurrency": 4,
+    "defaultRetries": 2,
+    "signatureTtlSeconds": 300,
+    "tierExecution": "strict_barrier_1_2_3",
+    "ledgerPathTemplate": "_scheduler/warmup/<domain_id>/<data_version>.json",
+    "env": {
+      "baseUrl": "DCDN_WARMUP_BASE_URL",
+      "regions": "DCDN_WARMUP_REGIONS",
+      "edgeSecret": "AUTH_EDGE_SIGNING_SECRET",
+      "sessionSecret": "AUTH_SESSION_SECRET",
+      "securityEpoch": "AUTH_SECURITY_EPOCH"
+    }
+  }
+}

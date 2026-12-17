@@ -1,0 +1,17 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: status
+
+labels:
+  - pairs:
+      app.kubernetes.io/part-of: app-base
+      app.kubernetes.io/managed-by: cbictl
+    includeSelectors: false
+
+resources:
+  - namespace.yaml
+  - status-page-deployment.yaml
+  - status-page-service.yaml
+  - status-page-pdb.yaml
+  - status-page-ingress.yaml

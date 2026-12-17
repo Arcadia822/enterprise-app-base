@@ -1,0 +1,60 @@
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: bi-daily-batch
+  labels:
+    app.kubernetes.io/name: bi-daily-batch
+    app.kubernetes.io/component: etl-scheduler
+spec:
+  schedule: "0 19 * * *"
+  timeZone: "Asia/Shanghai"
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 1800
+  successfulJobsHistoryLimit: 7
+  failedJobsHistoryLimit: 7
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      template:
+        spec:
+          restartPolicy: OnFailure
+          containers:
+            - name: daily-batch
+              image: local-bi-pipeline:latest
+              imagePullPolicy: IfNotPresent
+              command:
+                - python3
+                - -m
+                - pipeline.cli
+                - daily-run
+              env:
+                - name: PYTHONPATH
+                  value: packages/feishu-bitable/src:services/etl-core/src:services/pipeline/src:.
+                - name: ETL_SCHEDULE_TIMEZONE
+                  value: "Asia/Shanghai"
+                - name: ETL_SCHEDULE_WINDOW_ID
+                  value: "1900"
+                - name: ETL_SCHEDULE_BATCH_START
+                  value: "19:00"
+                - name: ETL_SCHEDULE_REPORT_DISPATCH
+                  value: "19:00"
+                - name: ETL_LOCK_TTL_SECONDS
+                  value: "3600"
+                # Optional post-cutover 3-tier DCDN slice pre-warming (add "--warmup" to command):
+                # - name: DCDN_WARMUP_BASE_URL   # e.g. https://bi.example.com (ConfigMap bi-pipeline-config)
+                # - name: DCDN_WARMUP_REGIONS    # e.g. default (ConfigMap bi-pipeline-config)
+                # - name: AUTH_EDGE_SIGNING_SECRET / AUTH_SESSION_SECRET (Secret bi-pipeline-secrets)
+              envFrom:
+                - configMapRef:
+                    name: bi-pipeline-config
+                    optional: true
+                - secretRef:
+                    name: bi-pipeline-secrets
+                    optional: true
+              volumeMounts:
+                - name: lake-storage
+                  mountPath: /data/lake
+          volumes:
+            - name: lake-storage
+              persistentVolumeClaim:
+                claimName: bi-lake-pvc

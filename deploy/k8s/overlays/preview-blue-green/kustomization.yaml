@@ -1,0 +1,16 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: bi-preview
+
+resources:
+  - ../preview
+
+components:
+  - ../../components/blue-green
+
+images:
+  - name: registry.example.internal/app-base/api
+    newTag: preview
+  - name: registry.example.internal/app-base/web
+    newTag: preview

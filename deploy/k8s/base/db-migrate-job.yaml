@@ -1,0 +1,139 @@
+# Privileged PostgreSQL pre-migration backup & schema migration Job template.
+# Invoked via `kubectl create -f deploy/k8s/base/db-migrate-job.yaml -n <bi-preview|bi-prod>`
+# or orchestrated by `scripts/cbictl db migrate`.
+#
+# Runtime API Pods run under least-privilege role `app_control_rw` with
+# `CONTROL_PLANE_AUTO_MIGRATE=false` (DDL fails closed with SQLSTATE 42501).
+# This Job runs exclusively under Secret `app-base-db-admin` and stores
+# mandatory custom-format `pg_dump --format=custom` snapshots on PVC `app-base-pg-backups`
+# BEFORE applying db/migrations/0001..N.sql with `control.schema_migrations` sha256 verification.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  generateName: app-base-db-migrate-
+  labels:
+    app.kubernetes.io/name: app-base-db-migrate
+    app.kubernetes.io/component: db-migrate
+    app.kubernetes.io/part-of: app-base
+    app.kubernetes.io/managed-by: cbictl
+spec:
+  backoffLimit: 0
+  ttlSecondsAfterFinished: 86400
+  activeDeadlineSeconds: 900
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: app-base-db-migrate
+        app.kubernetes.io/component: db-migrate
+      annotations:
+        prometheus.io/scrape: "false"
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+      initContainers:
+        - name: pg-pre-migration-backup
+          image: registry.example.internal/app-base/pipeline:latest
+          imagePullPolicy: IfNotPresent
+          command:
+            - python3
+            - -c
+            - |
+              import datetime as dt, hashlib, os, subprocess, sys, urllib.parse
+              from pathlib import Path
+              url = os.environ["CONTROL_PLANE_ADMIN_PG_URL"].strip()
+              u = urllib.parse.urlsplit(url)
+              if u.scheme not in ("postgres", "postgresql") or not u.hostname:
+                  sys.exit("invalid CONTROL_PLANE_ADMIN_PG_URL")
+              dbname = urllib.parse.unquote(u.path.lstrip("/")) or "postgres"
+              qs = urllib.parse.parse_qs(u.query)
+              env = {**os.environ, "PGHOST": u.hostname, "PGPORT": str(u.port or 5432), "PGDATABASE": dbname}
+              if u.username is not None:
+                  env["PGUSER"] = urllib.parse.unquote(u.username)
+              if u.password is not None:
+                  env["PGPASSWORD"] = urllib.parse.unquote(u.password)
+              if qs.get("sslmode"):
+                  env["PGSSLMODE"] = qs["sslmode"][0]
+              bid = os.environ.get("CBI_BACKUP_ID") or f"pg-pre-migrate-{dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"
+              out = Path("/backups") / f"{bid}.dump"
+              subprocess.run(["pg_dump", "--format=custom", "--no-owner", "--no-privileges", f"--file={out}"], env=env, check=True)
+              digest = hashlib.sha256(out.read_bytes()).hexdigest()
+              (Path("/backups") / f"{bid}.dump.sha256").write_text(f"{digest}  {out.name}\n", encoding="utf-8")
+              (Path("/backups") / ".latest-pre-migration-backup-id").write_text(f"{bid}\n", encoding="utf-8")
+          env:
+            - name: CONTROL_PLANE_ADMIN_PG_URL
+              valueFrom:
+                secretKeyRef:
+                  name: app-base-db-admin
+                  key: CONTROL_PLANE_ADMIN_PG_URL
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 1Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: pg-backups
+              mountPath: /backups
+      containers:
+        - name: db-migrate
+          image: registry.example.internal/app-base/api:latest
+          imagePullPolicy: IfNotPresent
+          command:
+            - /bin/sh
+            - -eu
+            - -c
+            - |
+              test -f /backups/.latest-pre-migration-backup-id
+              BACKUP_ID="$(cat /backups/.latest-pre-migration-backup-id)"
+              test -s "/backups/${BACKUP_ID}.dump"
+              bun -e '
+                import { createPgPoolExecutor } from "./packages/platform-core/src/control-plane/pg-pool.ts";
+                import { loadControlPlaneMigrations, runControlPlaneMigrations } from "./packages/platform-core/src/control-plane/pg-executor.ts";
+                const url = process.env.CONTROL_PLANE_ADMIN_PG_URL;
+                if (!url) throw new Error("CONTROL_PLANE_ADMIN_PG_URL missing");
+                const pool = createPgPoolExecutor({ connectionString: url, max: 2, applicationName: "cbictl-db-migrate" });
+                try {
+                  const migrations = loadControlPlaneMigrations("/app/db/migrations");
+                  const res = await runControlPlaneMigrations(pool, migrations);
+                  console.log(JSON.stringify({ ok: true, applied: res.applied, skipped: res.skipped, total: res.total, schemaVersion: migrations.at(-1)?.version ?? null }));
+                } finally {
+                  await pool.close?.();
+                }
+              '
+          env:
+            - name: CONTROL_PLANE_ADMIN_PG_URL
+              valueFrom:
+                secretKeyRef:
+                  name: app-base-db-admin
+                  key: CONTROL_PLANE_ADMIN_PG_URL
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 1Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: pg-backups
+              mountPath: /backups
+              readOnly: true
+      volumes:
+        - name: pg-backups
+          persistentVolumeClaim:
+            claimName: app-base-pg-backups

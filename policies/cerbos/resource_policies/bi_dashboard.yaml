@@ -1,0 +1,87 @@
+apiVersion: api.cerbos.dev/v1
+resourcePolicy:
+  version: "default"
+  resource: "bi_dashboard"
+  importDerivedRoles:
+    - bi_common_roles
+  rules:
+    # Fail closed when principal is not active in the identity directory.
+    - actions: ["*"]
+      effect: EFFECT_DENY
+      roles:
+        - platform_admin
+        - platform_user
+      condition:
+        match:
+          expr: P.attr.status != "active"
+
+    # Public dashboards never allow row-level drilldown regardless of role.
+    - actions:
+        - drilldown_from_board
+      effect: EFFECT_DENY
+      roles:
+        - platform_admin
+        - platform_user
+      condition:
+        match:
+          expr: has(R.attr.is_public_dashboard) && R.attr.is_public_dashboard == true
+
+    # Platform administration actions are strictly restricted to active admins.
+    - actions:
+        - manage_platform
+        - manage_permissions
+        - trigger_kill_switch
+      effect: EFFECT_ALLOW
+      derivedRoles:
+        - active_platform_admin
+
+    - actions:
+        - manage_platform
+        - manage_permissions
+        - trigger_kill_switch
+      effect: EFFECT_DENY
+      derivedRoles:
+        - active_platform_user
+
+    - actions:
+        - view_menu
+      effect: EFFECT_ALLOW
+      derivedRoles:
+        - active_platform_admin
+
+    - actions:
+        - view_menu
+      effect: EFFECT_ALLOW
+      derivedRoles:
+        - active_platform_user
+      condition:
+        match:
+          expr: '"*" in P.attr.allowed_menus || (has(R.attr.menu_code) && R.attr.menu_code in P.attr.allowed_menus)'
+
+    # Layer 1 aggregate and summary visibility stays isolated from Layer 2 row predicates.
+    - actions:
+        - view_summary
+        - view_agg_cube
+        - view_project_board
+        - view_calendar
+      effect: EFFECT_ALLOW
+      derivedRoles:
+        - active_platform_admin
+        - active_platform_user
+
+    - actions:
+        - view_detail
+        - drilldown_from_board
+      effect: EFFECT_ALLOW
+      derivedRoles:
+        - active_platform_admin
+
+    - actions:
+        - view_detail
+        - drilldown_from_board
+      effect: EFFECT_ALLOW
+      derivedRoles:
+        - active_platform_user
+      condition:
+        match:
+          expr: P.attr.allow_detail_drilldown == true

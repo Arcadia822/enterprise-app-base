@@ -1,0 +1,31 @@
+{
+  "name": "@local-bi/domain-template",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./contracts": "./contracts/index.ts",
+    "./policies": "./policies/index.ts",
+    "./api": "./api/index.ts",
+    "./web": "./web/index.tsx"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@local-bi/analytics-core": "workspace:*",
+    "@local-bi/app-shell": "workspace:*",
+    "@local-bi/contracts": "workspace:*",
+    "@local-bi/platform-core": "workspace:*",
+    "@local-bi/ui-kit": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "typescript": "^5.8.0"
+  }
+}

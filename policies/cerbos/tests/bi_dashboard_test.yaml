@@ -1,0 +1,224 @@
+apiVersion: api.cerbos.dev/v1
+name: bi_dashboard_test
+description: Generic Layer 1 bi_dashboard policy verification suite
+
+principals:
+  active_admin:
+    id: usr_admin_01
+    roles:
+      - platform_admin
+    attr:
+      status: active
+      env: dev
+      is_synthetic: true
+      allowed_menus: ["*"]
+      allowed_agg_dept_ids: ["*"]
+      allow_detail_drilldown: true
+
+  active_user_restricted:
+    id: usr_analyst_01
+    roles:
+      - platform_user
+    attr:
+      status: active
+      env: dev
+      is_synthetic: true
+      allowed_menus:
+        - overview
+        - projects
+      allowed_agg_dept_ids:
+        - dept_alpha
+      allow_detail_drilldown: true
+
+  active_user_no_drilldown:
+    id: usr_viewer_01
+    roles:
+      - platform_user
+    attr:
+      status: active
+      env: production
+      is_synthetic: false
+      allowed_menus:
+        - overview
+      allowed_agg_dept_ids:
+        - dept_alpha
+      allow_detail_drilldown: false
+
+  inactive_admin:
+    id: usr_inactive_01
+    roles:
+      - platform_admin
+    attr:
+      status: inactive
+      env: production
+      is_synthetic: false
+      allowed_menus: ["*"]
+      allowed_agg_dept_ids: ["*"]
+      allow_detail_drilldown: true
+
+resources:
+  menu_overview:
+    kind: bi_dashboard
+    id: menu_overview
+    attr:
+      menu_code: overview
+      is_public_dashboard: false
+
+  menu_admin:
+    kind: bi_dashboard
+    id: menu_admin
+    attr:
+      menu_code: admin_settings
+      is_public_dashboard: false
+
+  private_board:
+    kind: bi_dashboard
+    id: private_board
+    attr:
+      is_public_dashboard: false
+
+  public_board:
+    kind: bi_dashboard
+    id: public_board
+    attr:
+      is_public_dashboard: true
+
+tests:
+  - name: Admin allowed Layer 1 actions and private drilldown but blocked on public board
+    input:
+      principals:
+        - active_admin
+      resources:
+        - menu_overview
+        - menu_admin
+        - private_board
+        - public_board
+      actions:
+        - view_menu
+        - view_summary
+        - view_agg_cube
+        - view_project_board
+        - view_calendar
+        - view_detail
+        - drilldown_from_board
+        - manage_platform
+        - manage_permissions
+        - trigger_kill_switch
+    expected:
+      - principal: active_admin
+        resource: menu_overview
+        actions:
+          view_menu: EFFECT_ALLOW
+          view_summary: EFFECT_ALLOW
+          view_agg_cube: EFFECT_ALLOW
+          view_project_board: EFFECT_ALLOW
+          view_calendar: EFFECT_ALLOW
+          view_detail: EFFECT_ALLOW
+          drilldown_from_board: EFFECT_ALLOW
+          manage_platform: EFFECT_ALLOW
+          manage_permissions: EFFECT_ALLOW
+          trigger_kill_switch: EFFECT_ALLOW
+      - principal: active_admin
+        resource: menu_admin
+        actions:
+          view_menu: EFFECT_ALLOW
+      - principal: active_admin
+        resource: public_board
+        actions:
+          view_summary: EFFECT_ALLOW
+          view_agg_cube: EFFECT_ALLOW
+          drilldown_from_board: EFFECT_DENY
+
+  - name: Restricted user sees allowed menus and cubes but is denied admin actions and unlisted menus
+    input:
+      principals:
+        - active_user_restricted
+      resources:
+        - menu_overview
+        - menu_admin
+        - public_board
+      actions:
+        - view_menu
+        - view_summary
+        - view_agg_cube
+        - view_project_board
+        - view_calendar
+        - view_detail
+        - drilldown_from_board
+        - manage_platform
+        - manage_permissions
+        - trigger_kill_switch
+    expected:
+      - principal: active_user_restricted
+        resource: menu_overview
+        actions:
+          view_menu: EFFECT_ALLOW
+          view_summary: EFFECT_ALLOW
+          view_agg_cube: EFFECT_ALLOW
+          view_project_board: EFFECT_ALLOW
+          view_calendar: EFFECT_ALLOW
+          view_detail: EFFECT_ALLOW
+          drilldown_from_board: EFFECT_ALLOW
+          manage_platform: EFFECT_DENY
+          manage_permissions: EFFECT_DENY
+          trigger_kill_switch: EFFECT_DENY
+      - principal: active_user_restricted
+        resource: menu_admin
+        actions:
+          view_menu: EFFECT_DENY
+      - principal: active_user_restricted
+        resource: public_board
+        actions:
+          drilldown_from_board: EFFECT_DENY
+
+  - name: User with allow_detail_drilldown false still sees Layer 1 cubes but cannot drill down
+    input:
+      principals:
+        - active_user_no_drilldown
+      resources:
+        - private_board
+      actions:
+        - view_summary
+        - view_agg_cube
+        - view_detail
+        - drilldown_from_board
+    expected:
+      - principal: active_user_no_drilldown
+        resource: private_board
+        actions:
+          view_summary: EFFECT_ALLOW
+          view_agg_cube: EFFECT_ALLOW
+          view_detail: EFFECT_DENY
+          drilldown_from_board: EFFECT_DENY
+
+  - name: Inactive principal is denied all actions even with platform_admin role
+    input:
+      principals:
+        - inactive_admin
+      resources:
+        - menu_overview
+        - private_board
+      actions:
+        - view_menu
+        - view_summary
+        - view_agg_cube
+        - view_detail
+        - drilldown_from_board
+        - manage_platform
+        - trigger_kill_switch
+    expected:
+      - principal: inactive_admin
+        resource: menu_overview
+        actions:
+          view_menu: EFFECT_DENY
+          view_summary: EFFECT_DENY
+          view_agg_cube: EFFECT_DENY
+          view_detail: EFFECT_DENY
+          drilldown_from_board: EFFECT_DENY
+          manage_platform: EFFECT_DENY
+          trigger_kill_switch: EFFECT_DENY
+      - principal: inactive_admin
+        resource: private_board
+        actions:
+          view_summary: EFFECT_DENY
+          drilldown_from_board: EFFECT_DENY

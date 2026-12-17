@@ -1,0 +1,30 @@
+{
+  "schemaVersion": 1,
+  "brandName": "Platform",
+  "titleZh": "平台服务可用性状态",
+  "titleEn": "Platform Service Availability",
+  "subtitleZh": "运行时配置驱动的独立模块可用性监测",
+  "subtitleEn": "Runtime-configured standalone module availability monitor",
+  "refreshIntervalMs": 30000,
+  "defaultLocale": "zh",
+  "targets": [
+    {
+      "id": "platform-status",
+      "nameZh": "核心状态聚合接口",
+      "nameEn": "Core Status Endpoint",
+      "detailZh": "模块可用性状态接口 (/api/status)",
+      "detailEn": "Module availability status endpoint (/api/status)",
+      "url": "/api/status",
+      "kind": "platform_status"
+    },
+    {
+      "id": "api-health",
+      "nameZh": "基础健康探针",
+      "nameEn": "API Health Probe",
+      "detailZh": "服务存活探针 (/api/health)",
+      "detailEn": "Service liveness probe (/api/health)",
+      "url": "/api/health",
+      "kind": "http_health"
+    }
+  ]
+}

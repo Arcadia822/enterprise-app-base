@@ -1,0 +1,47 @@
+apiVersion: api.cerbos.dev/v1
+resourcePolicy:
+  version: "default"
+  resource: "ledger_row"
+  importDerivedRoles:
+    - bi_common_roles
+  rules:
+    - actions: ["*"]
+      effect: EFFECT_DENY
+      roles:
+        - platform_admin
+        - platform_user
+      condition:
+        match:
+          expr: P.attr.status != "active"
+
+    - actions:
+        - view_detail
+        - drilldown_from_board
+      effect: EFFECT_DENY
+      derivedRoles:
+        - active_platform_user
+      condition:
+        match:
+          expr: P.attr.allow_detail_drilldown != true
+
+    - actions: ["*"]
+      effect: EFFECT_ALLOW
+      derivedRoles:
+        - active_platform_admin
+      condition:
+        match:
+          expr: R.attr.is_synthetic == P.attr.is_synthetic
+
+    - actions:
+        - view_detail
+        - drilldown_from_board
+      effect: EFFECT_ALLOW
+      derivedRoles:
+        - active_platform_user
+      condition:
+        match:
+          all:
+            of:
+              - expr: P.attr.allow_detail_drilldown == true
+              - expr: R.attr.is_synthetic == P.attr.is_synthetic
+              - expr: R.attr.owner_dept_id in P.attr.allowed_dept_ids

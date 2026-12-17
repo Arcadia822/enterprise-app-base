@@ -1,0 +1,24 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: bi-preview
+
+labels:
+  - pairs:
+      app-base.example.internal/env: preview
+    includeSelectors: false
+
+resources:
+  - namespace.yaml
+  - ../../base
+
+images:
+  - name: registry.example.internal/app-base/api
+    newTag: preview
+  - name: registry.example.internal/app-base/web
+    newTag: preview
+
+patches:
+  - path: configmap-patch.yaml
+  - path: replicas-patch.yaml
+  - path: ingress-patch.yaml
