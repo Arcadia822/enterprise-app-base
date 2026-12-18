@@ -1598,6 +1598,20 @@ export function createPlatformServerRuntime(options: PlatformServerOptions) {
     return { ok: true };
   }
 
+  function createRuntimeDefaultPermissionsConfig(
+    catalog?: DomainPermissionsCatalog,
+  ): PermissionsPolicyConfig {
+    return createDefaultPermissionsConfig(catalog, {
+      authProvider: activeProviderId,
+      defaultMockAllowedUserIds: isMockProvider(provider)
+        ? provider
+            .listSyntheticPersonas?.()
+            .filter((persona) => !persona.roles.includes('platform_admin'))
+            .map((persona) => persona.userId)
+        : undefined,
+    });
+  }
+
   async function loadEffectivePermissionsConfig(): Promise<{
     readonly saved: PermissionsPolicyConfig | null;
     readonly config: PermissionsPolicyConfig;
@@ -1608,7 +1622,7 @@ export function createPlatformServerRuntime(options: PlatformServerOptions) {
     const saved = rawSaved ? normalizePermissionsPolicyConfig(rawSaved, catalog) : null;
     return {
       saved,
-      config: saved ?? createDefaultPermissionsConfig(catalog),
+      config: saved ?? createRuntimeDefaultPermissionsConfig(catalog),
     };
   }
 
@@ -1622,7 +1636,7 @@ export function createPlatformServerRuntime(options: PlatformServerOptions) {
     const saved = rawSaved ? normalizePermissionsPolicyConfig(rawSaved, catalog) : null;
     return {
       saved,
-      config: saved ?? createDefaultPermissionsConfig(catalog),
+      config: saved ?? createRuntimeDefaultPermissionsConfig(catalog),
     };
   }
 
@@ -1674,7 +1688,7 @@ export function createPlatformServerRuntime(options: PlatformServerOptions) {
       return normalizePermissionsPolicyConfig(saved, domainExtension.permissionsCatalog);
     }
     if (domainExtension.permissionsCatalog) {
-      return createDefaultPermissionsConfig(domainExtension.permissionsCatalog);
+      return createRuntimeDefaultPermissionsConfig(domainExtension.permissionsCatalog);
     }
     return null;
   }
@@ -1758,7 +1772,7 @@ export function createPlatformServerRuntime(options: PlatformServerOptions) {
     const effectiveConfigForV3 =
       savedConfig ??
       (!domainExtension.cerbos && hasDomainPermissionsCatalog
-        ? createDefaultPermissionsConfig(catalog)
+        ? createRuntimeDefaultPermissionsConfig(catalog)
         : null);
     if (!isGuest && !isAdmin) {
       if (effectiveConfigForV3) {
@@ -1848,7 +1862,7 @@ export function createPlatformServerRuntime(options: PlatformServerOptions) {
     const savedConfig = rawSavedConfig
       ? normalizePermissionsPolicyConfig(rawSavedConfig, catalog)
       : !domainExtension.cerbos && hasDomainPermissionsCatalog
-        ? createDefaultPermissionsConfig(catalog)
+        ? createRuntimeDefaultPermissionsConfig(catalog)
         : null;
     if (!savedConfig) {
       return null;
@@ -3452,7 +3466,7 @@ export function createPlatformServerRuntime(options: PlatformServerOptions) {
     const enforcementMeta = rawMeta
       ? normalizePermissionsPolicyConfig(rawMeta, catalog)
       : domainExtension.permissionsCatalog
-        ? createDefaultPermissionsConfig(domainExtension.permissionsCatalog)
+        ? createRuntimeDefaultPermissionsConfig(domainExtension.permissionsCatalog)
         : null;
     if (!enforcementMeta) {
       return true;

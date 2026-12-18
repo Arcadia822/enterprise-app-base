@@ -368,9 +368,9 @@
 .personaOption {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: var(--space-2);
+  gap: var(--space-3);
   width: 100%;
+  min-height: 44px;
   padding: var(--space-2) var(--space-3);
   border: 1px solid var(--border);
   border-radius: var(--radius-control);
@@ -396,61 +396,29 @@
   }
 }
 
-.personaInfo {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-  gap: 2px;
+.personaAvatarWrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border);
+  background: var(--surface-muted);
+  overflow: hidden;
+  flex-shrink: 0;
 }
 
 .personaName {
-  font-size: var(--text-xs);
+  flex: 1;
+  min-width: 0;
+  font-size: var(--text-sm);
   font-weight: 500;
   color: var(--foreground);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-.personaDept {
-  font-size: 11px;
-  color: var(--text-secondary);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.personaBadges {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  flex-shrink: 0;
-}
-
-.personaTag {
-  display: inline-flex;
-  align-items: center;
-  padding: 2px 6px;
-  border-radius: var(--radius-pill);
-  border: 1px solid var(--border);
-  background: var(--surface-muted);
-  color: var(--text-secondary);
-  font-size: 10px;
-  font-weight: 500;
-  line-height: 1.2;
-}
-
-.personaSynthTag {
-  display: inline-flex;
-  align-items: center;
-  padding: 2px 6px;
-  border-radius: var(--radius-pill);
-  border: 1px solid color-mix(in oklab, var(--tone-amber) 45%, var(--border));
-  background: color-mix(in oklab, var(--tone-amber) 12%, var(--surface));
-  color: color-mix(in oklab, var(--tone-amber) 75%, var(--foreground));
-  font-size: 10px;
-  font-weight: 500;
-  line-height: 1.2;
 }
 
 @media (max-width: 480px) {

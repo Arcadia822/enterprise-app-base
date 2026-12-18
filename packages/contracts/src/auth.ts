@@ -194,6 +194,7 @@ export interface MockPersonaSummary {
   readonly personaId: string;
   readonly userId: string;
   readonly displayName: string;
+  readonly avatarUrl?: string;
   readonly departmentId: string;
   readonly roles: readonly PlatformRole[];
   readonly isSynthetic: true;

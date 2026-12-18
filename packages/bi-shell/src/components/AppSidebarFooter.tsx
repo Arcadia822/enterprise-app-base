@@ -11,6 +11,7 @@ import {
   Monitor,
   Moon,
   Settings,
+  ShieldCheck,
   Sun,
   SunMoon,
 } from 'lucide-react';
@@ -196,6 +197,7 @@ export interface AppSidebarFooterProps {
   readonly appearance: Appearance;
   readonly onAppearanceChange: (next: Appearance) => void;
   readonly onOpenSettings: (section?: SettingsSectionId) => void;
+  readonly onOpenPermissions?: () => void;
   readonly onLogout?: () => void | Promise<void>;
   readonly signingOut?: boolean;
   readonly authEnabled?: boolean;
@@ -214,6 +216,7 @@ export function AppSidebarFooter({
   appearance,
   onAppearanceChange,
   onOpenSettings,
+  onOpenPermissions,
   onLogout,
   signingOut = false,
   authEnabled = true,
@@ -247,7 +250,6 @@ export function AppSidebarFooter({
   ];
 
   const bannerTitle = isZh ? '使用我的 Agent' : 'Use Your Agent';
-  const bannerSub = isZh ? `访问 ${brandName}` : `Connect to ${brandName}`;
   const externalStatusUrl = resolveConfiguredStatusPageUrl(statusPageUrl);
   const showStatusEntry = Boolean(externalStatusUrl || onOpenStatus);
 
@@ -259,10 +261,8 @@ export function AppSidebarFooter({
         onClick={() => setAgentOpen(true)}
         data-agent-access-banner=""
       >
-        <span className={styles.agentBannerText}>
-          <span className={styles.agentBannerTitle}>{bannerTitle}</span>
-          <span className={styles.agentBannerSub}>{bannerSub}</span>
-        </span>
+        <Bot size={14} strokeWidth={1.75} className={styles.agentBannerIcon} aria-hidden="true" />
+        <span className={styles.agentBannerTitle}>{bannerTitle}</span>
         <ArrowUpRight size={14} strokeWidth={1.75} className={styles.agentBannerChevron} aria-hidden="true" />
       </button>
 
@@ -294,12 +294,7 @@ export function AppSidebarFooter({
                   initials
                 )}
               </span>
-              <span className={styles.userIdentity}>
-                <span className={styles.userName}>{user.displayName}</span>
-                {user.department ? (
-                  <span className={styles.userDept}>{user.department}</span>
-                ) : null}
-              </span>
+              <span className={styles.userName}>{user.displayName}</span>
             </button>
           </PopoverTrigger>
 
@@ -355,6 +350,21 @@ export function AppSidebarFooter({
                 <span className={styles.menuItemLabel}>{isZh ? '设置' : 'Settings'}</span>
                 <Kbd size="sm" keys="mod+," className={styles.menuKbd} />
               </button>
+
+              {onOpenPermissions && (
+                <button
+                  type="button"
+                  className={styles.menuItem}
+                  data-testid="sidebar-permissions-entry"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    onOpenPermissions();
+                  }}
+                >
+                  <ShieldCheck size={15} strokeWidth={1.75} className={styles.menuItemIcon} aria-hidden="true" />
+                  <span className={styles.menuItemLabel}>{isZh ? '权限管理' : 'Permissions'}</span>
+                </button>
+              )}
 
               <div className={styles.separator} role="separator" />
 

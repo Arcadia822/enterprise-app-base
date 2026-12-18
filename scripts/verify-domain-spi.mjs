@@ -15,6 +15,7 @@
 import { spawnSync } from 'node:child_process';
 import {
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
@@ -90,6 +91,9 @@ async function importDomainModule(entryPath) {
 
   const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'spi-verify-bundle-'));
   try {
+    // Disable Bun's auto-install network lookup for optional dynamic requires
+    // (such as framer-motion's optional `@emotion/is-prop-valid`) in temp bundles.
+    mkdirSync(path.join(tmpDir, 'node_modules'));
     const bundlePath = path.join(tmpDir, 'entry.mjs');
     writeFileSync(bundlePath, await buildResult.outputs[0].text(), 'utf-8');
     return await import(pathToFileURL(bundlePath).href);

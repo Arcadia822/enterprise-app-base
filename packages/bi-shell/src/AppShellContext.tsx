@@ -88,7 +88,20 @@ function resolveRouteIdFromPath(pathname: string, plugin: BiDomainPlugin): strin
       return route.id;
     }
   }
-  const navMatch = plugin.navigation.items.find((item) => item.id === trimmed);
+  for (const route of declaredRoutes) {
+    if (route.path) {
+      const normalizedRoutePath = normalizeShellPath(route.path);
+      if (normalizedRoutePath !== '/' && clean.startsWith(`${normalizedRoutePath}/`)) {
+        return route.id;
+      }
+    }
+    if (trimmed.startsWith(`${route.id}/`)) {
+      return route.id;
+    }
+  }
+  const navMatch = plugin.navigation.items.find(
+    (item) => item.id === trimmed || trimmed.startsWith(`${item.id}/`),
+  );
   if (navMatch) {
     return navMatch.id;
   }

@@ -1679,6 +1679,13 @@ export class InMemoryControlPlaneStore implements ControlPlaneStore {
 
     if (this.permissionsConfigs.has(domainId)) {
       this.ensureNormalizedPermissionsDomain(domainId, input.actorUserId, updatedAt);
+    } else if (input.initialConfigIfMissing) {
+      this.ensureNormalizedPermissionsDomain(
+        domainId,
+        input.actorUserId,
+        updatedAt,
+        input.initialConfigIfMissing,
+      );
     }
 
     const existing = this.loginAllowlistEntries.get(domainId) ?? [];

@@ -190,6 +190,7 @@ export function AppLoginPage({
   const [loginError, setLoginError] = useState<string | null>(null);
   const [pickingAnotherAccount, setPickingAnotherAccount] = useState<boolean>(false);
   const [avatarLoadFailed, setAvatarLoadFailed] = useState<boolean>(false);
+  const [failedPersonaAvatars, setFailedPersonaAvatars] = useState<Readonly<Record<string, boolean>>>({});
 
   const mockPersonas = useMemo(() => providers?.mockPersonas ?? [], [providers?.mockPersonas]);
   const [selectedPersonaId, setSelectedPersonaId] = useState<string>('');
@@ -248,13 +249,11 @@ export function AppLoginPage({
     copy?.ssoRedirecting ?? (isZh ? '正在跳转至单点登录…' : 'Redirecting to SSO…');
   const statusPageLabel = copy?.statusPageLabel ?? (isZh ? '服务状态' : 'System Status');
   const builtWithLabel =
-    copy?.builtWithLabel ??
-    plugin.shell?.builtWithLabel?.[locale] ??
-    (isZh ? `${plugin.brand.name} · 统一认证` : `${plugin.brand.name} · Single Sign-On`);
+    copy?.builtWithLabel ?? plugin.shell?.builtWithLabel?.[locale] ?? null;
 
   const resolvePrimarySsoButtonLabel = (): string => {
     if (isMock) {
-      return isZh ? '使用所选身份完成 SSO 登录' : 'Continue with Synthetic SSO';
+      return copy?.ssoButton ?? (isZh ? '登录' : 'Sign in');
     }
     if (activeProvider === 'feishu') {
       return copy?.ssoButton ?? (isZh ? '使用飞书账号登录' : 'Sign in with Feishu');
@@ -582,19 +581,14 @@ export function AppLoginPage({
                     <div className={styles.personaSection}>
                       <div className={styles.personaHeader}>
                         <p className={styles.personaLabel}>
-                          {isZh ? '选择合成测试身份' : 'Select synthetic persona'}
+                          {isZh ? '选择账号' : 'Select an account'}
                         </p>
-                        <span className={styles.personaSynthTag}>
-                          {isZh ? '合成测试身份' : 'Synthetic'}
-                        </span>
                       </div>
 
                       {mockPersonas.length === 0 ? (
                         <div className={styles.noticeBanner} data-tone="warning">
                           <span>
-                            {isZh
-                              ? '暂无可用的本地合成测试身份。'
-                              : 'No synthetic personas available.'}
+                            {isZh ? '暂无可用账号。' : 'No accounts available.'}
                           </span>
                         </div>
                       ) : (
@@ -603,17 +597,13 @@ export function AppLoginPage({
                           className={styles.personaList}
                           viewportClassName={styles.personaListViewport}
                           role="radiogroup"
-                          aria-label={isZh ? '选择合成测试身份' : 'Select synthetic persona'}
+                          aria-label={isZh ? '选择账号' : 'Select an account'}
                         >
                           {mockPersonas.map((persona) => {
                             const selected = persona.personaId === activePersonaId;
-                            const roleLabel = persona.roles.includes('platform_admin')
-                              ? isZh
-                                ? '管理员'
-                                : 'Admin'
-                              : isZh
-                                ? '成员'
-                                : 'Member';
+                            const showPersonaAvatar =
+                              Boolean(persona.avatarUrl) &&
+                              !failedPersonaAvatars[persona.personaId];
                             return (
                               <button
                                 key={persona.personaId}
@@ -621,22 +611,32 @@ export function AppLoginPage({
                                 role="radio"
                                 aria-checked={selected}
                                 data-selected={selected ? 'true' : undefined}
+                                data-testid={`login-persona-${persona.personaId}`}
                                 className={styles.personaOption}
                                 disabled={busy}
                                 onClick={() => setSelectedPersonaId(persona.personaId)}
                               >
-                                <span className={styles.personaInfo}>
-                                  <span className={styles.personaName}>{persona.displayName}</span>
-                                  <span className={styles.personaDept}>{persona.departmentId}</span>
-                                </span>
-                                <span className={styles.personaBadges}>
-                                  <span className={styles.personaTag}>{roleLabel}</span>
-                                  {persona.isSynthetic && (
-                                    <span className={styles.personaSynthTag}>
-                                      {isZh ? '合成测试身份' : 'Synthetic'}
+                                <span className={styles.personaAvatarWrap} aria-hidden="true">
+                                  {showPersonaAvatar ? (
+                                    <img
+                                      src={persona.avatarUrl}
+                                      alt=""
+                                      className={styles.accountAvatarImg}
+                                      referrerPolicy="no-referrer"
+                                      onError={() =>
+                                        setFailedPersonaAvatars((prev) => ({
+                                          ...prev,
+                                          [persona.personaId]: true,
+                                        }))
+                                      }
+                                    />
+                                  ) : (
+                                    <span className={styles.accountAvatarFallback}>
+                                      {resolveAccountInitials(persona.displayName)}
                                     </span>
                                   )}
                                 </span>
+                                <span className={styles.personaName}>{persona.displayName}</span>
                               </button>
                             );
                           })}
@@ -717,35 +717,32 @@ export function AppLoginPage({
         </div>
       </section>
 
-      <footer className={styles.pageFooter}>
-        <span>{builtWithLabel}</span>
-        {(() => {
-          const externalStatusUrl = resolveConfiguredStatusPageUrl(
-            statusPageUrl,
-            statusPageEnvRecord,
-          );
-          if (externalStatusUrl) {
-            return (
-              <>
-                <span className={styles.footerDot} aria-hidden="true">·</span>
-                <a
-                  href={externalStatusUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className={styles.statusLink}
-                  data-testid="login-status-page-link"
-                  data-status-link-mode="external"
-                >
-                  <span className={styles.statusDot} aria-hidden="true" />
-                  <span>{statusPageLabel}</span>
-                </a>
-              </>
-            );
-          }
-          if (!onOpenStatus) return null;
-          return (
-            <>
+      {(() => {
+        const externalStatusUrl = resolveConfiguredStatusPageUrl(
+          statusPageUrl,
+          statusPageEnvRecord,
+        );
+        const hasStatus = Boolean(externalStatusUrl || onOpenStatus);
+        if (!builtWithLabel && !hasStatus) return null;
+        return (
+          <footer className={styles.pageFooter}>
+            {builtWithLabel ? <span>{builtWithLabel}</span> : null}
+            {builtWithLabel && hasStatus ? (
               <span className={styles.footerDot} aria-hidden="true">·</span>
+            ) : null}
+            {externalStatusUrl ? (
+              <a
+                href={externalStatusUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className={styles.statusLink}
+                data-testid="login-status-page-link"
+                data-status-link-mode="external"
+              >
+                <span className={styles.statusDot} aria-hidden="true" />
+                <span>{statusPageLabel}</span>
+              </a>
+            ) : onOpenStatus ? (
               <a
                 href="/status"
                 className={styles.statusLink}
@@ -759,14 +756,10 @@ export function AppLoginPage({
                 <span className={styles.statusDot} aria-hidden="true" />
                 <span>{statusPageLabel}</span>
               </a>
-            </>
-          );
-        })()}
-      </footer>
-
-      {plugin.brand.disclaimer ? (
-        <div className={styles.disclaimer}>{plugin.brand.disclaimer[locale]}</div>
-      ) : null}
+            ) : null}
+          </footer>
+        );
+      })()}
     </div>
   );
 }

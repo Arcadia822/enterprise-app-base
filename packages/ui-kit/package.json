@@ -23,6 +23,8 @@
     "./arc/horizontal-bar-chart": "./src/arc/horizontal-bar-chart/index.ts",
     "./arc/saved-view-tabs": "./src/arc/saved-view-tabs/index.ts",
     "./arc/master-detail-layout": "./src/arc/master-detail-layout/index.ts",
+    "./arc/nav-tabs": "./src/arc/nav-tabs/index.ts",
+    "./arc/page-layouts": "./src/arc/page-layouts/index.ts",
     "./arc/blocks/agent-routines": "./src/arc/blocks/agent-routines/index.ts",
     "./arc/entity-relation": "./src/arc/entity-relation/index.ts",
     "./arc/drilldown-modal": "./src/arc/drilldown-modal/index.ts",

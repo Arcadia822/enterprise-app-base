@@ -1018,7 +1018,18 @@ describe('@local-bi/platform-core CBI-49 Permissions Simulator & Attribution', (
       const initialAnalystSimBody = JSON.parse(
         initialAnalystSimRes.text,
       ) as AdminPermissionsSimulateResponse;
-      assert.equal(initialAnalystSimBody.simulation.loginAllowed, false);
+      assert.equal(initialAnalystSimBody.simulation.loginAllowed, true);
+
+      const initialAliceSimRes = await httpCall(
+        srv.baseUrl,
+        '/api/admin/permissions/simulate?userId=ou_alice',
+        { headers: { cookie: admin.cookie } },
+      );
+      assert.equal(initialAliceSimRes.status, 200);
+      const initialAliceSimBody = JSON.parse(
+        initialAliceSimRes.text,
+      ) as AdminPermissionsSimulateResponse;
+      assert.equal(initialAliceSimBody.simulation.loginAllowed, false);
 
       const putAllowlistRes = await httpCall(srv.baseUrl, '/api/admin/permissions/login-allowlist', {
         method: 'PUT',

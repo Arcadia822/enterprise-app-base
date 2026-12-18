@@ -2318,6 +2318,16 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
         [domainId, JSON.stringify(slimBlob), input.actorUserId, epochState.updatedAt],
       );
 
+      if (!prevRow) {
+        await this.seedNormalizedPermissionsRows(
+          tx,
+          domainId,
+          effectiveConfig,
+          input.actorUserId,
+          epochState.updatedAt,
+        );
+      }
+
       if (input.removedRoleId) {
         await tx.query(
           `DELETE FROM control.user_role_assignments
@@ -2563,21 +2573,30 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
       }
       const epochState = mapEpochRow(epochRow);
 
-      const seedBlob = buildSlimPermissionsConfigBlob(
-        normalizePermissionsPolicyConfig({
-          ...(input.initialConfigIfMissing ?? createDefaultPermissionsConfig()),
-          revision: epochState.policyRevision,
-          updatedAt: epochState.updatedAt,
-          updatedBy: input.actorUserId,
-        }),
-      );
-      await tx.query(
+      const seedConfig = normalizePermissionsPolicyConfig({
+        ...(input.initialConfigIfMissing ?? createDefaultPermissionsConfig()),
+        revision: epochState.policyRevision,
+        updatedAt: epochState.updatedAt,
+        updatedBy: input.actorUserId,
+      });
+      const seedBlob = buildSlimPermissionsConfigBlob(seedConfig);
+      const insertedRes = await tx.query<{ readonly domain_id: string }>(
         `INSERT INTO control.permissions_policy_config (
           domain_id, config_json, updated_by, updated_at
         ) VALUES ($1, $2::jsonb, $3, $4::timestamptz)
-        ON CONFLICT (domain_id) DO NOTHING;`,
+        ON CONFLICT (domain_id) DO NOTHING
+        RETURNING domain_id;`,
         [domainId, JSON.stringify(seedBlob), input.actorUserId, epochState.updatedAt],
       );
+      if (insertedRes.rows.length > 0) {
+        await this.seedNormalizedPermissionsRows(
+          tx,
+          domainId,
+          seedConfig,
+          input.actorUserId,
+          epochState.updatedAt,
+        );
+      }
 
       await tx.query(
         `DELETE FROM control.user_role_assignments
@@ -2779,21 +2798,30 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
       }
       const epochState = mapEpochRow(epochRow);
 
-      const seedBlob = buildSlimPermissionsConfigBlob(
-        normalizePermissionsPolicyConfig({
-          ...(input.initialConfigIfMissing ?? createDefaultPermissionsConfig()),
-          revision: epochState.policyRevision,
-          updatedAt: epochState.updatedAt,
-          updatedBy: input.actorUserId,
-        }),
-      );
-      await tx.query(
+      const seedConfig = normalizePermissionsPolicyConfig({
+        ...(input.initialConfigIfMissing ?? createDefaultPermissionsConfig()),
+        revision: epochState.policyRevision,
+        updatedAt: epochState.updatedAt,
+        updatedBy: input.actorUserId,
+      });
+      const seedBlob = buildSlimPermissionsConfigBlob(seedConfig);
+      const insertedRes = await tx.query<{ readonly domain_id: string }>(
         `INSERT INTO control.permissions_policy_config (
           domain_id, config_json, updated_by, updated_at
         ) VALUES ($1, $2::jsonb, $3, $4::timestamptz)
-        ON CONFLICT (domain_id) DO NOTHING;`,
+        ON CONFLICT (domain_id) DO NOTHING
+        RETURNING domain_id;`,
         [domainId, JSON.stringify(seedBlob), input.actorUserId, epochState.updatedAt],
       );
+      if (insertedRes.rows.length > 0) {
+        await this.seedNormalizedPermissionsRows(
+          tx,
+          domainId,
+          seedConfig,
+          input.actorUserId,
+          epochState.updatedAt,
+        );
+      }
 
       const upsertRes = await tx.query<LoginAllowlistRow & { readonly created?: boolean }>(
         `INSERT INTO control.login_allowlist (
@@ -2849,6 +2877,33 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
       }
       const epochState = mapEpochRow(epochRow);
 
+      if (input.initialConfigIfMissing) {
+        const seedConfig = normalizePermissionsPolicyConfig({
+          ...input.initialConfigIfMissing,
+          revision: epochState.policyRevision,
+          updatedAt: epochState.updatedAt,
+          updatedBy: input.actorUserId,
+        });
+        const seedBlob = buildSlimPermissionsConfigBlob(seedConfig);
+        const insertedRes = await tx.query<{ readonly domain_id: string }>(
+          `INSERT INTO control.permissions_policy_config (
+            domain_id, config_json, updated_by, updated_at
+          ) VALUES ($1, $2::jsonb, $3, $4::timestamptz)
+          ON CONFLICT (domain_id) DO NOTHING
+          RETURNING domain_id;`,
+          [domainId, JSON.stringify(seedBlob), input.actorUserId, epochState.updatedAt],
+        );
+        if (insertedRes.rows.length > 0) {
+          await this.seedNormalizedPermissionsRows(
+            tx,
+            domainId,
+            seedConfig,
+            input.actorUserId,
+            epochState.updatedAt,
+          );
+        }
+      }
+
       const delRes = await tx.query<{ readonly entry_value: string }>(
         `DELETE FROM control.login_allowlist
          WHERE domain_id = $1 AND entry_type = $2 AND entry_value = $3
@@ -2863,6 +2918,59 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
         epochState,
       };
     });
+  }
+
+  private async seedNormalizedPermissionsRows(
+    tx: PgSqlExecutor,
+    domainId: string,
+    seedConfig: PermissionsPolicyConfig,
+    actorUserId: string,
+    updatedAt: string,
+  ): Promise<void> {
+    const assignmentRows = extractNormalizedUserRoleAssignments(
+      domainId,
+      seedConfig,
+      actorUserId,
+      updatedAt,
+    );
+    for (const assignment of assignmentRows) {
+      await tx.query(
+        `INSERT INTO control.user_role_assignments (
+          domain_id, user_id, role_id, order_index, assigned_by, assigned_at
+        ) VALUES ($1, $2, $3, $4, $5, $6::timestamptz)
+        ON CONFLICT (domain_id, user_id, role_id) DO NOTHING;`,
+        [
+          assignment.domainId,
+          assignment.userId,
+          assignment.roleId,
+          assignment.orderIndex,
+          assignment.assignedBy,
+          assignment.assignedAt,
+        ],
+      );
+    }
+
+    const allowlistRows = extractNormalizedLoginAllowlistEntries(
+      domainId,
+      seedConfig,
+      actorUserId,
+      updatedAt,
+    );
+    for (const entry of allowlistRows) {
+      await tx.query(
+        `INSERT INTO control.login_allowlist (
+          domain_id, entry_type, entry_value, created_by, created_at
+        ) VALUES ($1, $2, $3, $4, $5::timestamptz)
+        ON CONFLICT (domain_id, entry_type, entry_value) DO NOTHING;`,
+        [
+          entry.domainId,
+          entry.entryType,
+          entry.entryValue,
+          entry.createdBy,
+          entry.createdAt,
+        ],
+      );
+    }
   }
 
   async getReleasePointer(domainId: string): Promise<ControlReleasePointerRecord | null> {

@@ -2608,32 +2608,69 @@ export function cleanupDeletedRoleFromRules(
   return out;
 }
 
+export interface DefaultPermissionsConfigOptions {
+  /** Active auth provider id. In `'mock'` mode, built-in synthetic personas are allowed out of the box. */
+  readonly authProvider?: string;
+  /** Optional explicit mock persona user IDs to seed into the default loginAllowlist when authProvider === 'mock'. */
+  readonly defaultMockAllowedUserIds?: readonly string[];
+}
+
+const BUILTIN_MOCK_DEFAULT_USER_IDS: readonly string[] = [
+  'usr_synth_analyst',
+  'usr_synth_viewer',
+];
+
 export function createDefaultPermissionsConfig(
   catalog?: DomainPermissionsCatalog,
+  options?: DefaultPermissionsConfigOptions,
 ): PermissionsPolicyConfig {
-  if (catalog?.defaultPolicy) {
-    return normalizePermissionsPolicyConfig(cloneUnknown(catalog.defaultPolicy), catalog);
+  const baseConfig = catalog?.defaultPolicy
+    ? normalizePermissionsPolicyConfig(cloneUnknown(catalog.defaultPolicy), catalog)
+    : normalizePermissionsPolicyConfig(
+        {
+          schemaVersion: 3,
+          updatedAt: new Date(0).toISOString(),
+          updatedBy: null,
+          revision: 1,
+          roles: [{ ...BUILTIN_DEFAULT_ROLE }, { ...BUILTIN_ADMIN_ROLE }],
+          userRoleAssignments: {},
+          loginAllowlist: {
+            mode: 'allowlist',
+            allowedUserIds: [],
+            allowedEmails: [],
+            allowedDeptIds: [],
+          },
+          rules: [],
+          pagePolicies: createZeroLegacyPagePolicies(),
+          dataSourcePolicies: createZeroLegacyDataSourcePolicies(catalog),
+        },
+        catalog,
+      );
+
+  if (options?.authProvider === 'mock') {
+    const hasExplicitAllowlist =
+      baseConfig.loginAllowlist.allowedUserIds.length > 0 ||
+      baseConfig.loginAllowlist.allowedEmails.length > 0 ||
+      baseConfig.loginAllowlist.allowedDeptIds.length > 0;
+    if (!hasExplicitAllowlist) {
+      const mockUserIds =
+        options.defaultMockAllowedUserIds && options.defaultMockAllowedUserIds.length > 0
+          ? options.defaultMockAllowedUserIds
+          : BUILTIN_MOCK_DEFAULT_USER_IDS;
+      return normalizePermissionsPolicyConfig(
+        {
+          ...baseConfig,
+          loginAllowlist: {
+            ...baseConfig.loginAllowlist,
+            allowedUserIds: [...mockUserIds],
+          },
+        },
+        catalog,
+      );
+    }
   }
-  return normalizePermissionsPolicyConfig(
-    {
-      schemaVersion: 3,
-      updatedAt: new Date(0).toISOString(),
-      updatedBy: null,
-      revision: 1,
-      roles: [{ ...BUILTIN_DEFAULT_ROLE }, { ...BUILTIN_ADMIN_ROLE }],
-      userRoleAssignments: {},
-      loginAllowlist: {
-        mode: 'allowlist',
-        allowedUserIds: [],
-        allowedEmails: [],
-        allowedDeptIds: [],
-      },
-      rules: [],
-      pagePolicies: createZeroLegacyPagePolicies(),
-      dataSourcePolicies: createZeroLegacyDataSourcePolicies(catalog),
-    },
-    catalog,
-  );
+
+  return baseConfig;
 }
 
 function resolveUserDeptRuleKeys(

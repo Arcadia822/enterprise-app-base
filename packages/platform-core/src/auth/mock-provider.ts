@@ -37,6 +37,7 @@ const SYNTHETIC_PERSONAS: readonly MockPersonaRecord[] = [
       personaId: 'synth-analyst',
       userId: 'usr_synth_analyst',
       displayName: 'Alex Chen',
+      avatarUrl: '/avatars/synth-analyst.svg',
       departmentId: 'dept_analytics',
       roles: ['platform_user'],
       isSynthetic: true,
@@ -65,6 +66,7 @@ const SYNTHETIC_PERSONAS: readonly MockPersonaRecord[] = [
       personaId: 'synth-admin',
       userId: 'usr_synth_admin',
       displayName: 'Morgan Lee',
+      avatarUrl: '/avatars/synth-admin.svg',
       departmentId: 'dept_platform',
       roles: ['platform_admin'],
       isSynthetic: true,
@@ -93,6 +95,7 @@ const SYNTHETIC_PERSONAS: readonly MockPersonaRecord[] = [
       personaId: 'synth-viewer',
       userId: 'usr_synth_viewer',
       displayName: 'Taylor Wu',
+      avatarUrl: '/avatars/synth-viewer.svg',
       departmentId: 'dept_operations',
       roles: ['platform_user'],
       isSynthetic: true,
@@ -117,6 +120,10 @@ const SYNTHETIC_PERSONAS: readonly MockPersonaRecord[] = [
     },
   },
 ];
+
+export const DEFAULT_MOCK_PERSONA_USER_IDS: readonly string[] = SYNTHETIC_PERSONAS.map(
+  (entry) => entry.summary.userId,
+);
 
 const SYNTHETIC_DEPARTMENTS: readonly OrgDepartmentNode[] = [
   {

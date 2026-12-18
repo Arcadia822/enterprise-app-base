@@ -9,6 +9,7 @@
   "exports": {
     ".": "./src/index.ts",
     "./shell": "./src/shell.ts",
+    "./layouts": "./src/layouts.ts",
     "./workbench": "./src/workbench.ts",
     "./reports": "./src/reports.ts",
     "./permissions": "./src/permissions.ts",

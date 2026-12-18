@@ -1,4 +1,6 @@
 export * from "./master-detail-layout/index.ts";
+export * from "./nav-tabs/index.ts";
+export * from "./page-layouts/index.ts";
 export * from "./entity-relation/index.ts";
 export * from "./drilldown-modal/index.ts";
 export * from "./funnel-chart/index.ts";

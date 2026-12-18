@@ -289,6 +289,7 @@ export interface DeleteLoginAllowlistEntryInput {
   readonly entryValue: string;
   readonly actorUserId: string;
   readonly reason?: string;
+  readonly initialConfigIfMissing?: PermissionsPolicyConfig;
 }
 
 export interface DeleteLoginAllowlistEntryResult {

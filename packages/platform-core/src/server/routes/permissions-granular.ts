@@ -17,6 +17,7 @@ import {
   resolveUserAliasEquivalenceGroup,
   validateUserRolesAssignmentInput,
 } from '../../auth/permissions-resolver.ts';
+import { extractNormalizedLoginAllowlistEntries } from '../../control-plane/permissions-normalization.ts';
 import { LastAdminLockoutError } from '../../control-plane/store.ts';
 import { readJsonBody, sendError, sendJson } from '../http-helpers.ts';
 import type { PlatformRouteRequest } from './types.ts';
@@ -604,11 +605,27 @@ export async function handleGranularPermissionsRoutes(
         return true;
       }
 
-      const page = await controlPlaneStore.listLoginAllowlistPage(domainExtension.domainId, {
-        ...(filterType ? { entryType: filterType } : {}),
-        offset,
-        ...(limit !== undefined ? { limit } : {}),
-      });
+      const { saved, config: metaConfig } = await loadEffectivePermissionsMetadata();
+      const page =
+        saved === null
+          ? (() => {
+              const allEntries = extractNormalizedLoginAllowlistEntries(
+                domainExtension.domainId,
+                metaConfig,
+                null,
+                metaConfig.updatedAt,
+              ).filter((entry) => (!filterType ? true : entry.entryType === filterType));
+              const sliced =
+                limit !== undefined
+                  ? allEntries.slice(offset, offset + limit)
+                  : allEntries.slice(offset);
+              return { total: allEntries.length, entries: sliced };
+            })()
+          : await controlPlaneStore.listLoginAllowlistPage(domainExtension.domainId, {
+              ...(filterType ? { entryType: filterType } : {}),
+              offset,
+              ...(limit !== undefined ? { limit } : {}),
+            });
       const epochState = await syncControlPlaneEpoch();
 
       const entries: AdminLoginAllowlistEntryView[] = page.entries.map((entry) => ({
@@ -824,12 +841,14 @@ export async function handleGranularPermissionsRoutes(
         return true;
       }
 
+      const { config: metaConfig } = await loadEffectivePermissionsMetadata();
       const removed = await controlPlaneStore.deleteLoginAllowlistEntry({
         domainId: domainExtension.domainId,
         entryType,
         entryValue,
         actorUserId: authed.session.user.userId,
         reason: 'PERMISSIONS_ALLOWLIST_ENTRY_DELETED',
+        initialConfigIfMissing: metaConfig,
       });
       sessionStore.setPolicyRevision?.(removed.epochState.policyRevision);
       await sessionBridge?.flush();
@@ -1003,12 +1022,14 @@ export async function handleGranularPermissionsRoutes(
       return true;
     }
 
+    const { config: metaConfig } = await loadEffectivePermissionsMetadata();
     const removed = await controlPlaneStore.deleteLoginAllowlistEntry({
       domainId: domainExtension.domainId,
       entryType,
       entryValue,
       actorUserId: authed.session.user.userId,
       reason: 'PERMISSIONS_ALLOWLIST_ENTRY_DELETED',
+      initialConfigIfMissing: metaConfig,
     });
     sessionStore.setPolicyRevision?.(removed.epochState.policyRevision);
     await sessionBridge?.flush();

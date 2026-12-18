@@ -88,11 +88,26 @@ export interface BiShellRuntimeContext {
   readonly storage: BiShellStorage;
 }
 
+export type DomainNavIcon =
+  | ((props: {
+      size?: number | string;
+      strokeWidth?: number | string;
+      className?: string;
+    }) => unknown)
+  | (new (props: {
+      size?: number | string;
+      strokeWidth?: number | string;
+      className?: string;
+    }) => unknown)
+  | { readonly $$typeof: symbol };
+
 export interface DomainNavItem {
   readonly id: string;
   readonly menuCode: string;
   readonly label: { readonly zh: string; readonly en: string };
   readonly order: number;
+  /** Optional custom icon component rendered in AppShell sidebar (defaults to LayoutGrid when omitted). */
+  readonly icon?: DomainNavIcon;
 }
 
 export interface DomainMetricSample {
@@ -129,7 +144,16 @@ export interface DomainShellRouteDescriptor {
   readonly render: (ctx: DomainShellRouteRenderContext) => unknown;
 }
 
+export interface DomainShellFeatures {
+  /** Opt-in top-right privacy mask ("打码") toggle and ⌘⇧M shortcut. Default false (only BI domains opt in). */
+  readonly privacyMask?: boolean;
+  /** Built-in standard /permissions route and sidebar footer entry. Default true. */
+  readonly permissions?: boolean;
+}
+
 export interface DomainShellConfig {
+  /** Optional feature flags controlling built-in AppShell capabilities. */
+  readonly features?: DomainShellFeatures;
   /** Optional custom brand mark rendered in sidebar, Login, Device, and Status pages. */
   readonly renderBrandLogo?: (props: { readonly size?: number }) => unknown;
   /** Optional domain-level providers wrapping the shell & routes. */

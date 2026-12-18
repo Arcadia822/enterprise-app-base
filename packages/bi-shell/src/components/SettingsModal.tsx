@@ -249,44 +249,52 @@ function buildDefaultSettingsCopy(locale: Locale): SettingsModalCopy {
   };
 }
 
-function buildDefaultShortcutGroups(locale: Locale): readonly SettingsShortcutGroup[] {
+function buildDefaultShortcutGroups(
+  locale: Locale,
+  privacyMaskEnabled = false,
+): readonly SettingsShortcutGroup[] {
   const isZh = locale === 'zh';
+  const items: SettingsShortcutEntry[] = [
+    {
+      id: 'setting-shortcut-command',
+      label: isZh ? '命令面板 / 快速搜索' : 'Command palette / search',
+      keys: 'mod+k',
+      keywords: 'shortcut cmd k search 快捷键 搜索 命令',
+    },
+    {
+      id: 'setting-shortcut-settings',
+      label: isZh ? '打开设置' : 'Open settings',
+      keys: 'mod+,',
+      keywords: 'shortcut cmd comma settings 快捷键 设置',
+    },
+    {
+      id: 'setting-shortcut-sidebar',
+      label: isZh ? '收起 / 展开侧边栏' : 'Toggle sidebar',
+      keys: '[',
+      keywords: 'shortcut sidebar bracket 快捷键 侧边栏',
+    },
+    ...(privacyMaskEnabled
+      ? [
+          {
+            id: 'setting-shortcut-mask',
+            label: isZh ? '隐私脱敏开关' : 'Toggle privacy mask',
+            keys: 'mod+shift+m',
+            keywords: 'shortcut privacy mask hide 快捷键 打码 隐私',
+          },
+        ]
+      : []),
+    {
+      id: 'setting-shortcut-close',
+      label: isZh ? '关闭弹窗 / 抽屉' : 'Close dialog',
+      keys: 'esc',
+      keywords: 'shortcut esc escape close 快捷键 关闭',
+    },
+  ];
   return [
     {
       id: 'global',
       heading: isZh ? '全局快捷键' : 'Global',
-      items: [
-        {
-          id: 'setting-shortcut-command',
-          label: isZh ? '命令面板 / 快速搜索' : 'Command palette / search',
-          keys: 'mod+k',
-          keywords: 'shortcut cmd k search 快捷键 搜索 命令',
-        },
-        {
-          id: 'setting-shortcut-settings',
-          label: isZh ? '打开设置' : 'Open settings',
-          keys: 'mod+,',
-          keywords: 'shortcut cmd comma settings 快捷键 设置',
-        },
-        {
-          id: 'setting-shortcut-sidebar',
-          label: isZh ? '收起 / 展开侧边栏' : 'Toggle sidebar',
-          keys: '[',
-          keywords: 'shortcut sidebar bracket 快捷键 侧边栏',
-        },
-        {
-          id: 'setting-shortcut-mask',
-          label: isZh ? '隐私脱敏开关' : 'Toggle privacy mask',
-          keys: 'mod+shift+m',
-          keywords: 'shortcut privacy mask hide 快捷键 打码 隐私',
-        },
-        {
-          id: 'setting-shortcut-close',
-          label: isZh ? '关闭弹窗 / 抽屉' : 'Close dialog',
-          keys: 'esc',
-          keywords: 'shortcut esc escape close 快捷键 关闭',
-        },
-      ],
+      items,
     },
   ];
 }
@@ -432,6 +440,7 @@ export interface AppSettingsModalProps {
   readonly onLocaleChange: (next: Locale) => void;
   readonly user: SettingsUserDisplay;
   readonly privacyMask?: boolean;
+  readonly privacyMaskEnabled?: boolean;
   readonly isAuthenticated: boolean;
   readonly apiBaseUrl?: string;
   readonly fetchProtected?: typeof fetch;
@@ -462,6 +471,7 @@ export function AppSettingsModal({
   onLocaleChange,
   user,
   privacyMask = false,
+  privacyMaskEnabled = false,
   isAuthenticated,
   apiBaseUrl,
   fetchProtected,
@@ -484,8 +494,8 @@ export function AppSettingsModal({
 }: AppSettingsModalProps) {
   const c = useMemo(() => copy ?? buildDefaultSettingsCopy(locale), [copy, locale]);
   const resolvedShortcuts = useMemo(
-    () => shortcutGroups ?? buildDefaultShortcutGroups(locale),
-    [locale, shortcutGroups],
+    () => shortcutGroups ?? buildDefaultShortcutGroups(locale, privacyMaskEnabled),
+    [locale, privacyMaskEnabled, shortcutGroups],
   );
 
   const [query, setQuery] = useState('');
@@ -765,12 +775,12 @@ export function AppSettingsModal({
   const ActiveInterfaceIcon = activeInterface.icon;
 
   const timezoneTriggerLabel = useMemo(
-    () => formatStandardTimezoneLabel(resolvedTimezone),
-    [resolvedTimezone],
+    () => formatStandardTimezoneLabel(resolvedTimezone, locale),
+    [locale, resolvedTimezone],
   );
   const timezoneCatalog = useMemo(
-    () => (timezoneOpen ? buildStandardTimezoneCatalog() : []),
-    [timezoneOpen],
+    () => (timezoneOpen ? buildStandardTimezoneCatalog({ locale }) : []),
+    [locale, timezoneOpen],
   );
   const filteredTimezones = useMemo(
     () => filterTimezoneCatalog(timezoneCatalog, timezoneQuery),

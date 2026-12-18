@@ -145,3 +145,16 @@
   color: var(--text-secondary);
   font-size: var(--text-sm, 0.875rem);
 }
+
+.routeLoading {
+  flex: 1;
+  min-height: 240px;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 24px;
+  color: var(--text-secondary);
+  font-size: var(--text-sm, 0.875rem);
+}

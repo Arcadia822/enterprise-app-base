@@ -7,6 +7,8 @@ export * from './arc/funnel-chart/index.ts';
 export * from './arc/horizontal-bar-chart/index.ts';
 export * from './arc/saved-view-tabs/index.ts';
 export * from './arc/master-detail-layout/index.ts';
+export * from './arc/nav-tabs/index.ts';
+export * from './arc/page-layouts/index.ts';
 export * from './arc/blocks/agent-routines/agent-routines-data.ts';
 export * from './arc/entity-relation/index.ts';
 export type {

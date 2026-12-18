@@ -971,6 +971,18 @@ export function validateBiDomainPlugin(
             message: 'navigation item order must be a finite number',
           });
         }
+
+        if (
+          item.icon !== undefined &&
+          typeof item.icon !== 'function' &&
+          !(typeof item.icon === 'object' && item.icon !== null && '$$typeof' in item.icon)
+        ) {
+          issues.push({
+            code: 'PLUGIN_INVALID_NAV_ICON',
+            path: `${path}.icon`,
+            message: 'navigation item icon, when provided, must be a component',
+          });
+        }
       });
 
       if (defaultRoute !== null && !navItemIds.has(defaultRoute)) {
@@ -1128,6 +1140,37 @@ export function validateBiDomainPlugin(
           code: 'PLUGIN_GET_PAGE_TITLE_THREW',
           path: 'getPageTitle',
           message: `getPageTitle probe threw: ${err instanceof Error ? err.message : String(err)}`,
+        });
+      }
+    }
+  }
+
+  if (plugin.shell !== undefined && isObjectRecord(plugin.shell) && plugin.shell.features !== undefined) {
+    if (!isObjectRecord(plugin.shell.features)) {
+      issues.push({
+        code: 'PLUGIN_INVALID_SHELL_FEATURES',
+        path: 'shell.features',
+        message: 'shell.features, when provided, must be an object',
+      });
+    } else {
+      if (
+        plugin.shell.features.privacyMask !== undefined &&
+        typeof plugin.shell.features.privacyMask !== 'boolean'
+      ) {
+        issues.push({
+          code: 'PLUGIN_INVALID_SHELL_FEATURE_PRIVACY_MASK',
+          path: 'shell.features.privacyMask',
+          message: 'shell.features.privacyMask must be a boolean',
+        });
+      }
+      if (
+        plugin.shell.features.permissions !== undefined &&
+        typeof plugin.shell.features.permissions !== 'boolean'
+      ) {
+        issues.push({
+          code: 'PLUGIN_INVALID_SHELL_FEATURE_PERMISSIONS',
+          path: 'shell.features.permissions',
+          message: 'shell.features.permissions must be a boolean',
         });
       }
     }

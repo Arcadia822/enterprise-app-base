@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type ReactNode } from 'react';
+import { Suspense, lazy, useEffect, useMemo, useState, type ReactNode } from 'react';
 import { Eye, EyeOff, LayoutGrid, Loader2, Star } from 'lucide-react';
 import { MotionConfig } from 'motion/react';
 import type {
@@ -8,10 +8,10 @@ import type {
   DomainShellRouteRenderContext,
 } from '@local-bi/contracts';
 import { ArcProvider } from '@local-bi/ui-kit/arc/lib/arc-provider.tsx';
-import { Badge } from '@local-bi/ui-kit/arc/badge/badge.tsx';
 import {
   ScreenShell,
   ScreenShellMenuButton,
+  type ScreenShellIcon,
   type ScreenShellNavItem,
   type ScreenShellSection,
 } from '@local-bi/ui-kit/arc/screen-shell/screen-shell.tsx';
@@ -29,6 +29,76 @@ import { AppLoginPage } from './pages/LoginPage.tsx';
 import { AppStatusPage } from './pages/StatusPage.tsx';
 import { normalizeShellPath } from './routing/route-state.ts';
 import styles from './AppShell.module.css';
+
+const LazyAppPermissionsPage = lazy(() =>
+  import('./pages/PermissionsPage.tsx').then((mod) => ({
+    default: mod.AppPermissionsPage,
+  })),
+);
+
+function resolveNavIcon(icon: unknown): ScreenShellIcon {
+  if (
+    typeof icon === 'function' ||
+    (typeof icon === 'object' && icon !== null && '$$typeof' in icon)
+  ) {
+    return icon as ScreenShellIcon;
+  }
+  return LayoutGrid;
+}
+
+function BuiltInPermissionsRouteView({
+  runtime,
+  privacyMask,
+}: {
+  readonly runtime: BiShellRuntimeContext;
+  readonly privacyMask: boolean;
+}) {
+  const fetchClient = runtime.fetchProtected ?? runtime.fetchImpl;
+  const roleAdmin = Boolean(runtime.user?.roles.includes('platform_admin'));
+  const [effectiveAdmin, setEffectiveAdmin] = useState<boolean>(roleAdmin);
+
+  useEffect(() => {
+    setEffectiveAdmin(roleAdmin);
+    if (roleAdmin || !fetchClient || typeof window === 'undefined') return;
+    let cancelled = false;
+    const base = runtime.apiBaseUrl ? runtime.apiBaseUrl.trim().replace(/\/+$/, '') : '';
+    const url = `${base === '/' ? '' : base}/api/permissions/effective`;
+    void fetchClient(url, { credentials: 'include' })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { readonly isAdmin?: boolean } | null) => {
+        if (!cancelled && data?.isAdmin === true) {
+          setEffectiveAdmin(true);
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [fetchClient, roleAdmin, runtime.apiBaseUrl, runtime.user?.userId]);
+
+  return (
+    <Suspense
+      fallback={
+        <div className={styles.routeLoading} role="status" aria-live="polite">
+          <Loader2 size={16} strokeWidth={2} aria-hidden="true" className="app-shell-spinner" />
+        </div>
+      }
+    >
+      <LazyAppPermissionsPage
+        domainId={runtime.plugin.domainId}
+        locale={runtime.locale}
+        privacyMask={privacyMask}
+        apiBaseUrl={runtime.apiBaseUrl}
+        fetchProtected={fetchClient}
+        authUser={runtime.user}
+        authSession={runtime.session}
+        isGuest={runtime.isGuest}
+        isAdmin={effectiveAdmin}
+        showBuiltInTabs
+      />
+    </Suspense>
+  );
+}
 
 function hasDeviceUserCodeInSearch(search: string): boolean {
   const value = new URLSearchParams(search).get('user_code');
@@ -75,6 +145,9 @@ function DefaultAppShellFrame({
   const [collapsed, setCollapsed] = useState(false);
   const locale = runtime.locale;
   const isZh = locale === 'zh';
+  const privacyMaskEnabled = shell?.features?.privacyMask === true;
+  const effectivePrivacyMask = privacyMaskEnabled ? Boolean(runtime.privacyMask) : false;
+  const permissionsEntryEnabled = shell?.features?.permissions !== false;
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -89,6 +162,7 @@ function DefaultAppShellFrame({
         return;
       }
       if (
+        privacyMaskEnabled &&
         (event.metaKey || event.ctrlKey) &&
         event.shiftKey &&
         event.key.toLowerCase() === 'm' &&
@@ -105,7 +179,7 @@ function DefaultAppShellFrame({
     if (typeof window === 'undefined') return;
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [openSettings, runtime.togglePrivacyMask]);
+  }, [openSettings, privacyMaskEnabled, runtime.togglePrivacyMask]);
 
   const navItems = useMemo<ScreenShellNavItem[]>(
     () =>
@@ -114,7 +188,7 @@ function DefaultAppShellFrame({
         .map((item) => ({
           id: item.id,
           label: item.label[locale],
-          icon: LayoutGrid,
+          icon: resolveNavIcon(item.icon),
           testId: `sidebar-nav-${item.id}`,
         })),
     [locale, plugin.navigation.items],
@@ -142,7 +216,13 @@ function DefaultAppShellFrame({
     [favorites, isZh],
   );
 
-  const pageTitle = plugin.getPageTitle({ locale, routeId });
+  const hasNavPermissions = plugin.navigation.items.some((item) => item.id === 'permissions');
+  const pageTitle =
+    routeId === 'permissions' && !hasNavPermissions
+      ? isZh
+        ? '权限管理'
+        : 'Permissions'
+      : plugin.getPageTitle({ locale, routeId });
   const currentFavoriteId = `route:${routeId}`;
   const currentFavorited = isFavorited(currentFavoriteId);
   const currentNavItem = plugin.navigation.items.find((item) => item.id === routeId);
@@ -166,9 +246,6 @@ function DefaultAppShellFrame({
       <div className={styles.headerLeft}>
         <ScreenShellMenuButton />
         <h1 className={styles.headerTitle}>{pageTitle}</h1>
-        <Badge size="sm" tone="info">
-          {plugin.domainId}
-        </Badge>
       </div>
       <div className={styles.headerActions}>
         <Tooltip
@@ -209,10 +286,10 @@ function DefaultAppShellFrame({
             />
           </button>
         </Tooltip>
-        {runtime.togglePrivacyMask && (
+        {privacyMaskEnabled && runtime.togglePrivacyMask && (
           <Tooltip
             content={
-              runtime.privacyMask
+              effectivePrivacyMask
                 ? isZh
                   ? '关闭隐私脱敏 (⌘⇧M)'
                   : 'Disable privacy mask (⌘⇧M)'
@@ -225,13 +302,13 @@ function DefaultAppShellFrame({
             <button
               type="button"
               className={styles.headerIconBtn}
-              data-active={runtime.privacyMask ? 'true' : undefined}
+              data-active={effectivePrivacyMask ? 'true' : undefined}
               data-privacy-toggle=""
-              aria-pressed={Boolean(runtime.privacyMask)}
+              aria-pressed={effectivePrivacyMask}
               aria-label={isZh ? '隐私脱敏' : 'Privacy mask'}
               onClick={runtime.togglePrivacyMask}
             >
-              {runtime.privacyMask ? (
+              {effectivePrivacyMask ? (
                 <EyeOff size={15} strokeWidth={1.75} aria-hidden="true" />
               ) : (
                 <Eye size={15} strokeWidth={1.75} aria-hidden="true" />
@@ -244,7 +321,7 @@ function DefaultAppShellFrame({
   );
 
   return (
-    <div className={styles.shellRoot}>
+    <div className={styles.shellRoot} data-domain-id={plugin.domainId}>
       <ScreenShell
         aria-label={plugin.brand.name}
         locale={locale}
@@ -281,10 +358,11 @@ function DefaultAppShellFrame({
             locale={locale}
             onLocaleChange={runtime.setLocale}
             user={userDisplay}
-            privacyMask={runtime.privacyMask}
+            privacyMask={effectivePrivacyMask}
             appearance={appearance}
             onAppearanceChange={setAppearance}
             onOpenSettings={openSettings}
+            onOpenPermissions={permissionsEntryEnabled ? () => navigate('/permissions') : undefined}
             onLogout={runtime.logout}
             signingOut={runtime.signingOut}
             authEnabled={runtime.authEnabled}
@@ -316,7 +394,8 @@ function DefaultAppShellFrame({
         locale={locale}
         onLocaleChange={runtime.setLocale}
         user={userDisplay}
-        privacyMask={runtime.privacyMask}
+        privacyMask={effectivePrivacyMask}
+        privacyMaskEnabled={privacyMaskEnabled}
         isAuthenticated={runtime.authPhase === 'authenticated'}
         apiBaseUrl={runtime.apiBaseUrl}
         fetchProtected={runtime.fetchProtected}
@@ -345,9 +424,6 @@ function DefaultSampleOverview() {
 
   return (
     <div className={styles.defaultOverview} data-testid="app-shell-default-overview">
-      {plugin.brand.disclaimer ? (
-        <div className={styles.disclaimerCard}>{plugin.brand.disclaimer[locale]}</div>
-      ) : null}
       <div className={styles.summaryGrid}>
         {(plugin.sampleSummary ?? []).map((item) => (
           <div key={item.id} className={styles.statTile} data-tone={item.tone ?? 'neutral'}>
@@ -545,17 +621,36 @@ function AppShellRouterView() {
     navigate: (target) => navigate(target),
   };
 
-  const matchedDescriptor = (shell?.routes ?? []).find(
-    (entry) =>
-      entry.id === routeId ||
-      (entry.path !== undefined && normalizeShellPath(entry.path) === normalizeShellPath(pathname)),
-  );
+  const normalizedPath = normalizeShellPath(pathname);
+  const matchedDescriptor =
+    (shell?.routes ?? []).find(
+      (entry) =>
+        entry.id === routeId ||
+        (entry.path !== undefined && normalizeShellPath(entry.path) === normalizedPath),
+    ) ??
+    (shell?.routes ?? []).find((entry) => {
+      if (entry.path === undefined) return false;
+      const normalizedEntryPath = normalizeShellPath(entry.path);
+      return (
+        normalizedEntryPath !== '/' && normalizedPath.startsWith(`${normalizedEntryPath}/`)
+      );
+    });
+
+  const privacyMaskEnabled = shell?.features?.privacyMask === true;
+  const permissionsRouteEnabled = shell?.features?.permissions !== false;
 
   const pageContent: ReactNode = shell?.renderRoute
     ? (shell.renderRoute(routeCtx) as ReactNode)
     : matchedDescriptor
       ? (matchedDescriptor.render(routeCtx) as ReactNode)
-      : <DefaultSampleOverview />;
+      : routeId === 'permissions' && permissionsRouteEnabled
+        ? (
+            <BuiltInPermissionsRouteView
+              runtime={runtime}
+              privacyMask={privacyMaskEnabled ? Boolean(runtime.privacyMask) : false}
+            />
+          )
+        : <DefaultSampleOverview />;
 
   const workspaceNode = shell?.renderWorkspaceShell ? (
     (shell.renderWorkspaceShell({ runtime, children: pageContent }) as ReactNode)
