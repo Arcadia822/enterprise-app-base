@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
-import type { KeyboardEvent as ReactKeyboardEvent, PointerEvent as ReactPointerEvent, Ref } from "react";
+import type { PointerEvent as ReactPointerEvent, Ref } from "react";
 import { createPortal } from "react-dom";
 import {
   AnimatePresence,
@@ -279,6 +279,13 @@ export function LightboxGallery({
     thumbs.current[index]?.focus({ preventScroll: true });
   }, []);
 
+  // Clear viewer state if images array empties so repopulating images never spontaneously reopens the modal.
+  useEffect(() => {
+    if (viewer && images.length === 0) {
+      setViewer(null);
+    }
+  }, [images.length, viewer]);
+
   return (
     <div
       ref={rootRef}
@@ -362,6 +369,27 @@ export function LightboxViewer({
     [locale, labelOverrides],
   );
   const noopThumb = useCallback(() => null, []);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
+  const wasOpenRef = useRef(false);
+
+  useEffect(() => {
+    if (open && !wasOpenRef.current && typeof document !== "undefined") {
+      previousFocusRef.current = document.activeElement as HTMLElement | null;
+    }
+    wasOpenRef.current = open;
+  }, [open]);
+
+  const handleClosed = useCallback(
+    (closedIndex: number) => {
+      onClose();
+      const restoreTarget = getThumb?.(closedIndex) ?? previousFocusRef.current;
+      previousFocusRef.current = null;
+      if (restoreTarget && restoreTarget.isConnected) {
+        restoreTarget.focus({ preventScroll: true });
+      }
+    },
+    [getThumb, onClose],
+  );
 
   if (!open || images.length === 0) {
     return null;
@@ -373,13 +401,14 @@ export function LightboxViewer({
     <Viewer
       images={images}
       start={safeStart}
-      controlledIndex={onIndexChange ? safeStart : undefined}
+      controlledIndex={safeStart}
+      fullyControlled={Boolean(onIndexChange)}
       from={originRect ? { ...originRect } : null}
       label={resolvedLabel}
       labels={resolvedLabels}
       getThumb={getThumb ?? noopThumb}
       onIndexChange={onIndexChange}
-      onClosed={onClose}
+      onClosed={handleClosed}
       testId={testId}
     />
   );
@@ -414,6 +443,7 @@ type ViewerProps = {
   images: readonly LightboxImage[];
   start: number;
   controlledIndex?: number;
+  fullyControlled?: boolean;
   from: Rect | null;
   label: string;
   labels: LightboxViewerLabels;
@@ -427,6 +457,7 @@ function Viewer({
   images,
   start,
   controlledIndex,
+  fullyControlled = false,
   from,
   label,
   labels,
@@ -443,7 +474,9 @@ function Viewer({
       : { w: window.innerWidth, h: window.innerHeight },
   );
   const [index, setIndexState] = useState(start);
-  const safeIndex = clamp(index, 0, Math.max(0, images.length - 1));
+  const effectiveRawIndex =
+    fullyControlled && controlledIndex !== undefined ? controlledIndex : index;
+  const safeIndex = clamp(effectiveRawIndex, 0, Math.max(0, images.length - 1));
   const [measuredDims, setMeasuredDims] = useState<Record<number, ImageDim>>({});
   const [zoomed, setZoomed] = useState(false);
   const [closing, setClosing] = useState(false);
@@ -595,6 +628,15 @@ function Viewer({
       const w = vpRef.current.w;
       const previous = indexRef.current;
       const next = clamp(target, 0, images.length - 1);
+      if (fullyControlled) {
+        if (next !== previous) {
+          onIndexChangeRef.current?.(next);
+        }
+        // Snap strip back to current controlled index if parent rejects or clamps the change.
+        if (reduced) stripX.jump(-indexRef.current * w);
+        else animate(stripX, -indexRef.current * w, { ...slideSpring, velocity });
+        return;
+      }
       if (next !== previous) {
         resetZoom(false);
         if (Math.abs(next - previous) > 1) {
@@ -607,34 +649,47 @@ function Viewer({
       if (reduced) stripX.jump(-next * w);
       else animate(stripX, -next * w, { ...slideSpring, velocity });
     },
-    [images.length, reduced, resetZoom, stripX],
+    [fullyControlled, images.length, reduced, resetZoom, stripX],
   );
 
   // Clamp internal state and strip position if the images array shrinks while open
   useEffect(() => {
     if (images.length === 0) return;
-    if (index >= images.length) {
+    if (!fullyControlled && index >= images.length) {
       const clamped = images.length - 1;
       indexRef.current = clamped;
       setIndexState(clamped);
       stripX.jump(-clamped * vpRef.current.w);
       onIndexChangeRef.current?.(clamped);
+    } else if (fullyControlled && controlledIndex !== undefined && controlledIndex >= images.length) {
+      const clamped = images.length - 1;
+      stripX.jump(-clamped * vpRef.current.w);
+      onIndexChangeRef.current?.(clamped);
     }
-  }, [images.length, index, stripX]);
+  }, [controlledIndex, fullyControlled, images.length, index, stripX]);
 
-  // Sync controlled index changes from outside (only when controlledIndex actually changes)
+  // Sync external controlledIndex updates (both fully controlled and read-only index prop)
   useEffect(() => {
     if (controlledIndex === undefined) {
       prevControlledRef.current = undefined;
       return;
     }
     if (prevControlledRef.current === controlledIndex) return;
+    const prev = prevControlledRef.current ?? indexRef.current;
     prevControlledRef.current = controlledIndex;
     const safe = clamp(controlledIndex, 0, Math.max(0, images.length - 1));
-    if (safe !== indexRef.current) {
+    if (fullyControlled) {
+      resetZoom(false);
+      const w = vpRef.current.w;
+      if (Math.abs(safe - prev) > 1) {
+        stripX.jump(-(safe - Math.sign(safe - prev)) * w + (stripX.get() + prev * w));
+      }
+      if (reduced) stripX.jump(-safe * w);
+      else animate(stripX, -safe * w, slideSpring);
+    } else if (safe !== indexRef.current) {
       goTo(safe);
     }
-  }, [controlledIndex, goTo, images.length]);
+  }, [controlledIndex, fullyControlled, goTo, images.length, reduced, resetZoom, stripX]);
 
   const close = useCallback(
     (release?: { x: number; y: number }) => {
@@ -717,12 +772,56 @@ function Viewer({
     [frameOf, resetZoom, zoomAround, zoomS],
   );
 
-  // Global capture-phase keyboard handler so Escape / Arrows work cleanly without closing enclosing Dialogs/Sheets
-  // and without hijacking Cmd/Ctrl/Alt browser shortcuts (e.g. Cmd+=/- browser zoom or Alt+Arrow navigation).
+  // Global capture-phase keyboard handler: respects stacked top-most modals, editable fields,
+  // browser modifier shortcuts (Cmd/Ctrl/Alt), and keeps Tab focus trapped inside the lightbox.
   useEffect(() => {
-    if (typeof window === "undefined") return;
+    if (typeof window === "undefined" || typeof document === "undefined") return;
     const onWindowKeyDown = (e: KeyboardEvent) => {
       if (closingRef.current || e.metaKey || e.ctrlKey || e.altKey) return;
+      const overlay = overlayRef.current;
+      if (!overlay) return;
+
+      // Yield to any modal dialog stacked above this Lightbox (e.g. AppSettingsModal via Cmd+,).
+      const modalDialogs = Array.from(
+        document.querySelectorAll(
+          '[role="dialog"][aria-modal="true"], [role="alertdialog"][aria-modal="true"]',
+        ),
+      );
+      const topDialog = modalDialogs[modalDialogs.length - 1];
+      if (topDialog && topDialog !== overlay && !overlay.contains(topDialog)) {
+        return;
+      }
+
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        typeof target.closest === "function" &&
+        target.closest("input, textarea, select, [contenteditable]")
+      ) {
+        return;
+      }
+
+      if (e.key === "Tab") {
+        const focusable = [
+          ...overlay.querySelectorAll<HTMLElement>("button:not([disabled])"),
+        ];
+        if (!focusable.length) return;
+        const first = focusable[0]!;
+        const last = focusable[focusable.length - 1]!;
+        const active = document.activeElement as HTMLElement | null;
+        if (!active || !overlay.contains(active)) {
+          e.preventDefault();
+          (e.shiftKey ? last : first).focus({ preventScroll: true });
+        } else if (e.shiftKey && active === first) {
+          e.preventDefault();
+          last.focus({ preventScroll: true });
+        } else if (!e.shiftKey && active === last) {
+          e.preventDefault();
+          first.focus({ preventScroll: true });
+        }
+        return;
+      }
+
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
@@ -1021,24 +1120,6 @@ function Viewer({
     if (g.mode === "pan") coast(v);
   };
 
-  const onKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
-    if (e.key === "Tab") {
-      const focusable = [
-        ...(overlayRef.current?.querySelectorAll<HTMLElement>("button:not([disabled])") ?? []),
-      ];
-      if (!focusable.length) return;
-      const first = focusable[0]!;
-      const last = focusable[focusable.length - 1]!;
-      if (e.shiftKey && document.activeElement === first) {
-        e.preventDefault();
-        last.focus();
-      } else if (!e.shiftKey && document.activeElement === last) {
-        e.preventDefault();
-        first.focus();
-      }
-    }
-  };
-
   useEffect(() => {
     const strip = stripRef.current;
     const node = strip?.querySelector<HTMLElement>(`[data-index="${safeIndex}"]`);
@@ -1066,7 +1147,7 @@ function Viewer({
       role="dialog"
       aria-modal="true"
       aria-labelledby={titleId}
-      onKeyDown={onKeyDown}
+      tabIndex={-1}
       data-closing={closing || undefined}
       data-zoomed={zoomed || undefined}
       data-testid={testId}

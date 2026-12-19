@@ -155,6 +155,8 @@ export interface DataTablePageLayoutProps<T extends Record<string, unknown>> {
   readonly resetWidthsKey?: number;
   /** Optional locale for built-in table accessibility labels ('zh' | 'en', default 'en'). */
   readonly locale?: "zh" | "en";
+  /** Forward privacy-mask redaction flag to declarative EntityRelationValue cells. */
+  readonly privacyMask?: boolean;
   /** Optional custom body renderer (e.g. for alternate Kanban/Timeline/Calendar view modes). */
   readonly renderBody?: (ctx: DataTableCustomBodyContext<T>) => ReactNode;
   /** Optional footer slot (e.g. pagination or batch actions). */
@@ -249,6 +251,7 @@ export function DataTablePageLayout<T extends Record<string, unknown>>({
   rowCountLabel,
   resetWidthsKey,
   locale = "en",
+  privacyMask = false,
   renderBody,
   footer,
   className,
@@ -317,10 +320,8 @@ export function DataTablePageLayout<T extends Record<string, unknown>>({
     for (const col of byKey.values()) {
       ordered.push(col);
     }
-    const visible = ordered.filter((col, idx) => {
-      if (col.pinned || idx === 0) {
-        return visibleColumns?.[col.key] !== false || col.pinned === true;
-      }
+    const visible = ordered.filter((col) => {
+      if (col.pinned) return true;
       if (visibleColumns && col.key in visibleColumns) {
         return visibleColumns[col.key] !== false;
       }
@@ -468,6 +469,24 @@ export function DataTablePageLayout<T extends Record<string, unknown>>({
     [rowKey, sortedRows],
   );
   const allRowsSelected = allRowIds.length > 0 && allRowIds.every((id) => selectedSet.has(id));
+  const someRowsSelected = allRowIds.some((id) => selectedSet.has(id));
+  const selectAllRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (selectAllRef.current) {
+      selectAllRef.current.indeterminate = someRowsSelected && !allRowsSelected;
+    }
+  }, [allRowsSelected, someRowsSelected]);
+
+  const flatRowIndexByRow = useMemo(() => {
+    const map = new Map<T, number>();
+    sortedRows.forEach((row, idx) => {
+      if (!map.has(row)) {
+        map.set(row, idx);
+      }
+    });
+    return map;
+  }, [sortedRows]);
 
   const renderBitableCell = (row: T, col: DataTableColumn<T>, isFirstDataCol: boolean) => {
     const rawValue = row[col.key];
@@ -492,6 +511,7 @@ export function DataTablePageLayout<T extends Record<string, unknown>>({
           row={row}
           label={displayText}
           fallback="—"
+          masked={privacyMask}
           sourceContext={col.entitySourceContext}
           onBeforeNavigate={onBeforeEntityNavigate}
         />
@@ -540,11 +560,16 @@ export function DataTablePageLayout<T extends Record<string, unknown>>({
     event: ReactMouseEvent<HTMLTableRowElement> | ReactKeyboardEvent<HTMLTableRowElement>,
   ) => {
     if (!onRowClick) return;
+    if ("button" in event && typeof window !== "undefined" && window.getSelection()?.toString()) {
+      return;
+    }
     const target = event.target as HTMLElement | null;
     if (
       target &&
       typeof target.closest === "function" &&
-      target.closest("button, a, input, select, textarea, [role='button'], [role='checkbox']")
+      target.closest(
+        "button, a, input, select, textarea, label, [role='button'], [role='checkbox'], [data-select-cell='true']",
+      )
     ) {
       return;
     }
@@ -660,14 +685,18 @@ export function DataTablePageLayout<T extends Record<string, unknown>>({
                           .filter(Boolean)
                           .join(" ")}
                         data-sticky-col={stickyFirstColumn ? "select" : undefined}
+                        data-select-cell="true"
                       >
-                        <input
-                          type="checkbox"
-                          className={styles.selectCheckbox}
-                          checked={allRowsSelected}
-                          aria-label={isZh ? "全选" : "Select all rows"}
-                          onChange={toggleAllRows}
-                        />
+                        <label className={styles.selectHit}>
+                          <input
+                            ref={selectAllRef}
+                            type="checkbox"
+                            className={styles.selectCheckbox}
+                            checked={allRowsSelected}
+                            aria-label={isZh ? "全选" : "Select all rows"}
+                            onChange={toggleAllRows}
+                          />
+                        </label>
                       </th>
                     ) : null}
                     {orderedVisibleColumns.map((col, idx) => {
@@ -784,7 +813,8 @@ export function DataTablePageLayout<T extends Record<string, unknown>>({
                         ) : null}
                         {!isCollapsed
                           ? group.rows.map((row, rowIdx) => {
-                              const id = getRowId(row, rowKey, rowIdx);
+                              const flatIdx = flatRowIndexByRow.get(row) ?? rowIdx;
+                              const id = getRowId(row, rowKey, flatIdx);
                               const isSelected = selectedSet.has(id);
                               return (
                                 <tr
@@ -792,7 +822,7 @@ export function DataTablePageLayout<T extends Record<string, unknown>>({
                                   className={styles.bitableRow}
                                   data-clickable={onRowClick ? "true" : undefined}
                                   data-selected={isSelected ? "true" : undefined}
-                                  data-testid={getRowTestId ? getRowTestId(row, rowIdx) : undefined}
+                                  data-testid={getRowTestId ? getRowTestId(row, flatIdx) : undefined}
                                   tabIndex={onRowClick ? 0 : undefined}
                                   onClick={onRowClick ? (e) => handleRowActivate(row, e) : undefined}
                                   onKeyDown={
@@ -816,14 +846,18 @@ export function DataTablePageLayout<T extends Record<string, unknown>>({
                                         .filter(Boolean)
                                         .join(" ")}
                                       data-sticky-col={stickyFirstColumn ? "select" : undefined}
+                                      data-select-cell="true"
+                                      onClick={(e) => e.stopPropagation()}
                                     >
-                                      <input
-                                        type="checkbox"
-                                        className={styles.selectCheckbox}
-                                        checked={isSelected}
-                                        aria-label={isZh ? `选择第 ${id} 行` : `Select row ${id}`}
-                                        onChange={() => toggleSingleRow(id)}
-                                      />
+                                      <label className={styles.selectHit}>
+                                        <input
+                                          type="checkbox"
+                                          className={styles.selectCheckbox}
+                                          checked={isSelected}
+                                          aria-label={isZh ? `选择第 ${id} 行` : `Select row ${id}`}
+                                          onChange={() => toggleSingleRow(id)}
+                                        />
+                                      </label>
                                     </td>
                                   ) : null}
                                   {orderedVisibleColumns.map((col, colIdx) =>

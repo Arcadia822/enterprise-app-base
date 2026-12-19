@@ -23,6 +23,18 @@
   overflow: hidden;
 }
 
+/* Ensure plain route wrappers (e.g. <div data-testid="...-permissions-page"><AppPermissionsPage /></div>)
+ * inside full-bleed AppShell routes preserve bounded flex height so inner ScrollAreas scroll cleanly. */
+.main[data-full-bleed="true"] > * {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0;
+  min-height: 0;
+  min-width: 0;
+  width: 100%;
+  height: 100%;
+}
+
 /* Progressive fallback: if a page renders InboxPageLayout directly from @local-bi/ui-kit without route metadata,
  * show the single-line header divider automatically unless explicitly suppressed with data-divider="false". */
 .shellRoot:has([data-layout="inbox"]) [data-testid="app-shell-header"]:not([data-divider="false"]) {

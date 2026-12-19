@@ -29,7 +29,7 @@ export function InboxPageLayout({
   ...rest
 }: ShellInboxPageLayoutProps) {
   const headerConfig = useMemo<AppShellHeaderConfig>(
-    () => ({ divider: headerDivider, fullBleed: true }),
+    () => ({ divider: headerDivider, fullBleed: true, priority: 0 }),
     [headerDivider],
   );
   useAppShellHeader(headerConfig);
@@ -51,12 +51,26 @@ export function EntityDetailPageLayout({
   breadcrumbAriaLabel,
   actions,
   title,
+  propertiesHeading,
+  propertiesAriaLabel,
   headerHoisted: explicitHeaderHoisted,
   ...rest
 }: EntityDetailPageLayoutProps) {
   const appShell = useOptionalAppShell();
+  const isZh = (appShell?.runtime.locale ?? 'zh') === 'zh';
   const headerHoisted =
     explicitHeaderHoisted ?? Boolean(appShell && !appShell.shell?.renderWorkspaceShell);
+
+  const resolvedBackLabel = backLabel ?? (isZh ? '返回' : 'Back');
+  const resolvedBreadcrumbAriaLabel =
+    breadcrumbAriaLabel ?? (isZh ? '面包屑导航' : 'Breadcrumb');
+  const resolvedPropertiesAriaLabel =
+    propertiesAriaLabel ??
+    (typeof propertiesHeading === 'string'
+      ? propertiesHeading
+      : isZh
+        ? '属性'
+        : 'Properties');
 
   const headerConfig = useMemo<AppShellHeaderConfig | null>(() => {
     if (!headerHoisted) {
@@ -64,25 +78,54 @@ export function EntityDetailPageLayout({
     }
     const hasCrumbs = Boolean(breadcrumbs && breadcrumbs.length > 0);
     if (!hasCrumbs && !onBack && !actions) {
-      return { fullBleed: true };
+      return { fullBleed: true, priority: 10 };
     }
-    const parentCrumbs =
+    let parentCrumbs: AppShellHeaderConfig['breadcrumbs'] =
       breadcrumbs && breadcrumbs.length > 1 ? breadcrumbs.slice(0, -1) : undefined;
-    const currentCrumb =
-      breadcrumbs && breadcrumbs.length > 0
-        ? breadcrumbs[breadcrumbs.length - 1]
-        : undefined;
+    let headerTitle: AppShellHeaderConfig['title'];
+    let headerTitleTestId: string | undefined;
+
+    if (breadcrumbs && breadcrumbs.length > 1) {
+      const currentCrumb = breadcrumbs[breadcrumbs.length - 1]!;
+      headerTitle = currentCrumb.label;
+      headerTitleTestId = currentCrumb.testId;
+    } else if (breadcrumbs && breadcrumbs.length === 1) {
+      const onlyCrumb = breadcrumbs[0]!;
+      if (onlyCrumb.onSelect) {
+        parentCrumbs = breadcrumbs;
+        headerTitle = title;
+      } else {
+        headerTitle = onlyCrumb.label;
+        headerTitleTestId = onlyCrumb.testId;
+      }
+    }
+
+    const derivedOnBack =
+      onBack ??
+      (parentCrumbs
+        ? [...parentCrumbs].reverse().find((crumb) => Boolean(crumb.onSelect))?.onSelect
+        : undefined);
+
     return {
-      title: currentCrumb?.label ?? title,
-      titleTestId: currentCrumb?.testId,
+      title: headerTitle,
+      titleTestId: headerTitleTestId,
       breadcrumbs: parentCrumbs,
-      breadcrumbAriaLabel,
-      onBack,
-      backLabel,
+      breadcrumbAriaLabel: resolvedBreadcrumbAriaLabel,
+      onBack: derivedOnBack,
+      backLabel: resolvedBackLabel,
       actions,
       fullBleed: true,
+      priority: 10,
     };
-  }, [actions, backLabel, breadcrumbAriaLabel, breadcrumbs, headerHoisted, onBack, title]);
+  }, [
+    actions,
+    breadcrumbs,
+    headerHoisted,
+    onBack,
+    resolvedBackLabel,
+    resolvedBreadcrumbAriaLabel,
+    title,
+  ]);
 
   useAppShellHeader(headerConfig);
 
@@ -91,9 +134,11 @@ export function EntityDetailPageLayout({
       title={title}
       breadcrumbs={breadcrumbs}
       onBack={onBack}
-      backLabel={backLabel}
-      breadcrumbAriaLabel={breadcrumbAriaLabel}
+      backLabel={resolvedBackLabel}
+      breadcrumbAriaLabel={resolvedBreadcrumbAriaLabel}
       actions={actions}
+      propertiesHeading={propertiesHeading}
+      propertiesAriaLabel={resolvedPropertiesAriaLabel}
       headerHoisted={headerHoisted}
       {...rest}
     />

@@ -827,7 +827,10 @@ describe('domains/_template SPI, policies, MCP tools, and analytics bridge', () 
       '../web/TemplateWorkbenchPages.tsx'
     );
 
-    assert.equal(escapeXml(`R&D <script>"x"</script> 'ok'`), 'R&amp;D &lt;script&gt;&quot;x&quot;&lt;/script&gt; &#39;ok&#39;');
+    assert.equal(
+      escapeXml(`R&D \u0000\u0007<script>"x"</script> 'ok'`),
+      'R&amp;D &lt;script&gt;&quot;x&quot;&lt;/script&gt; &#39;ok&#39;',
+    );
 
     const maliciousRecord = {
       id: 'TPL-XSS',

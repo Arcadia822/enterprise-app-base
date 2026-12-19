@@ -39,7 +39,11 @@ import { IconButton } from '@local-bi/ui-kit/arc/icon-button';
 import { ScrollArea } from '@local-bi/ui-kit/arc/scroll-area';
 import { Switch } from '@local-bi/ui-kit/arc/switch/switch.tsx';
 import { useToastStack } from '@local-bi/ui-kit/arc/toast-stack/toast-stack.tsx';
-import { useOptionalAppShell } from '../AppShellContext.tsx';
+import {
+  useAppShellHeader,
+  useOptionalAppShell,
+  type AppShellHeaderConfig,
+} from '../AppShellContext.tsx';
 import { AuthorizedMembersTable } from '../components/permissions/AuthorizedMembersTable.tsx';
 import {
   buildAuthorizedFlatTableModel,
@@ -351,6 +355,11 @@ async function readErrorMessage(res: Response, fallback: string): Promise<string
   }
 }
 
+const PERMISSIONS_FULL_BLEED_HEADER: AppShellHeaderConfig = {
+  fullBleed: true,
+  priority: 0,
+};
+
 export function AppPermissionsPage({
   domainId: domainIdProp,
   activeTab: activeTabProp,
@@ -378,6 +387,7 @@ export function AppPermissionsPage({
   evaluateLocalSimulation,
 }: AppPermissionsPageProps) {
   const appShell = useOptionalAppShell();
+  useAppShellHeader(PERMISSIONS_FULL_BLEED_HEADER);
   const locale: Locale = localeProp ?? appShell?.runtime.locale ?? 'zh';
   const privacyMask = privacyMaskProp ?? Boolean(appShell?.runtime.privacyMask);
   const tp = copyProp ?? getDefaultPermissionsPageCopy(locale);

@@ -309,6 +309,7 @@ describe('BASE-STD4 Phase 1: 4-Item Layout / Table / Header / Lightbox Standardi
         {
           id: 'permissions',
           path: '/permissions',
+          fullBleed: true,
           render: () => React.createElement('div', { 'data-testid': 'custom-perms' }, 'Perms'),
         },
       ],
@@ -323,51 +324,92 @@ describe('BASE-STD4 Phase 1: 4-Item Layout / Table / Header / Lightbox Standardi
     assert.match(
       permsRouteHtml,
       /data-full-bleed="true"/,
-      'Permissions route must default to fullBleed unless explicitly opted out',
+      'Explicit fullBleed permissions route must use fullBleed AppShell container',
+    );
+
+    const builtInPermsPlugin = makeTestPlugin([], 'permissions');
+    const builtInPermsHtml = renderToStaticMarkup(
+      React.createElement(AppShellHost, {
+        plugin: builtInPermsPlugin,
+        runtime: makeRuntime(builtInPermsPlugin, 'zh'),
+      }),
+    );
+    assert.match(
+      builtInPermsHtml,
+      /data-full-bleed="true"/,
+      'Built-in AppShell /permissions route must default to fullBleed',
+    );
+
+    const customStandardPermsPlugin = makeTestPlugin(
+      [
+        {
+          id: 'permissions',
+          path: '/permissions',
+          render: () => React.createElement('div', { 'data-testid': 'custom-standard-perms' }, 'Custom'),
+        },
+      ],
+      'permissions',
+    );
+    const customStandardPermsHtml = renderToStaticMarkup(
+      React.createElement(AppShellHost, {
+        plugin: customStandardPermsPlugin,
+        runtime: makeRuntime(customStandardPermsPlugin, 'zh'),
+      }),
+    );
+    assert.match(
+      customStandardPermsHtml,
+      /data-full-bleed="false"/,
+      'Custom non-AppPermissionsPage /permissions route without fullBleed must not be forcibly clipped',
     );
   });
 
-  test('3. AppShellHeaderStore merges nested overrides cleanly, suppresses no-op notifications, and hoists/cleans up at runtime in DOM', () => {
+  test('3. AppShellHeaderStore merges nested overrides with deterministic priority, suppresses JSX loops, and hoists/cleans up at runtime in DOM', () => {
     assert.equal(typeof useAppShellHeader, 'function');
 
-    // Unit test AppShellHeaderStore merging (M2: child detail inside parent Inbox)
+    // Unit test AppShellHeaderStore priority merging (I1: child priority 10 beats parent priority 0 even on simultaneous mount)
     const store = new AppShellHeaderStore();
     let notifyCount = 0;
     const unsub = store.subscribe(() => {
       notifyCount += 1;
     });
     const backFn = () => {};
+    // Simultaneous mount: child effect fires BEFORE parent effect
     store.setOverride('child-detail', {
       title: 'REC-001',
       onBack: backFn,
       breadcrumbs: [{ id: 'list', label: '台账' }],
+      divider: false,
       fullBleed: true,
+      priority: 10,
     });
     store.setOverride('parent-inbox', {
+      title: 'Parent Inbox',
       divider: true,
       fullBleed: true,
+      priority: 0,
     });
     const merged = store.getSnapshot();
-    assert.equal(merged?.title, 'REC-001');
-    assert.equal(merged?.divider, true);
+    assert.equal(merged?.title, 'REC-001', 'Child detail priority (10) must win over parent container (0) even on simultaneous mount');
+    assert.equal(merged?.divider, false, 'Child explicit divider must beat parent container divider');
     assert.equal(merged?.fullBleed, true);
     assert.equal(merged?.breadcrumbs?.length, 1);
-    assert.equal(notifyCount, 2);
+    // Parent priority-0 fields were all shadowed by child priority-10 fields, so merged snapshot didn't change -> 1 notification!
+    assert.equal(notifyCount, 1);
 
     // Identical re-registration must NOT re-notify subscribers
-    store.setOverride('parent-inbox', { divider: true, fullBleed: true });
-    assert.equal(notifyCount, 2);
+    store.setOverride('parent-inbox', { title: 'Parent Inbox', divider: true, fullBleed: true, priority: 0 });
+    assert.equal(notifyCount, 1);
 
-    // Unmounting child preserves parent divider
+    // Unmounting child restores parent divider & title
     store.setOverride('child-detail', null);
-    assert.equal(store.getSnapshot()?.title, undefined);
+    assert.equal(store.getSnapshot()?.title, 'Parent Inbox');
     assert.equal(store.getSnapshot()?.divider, true);
-    assert.equal(notifyCount, 3);
+    assert.equal(notifyCount, 2);
 
     // Unmounting parent clears snapshot completely
     store.setOverride('parent-inbox', null);
     assert.equal(store.getSnapshot(), null);
-    assert.equal(notifyCount, 4);
+    assert.equal(notifyCount, 3);
     unsub();
 
     // Runtime React createRoot DOM test for useAppShellHeader hoisting, cleanup, and zero infinite loop
@@ -473,12 +515,13 @@ describe('BASE-STD4 Phase 1: 4-Item Layout / Table / Header / Lightbox Standardi
 
       function DetailWithInlineCallbacks({ count }: { readonly count: number }) {
         renderCount += 1;
-        // Intentionally reads header config AND pushes inline callbacks to verify zero render loop (B3)
+        // Intentionally reads header config AND pushes inline callbacks + fresh JSX actions to verify zero render loop (B3/R2-I1)
         useAppShellHeaderConfig();
         useAppShellHeader({
           title: `REC-${count}`,
           onBack: () => {},
           breadcrumbs: [{ id: 'list', label: '台账', onSelect: () => {} }],
+          actions: React.createElement('button', { type: 'button', onClick: () => {} }, 'Save'),
           fullBleed: true,
         });
         return React.createElement('div', null, 'detail');
@@ -581,6 +624,59 @@ describe('BASE-STD4 Phase 1: 4-Item Layout / Table / Header / Lightbox Standardi
     assert.match(html, /1 条可见/, 'rowCountLabel callback must reflect filtered rows');
     assert.match(html, />100</, 'summaryItems callback must compute total on filtered rows only');
     assert.doesNotMatch(html, />350</, 'summaryItems must not display unfiltered total');
+    assert.doesNotMatch(
+      html,
+      /data-active="true"[^>]*>[\s\S]*?排序/,
+      'Unsorted DisplayMenu trigger must not appear active when defaultSort is null (R2-I3)',
+    );
+
+    // R2-B2 & R2-I4 & R2-I6: layout:'table' route without Helper Header still activates Bitable; privacyMask masks EntityRelationValue; zh SavedViewTabs labels localized
+    const minimalTablePlugin = makeTestPlugin(
+      [
+        {
+          id: 'records',
+          path: '/records',
+          layout: 'table',
+          render: () =>
+            React.createElement(DataTablePageLayout<(typeof rows)[number]>, {
+              locale: 'zh',
+              privacyMask: true,
+              rows,
+              rowKey: 'id',
+              savedViews: {
+                ariaLabel: '视图',
+                builtInViews: [{ id: 'all', label: '全部' }],
+                customViews: [{ id: 'v1', label: '自定义视图' }],
+                activeViewId: 'all',
+                onSelectBuiltIn: () => {},
+                onSelectCustom: () => {},
+                onDeleteCustom: () => {},
+                onReorderCustom: () => {},
+              },
+              columns: [
+                { key: 'id', label: '编号', width: 100 },
+                {
+                  key: 'title',
+                  label: '标题',
+                  width: 160,
+                  entityRelation: { entityType: 'record', keyField: 'id', displayField: 'title' },
+                },
+              ],
+            }),
+        },
+      ],
+      'records',
+    );
+    const minimalTableHtml = renderToStaticMarkup(
+      React.createElement(AppShellHost, {
+        plugin: minimalTablePlugin,
+        runtime: makeRuntime(minimalTablePlugin, 'zh'),
+      }),
+    );
+    assert.match(minimalTableHtml, /data-bitable="true"/);
+    assert.match(minimalTableHtml, /aria-label="删除 自定义视图"/);
+    assert.match(minimalTableHtml, /title="拖动调整 自定义视图 顺序"/);
+    assert.doesNotMatch(minimalTableHtml, /title="Alpha"/, 'privacyMask=true must suppress raw entity title');
   });
 
   test('5. LightboxGallery, LightboxViewer, and ImageCompare are exported from @local-bi/app-shell/layouts with theme-token styling', () => {

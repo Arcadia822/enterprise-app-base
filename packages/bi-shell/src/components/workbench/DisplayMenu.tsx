@@ -500,7 +500,7 @@ export function DisplayMenu({
   const activeGroupOption = groupOptions?.find((o) => o.value === activeGroupBy);
   const isGrouped = activeGroupBy !== 'none' && Boolean(activeGroupOption);
 
-  const activeSortBy = sortBy ?? sortOptions?.[0]?.value ?? '';
+  const activeSortBy = sortBy ?? '';
   const activeSortOption = sortOptions?.find((o) => o.value === activeSortBy);
 
   const densityOptions = useMemo(

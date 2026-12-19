@@ -222,12 +222,10 @@
   font-size: var(--text-sm);
   color: var(--foreground);
   min-width: 0;
+  display: block;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-1);
 }
 
 @media (max-width: 960px) {

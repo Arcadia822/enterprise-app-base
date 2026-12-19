@@ -15,6 +15,7 @@ import {
   type DataTableDensity,
   type DataTablePageLayoutProps as UiKitDataTablePageLayoutProps,
 } from '@local-bi/ui-kit/arc/page-layouts';
+import type { SavedViewTabsProps } from '@local-bi/ui-kit/arc/saved-view-tabs';
 import type { SortState } from '@local-bi/ui-kit/arc/sortable-data-table/sortable-data-table.tsx';
 import { Table2 } from 'lucide-react';
 import {
@@ -124,6 +125,17 @@ export interface StandardDataTablePageLayoutProps<T extends Record<string, unkno
   readonly locale?: Locale;
   /** Privacy mask override (inferred automatically from AppShellContext when omitted). */
   readonly privacyMask?: boolean;
+}
+
+function isSavedViewTabsConfig(value: unknown): value is SavedViewTabsProps {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    !isValidElement(value) &&
+    'builtInViews' in value &&
+    'customViews' in value &&
+    'onSelectBuiltIn' in value
+  );
 }
 
 function isSearchConfig<T extends Record<string, unknown>>(
@@ -249,6 +261,13 @@ export function StandardDataTablePageLayout<T extends Record<string, unknown>>({
   const searchCfg = isSearchConfig<T>(search) ? search : null;
   const legacySearchNode = !searchCfg ? (search as ReactNode) : undefined;
 
+  const activeRouteDescriptor = appShell?.shell?.routes?.find(
+    (entry) => entry.id === appShell.routeId,
+  );
+  const routeIsFullBleedTable = Boolean(
+    activeRouteDescriptor?.layout === 'table' || activeRouteDescriptor?.fullBleed,
+  );
+
   const useHelperHeader = Boolean(
     savedViews ||
       primary ||
@@ -259,11 +278,30 @@ export function StandardDataTablePageLayout<T extends Record<string, unknown>>({
       (displayMenu !== undefined && displayMenu !== false) ||
       bitable === true,
   );
-  const effectiveFullBleed = fullBleed ?? useHelperHeader;
+  const hasBitableFeatures = Boolean(
+    useHelperHeader ||
+      fullBleed === true ||
+      controlledColumnOrder !== undefined ||
+      defaultColumnOrder !== undefined ||
+      controlledVisibleColumns !== undefined ||
+      defaultVisibleColumns !== undefined ||
+      (controlledGroupBy && controlledGroupBy !== 'none') ||
+      defaultGroupBy !== 'none' ||
+      controlledGridlines === true ||
+      defaultShowGridlines === true ||
+      (controlledDensity && controlledDensity !== 'standard') ||
+      defaultDensity !== 'standard' ||
+      controlledShowSummaryBar === true ||
+      defaultShowSummaryBar === true ||
+      rest.renderBody,
+  );
+  const effectiveBitable = bitable ?? (hasBitableFeatures || routeIsFullBleedTable);
+  const effectiveFullBleed =
+    fullBleed ?? (effectiveBitable && (useHelperHeader || routeIsFullBleedTable || fullBleed !== false));
 
   const shellHeaderConfig = useMemo<AppShellHeaderConfig | null>(
-    () => (effectiveFullBleed ? { fullBleed: true } : null),
-    [effectiveFullBleed],
+    () => (effectiveFullBleed && effectiveBitable ? { fullBleed: true, priority: 0 } : null),
+    [effectiveBitable, effectiveFullBleed],
   );
   useAppShellHeader(shellHeaderConfig);
 
@@ -464,6 +502,7 @@ export function StandardDataTablePageLayout<T extends Record<string, unknown>>({
       onSortChange?.(defaultSort);
     }
     setResetWidthsKey((k) => k + 1);
+    rest.onColumnWidthsChange?.({});
     displayCfg?.onReset?.();
   };
 
@@ -605,11 +644,26 @@ export function StandardDataTablePageLayout<T extends Record<string, unknown>>({
       />
     ) : undefined);
 
+  const resolvedSavedViews = useMemo(() => {
+    if (!savedViews || !isSavedViewTabsConfig(savedViews)) {
+      return savedViews;
+    }
+    return {
+      ...savedViews,
+      deleteLabel:
+        savedViews.deleteLabel ??
+        ((name: string) => (isZh ? `删除 ${name}` : `Delete ${name}`)),
+      dragHandleLabel:
+        savedViews.dragHandleLabel ??
+        ((name: string) => (isZh ? `拖动调整 ${name} 顺序` : `Drag to reorder ${name}`)),
+    };
+  }, [isZh, savedViews]);
+
   return (
     <UiKitDataTablePageLayout
       {...rest}
       title={useHelperHeader ? undefined : title}
-      savedViews={savedViews}
+      savedViews={resolvedSavedViews}
       filterBar={filterBarNode}
       tabs={useHelperHeader ? undefined : tabs}
       search={useHelperHeader ? undefined : legacySearchNode}
@@ -626,7 +680,7 @@ export function StandardDataTablePageLayout<T extends Record<string, unknown>>({
       sort={activeSort}
       externalSort={externalSort}
       onSortChange={handleSortChange}
-      bitable={bitable ?? useHelperHeader}
+      bitable={effectiveBitable}
       fullBleed={effectiveFullBleed}
       density={activeDensity}
       showGridlines={activeGridlines}
@@ -636,6 +690,7 @@ export function StandardDataTablePageLayout<T extends Record<string, unknown>>({
       showSummaryBar={activeShowSummaryBar}
       resetWidthsKey={resetWidthsKey}
       locale={locale}
+      privacyMask={privacyMask}
       emptyMessage={emptyMessage}
       emptyState={resolvedEmptyState}
     />

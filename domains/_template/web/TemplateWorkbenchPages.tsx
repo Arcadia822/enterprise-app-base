@@ -107,7 +107,13 @@ const INITIAL_FALLBACK_RECORDS: readonly TemplateClientRecord[] = [
 ];
 
 export function escapeXml(value: string): string {
-  return value
+  const wellFormed = value.replace(
+    /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g,
+    '\uFFFD',
+  );
+  return wellFormed
+    // Strip XML 1.0 illegal control characters and non-characters
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]/g, '')
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
@@ -812,6 +818,7 @@ export function TemplateRecordsPage({
         ]}
         actions={
           <Button
+            key={`${selectedRecord.id}-${selectedRecord.status}`}
             type="button"
             variant="secondary"
             size="sm"

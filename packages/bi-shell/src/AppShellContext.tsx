@@ -1,5 +1,6 @@
 import {
   createContext,
+  isValidElement,
   useCallback,
   useContext,
   useEffect,
@@ -65,6 +66,12 @@ export interface AppShellHeaderConfig {
   readonly divider?: boolean;
   /** Optional explicit override promoting the AppShell content region to full-bleed (padding: 0, height: 100%). */
   readonly fullBleed?: boolean;
+  /**
+   * Deterministic merge precedence when nested layouts both register header config
+   * (container layouts use 0; detail/page overrides default to 10 so child overrides
+   * always win over parent container layouts regardless of mount order).
+   */
+  readonly priority?: number;
 }
 
 interface HeaderOverrideEntry {
@@ -78,6 +85,14 @@ export function mergeAppShellHeaderConfigs(
   if (entries.length === 0) {
     return null;
   }
+  const ordered = entries
+    .map((entry, index) => ({
+      entry,
+      index,
+      priority: entry.config.priority ?? 10,
+    }))
+    .sort((a, b) => a.priority - b.priority || a.index - b.index);
+
   const merged: {
     title?: ReactNode;
     titleTestId?: string;
@@ -90,7 +105,7 @@ export function mergeAppShellHeaderConfigs(
     divider?: boolean;
     fullBleed?: boolean;
   } = {};
-  for (const { config } of entries) {
+  for (const { entry: { config } } of ordered) {
     if (config.title !== undefined) merged.title = config.title;
     if (config.titleTestId !== undefined) merged.titleTestId = config.titleTestId;
     if (config.onBack !== undefined) merged.onBack = config.onBack;
@@ -107,6 +122,39 @@ export function mergeAppShellHeaderConfigs(
   return merged;
 }
 
+function areReactNodesStructurallyEqual(a: unknown, b: unknown, depth = 0): boolean {
+  if (Object.is(a, b)) return true;
+  if (depth > 4) return false;
+  if (Array.isArray(a) && Array.isArray(b)) {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      if (!areReactNodesStructurallyEqual(a[i], b[i], depth + 1)) return false;
+    }
+    return true;
+  }
+  if (isValidElement(a) && isValidElement(b)) {
+    if (a.type !== b.type || a.key !== b.key) return false;
+    const propsA = (a.props ?? {}) as Record<string, unknown>;
+    const propsB = (b.props ?? {}) as Record<string, unknown>;
+    const keysA = Object.keys(propsA);
+    const keysB = Object.keys(propsB);
+    if (keysA.length !== keysB.length) return false;
+    for (const key of keysA) {
+      if (!(key in propsB)) return false;
+      const valA = propsA[key];
+      const valB = propsB[key];
+      if (typeof valA === 'function' && typeof valB === 'function') {
+        continue;
+      }
+      if (!areReactNodesStructurallyEqual(valA, valB, depth + 1)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  return false;
+}
+
 function areBreadcrumbsEqual(
   a?: readonly AppShellBreadcrumbItem[],
   b?: readonly AppShellBreadcrumbItem[],
@@ -118,7 +166,7 @@ function areBreadcrumbsEqual(
     const right = b[i]!;
     if (
       left.id !== right.id ||
-      !Object.is(left.label, right.label) ||
+      !areReactNodesStructurallyEqual(left.label, right.label) ||
       !Object.is(left.onSelect, right.onSelect) ||
       left.testId !== right.testId
     ) {
@@ -135,15 +183,16 @@ function areHeaderConfigsEqual(
   if (a === b) return true;
   if (!a || !b) return false;
   return (
-    Object.is(a.title, b.title) &&
+    areReactNodesStructurallyEqual(a.title, b.title) &&
     a.titleTestId === b.titleTestId &&
     Object.is(a.onBack, b.onBack) &&
     a.backLabel === b.backLabel &&
     a.breadcrumbAriaLabel === b.breadcrumbAriaLabel &&
-    Object.is(a.meta, b.meta) &&
-    Object.is(a.actions, b.actions) &&
+    areReactNodesStructurallyEqual(a.meta, b.meta) &&
+    areReactNodesStructurallyEqual(a.actions, b.actions) &&
     a.divider === b.divider &&
     a.fullBleed === b.fullBleed &&
+    a.priority === b.priority &&
     areBreadcrumbsEqual(a.breadcrumbs, b.breadcrumbs)
   );
 }

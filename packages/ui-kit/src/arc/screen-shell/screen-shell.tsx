@@ -870,9 +870,7 @@ export function ScreenShell({
         <div className={styles.body}>
           <div className={styles.main} inert={(compact && sheetOpen) || panelSheetOpen || undefined}>
             {headerNode ?? <div className={styles.compactBar}><ScreenShellMenuButton /><span className={styles.compactName}>{currentWorkspace.name}</span></div>}
-            {scroll
-              ? <MainScroll padding={padding}>{children}</MainScroll>
-              : <div className={styles.static} data-padding={padding}>{children}</div>}
+            <MainRegion scroll={scroll} padding={padding}>{children}</MainRegion>
           </div>
 
           {panel && (docked
@@ -938,11 +936,14 @@ function SidebarScroll({ children }: { children: ReactNode }) {
   </div>;
 }
 
-function MainScroll({ padding, children }: { padding: "default" | "none"; children: ReactNode }) {
+/** Keeps identical element hierarchy across `scroll` flips so dynamic full-bleed transitions never unmount `{children}`. */
+function MainRegion({ scroll, padding, children }: { scroll: boolean; padding: "default" | "none"; children: ReactNode }) {
   const ref = useEdgeFade<HTMLDivElement>();
   return <div className={styles.scrollWrap}>
-    <div ref={ref} className={styles.scroll} data-padding={padding}><div className={styles.content}>{children}</div></div>
-    <ScrollThumb scroller={ref} />
+    <div ref={ref} className={scroll ? styles.scroll : styles.static} data-padding={padding}>
+      <div className={scroll ? styles.content : styles.staticContent}>{children}</div>
+    </div>
+    {scroll ? <ScrollThumb scroller={ref} /> : null}
   </div>;
 }
 

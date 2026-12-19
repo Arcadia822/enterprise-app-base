@@ -113,6 +113,7 @@ export function EntityDetailPageLayout({
               >
                 {breadcrumbs.map((crumb, idx) => {
                   const isLast = idx === breadcrumbs.length - 1;
+                  const isClickable = Boolean(crumb.onSelect && (!isLast || breadcrumbs.length === 1));
                   return (
                     <Fragment key={crumb.id}>
                       {idx > 0 ? (
@@ -123,7 +124,7 @@ export function EntityDetailPageLayout({
                           aria-hidden="true"
                         />
                       ) : null}
-                      {crumb.onSelect && !isLast ? (
+                      {isClickable ? (
                         <button
                           type="button"
                           className={styles.standaloneCrumbBtn}

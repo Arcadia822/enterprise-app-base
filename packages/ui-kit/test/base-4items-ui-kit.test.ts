@@ -3,7 +3,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import React from 'react';
+import React, { act, useEffect, useState } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { ScreenShell } from '../src/arc/screen-shell/screen-shell.tsx';
 import {
@@ -261,5 +262,223 @@ describe('BASE-STD4: @local-bi/ui-kit ScreenShell breadcrumbs, Bitable DataTable
       }),
     );
     assert.equal(typeof html, 'string');
+  });
+
+  test('7. ScreenShell toggling scroll preserves children subtree without unmount or local state loss (R2-B1)', () => {
+    const g = globalThis as Record<string, unknown>;
+    const saved = new Map<string, unknown>();
+    const setGlobal = (k: string, v: unknown) => {
+      if (!saved.has(k)) saved.set(k, k in g ? g[k] : undefined);
+      g[k] = v;
+    };
+
+    const documentObj: Record<string, unknown> = {
+      nodeType: 9,
+      defaultView: null,
+      activeElement: null,
+      visibilityState: 'visible',
+      documentElement: null,
+      head: null,
+      body: null,
+      createElement: (tag: string) => makeEl(tag),
+      createElementNS: (_ns: string, tag: string) => makeEl(tag),
+      createTextNode: (text: string) => ({
+        nodeType: 3,
+        ownerDocument: documentObj,
+        textContent: text,
+        data: text,
+        parentNode: null,
+      }),
+      createComment: (text: string) => ({
+        nodeType: 8,
+        ownerDocument: documentObj,
+        textContent: text,
+        data: text,
+        parentNode: null,
+      }),
+      addEventListener() {},
+      removeEventListener() {},
+    };
+    function makeEl(tag: string): Record<string, unknown> {
+      const el: Record<string, unknown> = {
+        nodeType: 1,
+        ownerDocument: documentObj,
+        tagName: tag.toUpperCase(),
+        children: [] as unknown[],
+        parentNode: null,
+        style: {
+          setProperty() {},
+          removeProperty() {},
+        },
+        scrollTop: 0,
+        scrollHeight: 0,
+        clientHeight: 0,
+        attributes: new Map<string, string>(),
+        appendChild(child: Record<string, unknown>) {
+          child.parentNode = el;
+          (el.children as unknown[]).push(child);
+          return child;
+        },
+        insertBefore(child: Record<string, unknown>) {
+          child.parentNode = el;
+          (el.children as unknown[]).push(child);
+          return child;
+        },
+        removeChild(child: Record<string, unknown>) {
+          const arr = el.children as Record<string, unknown>[];
+          const idx = arr.indexOf(child);
+          if (idx >= 0) arr.splice(idx, 1);
+          child.parentNode = null;
+          return child;
+        },
+        setAttribute(name: string, val: string) {
+          (el.attributes as Map<string, string>).set(name, String(val));
+        },
+        getAttribute(name: string) {
+          return (el.attributes as Map<string, string>).get(name) ?? null;
+        },
+        removeAttribute(name: string) {
+          (el.attributes as Map<string, string>).delete(name);
+        },
+        addEventListener() {},
+        removeEventListener() {},
+        getBoundingClientRect() {
+          return { top: 0, left: 0, width: 1200, height: 800, right: 1200, bottom: 800 };
+        },
+      };
+      return el;
+    }
+    documentObj.documentElement = makeEl('html');
+    documentObj.head = makeEl('head');
+    documentObj.body = makeEl('body');
+    const container = makeEl('div');
+    const windowObj = {
+      innerWidth: 1280,
+      innerHeight: 800,
+      location: { href: 'http://127.0.0.1/', origin: 'http://127.0.0.1', pathname: '/', search: '', hash: '' },
+      HTMLIFrameElement: class HTMLIFrameElement {},
+      document: documentObj,
+      matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+      addEventListener() {},
+      removeEventListener() {},
+      requestAnimationFrame: (cb: () => void) => {
+        cb();
+        return 1;
+      },
+      cancelAnimationFrame() {},
+    };
+    documentObj.defaultView = windowObj;
+    setGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    setGlobal('window', windowObj);
+    setGlobal('document', documentObj);
+    setGlobal(
+      'ResizeObserver',
+      class {
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+      },
+    );
+    setGlobal(
+      'MutationObserver',
+      class {
+        observe() {}
+        disconnect() {}
+      },
+    );
+
+    let root: Root | null = null;
+    try {
+      let mountCount = 0;
+      let unmountCount = 0;
+      let latestCount = 0;
+
+      function StatefulPage() {
+        const [count, setCount] = useState(42);
+        latestCount = count;
+        useEffect(() => {
+          mountCount += 1;
+          setCount(99);
+          return () => {
+            unmountCount += 1;
+          };
+        }, []);
+        return React.createElement('div', null, `count=${count}`);
+      }
+
+      const renderShell = (scroll: boolean) =>
+        React.createElement(
+          ScreenShell,
+          {
+            locale: 'zh',
+            scroll,
+            workspace: { name: 'Base' },
+            nav: [{ id: 'records', label: '台账' }],
+            activeId: 'records',
+            search: false,
+            header: { title: '台账' },
+          },
+          React.createElement(StatefulPage),
+        );
+
+      root = createRoot(container as unknown as Element);
+      act(() => {
+        root!.render(renderShell(true));
+      });
+      assert.equal(mountCount, 1);
+      assert.equal(unmountCount, 0);
+      assert.equal(latestCount, 99);
+
+      // Flipping scroll true -> false -> true must NOT unmount StatefulPage or reset state
+      act(() => {
+        root!.render(renderShell(false));
+      });
+      assert.equal(mountCount, 1, 'Flipping scroll true->false must not remount children');
+      assert.equal(unmountCount, 0, 'Flipping scroll true->false must not unmount children');
+      assert.equal(latestCount, 99);
+
+      act(() => {
+        root!.render(renderShell(true));
+      });
+      assert.equal(mountCount, 1);
+      assert.equal(unmountCount, 0);
+      assert.equal(latestCount, 99);
+    } finally {
+      if (root) {
+        act(() => {
+          root!.unmount();
+        });
+      }
+      for (const [k, prev] of saved.entries()) {
+        if (prev === undefined) delete g[k];
+        else g[k] = prev;
+      }
+    }
+  });
+
+  test('8. Bitable grouped rows use flat row indices in getRowTestId, wrap select checkboxes in data-select-cell, and respect defaultVisible: false on first unpinned column', () => {
+    const rows = [
+      { id: 'A', group: 'G1', label: 'One' },
+      { id: 'B', group: 'G2', label: 'Two' },
+    ];
+    const html = renderToStaticMarkup(
+      React.createElement(DataTablePageLayout<(typeof rows)[number]>, {
+        bitable: true,
+        selectable: true,
+        groupBy: 'group',
+        rows,
+        rowKey: 'id',
+        getRowTestId: (_row, idx) => `flat-row-${idx}`,
+        columns: [
+          { key: 'id', label: 'ID', defaultVisible: false, width: 80 },
+          { key: 'label', label: 'Label', width: 140 },
+          { key: 'group', label: 'Group', width: 100 },
+        ],
+      }),
+    );
+    assert.match(html, /data-testid="flat-row-0"/);
+    assert.match(html, /data-testid="flat-row-1"/);
+    assert.match(html, /data-select-cell="true"/);
+    assert.doesNotMatch(html, /data-col-key="id"/, 'Unpinned column[0] with defaultVisible: false should stay hidden');
   });
 });

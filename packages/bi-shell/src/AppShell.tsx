@@ -681,16 +681,14 @@ function AppShellRouterView() {
           )
         : <DefaultSampleOverview />;
 
-  const isPermissionsRoute =
-    routeId === 'permissions' &&
-    permissionsRouteEnabled &&
-    matchedDescriptor?.fullBleed !== false;
+  const isBuiltInPermissions =
+    !shell?.renderRoute && !matchedDescriptor && routeId === 'permissions' && permissionsRouteEnabled;
   const routeFullBleed = Boolean(
     matchedDescriptor?.fullBleed ||
       matchedDescriptor?.layout === 'inbox' ||
       matchedDescriptor?.layout === 'table' ||
       matchedDescriptor?.layout === 'detail' ||
-      isPermissionsRoute,
+      isBuiltInPermissions,
   );
   const routeHeaderDivider =
     matchedDescriptor?.headerDivider !== undefined
