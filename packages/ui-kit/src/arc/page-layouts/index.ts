@@ -5,7 +5,12 @@ export {
 } from "./inbox-page-layout.tsx";
 export {
   DataTablePageLayout,
+  type DataTableColumn,
+  type DataTableCustomBodyContext,
+  type DataTableDensity,
   type DataTablePageLayoutProps,
+  type DataTableRowGroup,
+  type DataTableSummaryItem,
 } from "./data-table-page-layout.tsx";
 export {
   EntityDetailPageLayout,

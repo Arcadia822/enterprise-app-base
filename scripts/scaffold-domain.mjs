@@ -3042,11 +3042,18 @@ async function importExternalDomainModule(entryPath) {
     '@local-bi/analytics-core',
     '@local-bi/bi-shell',
     '@local-bi/bi-shell/shell',
+    '@local-bi/bi-shell/layouts',
+    '@local-bi/bi-shell/workbench',
     '@local-bi/app-shell',
     '@local-bi/app-shell/shell',
+    '@local-bi/app-shell/layouts',
     '@local-bi/app-shell/permissions',
     '@local-bi/app-shell/workbench',
     '@local-bi/ui-kit',
+    '@local-bi/ui-kit/arc/page-layouts',
+    '@local-bi/ui-kit/arc/saved-view-tabs',
+    '@local-bi/ui-kit/arc/lightbox-gallery',
+    '@local-bi/ui-kit/arc/image-compare',
   ];
   const externalMap = new Map();
   for (const pkg of sharedExternalPkgs) {
@@ -3072,6 +3079,19 @@ async function importExternalDomainModule(entryPath) {
           build.onResolve({ filter: /^[^./]/ }, (args) => {
             if (externalMap.has(args.path)) {
               return { path: args.path, external: true };
+            }
+            if (args.path.startsWith('@local-bi/')) {
+              for (const anchorDir of [webAnchorDir, apiAnchorDir, REPO_ROOT]) {
+                try {
+                  const resolved = Bun.resolveSync(args.path, anchorDir);
+                  if (existsSync(resolved)) {
+                    externalMap.set(args.path, resolved);
+                    return { path: args.path, external: true };
+                  }
+                } catch {
+                  // Continue to next anchor
+                }
+              }
             }
             if (args.importer && args.importer.startsWith(REPO_ROOT + path.sep)) {
               return undefined;
@@ -3115,6 +3135,35 @@ async function importExternalDomainModule(entryPath) {
       .split(`import("${pkg}")`)
       .join(`import("${fileUrl}")`)
       .split(`import('${pkg}')`)
+      .join(`import('${fileUrl}')`);
+  }
+  // Bun.build's `external` matches subpath imports (e.g. `@local-bi/ui-kit/arc/badge/badge.tsx`).
+  // Rewrite any remaining workspace `@local-bi/*` subpath specifiers to absolute file:// URLs so
+  // loading from os.tmpdir() never falls back to Bun's network auto-installer.
+  const remainingWorkspaceSpecs = new Set();
+  for (const match of bundleCode.matchAll(/(?:from\s+|import\s*\(\s*)(["'])(@local-bi\/[^"']+)\1/g)) {
+    if (match[2]) remainingWorkspaceSpecs.add(match[2]);
+  }
+  for (const spec of remainingWorkspaceSpecs) {
+    let resolvedPath = null;
+    for (const anchor of [webAnchorDir, apiAnchorDir, REPO_ROOT]) {
+      try {
+        resolvedPath = Bun.resolveSync(spec, anchor);
+        break;
+      } catch {
+        // Try next resolution anchor
+      }
+    }
+    if (!resolvedPath) continue;
+    const fileUrl = pathToFileURL(resolvedPath).href;
+    bundleCode = bundleCode
+      .split(`from "${spec}"`)
+      .join(`from "${fileUrl}"`)
+      .split(`from '${spec}'`)
+      .join(`from '${fileUrl}'`)
+      .split(`import("${spec}")`)
+      .join(`import("${fileUrl}")`)
+      .split(`import('${spec}')`)
       .join(`import('${fileUrl}')`);
   }
 

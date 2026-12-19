@@ -13,9 +13,11 @@ Never hand-roll page grids, custom tables, custom tab bars, or gray slide-over d
 
 | Page Archetype | Required Base Component | Notes |
 |---|---|---|
-| List + active working sheet / triage inbox | `InboxPageLayout` + `InboxListItem` | Built on `MasterDetailLayout` with dual `ScrollArea` panes. |
-| Tabular ledger / filterable list | `DataTablePageLayout` | Built on `SortableDataTable` + `FilterToolbar` with enforced single-line cells. |
-| Single-record detail / approval workflow | `EntityDetailPageLayout` | Top breadcrumb bar + left main content + right properties rail. **NEVER** replace full-entity detail workflows with a gray slide-over drawer. |
+| List + active working sheet / triage inbox | `InboxPageLayout` + `InboxListItem` | Built on `MasterDetailLayout` with dual `ScrollArea` panes; automatically enables the `AppShell` main header bottom divider (`headerDivider: true` / `layout: 'inbox'`). |
+| Tabular ledger / filterable list | `DataTablePageLayout` | Full Showcase-standard Helper Header (`SavedViewTabs` + `FilterBar` + `DisplayMenu`) + full-bleed Bitable table with sticky header/first column, column visibility & drag-reordering, column resize, grouping, sorting, density, gridlines, summary bar, and enforced single-line cells. |
+| Single-record detail / approval workflow | `EntityDetailPageLayout` | Hoists single-line `breadcrumbs`, `onBack`, and `actions` natively into `AppShell`'s single-line `ScreenShell` header (ZERO duplicate inner `.topBar` / two-line header) + left main content + right properties rail. **NEVER** replace full-entity detail workflows with a gray slide-over drawer. |
+| Image preview & before/after comparison | `LightboxGallery` / `LightboxViewer` / `ImageCompare` | Import from `@local-bi/app-shell/layouts` or `@local-bi/ui-kit/arc/lightbox-gallery` & `@local-bi/ui-kit/arc/image-compare`. Theme-aware light/dark veil, viewport zoom/pan, Esc/Arrow navigation. **NEVER** hand-roll dark image modal overlays. |
+| AppShell header divider & page spacing | `AppShell` (`layout`, `fullBleed`, `headerDivider`, `useAppShellHeader`) | Main header bottom divider is hidden by default and enabled ONLY for Inbox / explicit split-pane views. Standard routes (`fullBleed: false`) receive unified top & horizontal padding from `AppShell`; Inbox & Bitable table routes use `fullBleed: true`. |
 | All tab & filter switches | Ghost `NavTabs` or `Tabs` | Open-track Ghost button styling (`border: 0`, transparent track, subtle tint on active). **NEVER** build custom pill/boxed/accent-filled tab bars. |
 | Permissions & access control | Built-in `AppPermissionsPage` | Reached through `AppShell`'s built-in `/permissions` route and sidebar footer menu (`features.permissions !== false`). **DO NOT** add a duplicate sidebar menu item for permissions. |
 | Scroll containers | `ScrollArea` (`@local-bi/ui-kit/arc/scroll-area`) | Zero raw native scrollbars and zero `scrollbar-lint-ignore` exemptions. |

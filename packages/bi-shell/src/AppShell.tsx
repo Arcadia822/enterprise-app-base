@@ -10,14 +10,14 @@ import type {
 import { ArcProvider } from '@local-bi/ui-kit/arc/lib/arc-provider.tsx';
 import {
   ScreenShell,
-  ScreenShellMenuButton,
+  type ScreenShellHeader,
   type ScreenShellIcon,
   type ScreenShellNavItem,
   type ScreenShellSection,
 } from '@local-bi/ui-kit/arc/screen-shell/screen-shell.tsx';
 import { ToastStack, ToastStackProvider } from '@local-bi/ui-kit/arc/toast-stack/toast-stack.tsx';
 import { Tooltip } from '@local-bi/ui-kit/arc/tooltip/tooltip.tsx';
-import { AppShellProvider, useAppShell } from './AppShellContext.tsx';
+import { AppShellProvider, useAppShell, useAppShellHeaderConfig } from './AppShellContext.tsx';
 import { AppSettingsModal } from './components/SettingsModal.tsx';
 import {
   AppSidebarFooter,
@@ -107,9 +107,11 @@ function hasDeviceUserCodeInSearch(search: string): boolean {
 
 function DefaultAppShellFrame({
   fullBleed = false,
+  headerDivider,
   children,
 }: {
   readonly fullBleed?: boolean;
+  readonly headerDivider?: boolean;
   readonly children: ReactNode;
 }) {
   const {
@@ -141,6 +143,7 @@ function DefaultAppShellFrame({
     toggleFavorite,
     isFavorited,
   } = useAppShell();
+  const headerConfig = useAppShellHeaderConfig();
 
   const [collapsed, setCollapsed] = useState(false);
   const locale = runtime.locale;
@@ -241,84 +244,96 @@ function DefaultAppShellFrame({
     ? (shell.renderBrandLogo({ size: 22 }) as ReactNode)
     : undefined;
 
-  const customHeader = (
-    <header className={styles.header}>
-      <div className={styles.headerLeft}>
-        <ScreenShellMenuButton />
-        <h1 className={styles.headerTitle}>{pageTitle}</h1>
-      </div>
-      <div className={styles.headerActions}>
+  const effectiveHeaderDivider =
+    headerConfig?.divider !== undefined
+      ? headerConfig.divider
+      : headerDivider;
+
+  const shellActions = (
+    <>
+      {headerConfig?.actions ?? null}
+      <Tooltip
+        content={
+          currentFavorited
+            ? isZh
+              ? '取消收藏'
+              : 'Remove favorite'
+            : isZh
+              ? '收藏当前视图'
+              : 'Favorite current view'
+        }
+        side="bottom"
+      >
+        <button
+          type="button"
+          className={styles.headerIconBtn}
+          data-testid="header-favorite-btn"
+          data-active={currentFavorited ? 'true' : undefined}
+          aria-pressed={currentFavorited}
+          aria-label={isZh ? '收藏当前视图' : 'Favorite current view'}
+          onClick={() =>
+            toggleFavorite({
+              id: currentFavoriteId,
+              kind: 'view',
+              labelZh: currentNavItem?.label.zh ?? pageTitle,
+              labelEn: currentNavItem?.label.en ?? pageTitle,
+              route: routeId,
+              routeUrl: `${normalizeShellPath(pathname)}${search}`,
+            })
+          }
+        >
+          <Star
+            size={15}
+            strokeWidth={1.75}
+            fill={currentFavorited ? 'currentColor' : 'none'}
+            aria-hidden="true"
+          />
+        </button>
+      </Tooltip>
+      {privacyMaskEnabled && runtime.togglePrivacyMask && (
         <Tooltip
           content={
-            currentFavorited
+            effectivePrivacyMask
               ? isZh
-                ? '取消收藏'
-                : 'Remove favorite'
+                ? '关闭隐私脱敏 (⌘⇧M)'
+                : 'Disable privacy mask (⌘⇧M)'
               : isZh
-                ? '收藏当前视图'
-                : 'Favorite current view'
+                ? '开启隐私脱敏 (⌘⇧M)'
+                : 'Enable privacy mask (⌘⇧M)'
           }
           side="bottom"
         >
           <button
             type="button"
             className={styles.headerIconBtn}
-            data-testid="header-favorite-btn"
-            data-active={currentFavorited ? 'true' : undefined}
-            aria-pressed={currentFavorited}
-            aria-label={isZh ? '收藏当前视图' : 'Favorite current view'}
-            onClick={() =>
-              toggleFavorite({
-                id: currentFavoriteId,
-                kind: 'view',
-                labelZh: currentNavItem?.label.zh ?? pageTitle,
-                labelEn: currentNavItem?.label.en ?? pageTitle,
-                route: routeId,
-                routeUrl: `${normalizeShellPath(pathname)}${search}`,
-              })
-            }
+            data-active={effectivePrivacyMask ? 'true' : undefined}
+            data-privacy-toggle=""
+            aria-pressed={effectivePrivacyMask}
+            aria-label={isZh ? '隐私脱敏' : 'Privacy mask'}
+            onClick={runtime.togglePrivacyMask}
           >
-            <Star
-              size={15}
-              strokeWidth={1.75}
-              fill={currentFavorited ? 'currentColor' : 'none'}
-              aria-hidden="true"
-            />
+            {effectivePrivacyMask ? (
+              <EyeOff size={15} strokeWidth={1.75} aria-hidden="true" />
+            ) : (
+              <Eye size={15} strokeWidth={1.75} aria-hidden="true" />
+            )}
           </button>
         </Tooltip>
-        {privacyMaskEnabled && runtime.togglePrivacyMask && (
-          <Tooltip
-            content={
-              effectivePrivacyMask
-                ? isZh
-                  ? '关闭隐私脱敏 (⌘⇧M)'
-                  : 'Disable privacy mask (⌘⇧M)'
-                : isZh
-                  ? '开启隐私脱敏 (⌘⇧M)'
-                  : 'Enable privacy mask (⌘⇧M)'
-            }
-            side="bottom"
-          >
-            <button
-              type="button"
-              className={styles.headerIconBtn}
-              data-active={effectivePrivacyMask ? 'true' : undefined}
-              data-privacy-toggle=""
-              aria-pressed={effectivePrivacyMask}
-              aria-label={isZh ? '隐私脱敏' : 'Privacy mask'}
-              onClick={runtime.togglePrivacyMask}
-            >
-              {effectivePrivacyMask ? (
-                <EyeOff size={15} strokeWidth={1.75} aria-hidden="true" />
-              ) : (
-                <Eye size={15} strokeWidth={1.75} aria-hidden="true" />
-              )}
-            </button>
-          </Tooltip>
-        )}
-      </div>
-    </header>
+      )}
+    </>
   );
+
+  const screenHeader: ScreenShellHeader = {
+    title: headerConfig?.title ?? pageTitle,
+    titleTestId: headerConfig?.titleTestId,
+    onBack: headerConfig?.onBack,
+    backLabel: headerConfig?.backLabel,
+    breadcrumbs: headerConfig?.breadcrumbs,
+    breadcrumbAriaLabel: headerConfig?.breadcrumbAriaLabel,
+    meta: headerConfig?.meta,
+    actions: shellActions,
+    divider: effectiveHeaderDivider,
+  };
 
   return (
     <div className={styles.shellRoot} data-domain-id={plugin.domainId}>
@@ -326,7 +341,7 @@ function DefaultAppShellFrame({
         aria-label={plugin.brand.name}
         locale={locale}
         variant="inset"
-        padding={fullBleed ? 'none' : undefined}
+        padding="none"
         scroll={!fullBleed}
         collapsed={collapsed}
         onCollapsedChange={setCollapsed}
@@ -351,7 +366,7 @@ function DefaultAppShellFrame({
           navigate(id);
         }}
         search={false}
-        header={customHeader}
+        header={screenHeader}
         sidebarFooter={
           <AppSidebarFooter
             brandName={plugin.brand.name}
@@ -381,7 +396,11 @@ function DefaultAppShellFrame({
           />
         }
       >
-        <main className={styles.main} data-full-bleed={fullBleed ? 'true' : undefined}>
+        <main
+          className={styles.main}
+          data-full-bleed={fullBleed ? 'true' : 'false'}
+          data-content-layout={fullBleed ? 'full-bleed' : 'standard'}
+        >
           {children}
         </main>
       </ScreenShell>
@@ -652,10 +671,25 @@ function AppShellRouterView() {
           )
         : <DefaultSampleOverview />;
 
+  const isBuiltInPermissions =
+    !shell?.renderRoute && !matchedDescriptor && routeId === 'permissions' && permissionsRouteEnabled;
+  const routeFullBleed = Boolean(
+    matchedDescriptor?.fullBleed ||
+      matchedDescriptor?.layout === 'inbox' ||
+      matchedDescriptor?.layout === 'table' ||
+      isBuiltInPermissions,
+  );
+  const routeHeaderDivider =
+    matchedDescriptor?.headerDivider !== undefined
+      ? matchedDescriptor.headerDivider
+      : matchedDescriptor?.layout === 'inbox'
+        ? true
+        : undefined;
+
   const workspaceNode = shell?.renderWorkspaceShell ? (
     (shell.renderWorkspaceShell({ runtime, children: pageContent }) as ReactNode)
   ) : (
-    <DefaultAppShellFrame fullBleed={Boolean(matchedDescriptor?.fullBleed)}>
+    <DefaultAppShellFrame fullBleed={routeFullBleed} headerDivider={routeHeaderDivider}>
       {pageContent}
     </DefaultAppShellFrame>
   );

@@ -206,8 +206,11 @@ button.search { cursor: pointer; }
 .root[data-variant="inset"] .main::after { position: absolute; inset: 0; z-index: 20; border: 1px solid var(--border); border-radius: calc(var(--radius-control) - 2px); content: ""; pointer-events: none; }
 .root[data-variant="inset"] .main > * { position: relative; z-index: 1; }
 
-.header { flex: none; border-bottom: 0; font-size: var(--text-sm); }
+.header { flex: none; border-bottom: 0; font-size: var(--text-sm); background: var(--ss-main); }
+.header[data-divider="true"] { border-bottom: 1px solid var(--border-subtle); }
 .headerRow { display: flex; height: 44px; min-width: 0; align-items: center; gap: 8px; padding: 0 12px 0 var(--shell-pad-x); }
+.backButton { --focus-outline-offset: -2px; display: inline-grid; width: 28px; height: 28px; flex: none; place-items: center; margin-left: -4px; border: 0; border-radius: calc(var(--radius-control) - 8px); padding: 0; background: transparent; color: var(--text-secondary); cursor: pointer; transition: background-color var(--duration-fast) var(--ease-standard), color var(--duration-fast) var(--ease-standard); }
+.backButton:active { background: var(--ss-active); color: var(--foreground); }
 /* Padded by the crumb button's negative margin, so its hover fill is not clipped by the overflow. */
 .crumbs { display: flex; flex: 1; min-width: 0; align-items: center; gap: 6px; margin: 0 -6px; padding: 0 6px; overflow: hidden; white-space: nowrap; }
 .crumb { display: inline-flex; min-width: 0; flex: 0 1 auto; align-items: center; gap: 6px; }
@@ -215,7 +218,7 @@ button.search { cursor: pointer; }
 .crumbButton { --focus-outline-offset: -2px; border: 0; border-radius: calc(var(--radius-control) - 8px); margin: 0 -6px; padding: 4px 6px; background: transparent; cursor: pointer; }
 .crumbButton:active { background: var(--ss-active); color: var(--foreground); }
 .crumbSep { flex: none; color: var(--text-muted); opacity: .7; }
-.title { min-width: 0; overflow: hidden; font-weight: 500; text-overflow: ellipsis; }
+.title { margin: 0; min-width: 0; overflow: hidden; font-family: var(--font-display); font-size: var(--text-base); font-weight: 500; line-height: 1.25; color: var(--foreground); text-overflow: ellipsis; white-space: nowrap; }
 .meta { flex: none; color: var(--text-muted); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
 .headerActions { display: flex; flex: none; align-items: center; gap: 8px; margin-left: auto; }
 .headerBelow { padding: 0 var(--shell-pad-x); }
@@ -333,6 +336,7 @@ button.search { cursor: pointer; }
   .cardClose:hover { background: var(--ss-hover); color: var(--foreground); }
   .account:not([data-static]):hover { background: var(--ss-hover); }
   .crumbButton:hover { background: var(--ss-hover); color: var(--foreground); }
+  .backButton:hover { background: var(--ss-hover); color: var(--foreground); }
   .iconButton:hover { background: var(--ss-hover); color: var(--foreground); }
   .button[data-variant="primary"]:hover:not(:disabled) { opacity: .91; box-shadow: var(--shadow-resting); }
   .button[data-variant="secondary"]:hover:not(:disabled) { background: var(--surface-muted); box-shadow: var(--shadow-resting); }

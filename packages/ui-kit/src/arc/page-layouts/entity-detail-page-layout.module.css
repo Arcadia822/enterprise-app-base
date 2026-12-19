@@ -9,121 +9,11 @@
   color: var(--foreground);
 }
 
-.topBar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-3);
-  min-height: 48px;
-  padding: var(--space-2) var(--space-5);
-  border-bottom: 1px solid var(--border-subtle);
-  background: var(--surface);
-  flex-wrap: wrap;
-}
-
-.breadcrumbNav {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-2);
-  min-width: 0;
-  flex: 1 1 auto;
-  flex-wrap: wrap;
-}
-
-.backBtn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 28px;
-  height: 28px;
-  padding: 0;
-  border: 0;
-  border-radius: calc(var(--radius-control) - var(--space-1));
-  background: transparent;
-  color: var(--text-secondary);
-  cursor: pointer;
-  transition:
-    background-color var(--duration-fast) var(--ease-standard),
-    color var(--duration-fast) var(--ease-standard);
-}
-
-.backBtn:focus-visible {
-  outline: 2px solid var(--ring, var(--accent-strong));
-  outline-offset: -2px;
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .backBtn:hover {
-    background: color-mix(in oklab, var(--foreground) 5%, transparent);
-    color: var(--foreground);
-  }
-}
-
-.crumbList {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-1);
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  min-width: 0;
-  flex-wrap: wrap;
-}
-
-.crumbItem {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-1);
-  min-width: 0;
-  font-size: var(--text-sm);
-}
-
-.crumbLink {
-  border: 0;
-  padding: 2px 6px;
-  border-radius: calc(var(--radius-control) - var(--space-1));
-  background: transparent;
-  color: var(--text-secondary);
-  font: inherit;
-  cursor: pointer;
-  white-space: nowrap;
-  transition:
-    background-color var(--duration-fast) var(--ease-standard),
-    color var(--duration-fast) var(--ease-standard);
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .crumbLink:hover {
-    background: color-mix(in oklab, var(--foreground) 4.5%, transparent);
-    color: var(--foreground);
-  }
-}
-
-.crumbCurrent {
-  color: var(--foreground);
-  font-weight: 500;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.crumbSep {
-  color: var(--text-muted);
-  flex: none;
-}
-
-.topActions {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-2);
-  flex: none;
-}
-
 .banners {
   display: flex;
   flex-direction: column;
   gap: var(--space-2);
-  padding: var(--space-3) var(--space-5) 0;
+  padding: var(--space-3) var(--shell-pad-x, 20px) 0;
 }
 
 .body {
@@ -139,7 +29,7 @@
   flex-direction: column;
   gap: var(--space-5);
   min-width: 0;
-  padding: var(--space-5);
+  padding: var(--space-4) var(--shell-pad-x, 20px) var(--space-6);
 }
 
 .entityHeader {
@@ -170,12 +60,19 @@
   line-height: 1.25;
 }
 
+.inlineActions {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex: none;
+}
+
 .propertiesRail {
   display: flex;
   flex-direction: column;
   gap: var(--space-4);
   min-width: 0;
-  padding: var(--space-5);
+  padding: var(--space-4) var(--shell-pad-x, 20px) var(--space-6);
   border-left: 1px solid var(--border-subtle);
   background: var(--surface);
 }
@@ -234,12 +131,5 @@
   .propertiesRail {
     border-left: 0;
     border-top: 1px solid var(--border-subtle);
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .backBtn,
-  .crumbLink {
-    transition: none;
   }
 }

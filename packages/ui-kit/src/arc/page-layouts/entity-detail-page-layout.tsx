@@ -1,7 +1,6 @@
 "use client";
 
 import type { ReactNode } from "react";
-import { ArrowLeft, ChevronRight } from "lucide-react";
 import styles from "./entity-detail-page-layout.module.css";
 
 export interface EntityBreadcrumbItem {
@@ -19,9 +18,12 @@ export interface EntityPropertyItem {
 }
 
 export interface EntityDetailPageLayoutProps {
-  /** Breadcrumb trail shown in the top navigation bar. */
-  readonly breadcrumbs: readonly EntityBreadcrumbItem[];
-  /** Optional back handler rendered as a compact arrow button before the breadcrumbs. */
+  /**
+   * Breadcrumb trail hoisted into the AppShell single-line header when rendered via @local-bi/app-shell/layouts.
+   * EntityDetailPageLayout itself never renders a duplicate second header bar inside the page body.
+   */
+  readonly breadcrumbs?: readonly EntityBreadcrumbItem[];
+  /** Optional back handler hoisted into the AppShell single-line header. */
   readonly onBack?: () => void;
   readonly backLabel?: string;
   readonly breadcrumbAriaLabel?: string;
@@ -29,9 +31,11 @@ export interface EntityDetailPageLayoutProps {
   readonly title: ReactNode;
   /** Optional inline badges rendered next to the single-line entity title. */
   readonly badges?: ReactNode;
-  /** Optional right-aligned actions in the top breadcrumb bar. */
+  /** Optional right-aligned actions hoisted into the AppShell single-line header (or rendered inline if inlineActions is set). */
   readonly actions?: ReactNode;
-  /** Optional status/error banners displayed cleanly below the top bar. */
+  /** Optional secondary actions kept inline next to the entity title inside the left main column. */
+  readonly inlineActions?: ReactNode;
+  /** Optional status/error banners displayed cleanly at the top of the detail body. */
   readonly banners?: ReactNode;
   /** Primary left column content. */
   readonly children: ReactNode;
@@ -47,13 +51,9 @@ export interface EntityDetailPageLayoutProps {
 }
 
 export function EntityDetailPageLayout({
-  breadcrumbs,
-  onBack,
-  backLabel = "Back",
-  breadcrumbAriaLabel = "Breadcrumb",
   title,
   badges,
-  actions,
+  inlineActions,
   banners,
   children,
   propertiesHeading,
@@ -69,59 +69,6 @@ export function EntityDetailPageLayout({
       data-layout="entity-detail"
       data-testid={testId}
     >
-      <div className={styles.topBar} data-testid="entity-detail-topbar">
-        <nav className={styles.breadcrumbNav} aria-label={breadcrumbAriaLabel}>
-          {onBack ? (
-            <button
-              type="button"
-              className={styles.backBtn}
-              onClick={onBack}
-              aria-label={backLabel}
-              data-testid="entity-detail-back-btn"
-            >
-              <ArrowLeft size={15} strokeWidth={1.75} aria-hidden="true" />
-            </button>
-          ) : null}
-          <ol className={styles.crumbList}>
-            {breadcrumbs.map((crumb, index) => {
-              const isLast = index === breadcrumbs.length - 1;
-              return (
-                <li key={crumb.id} className={styles.crumbItem}>
-                  {index > 0 ? (
-                    <ChevronRight
-                      size={13}
-                      strokeWidth={1.75}
-                      className={styles.crumbSep}
-                      aria-hidden="true"
-                    />
-                  ) : null}
-                  {crumb.onSelect && !isLast ? (
-                    <button
-                      type="button"
-                      className={styles.crumbLink}
-                      onClick={crumb.onSelect}
-                      data-testid={crumb.testId}
-                    >
-                      {crumb.label}
-                    </button>
-                  ) : (
-                    <span
-                      className={styles.crumbCurrent}
-                      aria-current={isLast ? "page" : undefined}
-                      data-testid={crumb.testId}
-                    >
-                      {crumb.label}
-                    </span>
-                  )}
-                </li>
-              );
-            })}
-          </ol>
-        </nav>
-
-        {actions ? <div className={styles.topActions}>{actions}</div> : null}
-      </div>
-
       {banners ? <div className={styles.banners}>{banners}</div> : null}
 
       <div className={styles.body}>
@@ -131,6 +78,7 @@ export function EntityDetailPageLayout({
               <h2 className={styles.entityTitle}>{title}</h2>
               {badges}
             </div>
+            {inlineActions ? <div className={styles.inlineActions}>{inlineActions}</div> : null}
           </div>
           {children}
         </div>

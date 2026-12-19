@@ -9,6 +9,8 @@ export * from './arc/saved-view-tabs/index.ts';
 export * from './arc/master-detail-layout/index.ts';
 export * from './arc/nav-tabs/index.ts';
 export * from './arc/page-layouts/index.ts';
+export * from './arc/lightbox-gallery/index.ts';
+export * from './arc/image-compare/index.ts';
 export * from './arc/blocks/agent-routines/agent-routines-data.ts';
 export * from './arc/entity-relation/index.ts';
 export type {

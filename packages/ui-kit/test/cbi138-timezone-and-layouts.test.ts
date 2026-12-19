@@ -108,7 +108,11 @@ describe('CBI-138: @local-bi/ui-kit timezone i18n, Ghost NavTabs, and 3 standard
     );
     assert.match(detailHtml, /data-layout="entity-detail"/);
     assert.match(detailHtml, /entity-detail-properties-rail/);
-    assert.match(detailHtml, /aria-label="面包屑导航"/);
+    assert.doesNotMatch(
+      detailHtml,
+      /entity-detail-topbar/,
+      'EntityDetailPageLayout must not render a duplicate inner topBar (AppShell owns single-line breadcrumb header)',
+    );
     assert.match(detailHtml, /aria-label="工单属性"/);
 
     // P2-1 regression: NavTabs keeps a reachable tabIndex="0" stop even if value does not match an enabled item

@@ -137,10 +137,16 @@ export interface DomainShellRouteRenderContext {
   readonly navigate: (routeOrPath: string) => void;
 }
 
+export type DomainShellRouteLayout = 'default' | 'inbox' | 'table' | 'detail';
+
 export interface DomainShellRouteDescriptor {
   readonly id: string;
   readonly path?: string;
   readonly fullBleed?: boolean;
+  /** Optional page layout archetype hint for shell chrome (e.g. 'inbox' shows header divider and full-bleed split pane). */
+  readonly layout?: DomainShellRouteLayout;
+  /** Explicit override for the AppShell main header bottom divider (defaults to true only for 'inbox' layout). */
+  readonly headerDivider?: boolean;
   readonly render: (ctx: DomainShellRouteRenderContext) => unknown;
 }
 

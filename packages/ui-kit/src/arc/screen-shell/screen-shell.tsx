@@ -4,7 +4,7 @@ import { Fragment, createContext, isValidElement, useCallback, useContext, useEf
 import type { ButtonHTMLAttributes, ComponentType, CSSProperties, KeyboardEvent as ReactKeyboardEvent, PointerEvent as ReactPointerEvent, ReactNode } from "react";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import type { Transition } from "motion/react";
-import { Check, ChevronDown, ChevronRight, ChevronsUpDown, Hash, Menu, PanelLeft, PanelRight, Plus, Search, X } from "lucide-react";
+import { ArrowLeft, Check, ChevronDown, ChevronRight, ChevronsUpDown, Hash, Menu, PanelLeft, PanelRight, Plus, Search, X } from "lucide-react";
 import { motionTokens } from "../lib/motion-tokens";
 import { Avatar as ArcAvatar } from "../avatar/avatar";
 import { Kbd } from "../kbd/kbd";
@@ -131,21 +131,33 @@ export interface ScreenShellAccount {
 
 export interface ScreenShellCrumb {
   id: string;
-  label: string;
+  label: ReactNode;
   /** Makes the crumb a button. */
   onSelect?: () => void;
+  /** Optional data-testid applied to the breadcrumb button or label. */
+  testId?: string;
 }
 
 export interface ScreenShellHeader {
   /** The current page. The last thing in the trail. */
   title: ReactNode;
-  breadcrumbs?: ScreenShellCrumb[];
+  /** Optional data-testid applied to the current page title in the header. */
+  titleTestId?: string;
+  /** Optional back button rendered before the breadcrumb trail. */
+  onBack?: () => void;
+  /** Accessible label for the back button (default "Back" / "返回"). */
+  backLabel?: string;
+  breadcrumbs?: readonly ScreenShellCrumb[];
+  /** Accessible label for the breadcrumb navigation landmark. */
+  breadcrumbAriaLabel?: string;
   /** Quiet text after the title, such as "12 issues". */
   meta?: ReactNode;
   /** Right aligned controls. ScreenShellButton fits the header height. */
   actions?: ReactNode;
   /** A row under the bar, for tabs or filters. */
   below?: ReactNode;
+  /** Whether to draw the bottom hairline divider under the header bar (default false). */
+  divider?: boolean;
 }
 
 export interface ScreenShellPanel {
@@ -740,7 +752,7 @@ export function ScreenShell({
   };
 
   const headerNode = header == null || header === false ? null : isHeaderConfig(header)
-    ? <HeaderBar header={header} panelToggle={panel && panel.toggle !== false ? { open: panelOpen, onToggle: () => setPanelOpen(!panelOpen), label: panel.label ?? "Details" } : null} />
+    ? <HeaderBar header={header} isZh={isZh} panelToggle={panel && panel.toggle !== false ? { open: panelOpen, onToggle: () => setPanelOpen(!panelOpen), label: panel.label ?? "Details" } : null} />
     : header;
 
   return <ShellContext.Provider value={context}>
@@ -1033,18 +1045,40 @@ function SidebarCards({ cards, hidden, reduce }: { cards: ScreenShellCards; hidd
   </AnimatePresence>;
 }
 
-function HeaderBar({ header, panelToggle }: { header: ScreenShellHeader; panelToggle: { open: boolean; onToggle: () => void; label: string } | null }) {
-  return <header className={styles.header}>
+function HeaderBar({ header, isZh, panelToggle }: { header: ScreenShellHeader; isZh: boolean; panelToggle: { open: boolean; onToggle: () => void; label: string } | null }) {
+  const backLabel = header.backLabel ?? (isZh ? "返回" : "Back");
+  const breadcrumbAriaLabel = header.breadcrumbAriaLabel ?? (isZh ? "面包屑导航" : "Breadcrumb");
+  const hasCrumbs = Boolean(header.breadcrumbs && header.breadcrumbs.length > 0);
+  return <header className={styles.header} data-divider={header.divider === true ? "true" : header.divider === false ? "false" : undefined} data-testid="app-shell-header">
     <div className={styles.headerRow}>
       <ScreenShellMenuButton />
-      <nav className={styles.crumbs} aria-label="Breadcrumb">
-        {header.breadcrumbs?.map(crumb => <span key={crumb.id} className={styles.crumb}>
-          {crumb.onSelect ? <button type="button" className={styles.crumbButton} onClick={crumb.onSelect}>{crumb.label}</button> : <span className={styles.crumbText}>{crumb.label}</span>}
-          <ChevronRight size={13} strokeWidth={1.75} className={styles.crumbSep} aria-hidden="true" />
-        </span>)}
-        <span className={styles.title} aria-current="page">{header.title}</span>
-        {header.meta && <span className={styles.meta}>{header.meta}</span>}
-      </nav>
+      {header.onBack && (
+        <button
+          type="button"
+          className={styles.backButton}
+          onClick={header.onBack}
+          aria-label={backLabel}
+          title={backLabel}
+          data-testid="shell-header-back-btn"
+        >
+          <ArrowLeft size={15} strokeWidth={1.75} aria-hidden="true" />
+        </button>
+      )}
+      {hasCrumbs ? (
+        <nav className={styles.crumbs} aria-label={breadcrumbAriaLabel} data-testid="shell-header-breadcrumbs">
+          {header.breadcrumbs?.map(crumb => <span key={crumb.id} className={styles.crumb}>
+            {crumb.onSelect ? <button type="button" className={styles.crumbButton} data-testid={crumb.testId} onClick={crumb.onSelect}>{crumb.label}</button> : <span className={styles.crumbText} data-testid={crumb.testId}>{crumb.label}</span>}
+            <ChevronRight size={13} strokeWidth={1.75} className={styles.crumbSep} aria-hidden="true" />
+          </span>)}
+          <h1 className={styles.title} aria-current="page" data-testid={header.titleTestId}>{header.title}</h1>
+          {header.meta && <span className={styles.meta}>{header.meta}</span>}
+        </nav>
+      ) : (
+        <div className={styles.crumbs}>
+          <h1 className={styles.title} data-testid={header.titleTestId}>{header.title}</h1>
+          {header.meta && <span className={styles.meta}>{header.meta}</span>}
+        </div>
+      )}
       {(header.actions || panelToggle) && <div className={styles.headerActions}>
         {header.actions}
         {panelToggle && <button type="button" className={styles.iconButton} aria-label={panelToggle.open ? `Hide ${panelToggle.label.toLowerCase()}` : `Show ${panelToggle.label.toLowerCase()}`} aria-pressed={panelToggle.open} onClick={panelToggle.onToggle}><PanelRight size={16} strokeWidth={1.75} aria-hidden="true" /></button>}

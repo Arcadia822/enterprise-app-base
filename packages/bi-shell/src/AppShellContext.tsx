@@ -3,9 +3,12 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type ReactNode,
 } from 'react';
 import type {
@@ -37,6 +40,78 @@ import {
 } from './routing/route-state.ts';
 import type { SettingsSectionId } from './components/SettingsModal.tsx';
 
+export interface AppShellBreadcrumbItem {
+  readonly id: string;
+  readonly label: ReactNode;
+  readonly onSelect?: () => void;
+  readonly testId?: string;
+}
+
+export interface AppShellHeaderConfig {
+  /** Override single-line header title (defaults to plugin.getPageTitle). */
+  readonly title?: ReactNode;
+  readonly titleTestId?: string;
+  /** Optional back button rendered before breadcrumbs in the single-line header. */
+  readonly onBack?: () => void;
+  readonly backLabel?: string;
+  /** Parent breadcrumb trail rendered natively inside ScreenShell's single-line header. */
+  readonly breadcrumbs?: readonly AppShellBreadcrumbItem[];
+  readonly breadcrumbAriaLabel?: string;
+  /** Optional quiet metadata rendered beside the title. */
+  readonly meta?: ReactNode;
+  /** Optional right-aligned page actions rendered in the AppShell header before shell controls. */
+  readonly actions?: ReactNode;
+  /** Optional explicit override for the AppShell header bottom divider (default false; true for inbox). */
+  readonly divider?: boolean;
+}
+
+interface HeaderOverrideEntry {
+  readonly ownerId: string;
+  readonly config: AppShellHeaderConfig;
+}
+
+class AppShellHeaderStore {
+  private entries: HeaderOverrideEntry[] = [];
+  private snapshot: AppShellHeaderConfig | null = null;
+  private listeners = new Set<() => void>();
+
+  readonly getSnapshot = (): AppShellHeaderConfig | null => this.snapshot;
+
+  readonly subscribe = (listener: () => void): (() => void) => {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  };
+
+  readonly setOverride = (ownerId: string, config: AppShellHeaderConfig | null): void => {
+    let nextEntries: HeaderOverrideEntry[];
+    if (config === null) {
+      if (!this.entries.some((entry) => entry.ownerId === ownerId)) {
+        return;
+      }
+      nextEntries = this.entries.filter((entry) => entry.ownerId !== ownerId);
+    } else {
+      const existingIdx = this.entries.findIndex((entry) => entry.ownerId === ownerId);
+      if (existingIdx >= 0) {
+        if (this.entries[existingIdx]!.config === config) {
+          return;
+        }
+        nextEntries = [...this.entries];
+        nextEntries[existingIdx] = { ownerId, config };
+      } else {
+        nextEntries = [...this.entries, { ownerId, config }];
+      }
+    }
+    this.entries = nextEntries;
+    this.snapshot =
+      nextEntries.length > 0 ? nextEntries[nextEntries.length - 1]!.config : null;
+    for (const listener of this.listeners) {
+      listener();
+    }
+  };
+}
+
 export interface AppShellContextValue extends ShellAppearanceController {
   readonly plugin: BiDomainPlugin;
   readonly runtime: BiShellRuntimeContext;
@@ -57,6 +132,11 @@ export interface AppShellContextValue extends ShellAppearanceController {
   readonly favorites: readonly ShellFavoriteEntry[];
   readonly toggleFavorite: (entry: ShellFavoriteEntry) => void;
   readonly isFavorited: (favoriteId: string) => boolean;
+  /** Subscribe to page-level single-line header overrides without re-rendering AppShellProvider. */
+  readonly subscribeHeaderConfig: (listener: () => void) => () => void;
+  readonly getHeaderConfigSnapshot: () => AppShellHeaderConfig | null;
+  /** Register or update a page-scoped header override keyed by ownerId (safe across route transitions). */
+  readonly setHeaderOverride: (ownerId: string, config: AppShellHeaderConfig | null) => void;
 }
 
 const AppShellContext = createContext<AppShellContextValue | null>(null);
@@ -138,6 +218,11 @@ export function AppShellProvider({
   const [favorites, setFavorites] = useState<readonly ShellFavoriteEntry[]>([]);
   const favoritesRef = useRef<readonly ShellFavoriteEntry[]>(favorites);
   favoritesRef.current = favorites;
+  const headerStoreRef = useRef<AppShellHeaderStore | null>(null);
+  if (!headerStoreRef.current) {
+    headerStoreRef.current = new AppShellHeaderStore();
+  }
+  const headerStore = headerStoreRef.current;
 
   useEffect(() => {
     setLoc(readWindowLocation());
@@ -319,6 +404,9 @@ export function AppShellProvider({
       favorites,
       toggleFavorite,
       isFavorited,
+      subscribeHeaderConfig: headerStore.subscribe,
+      getHeaderConfigSnapshot: headerStore.getSnapshot,
+      setHeaderOverride: headerStore.setOverride,
     }),
     [
       agentDialogOpen,
@@ -326,6 +414,7 @@ export function AppShellProvider({
       clearRememberedAccount,
       closeSettings,
       favorites,
+      headerStore,
       isFavorited,
       loc.pathname,
       loc.search,
@@ -366,4 +455,41 @@ export function useAppShell(): AppShellContextValue {
 
 export function useOptionalAppShell(): AppShellContextValue | null {
   return useContext(AppShellContext);
+}
+
+const useIsoLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect;
+
+const NOOP_SUBSCRIBE = () => () => {};
+const NULL_SNAPSHOT = () => null;
+
+/** Subscribe to the active AppShell single-line header override without re-rendering AppShellProvider. */
+export function useAppShellHeaderConfig(): AppShellHeaderConfig | null {
+  const shell = useOptionalAppShell();
+  return useSyncExternalStore(
+    shell ? shell.subscribeHeaderConfig : NOOP_SUBSCRIBE,
+    shell ? shell.getHeaderConfigSnapshot : NULL_SNAPSHOT,
+    NULL_SNAPSHOT,
+  );
+}
+
+/**
+ * Declaratively push single-line header breadcrumbs, back navigation, right actions, or divider state
+ * into the enclosing AppShell header. Automatically cleans up on unmount without clobbering sibling pages.
+ */
+export function useAppShellHeader(config: AppShellHeaderConfig | null): void {
+  const shell = useOptionalAppShell();
+  const ownerId = useId();
+  const setHeaderOverride = shell?.setHeaderOverride;
+
+  useIsoLayoutEffect(() => {
+    if (!setHeaderOverride) return;
+    setHeaderOverride(ownerId, config);
+  }, [config, ownerId, setHeaderOverride]);
+
+  useIsoLayoutEffect(() => {
+    if (!setHeaderOverride) return;
+    return () => {
+      setHeaderOverride(ownerId, null);
+    };
+  }, [ownerId, setHeaderOverride]);
 }

@@ -1,15 +1,20 @@
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
 import type { BiShellRuntimeContext, Locale } from '@local-bi/contracts';
+import {
+  DataTablePageLayout,
+  EntityDetailPageLayout,
+  ImageCompare,
+  InboxListItem,
+  InboxPageLayout,
+  LightboxGallery,
+  type DataTableColumn,
+  type EntityPropertyItem,
+  type LightboxImage,
+  type SavedViewCustomItem,
+} from '@local-bi/app-shell/layouts';
 import { AppPermissionsPage } from '@local-bi/app-shell/permissions';
 import { formatDisplayAmount, maskDisplayValue } from '@local-bi/app-shell/shell';
-import {
-  DisplayMenu,
-  FilterBar,
-  type ActiveFilterCondition,
-  type DisplayColumnItem,
-  type FilterFieldDef,
-  type TableDensity,
-} from '@local-bi/app-shell/workbench';
+import type { ActiveFilterCondition, FilterFieldDef } from '@local-bi/app-shell/workbench';
 import { Badge } from '@local-bi/ui-kit/arc/badge/badge.tsx';
 import { Button } from '@local-bi/ui-kit/arc/button/button.tsx';
 import { ScrollArea } from '@local-bi/ui-kit/arc/scroll-area';
@@ -35,6 +40,16 @@ export interface TemplateClientRecord {
   readonly owner_name: string;
   readonly metric_value: number;
   readonly biz_date: string;
+}
+
+type TemplateRecordRow = { readonly [K in keyof TemplateClientRecord]: TemplateClientRecord[K] };
+
+interface SavedTemplateView {
+  readonly id: string;
+  readonly name: string;
+  readonly search: string;
+  readonly conditions: ActiveFilterCondition[];
+  readonly groupBy: string;
 }
 
 const INITIAL_FALLBACK_RECORDS: readonly TemplateClientRecord[] = [
@@ -92,11 +107,74 @@ const INITIAL_FALLBACK_RECORDS: readonly TemplateClientRecord[] = [
   },
 ];
 
+function makeSampleSvgDataUri(
+  title: string,
+  subtitle: string,
+  accent: string,
+  bgStart: string,
+  bgEnd: string,
+): string {
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="800" viewBox="0 0 1200 800"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="${bgStart}"/><stop offset="100%" stop-color="${bgEnd}"/></linearGradient></defs><rect width="1200" height="800" fill="url(#g)"/><rect x="72" y="72" width="1056" height="656" rx="28" fill="none" stroke="${accent}" stroke-opacity="0.35" stroke-width="4"/><circle cx="960" cy="240" r="96" fill="${accent}" fill-opacity="0.18"/><rect x="132" y="180" width="420" height="24" rx="12" fill="${accent}" fill-opacity="0.55"/><rect x="132" y="232" width="300" height="16" rx="8" fill="${accent}" fill-opacity="0.3"/><text x="132" y="520" font-family="system-ui, sans-serif" font-size="52" font-weight="600" fill="#f8fafc">${title}</text><text x="132" y="582" font-family="system-ui, sans-serif" font-size="28" fill="#cbd5e1">${subtitle}</text></svg>`;
+  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+}
+
+function buildRecordSampleImages(record: TemplateClientRecord, locale: Locale): readonly LightboxImage[] {
+  const isZh = locale === 'zh';
+  return [
+    {
+      id: `${record.id}-before`,
+      src: makeSampleSvgDataUri(
+        `${record.id} · ${isZh ? '整改前现场' : 'Before Check'}`,
+        `${record.title} · ${record.biz_date}`,
+        '#f59e0b',
+        '#1e293b',
+        '#0f172a',
+      ),
+      width: 1200,
+      height: 800,
+      alt: `${record.title} before`,
+      title: isZh ? '整改前现场记录' : 'Before Remediation',
+      caption: `${record.id} · ${record.biz_date}`,
+    },
+    {
+      id: `${record.id}-after`,
+      src: makeSampleSvgDataUri(
+        `${record.id} · ${isZh ? '整改后复核' : 'After Check'}`,
+        `${record.title} · ${record.org_unit}`,
+        '#10b981',
+        '#0f2922',
+        '#064e3b',
+      ),
+      width: 1200,
+      height: 800,
+      alt: `${record.title} after`,
+      title: isZh ? '整改后复核记录' : 'After Remediation',
+      caption: `${record.id} · ${record.org_unit}`,
+    },
+    {
+      id: `${record.id}-detail`,
+      src: makeSampleSvgDataUri(
+        `${record.id} · ${isZh ? '细部核验' : 'Detail View'}`,
+        `${record.owner_name} · ${record.status}`,
+        '#38bdf8',
+        '#172554',
+        '#0f172a',
+      ),
+      width: 1200,
+      height: 800,
+      alt: `${record.title} detail`,
+      title: isZh ? '细部核验附件' : 'Detail Attachment',
+      caption: `${record.id} · ${record.status}`,
+    },
+  ];
+}
+
 const WORKBENCH_COPY: Record<
   Locale,
   {
     readonly overviewIntro: string;
     readonly openRecordsCta: string;
+    readonly openInboxCta: string;
     readonly openPermissionsCta: string;
     readonly createTitle: string;
     readonly fieldTitle: string;
@@ -127,25 +205,40 @@ const WORKBENCH_COPY: Record<
     readonly deptLabel: string;
     readonly allDepts: string;
     readonly searchDslPlaceholder: string;
+    readonly viewAll: string;
+    readonly viewOpen: string;
+    readonly viewClosed: string;
+    readonly layoutTable: string;
+    readonly layoutInbox: string;
+    readonly groupNone: string;
+    readonly summaryMetricTotal: string;
+    readonly detailBack: string;
+    readonly detailBreadcrumbList: string;
+    readonly detailProperties: string;
+    readonly detailGalleryHeading: string;
+    readonly detailCompareHeading: string;
+    readonly detailBefore: string;
+    readonly detailAfter: string;
   }
 > = {
   zh: {
     overviewIntro:
-      '此模板基于 @local-bi/app-shell 声明式外壳构建，开箱支持统一登录、/device MCP 写授权、V3 权限工作台、FilterBar/DisplayMenu、受控可写 HTTP CRUD 路由与零 Parquet 通用 V3 RLS。',
-    openRecordsCta: '进入可写台账 CRUD',
-    openPermissionsCta: '打开 V3 权限管理',
-    createTitle: '新建工单记录（受控可写 HTTP 路由 + V3 动作鉴权 + 审计日志）',
+      '基于标准底座构建的起步示例：内置统一导航、数据表视图筛选与展示设置、单行面包屑详情页、双栏分屏及画廊预览。',
+    openRecordsCta: '进入工单台账',
+    openInboxCta: '打开分屏处理',
+    openPermissionsCta: '权限管理',
+    createTitle: '快速新建记录',
     fieldTitle: '标题',
-    fieldOrgUnit: '归属组织单元',
-    fieldCategory: '工单类型',
+    fieldOrgUnit: '归属组织',
+    fieldCategory: '类型',
     fieldStatus: '状态',
     fieldMetric: '指标值',
     createBtn: '新增记录',
     creatingBtn: '提交中...',
-    refreshBtn: '刷新列表',
+    refreshBtn: '刷新',
     toggleStatusBtn: '切换状态',
     deleteBtn: '删除',
-    emptyRecords: '当前筛选或 V3 RLS 权限范围内暂无可见记录。',
+    emptyRecords: '当前筛选条件下暂无可见记录。',
     searchPlaceholder: '搜索单据号、标题、组织或负责人...',
     colId: '单据号',
     colTitle: '标题',
@@ -156,20 +249,35 @@ const WORKBENCH_COPY: Record<
     colDate: '业务日期',
     colMetric: '指标值',
     colActions: '操作',
-    queryPreviewTitle: 'DuckDB-WASM 查询编译预览',
-    summarySqlLabel: '汇总立方体 SQL (summary_cube)',
-    detailSqlLabel: '明细下钻 SQL (row_detail)',
-    paramsLabel: '绑定参数',
+    queryPreviewTitle: '查询编译预览',
+    summarySqlLabel: '汇总查询',
+    detailSqlLabel: '明细查询',
+    paramsLabel: '参数',
     deptLabel: '部门筛选',
     allDepts: '全部部门',
-    searchDslPlaceholder: '搜索 DSL，例如：dept:DEPT_NORTH status:OPEN',
+    searchDslPlaceholder: '例如：dept:DEPT_NORTH status:OPEN',
+    viewAll: '全部记录',
+    viewOpen: '处理中',
+    viewClosed: '已完成',
+    layoutTable: '表格',
+    layoutInbox: '分屏',
+    groupNone: '不分组',
+    summaryMetricTotal: '指标合计',
+    detailBack: '返回台账列表',
+    detailBreadcrumbList: '工单台账',
+    detailProperties: '基础属性',
+    detailGalleryHeading: '现场照片画廊',
+    detailCompareHeading: '前后对比',
+    detailBefore: '整改前',
+    detailAfter: '整改后',
   },
   en: {
     overviewIntro:
-      'Built declaratively on @local-bi/app-shell with out-of-the-box Login, /device MCP write authorization, V3 Permissions workbench, FilterBar/DisplayMenu, controlled writable HTTP CRUD routes, and zero-Parquet generic V3 RLS.',
-    openRecordsCta: 'Open Writable Records CRUD',
-    openPermissionsCta: 'Open V3 Permissions',
-    createTitle: 'Create Work Item (Controlled Writable HTTP Route + V3 Action Authz + Audit)',
+      'Starter workspace built on the standard base with unified navigation, view tabs, advanced filters, display settings, single-line detail breadcrumbs, inbox split view, and photo lightbox.',
+    openRecordsCta: 'Open Work Items',
+    openInboxCta: 'Open Split Inbox',
+    openPermissionsCta: 'Permissions',
+    createTitle: 'Quick Create Record',
     fieldTitle: 'Title',
     fieldOrgUnit: 'Organization Unit',
     fieldCategory: 'Category',
@@ -180,7 +288,7 @@ const WORKBENCH_COPY: Record<
     refreshBtn: 'Refresh',
     toggleStatusBtn: 'Toggle Status',
     deleteBtn: 'Delete',
-    emptyRecords: 'No records visible under the active filters or V3 RLS scope.',
+    emptyRecords: 'No records visible under the active filters.',
     searchPlaceholder: 'Search ID, title, org unit, or owner...',
     colId: 'ID',
     colTitle: 'Title',
@@ -191,13 +299,27 @@ const WORKBENCH_COPY: Record<
     colDate: 'Biz Date',
     colMetric: 'Metric Value',
     colActions: 'Actions',
-    queryPreviewTitle: 'DuckDB-WASM Compiled Query Preview',
-    summarySqlLabel: 'Summary Cube SQL (summary_cube)',
-    detailSqlLabel: 'Row Detail SQL (row_detail)',
-    paramsLabel: 'Bound Params',
+    queryPreviewTitle: 'Compiled Query Preview',
+    summarySqlLabel: 'Summary Query',
+    detailSqlLabel: 'Detail Query',
+    paramsLabel: 'Params',
     deptLabel: 'Department',
     allDepts: 'All Departments',
-    searchDslPlaceholder: 'Search DSL, e.g. dept:DEPT_NORTH status:OPEN',
+    searchDslPlaceholder: 'e.g. dept:DEPT_NORTH status:OPEN',
+    viewAll: 'All Records',
+    viewOpen: 'Open',
+    viewClosed: 'Closed',
+    layoutTable: 'Table',
+    layoutInbox: 'Inbox',
+    groupNone: 'No grouping',
+    summaryMetricTotal: 'Metric Total',
+    detailBack: 'Back to work items',
+    detailBreadcrumbList: 'Work Items',
+    detailProperties: 'Properties',
+    detailGalleryHeading: 'Evidence Gallery',
+    detailCompareHeading: 'Before / After Compare',
+    detailBefore: 'Before',
+    detailAfter: 'After',
   },
 };
 
@@ -219,12 +341,6 @@ export function TemplateOverviewPage({ runtime, navigate }: TemplateOverviewPage
 
   return (
     <div className={styles.pageStack} data-testid="template-overview-page">
-      {plugin.brand.disclaimer ? (
-        <section className={styles.card}>
-          <p className={styles.mutedText}>{plugin.brand.disclaimer[locale]}</p>
-        </section>
-      ) : null}
-
       <div className={styles.kpiGrid}>
         {(plugin.sampleSummary ?? []).map((item) => (
           <div key={item.id} className={styles.kpiTile} data-tone={item.tone ?? 'neutral'}>
@@ -237,10 +353,18 @@ export function TemplateOverviewPage({ runtime, navigate }: TemplateOverviewPage
       <section className={styles.card}>
         <p className={styles.mutedText}>{copy.overviewIntro}</p>
         <div className={styles.actionRow} style={{ marginTop: '12px' }}>
-          <Button type="button" variant="primary" size="sm" onClick={() => navigate('records')}>
+          <Button type="button" variant="primary" size="sm" onClick={() => navigate('/records')}>
             {copy.openRecordsCta}
           </Button>
-          <Button type="button" variant="secondary" size="sm" onClick={() => navigate('permissions')}>
+          <Button
+            type="button"
+            variant="secondary"
+            size="sm"
+            onClick={() => navigate('/records?view=inbox')}
+          >
+            {copy.openInboxCta}
+          </Button>
+          <Button type="button" variant="ghost" size="sm" onClick={() => navigate('/permissions')}>
             {copy.openPermissionsCta}
           </Button>
         </div>
@@ -251,14 +375,25 @@ export function TemplateOverviewPage({ runtime, navigate }: TemplateOverviewPage
 
 export interface TemplateRecordsPageProps {
   readonly runtime: BiShellRuntimeContext;
+  readonly search?: string;
+  readonly navigate?: (routeOrPath: string) => void;
 }
 
-export function TemplateRecordsPage({ runtime }: TemplateRecordsPageProps) {
+export function TemplateRecordsPage({
+  runtime,
+  search = '',
+  navigate,
+}: TemplateRecordsPageProps) {
   const { plugin, locale } = runtime;
   const copy = WORKBENCH_COPY[locale];
   const privacyMasked = Boolean(runtime.privacyMask);
-  const fetchClient = runtime.fetchProtected ?? runtime.fetchImpl ?? (typeof fetch === 'function' ? fetch : undefined);
+  const fetchClient =
+    runtime.fetchProtected ?? runtime.fetchImpl ?? (typeof fetch === 'function' ? fetch : undefined);
   const requestBaseUrl = runtime.fetchProtected ? undefined : runtime.apiBaseUrl;
+
+  const urlParams = useMemo(() => new URLSearchParams(search), [search]);
+  const queryRecordId = urlParams.get('id')?.trim() || null;
+  const queryLayout = urlParams.get('view') === 'inbox' ? 'inbox' : 'table';
 
   const [records, setRecords] = useState<readonly TemplateClientRecord[]>(INITIAL_FALLBACK_RECORDS);
   const [loading, setLoading] = useState<boolean>(false);
@@ -266,26 +401,26 @@ export function TemplateRecordsPage({ runtime }: TemplateRecordsPageProps) {
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [searchValue, setSearchValue] = useState<string>('');
   const [conditions, setConditions] = useState<ActiveFilterCondition[]>([]);
-  const [density, setDensity] = useState<TableDensity>('standard');
-  const [showGridlines, setShowGridlines] = useState<boolean>(false);
-  const [sortBy, setSortBy] = useState<string>('biz_date');
-  const [sortDirection, setSortDirection] = useState<'asc' | 'desc'>('desc');
-  const [visibleColumns, setVisibleColumns] = useState<Record<string, boolean>>({
-    id: true,
-    title: true,
-    org_unit: true,
-    category: true,
-    status: true,
-    owner_name: true,
-    biz_date: true,
-    metric_value: true,
-  });
+  const [activeViewId, setActiveViewId] = useState<string>('all');
+  const [customViews, setCustomViews] = useState<readonly SavedTemplateView[]>([]);
+  const [groupBy, setGroupBy] = useState<string>('none');
+  const [activeLayout, setActiveLayout] = useState<'table' | 'inbox'>(queryLayout);
+  const [selectedRecordId, setSelectedRecordId] = useState<string | null>(queryRecordId);
+  const [inboxActiveId, setInboxActiveId] = useState<string>(INITIAL_FALLBACK_RECORDS[0]!.id);
 
   const [draftTitle, setDraftTitle] = useState<string>('');
   const [draftOrgUnit, setDraftOrgUnit] = useState<string>('org_north_ops_t1_pod_a');
   const [draftCategory, setDraftCategory] = useState<'OPS' | 'SUPPORT'>('OPS');
   const [draftStatus, setDraftStatus] = useState<'OPEN' | 'CLOSED' | 'ARCHIVED'>('OPEN');
   const [draftMetric, setDraftMetric] = useState<string>('100');
+
+  useEffect(() => {
+    setSelectedRecordId(queryRecordId);
+  }, [queryRecordId]);
+
+  useEffect(() => {
+    setActiveLayout(queryLayout);
+  }, [queryLayout]);
 
   const loadRecords = useCallback(async () => {
     if (!fetchClient || typeof window === 'undefined') {
@@ -319,6 +454,19 @@ export function TemplateRecordsPage({ runtime }: TemplateRecordsPageProps) {
   useEffect(() => {
     void loadRecords();
   }, [loadRecords]);
+
+  const openDetail = useCallback(
+    (recordId: string) => {
+      setSelectedRecordId(recordId);
+      navigate?.(`/records?id=${encodeURIComponent(recordId)}`);
+    },
+    [navigate],
+  );
+
+  const closeDetail = useCallback(() => {
+    setSelectedRecordId(null);
+    navigate?.('/records');
+  }, [navigate]);
 
   const handleCreate = async (event: FormEvent) => {
     event.preventDefault();
@@ -355,58 +503,69 @@ export function TemplateRecordsPage({ runtime }: TemplateRecordsPageProps) {
     }
   };
 
-  const handleToggleStatus = async (row: TemplateClientRecord) => {
-    if (!fetchClient) return;
-    const nextStatus = row.status === 'OPEN' ? 'CLOSED' : 'OPEN';
-    setErrorMessage(null);
-    try {
-      const res = await fetchClient(
-        resolveDomainApiUrl(`/api/domain/records/${encodeURIComponent(row.id)}`, requestBaseUrl),
-        {
-          method: 'PATCH',
-          credentials: 'include',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ status: nextStatus }),
-        },
-      );
-      if (!res.ok) {
-        const body = (await res.json().catch(() => ({}))) as { readonly message?: string };
-        if (res.status === 401) {
-          setRecords([]);
+  const handleToggleStatus = useCallback(
+    async (row: TemplateClientRecord) => {
+      if (!fetchClient) return;
+      const nextStatus = row.status === 'OPEN' ? 'CLOSED' : 'OPEN';
+      setErrorMessage(null);
+      try {
+        const res = await fetchClient(
+          resolveDomainApiUrl(`/api/domain/records/${encodeURIComponent(row.id)}`, requestBaseUrl),
+          {
+            method: 'PATCH',
+            credentials: 'include',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ status: nextStatus }),
+          },
+        );
+        if (!res.ok) {
+          const body = (await res.json().catch(() => ({}))) as { readonly message?: string };
+          if (res.status === 401) {
+            setRecords([]);
+          }
+          setErrorMessage(body.message ?? `HTTP ${res.status}`);
+          return;
         }
-        setErrorMessage(body.message ?? `HTTP ${res.status}`);
-        return;
+        await loadRecords();
+      } catch (err) {
+        setErrorMessage(err instanceof Error ? err.message : String(err));
       }
-      await loadRecords();
-    } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : String(err));
-    }
-  };
+    },
+    [fetchClient, loadRecords, requestBaseUrl],
+  );
 
-  const handleDelete = async (row: TemplateClientRecord) => {
-    if (!fetchClient) return;
-    setErrorMessage(null);
-    try {
-      const res = await fetchClient(
-        resolveDomainApiUrl(`/api/domain/records/${encodeURIComponent(row.id)}`, requestBaseUrl),
-        {
-          method: 'DELETE',
-          credentials: 'include',
-        },
-      );
-      if (!res.ok) {
-        const body = (await res.json().catch(() => ({}))) as { readonly message?: string };
-        if (res.status === 401) {
-          setRecords([]);
+  const handleDelete = useCallback(
+    async (row: TemplateClientRecord) => {
+      if (!fetchClient) return;
+      setErrorMessage(null);
+      try {
+        const res = await fetchClient(
+          resolveDomainApiUrl(`/api/domain/records/${encodeURIComponent(row.id)}`, requestBaseUrl),
+          {
+            method: 'DELETE',
+            credentials: 'include',
+          },
+        );
+        if (!res.ok) {
+          const body = (await res.json().catch(() => ({}))) as { readonly message?: string };
+          if (res.status === 401) {
+            setRecords([]);
+          }
+          setErrorMessage(body.message ?? `HTTP ${res.status}`);
+          return;
         }
-        setErrorMessage(body.message ?? `HTTP ${res.status}`);
-        return;
+        await loadRecords();
+      } catch (err) {
+        setErrorMessage(err instanceof Error ? err.message : String(err));
       }
-      await loadRecords();
-    } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : String(err));
-    }
-  };
+    },
+    [fetchClient, loadRecords, requestBaseUrl],
+  );
+
+  const selectedRecord = useMemo(
+    () => (selectedRecordId ? records.find((r) => r.id === selectedRecordId) ?? null : null),
+    [records, selectedRecordId],
+  );
 
   const filterFields = useMemo<FilterFieldDef[]>(
     () => [
@@ -423,7 +582,10 @@ export function TemplateRecordsPage({ runtime }: TemplateRecordsPageProps) {
         label: copy.fieldCategory,
         options: [
           { value: 'OPS', label: plugin.i18n?.formatEnumLabel('category', 'OPS', locale) ?? 'OPS' },
-          { value: 'SUPPORT', label: plugin.i18n?.formatEnumLabel('category', 'SUPPORT', locale) ?? 'SUPPORT' },
+          {
+            value: 'SUPPORT',
+            label: plugin.i18n?.formatEnumLabel('category', 'SUPPORT', locale) ?? 'SUPPORT',
+          },
         ],
       },
       {
@@ -431,273 +593,516 @@ export function TemplateRecordsPage({ runtime }: TemplateRecordsPageProps) {
         label: copy.fieldStatus,
         options: [
           { value: 'OPEN', label: plugin.i18n?.formatEnumLabel('status', 'OPEN', locale) ?? 'OPEN' },
-          { value: 'CLOSED', label: plugin.i18n?.formatEnumLabel('status', 'CLOSED', locale) ?? 'CLOSED' },
-          { value: 'ARCHIVED', label: plugin.i18n?.formatEnumLabel('status', 'ARCHIVED', locale) ?? 'ARCHIVED' },
+          {
+            value: 'CLOSED',
+            label: plugin.i18n?.formatEnumLabel('status', 'CLOSED', locale) ?? 'CLOSED',
+          },
+          {
+            value: 'ARCHIVED',
+            label: plugin.i18n?.formatEnumLabel('status', 'ARCHIVED', locale) ?? 'ARCHIVED',
+          },
         ],
       },
     ],
     [copy.fieldCategory, copy.fieldOrgUnit, copy.fieldStatus, locale, plugin.i18n],
   );
 
-  const displayColumns = useMemo<DisplayColumnItem[]>(
+  const tableRows = useMemo<TemplateRecordRow[]>(() => {
+    if (activeViewId === 'open') {
+      return records.filter((r) => r.status === 'OPEN');
+    }
+    if (activeViewId === 'closed') {
+      return records.filter((r) => r.status === 'CLOSED');
+    }
+    return [...records];
+  }, [activeViewId, records]);
+
+  const columns = useMemo<DataTableColumn<TemplateRecordRow>[]>(
     () => [
-      { id: 'id', label: copy.colId, primary: true, pinned: true },
-      { id: 'title', label: copy.colTitle },
-      { id: 'org_unit', label: copy.colOrg },
-      { id: 'category', label: copy.colCategory },
-      { id: 'status', label: copy.colStatus },
-      { id: 'owner_name', label: copy.colOwner },
-      { id: 'biz_date', label: copy.colDate },
-      { id: 'metric_value', label: copy.colMetric },
-    ],
-    [copy],
-  );
-
-  const filteredRecords = useMemo(() => {
-    const query = searchValue.trim().toLowerCase();
-    const list = records.filter((row) => {
-      if (query) {
-        const hay = `${row.id} ${row.title} ${row.org_unit} ${row.category} ${row.status} ${row.owner_name}`.toLowerCase();
-        if (!hay.includes(query)) return false;
-      }
-      for (const cond of conditions) {
-        if (cond.values.length === 0) continue;
-        const val = String((row as unknown as Record<string, unknown>)[cond.field] ?? '');
-        const matched = cond.values.includes(val);
-        const isNegated = cond.operator === 'not' || cond.operator === 'not_in' || cond.operator === 'neq';
-        if (isNegated ? matched : !matched) {
-          return false;
-        }
-      }
-      return true;
-    });
-
-    return [...list].sort((a, b) => {
-      const dir = sortDirection === 'asc' ? 1 : -1;
-      if (sortBy === 'metric_value') {
-        return (a.metric_value - b.metric_value) * dir;
-      }
-      const aVal = String((a as unknown as Record<string, unknown>)[sortBy] ?? '');
-      const bVal = String((b as unknown as Record<string, unknown>)[sortBy] ?? '');
-      return aVal.localeCompare(bVal) * dir;
-    });
-  }, [conditions, records, searchValue, sortBy, sortDirection]);
-
-  return (
-    <div className={styles.pageStack} data-testid="template-records-page">
-      <section className={styles.card}>
-        <h3 className={styles.cardTitle}>{copy.createTitle}</h3>
-        <form className={styles.formGrid} onSubmit={(e) => void handleCreate(e)} data-testid="template-create-form">
-          <label className={styles.fieldGroup}>
-            <span>{copy.fieldTitle}</span>
-            <input
-              type="text"
-              className={styles.input}
-              value={draftTitle}
-              onChange={(e) => setDraftTitle(e.target.value)}
-              placeholder={locale === 'zh' ? '输入工单标题' : 'Enter work item title'}
-              required
-            />
-          </label>
-
-          <label className={styles.fieldGroup}>
-            <span>{copy.fieldOrgUnit}</span>
-            <select
-              className={styles.select}
-              value={draftOrgUnit}
-              onChange={(e) => setDraftOrgUnit(e.target.value)}
-            >
-              {TEMPLATE_ORG_HIERARCHY_NODES.map((node) => (
-                <option key={node.key} value={node.key}>
-                  {node.label[locale]}
-                </option>
-              ))}
-            </select>
-          </label>
-
-          <label className={styles.fieldGroup}>
-            <span>{copy.fieldCategory}</span>
-            <select
-              className={styles.select}
-              value={draftCategory}
-              onChange={(e) => setDraftCategory(e.target.value as 'OPS' | 'SUPPORT')}
-            >
-              <option value="OPS">{plugin.i18n?.formatEnumLabel('category', 'OPS', locale) ?? 'OPS'}</option>
-              <option value="SUPPORT">{plugin.i18n?.formatEnumLabel('category', 'SUPPORT', locale) ?? 'SUPPORT'}</option>
-            </select>
-          </label>
-
-          <label className={styles.fieldGroup}>
-            <span>{copy.fieldStatus}</span>
-            <select
-              className={styles.select}
-              value={draftStatus}
-              onChange={(e) => setDraftStatus(e.target.value as 'OPEN' | 'CLOSED' | 'ARCHIVED')}
-            >
-              <option value="OPEN">{plugin.i18n?.formatEnumLabel('status', 'OPEN', locale) ?? 'OPEN'}</option>
-              <option value="CLOSED">{plugin.i18n?.formatEnumLabel('status', 'CLOSED', locale) ?? 'CLOSED'}</option>
-              <option value="ARCHIVED">{plugin.i18n?.formatEnumLabel('status', 'ARCHIVED', locale) ?? 'ARCHIVED'}</option>
-            </select>
-          </label>
-
-          <label className={styles.fieldGroup}>
-            <span>{copy.fieldMetric}</span>
-            <input
-              type="number"
-              min="0"
-              step="0.01"
-              className={styles.input}
-              value={draftMetric}
-              onChange={(e) => setDraftMetric(e.target.value)}
-            />
-          </label>
-
+      {
+        key: 'id',
+        label: copy.colId,
+        width: 120,
+        pinned: true,
+        render: (val) => <span className={styles.monoCell}>{String(val ?? '')}</span>,
+      },
+      {
+        key: 'title',
+        label: copy.colTitle,
+        width: 240,
+      },
+      {
+        key: 'org_unit',
+        label: copy.colOrg,
+        width: 200,
+      },
+      {
+        key: 'category',
+        label: copy.colCategory,
+        width: 112,
+        render: (_val, row) => (
+          <Badge size="sm" tone="neutral">
+            {plugin.i18n?.formatEnumLabel('category', row.category, locale) ?? row.category}
+          </Badge>
+        ),
+      },
+      {
+        key: 'status',
+        label: copy.colStatus,
+        width: 108,
+        render: (_val, row) => (
+          <Badge
+            size="sm"
+            tone={
+              row.status === 'OPEN' ? 'warning' : row.status === 'CLOSED' ? 'success' : 'neutral'
+            }
+          >
+            {plugin.i18n?.formatEnumLabel('status', row.status, locale) ?? row.status}
+          </Badge>
+        ),
+      },
+      {
+        key: 'owner_name',
+        label: copy.colOwner,
+        width: 132,
+        render: (_val, row) => maskDisplayValue(row.owner_name, privacyMasked, 'name'),
+      },
+      {
+        key: 'biz_date',
+        label: copy.colDate,
+        width: 120,
+        render: (val) => <span className={styles.monoCell}>{String(val ?? '')}</span>,
+      },
+      {
+        key: 'metric_value',
+        label: copy.colMetric,
+        width: 120,
+        numeric: true,
+        render: (_val, row) => (
+          <span className={styles.monoCell}>
+            {formatDisplayAmount(row.metric_value, privacyMasked)}
+          </span>
+        ),
+      },
+      {
+        key: 'source_id',
+        label: copy.colActions,
+        width: 168,
+        sortable: false,
+        render: (_val, row) => (
           <div className={styles.actionRow}>
-            <Button type="submit" variant="primary" size="sm" disabled={submitting}>
-              {submitting ? copy.creatingBtn : copy.createBtn}
-            </Button>
             <Button
               type="button"
               variant="secondary"
               size="sm"
-              disabled={loading}
-              onClick={() => void loadRecords()}
+              onClick={() => void handleToggleStatus(row)}
             >
-              {copy.refreshBtn}
+              {copy.toggleStatusBtn}
+            </Button>
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              onClick={() => void handleDelete(row)}
+            >
+              {copy.deleteBtn}
             </Button>
           </div>
-        </form>
-      </section>
+        ),
+      },
+    ],
+    [copy, handleDelete, handleToggleStatus, locale, plugin.i18n, privacyMasked],
+  );
 
-      {errorMessage ? (
-        <div className={styles.errorBanner} role="alert">
-          {errorMessage}
-        </div>
-      ) : null}
+  const metricTotal = useMemo(
+    () => tableRows.reduce((sum, item) => sum + item.metric_value, 0),
+    [tableRows],
+  );
 
-      <section className={styles.card}>
-        <FilterBar
-          locale={locale}
-          privacyMask={privacyMasked}
-          search={{
-            value: searchValue,
-            onChange: setSearchValue,
-            placeholder: copy.searchPlaceholder,
-          }}
-          fields={filterFields}
-          conditions={conditions}
-          onConditionsChange={setConditions}
-          right={
-            <DisplayMenu
-              locale={locale}
-              density={density}
-              onDensityChange={setDensity}
-              showGridlines={showGridlines}
-              onShowGridlinesChange={setShowGridlines}
-              sortOptions={[
-                { value: 'biz_date', label: copy.colDate },
-                { value: 'metric_value', label: copy.colMetric },
-                { value: 'title', label: copy.colTitle },
-              ]}
-              sortBy={sortBy}
-              sortDirection={sortDirection}
-              onSortByChange={setSortBy}
-              onSortDirectionChange={setSortDirection}
-              columns={displayColumns}
-              visibleColumns={visibleColumns}
-              onColumnVisibilityChange={(colId, visible) =>
-                setVisibleColumns((prev) => ({ ...prev, [colId]: visible }))
-              }
-            />
-          }
-        />
+  const handleSelectBuiltInView = (viewId: string) => {
+    setActiveViewId(viewId);
+    setConditions([]);
+    setSearchValue('');
+    setGroupBy('none');
+  };
 
-        {filteredRecords.length === 0 ? (
-          <p className={styles.mutedText} style={{ marginTop: '12px' }}>
-            {copy.emptyRecords}
-          </p>
-        ) : (
-          <ScrollArea axis="horizontal">
-            <table
-              className={styles.table}
-              data-density={density}
-              data-gridlines={showGridlines ? 'true' : undefined}
+  const handleSelectCustomView = (viewId: string) => {
+    const found = customViews.find((v) => v.id === viewId);
+    if (!found) return;
+    setActiveViewId(viewId);
+    setSearchValue(found.search);
+    setConditions([...found.conditions]);
+    setGroupBy(found.groupBy);
+  };
+
+  const isViewDirty =
+    searchValue.trim().length > 0 || conditions.length > 0 || groupBy !== 'none';
+
+  // Record detail mode -> single-line AppShell breadcrumb header + LightboxGallery + ImageCompare
+  if (selectedRecord) {
+    const images = buildRecordSampleImages(selectedRecord, locale);
+    const properties: readonly EntityPropertyItem[] = [
+      { key: 'id', label: copy.colId, value: <span className={styles.monoCell}>{selectedRecord.id}</span> },
+      {
+        key: 'status',
+        label: copy.colStatus,
+        value: (
+          <Badge
+            size="sm"
+            tone={selectedRecord.status === 'OPEN' ? 'warning' : 'success'}
+          >
+            {plugin.i18n?.formatEnumLabel('status', selectedRecord.status, locale) ??
+              selectedRecord.status}
+          </Badge>
+        ),
+      },
+      {
+        key: 'category',
+        label: copy.colCategory,
+        value:
+          plugin.i18n?.formatEnumLabel('category', selectedRecord.category, locale) ??
+          selectedRecord.category,
+      },
+      { key: 'org', label: copy.colOrg, value: selectedRecord.org_unit },
+      {
+        key: 'owner',
+        label: copy.colOwner,
+        value: maskDisplayValue(selectedRecord.owner_name, privacyMasked, 'name'),
+      },
+      { key: 'date', label: copy.colDate, value: selectedRecord.biz_date },
+      {
+        key: 'metric',
+        label: copy.colMetric,
+        value: formatDisplayAmount(selectedRecord.metric_value, privacyMasked),
+      },
+    ];
+
+    return (
+      <ScrollArea axis="vertical" className={styles.fullBleedScroll}>
+        <EntityDetailPageLayout
+          testId="template-record-detail-page"
+          onBack={closeDetail}
+          backLabel={copy.detailBack}
+          breadcrumbAriaLabel={locale === 'zh' ? '面包屑导航' : 'Breadcrumb'}
+          breadcrumbs={[
+            {
+              id: 'records',
+              label: copy.detailBreadcrumbList,
+              onSelect: closeDetail,
+              testId: 'template-detail-crumb-list',
+            },
+            {
+              id: selectedRecord.id,
+              label: selectedRecord.id,
+              testId: 'template-detail-crumb-current',
+            },
+          ]}
+          actions={
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              onClick={() => void handleToggleStatus(selectedRecord)}
+              data-testid="template-detail-toggle-status"
             >
-              <thead>
-                <tr>
-                  {visibleColumns.id !== false ? <th>{copy.colId}</th> : null}
-                  {visibleColumns.title !== false ? <th>{copy.colTitle}</th> : null}
-                  {visibleColumns.org_unit !== false ? <th>{copy.colOrg}</th> : null}
-                  {visibleColumns.category !== false ? <th>{copy.colCategory}</th> : null}
-                  {visibleColumns.status !== false ? <th>{copy.colStatus}</th> : null}
-                  {visibleColumns.owner_name !== false ? <th>{copy.colOwner}</th> : null}
-                  {visibleColumns.biz_date !== false ? <th>{copy.colDate}</th> : null}
-                  {visibleColumns.metric_value !== false ? (
-                    <th className={styles.numericCell}>{copy.colMetric}</th>
-                  ) : null}
-                  <th>{copy.colActions}</th>
-                </tr>
-              </thead>
-              <tbody>
-                {filteredRecords.map((row) => (
-                  <tr key={row.id}>
-                    {visibleColumns.id !== false ? <td>{row.id}</td> : null}
-                    {visibleColumns.title !== false ? <td>{row.title}</td> : null}
-                    {visibleColumns.org_unit !== false ? <td>{row.org_unit}</td> : null}
-                    {visibleColumns.category !== false ? (
-                      <td>
-                        <Badge size="sm" tone="neutral">
-                          {plugin.i18n?.formatEnumLabel('category', row.category, locale) ?? row.category}
-                        </Badge>
-                      </td>
-                    ) : null}
-                    {visibleColumns.status !== false ? (
-                      <td>
-                        <Badge
-                          size="sm"
-                          tone={row.status === 'OPEN' ? 'warning' : row.status === 'CLOSED' ? 'success' : 'neutral'}
-                        >
-                          {plugin.i18n?.formatEnumLabel('status', row.status, locale) ?? row.status}
-                        </Badge>
-                      </td>
-                    ) : null}
-                    {visibleColumns.owner_name !== false ? (
-                      <td>{maskDisplayValue(row.owner_name, privacyMasked, 'name')}</td>
-                    ) : null}
-                    {visibleColumns.biz_date !== false ? <td>{row.biz_date}</td> : null}
-                    {visibleColumns.metric_value !== false ? (
-                      <td className={styles.numericCell}>
-                        {formatDisplayAmount(row.metric_value, privacyMasked)}
-                      </td>
-                    ) : null}
-                    <td>
-                      <div className={styles.actionRow}>
-                        <Button
-                          type="button"
-                          variant="secondary"
-                          size="sm"
-                          onClick={() => void handleToggleStatus(row)}
-                        >
-                          {copy.toggleStatusBtn}
-                        </Button>
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="sm"
-                          onClick={() => void handleDelete(row)}
-                        >
-                          {copy.deleteBtn}
-                        </Button>
-                      </div>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </ScrollArea>
-        )}
-      </section>
-    </div>
+              {copy.toggleStatusBtn}
+            </Button>
+          }
+          title={selectedRecord.title}
+          badges={
+            <Badge
+              size="sm"
+              tone={selectedRecord.status === 'OPEN' ? 'warning' : 'success'}
+            >
+              {plugin.i18n?.formatEnumLabel('status', selectedRecord.status, locale) ??
+                selectedRecord.status}
+            </Badge>
+          }
+          propertiesHeading={copy.detailProperties}
+          properties={properties}
+        >
+          <section className={styles.detailSection}>
+            <h3 className={styles.cardTitle}>{copy.detailGalleryHeading}</h3>
+            <LightboxGallery
+              images={images}
+              locale={locale}
+              minColumnWidth={180}
+              gap={10}
+              testId="template-detail-lightbox"
+            />
+          </section>
+
+          <section className={styles.detailSection}>
+            <h3 className={styles.cardTitle}>{copy.detailCompareHeading}</h3>
+            <ImageCompare
+              before={<img src={images[0]!.src} alt={images[0]!.alt} />}
+              after={<img src={images[1]!.src} alt={images[1]!.alt} />}
+              labels={[copy.detailBefore, copy.detailAfter]}
+              label={copy.detailCompareHeading}
+              testId="template-detail-compare"
+            />
+          </section>
+        </EntityDetailPageLayout>
+      </ScrollArea>
+    );
+  }
+
+  // Split Inbox mode -> demonstrates AppShell header divider automatically enabled for Inbox layout
+  if (activeLayout === 'inbox') {
+    const activeItem = records.find((r) => r.id === inboxActiveId) ?? records[0] ?? null;
+    return (
+      <InboxPageLayout
+        testId="template-records-inbox"
+        actions={
+          <Button
+            type="button"
+            variant="secondary"
+            size="sm"
+            onClick={() => {
+              setActiveLayout('table');
+              navigate?.('/records');
+            }}
+            data-testid="template-switch-to-table"
+          >
+            {copy.layoutTable}
+          </Button>
+        }
+        list={records.map((item) => (
+          <InboxListItem
+            key={item.id}
+            selected={activeItem?.id === item.id}
+            onClick={() => setInboxActiveId(item.id)}
+          >
+            <div className={styles.inboxItemRow}>
+              <span className={styles.monoCell}>{item.id}</span>
+              <span className={styles.inboxItemTitle}>{item.title}</span>
+            </div>
+          </InboxListItem>
+        ))}
+        detail={
+          activeItem ? (
+            <div className={styles.pageStack}>
+              <div className={styles.toolbarRow}>
+                <h2 className={styles.cardTitle} style={{ margin: 0 }}>
+                  {activeItem.title}
+                </h2>
+                <Button
+                  type="button"
+                  variant="primary"
+                  size="sm"
+                  onClick={() => openDetail(activeItem.id)}
+                >
+                  {locale === 'zh' ? '查看完整详情' : 'Open full detail'}
+                </Button>
+              </div>
+              <p className={styles.mutedText}>
+                {activeItem.id} · {activeItem.org_unit} · {activeItem.biz_date}
+              </p>
+            </div>
+          ) : null
+        }
+      />
+    );
+  }
+
+  const customViewItems: SavedViewCustomItem[] = customViews.map((v) => ({
+    id: v.id,
+    label: v.name,
+  }));
+
+  const createStrip = (
+    <form
+      className={styles.inlineCreateBar}
+      onSubmit={(e) => void handleCreate(e)}
+      data-testid="template-create-form"
+    >
+      <input
+        type="text"
+        className={styles.input}
+        value={draftTitle}
+        onChange={(e) => setDraftTitle(e.target.value)}
+        placeholder={locale === 'zh' ? '新增记录标题...' : 'New item title...'}
+        aria-label={copy.fieldTitle}
+        required
+      />
+      <select
+        className={styles.select}
+        value={draftOrgUnit}
+        aria-label={copy.fieldOrgUnit}
+        onChange={(e) => setDraftOrgUnit(e.target.value)}
+      >
+        {TEMPLATE_ORG_HIERARCHY_NODES.map((node) => (
+          <option key={node.key} value={node.key}>
+            {node.label[locale]}
+          </option>
+        ))}
+      </select>
+      <select
+        className={styles.select}
+        value={draftCategory}
+        aria-label={copy.fieldCategory}
+        onChange={(e) => setDraftCategory(e.target.value as 'OPS' | 'SUPPORT')}
+      >
+        <option value="OPS">
+          {plugin.i18n?.formatEnumLabel('category', 'OPS', locale) ?? 'OPS'}
+        </option>
+        <option value="SUPPORT">
+          {plugin.i18n?.formatEnumLabel('category', 'SUPPORT', locale) ?? 'SUPPORT'}
+        </option>
+      </select>
+      <select
+        className={styles.select}
+        value={draftStatus}
+        aria-label={copy.fieldStatus}
+        onChange={(e) => setDraftStatus(e.target.value as 'OPEN' | 'CLOSED' | 'ARCHIVED')}
+      >
+        <option value="OPEN">
+          {plugin.i18n?.formatEnumLabel('status', 'OPEN', locale) ?? 'OPEN'}
+        </option>
+        <option value="CLOSED">
+          {plugin.i18n?.formatEnumLabel('status', 'CLOSED', locale) ?? 'CLOSED'}
+        </option>
+        <option value="ARCHIVED">
+          {plugin.i18n?.formatEnumLabel('status', 'ARCHIVED', locale) ?? 'ARCHIVED'}
+        </option>
+      </select>
+      <input
+        type="number"
+        min="0"
+        step="0.01"
+        className={styles.inputNarrow}
+        value={draftMetric}
+        aria-label={copy.fieldMetric}
+        onChange={(e) => setDraftMetric(e.target.value)}
+      />
+      <Button type="submit" variant="primary" size="sm" disabled={submitting}>
+        {submitting ? copy.creatingBtn : copy.createBtn}
+      </Button>
+    </form>
+  );
+
+  return (
+    <DataTablePageLayout<TemplateRecordRow>
+      testId="template-records-page"
+      tableTestId="template-records-table"
+      locale={locale}
+      privacyMask={privacyMasked}
+      savedViews={{
+        ariaLabel: locale === 'zh' ? '视图标签' : 'Saved views',
+        builtInViews: [
+          { id: 'all', label: copy.viewAll },
+          { id: 'open', label: copy.viewOpen },
+          { id: 'closed', label: copy.viewClosed },
+        ],
+        customViews: customViewItems,
+        activeViewId,
+        onSelectBuiltIn: handleSelectBuiltInView,
+        onSelectCustom: handleSelectCustomView,
+        onDeleteCustom: (id) => {
+          setCustomViews((prev) => prev.filter((v) => v.id !== id));
+          if (activeViewId === id) setActiveViewId('all');
+        },
+        onReorderCustom: (orderedIds) => {
+          setCustomViews((prev) => {
+            const byId = new Map(prev.map((v) => [v.id, v]));
+            return orderedIds.map((id) => byId.get(id)).filter((v): v is SavedTemplateView => Boolean(v));
+          });
+        },
+        testIdPrefix: 'template-view',
+      }}
+      search={{
+        value: searchValue,
+        onChange: setSearchValue,
+        placeholder: copy.searchPlaceholder,
+      }}
+      filterFields={filterFields}
+      conditions={conditions}
+      onConditionsChange={setConditions}
+      saveView={{
+        isDirty: isViewDirty,
+        onReset: () => handleSelectBuiltInView('all'),
+        onSave: (name) => {
+          const id = `custom-${Date.now()}`;
+          setCustomViews((prev) => [
+            ...prev,
+            { id, name, search: searchValue, conditions: [...conditions], groupBy },
+          ]);
+          setActiveViewId(id);
+        },
+        builtInNames: [copy.viewAll, copy.viewOpen, copy.viewClosed],
+        existingCustomNames: customViews.map((v) => v.name),
+      }}
+      displayMenu={{
+        layouts: [
+          { value: 'table', label: copy.layoutTable },
+          { value: 'inbox', label: copy.layoutInbox },
+        ],
+        layout: activeLayout,
+        onLayoutChange: (next) => {
+          if (next === 'inbox') {
+            setActiveLayout('inbox');
+            navigate?.('/records?view=inbox');
+          } else {
+            setActiveLayout('table');
+            navigate?.('/records');
+          }
+        },
+        groupOptions: [
+          { value: 'none', label: copy.groupNone },
+          { value: 'status', label: copy.colStatus },
+          { value: 'category', label: copy.colCategory },
+          { value: 'org_unit', label: copy.colOrg },
+        ],
+        showSummaryBarControl: true,
+      }}
+      groupBy={groupBy}
+      onGroupByChange={setGroupBy}
+      formatGroupLabel={(groupKey, _rows, field) => {
+        if (field === 'status' || field === 'category') {
+          return plugin.i18n?.formatEnumLabel(field, groupKey, locale) ?? groupKey;
+        }
+        return groupKey;
+      }}
+      actions={
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          disabled={loading}
+          onClick={() => void loadRecords()}
+        >
+          {copy.refreshBtn}
+        </Button>
+      }
+      banners={
+        <>
+          {errorMessage ? (
+            <div className={styles.errorBanner} role="alert">
+              {errorMessage}
+            </div>
+          ) : null}
+          {createStrip}
+        </>
+      }
+      rows={tableRows}
+      columns={columns}
+      rowKey="id"
+      defaultSort={{ key: 'biz_date', direction: 'desc' }}
+      defaultShowSummaryBar
+      rowCountLabel={
+        locale === 'zh' ? `${tableRows.length} 条记录` : `${tableRows.length} records`
+      }
+      summaryItems={[
+        {
+          id: 'metric_total',
+          label: copy.summaryMetricTotal,
+          value: formatDisplayAmount(metricTotal, privacyMasked),
+        },
+      ]}
+      emptyMessage={copy.emptyRecords}
+      onRowClick={(row) => openDetail(row.id)}
+      getRowTestId={(row) => `template-record-row-${row.id}`}
+    />
   );
 }
 

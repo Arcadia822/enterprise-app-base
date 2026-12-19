@@ -90,7 +90,11 @@ export const templateWebPlugin: CoreAppDomainPlugin = {
       {
         id: 'records',
         path: '/records',
-        render: ({ runtime }) => <TemplateRecordsPage runtime={runtime} />,
+        layout: 'table',
+        fullBleed: true,
+        render: ({ runtime, search, navigate }) => (
+          <TemplateRecordsPage runtime={runtime} search={search} navigate={navigate} />
+        ),
       },
       {
         id: 'permissions',
