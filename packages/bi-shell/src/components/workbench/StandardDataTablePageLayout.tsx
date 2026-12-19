@@ -1,4 +1,4 @@
-import { isValidElement, useMemo, useState, type ReactNode } from 'react';
+import { isValidElement, useMemo, useRef, useState, type ReactNode } from 'react';
 import type { Locale } from '@local-bi/contracts';
 import {
   evaluateFilterConditions,
@@ -17,7 +17,11 @@ import {
 } from '@local-bi/ui-kit/arc/page-layouts';
 import type { SortState } from '@local-bi/ui-kit/arc/sortable-data-table/sortable-data-table.tsx';
 import { Table2 } from 'lucide-react';
-import { useOptionalAppShell } from '../../AppShellContext.tsx';
+import {
+  useAppShellHeader,
+  useOptionalAppShell,
+  type AppShellHeaderConfig,
+} from '../../AppShellContext.tsx';
 import {
   DisplayMenu,
   type DisplayColumnItem,
@@ -181,6 +185,7 @@ function buildDefaultVisibility<T extends Record<string, unknown>>(
  * column visibility & drag-reordering, column resize, row density, gridlines, and summary bar.
  */
 export function StandardDataTablePageLayout<T extends Record<string, unknown>>({
+  title,
   savedViews,
   primary,
   filterBarCustom,
@@ -254,6 +259,15 @@ export function StandardDataTablePageLayout<T extends Record<string, unknown>>({
       (displayMenu !== undefined && displayMenu !== false) ||
       bitable === true,
   );
+  const effectiveFullBleed = fullBleed ?? useHelperHeader;
+
+  const shellHeaderConfig = useMemo<AppShellHeaderConfig | null>(
+    () => (effectiveFullBleed ? { fullBleed: true } : null),
+    [effectiveFullBleed],
+  );
+  useAppShellHeader(shellHeaderConfig);
+
+  const [resetWidthsKey, setResetWidthsKey] = useState(0);
 
   const [internalSearch, setInternalSearch] = useState(searchCfg?.defaultValue ?? '');
   const searchValue = searchCfg?.value !== undefined ? searchCfg.value : internalSearch;
@@ -349,14 +363,23 @@ export function StandardDataTablePageLayout<T extends Record<string, unknown>>({
     }
     return merged;
   }, [baseVisibility, columns, controlledVisibleColumns, internalVisibleColumns]);
+  const latestVisibleColumnsRef = useRef<Record<string, boolean>>(activeVisibleColumns);
+  latestVisibleColumnsRef.current = activeVisibleColumns;
+
   const handleColumnVisibilityChange = (colId: string, visible: boolean) => {
     const targetCol = columns.find((col) => col.key === colId);
+    const nextValue = targetCol?.pinned ? true : visible;
     const next: Record<string, boolean> = {
-      ...activeVisibleColumns,
-      [colId]: targetCol?.pinned ? true : visible,
+      ...latestVisibleColumnsRef.current,
+      [colId]: nextValue,
     };
+    latestVisibleColumnsRef.current = next;
     if (controlledVisibleColumns === undefined) {
-      setInternalVisibleColumns(next);
+      setInternalVisibleColumns((prev) => ({
+        ...baseVisibility,
+        ...prev,
+        [colId]: nextValue,
+      }));
     }
     onVisibleColumnsChange?.(next);
   };
@@ -431,13 +454,16 @@ export function StandardDataTablePageLayout<T extends Record<string, unknown>>({
     onGroupByChange?.(defaultGroupBy);
     if (controlledColumnOrder === undefined) setInternalColumnOrder(baseOrder);
     onColumnOrderChange?.(baseOrder);
+    latestVisibleColumnsRef.current = baseVisibility;
     if (controlledVisibleColumns === undefined) setInternalVisibleColumns(baseVisibility);
     onVisibleColumnsChange?.(baseVisibility);
     if (controlledShowSummaryBar === undefined) setInternalShowSummaryBar(defaultShowSummaryBar);
     onShowSummaryBarChange?.(defaultShowSummaryBar);
+    if (controlledSort === undefined) setInternalSort(defaultSort);
     if (defaultSort) {
-      handleSortChange(defaultSort);
+      onSortChange?.(defaultSort);
     }
+    setResetWidthsKey((k) => k + 1);
     displayCfg?.onReset?.();
   };
 
@@ -453,7 +479,7 @@ export function StandardDataTablePageLayout<T extends Record<string, unknown>>({
         groupBy={displayCfg?.groupOptions?.length ? activeGroupBy : undefined}
         onGroupByChange={displayCfg?.groupOptions?.length ? handleGroupByChange : undefined}
         sortOptions={derivedSortOptions.length > 0 ? derivedSortOptions : undefined}
-        sortBy={activeSort?.key ?? derivedSortOptions[0]?.value}
+        sortBy={activeSort?.key}
         sortDirection={activeSort?.direction ?? 'asc'}
         onSortByChange={(nextKey) =>
           handleSortChange({
@@ -497,9 +523,30 @@ export function StandardDataTablePageLayout<T extends Record<string, unknown>>({
       />
     ) : null;
 
-  const helperRightNode =
-    displayMenuNode || actions ? (
+  const helperPrimaryNode =
+    primary || tabs || title ? (
       <>
+        {title ? (
+          <span
+            style={{
+              fontFamily: 'var(--font-display)',
+              fontSize: 'var(--text-base)',
+              fontWeight: 500,
+              color: 'var(--foreground)',
+              whiteSpace: 'nowrap',
+            }}
+          >
+            {title}
+          </span>
+        ) : null}
+        {primary ?? tabs}
+      </>
+    ) : undefined;
+
+  const helperRightNode =
+    legacySearchNode || displayMenuNode || actions ? (
+      <>
+        {legacySearchNode}
         {displayMenuNode}
         {actions}
       </>
@@ -512,7 +559,7 @@ export function StandardDataTablePageLayout<T extends Record<string, unknown>>({
       locale={locale}
       labels={filterBarLabels}
       privacyMask={privacyMask}
-      primary={primary ?? tabs}
+      primary={helperPrimaryNode}
       custom={filterBarCustom}
       search={
         searchCfg
@@ -561,6 +608,7 @@ export function StandardDataTablePageLayout<T extends Record<string, unknown>>({
   return (
     <UiKitDataTablePageLayout
       {...rest}
+      title={useHelperHeader ? undefined : title}
       savedViews={savedViews}
       filterBar={filterBarNode}
       tabs={useHelperHeader ? undefined : tabs}
@@ -579,13 +627,15 @@ export function StandardDataTablePageLayout<T extends Record<string, unknown>>({
       externalSort={externalSort}
       onSortChange={handleSortChange}
       bitable={bitable ?? useHelperHeader}
-      fullBleed={fullBleed ?? useHelperHeader}
+      fullBleed={effectiveFullBleed}
       density={activeDensity}
       showGridlines={activeGridlines}
       columnOrder={activeColumnOrder}
       visibleColumns={activeVisibleColumns}
       groupBy={activeGroupBy}
       showSummaryBar={activeShowSummaryBar}
+      resetWidthsKey={resetWidthsKey}
+      locale={locale}
       emptyMessage={emptyMessage}
       emptyState={resolvedEmptyState}
     />

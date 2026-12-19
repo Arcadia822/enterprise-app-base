@@ -139,6 +139,11 @@
   border-radius: inherit;
 }
 
+.handle:focus-visible:not([data-quiet]) {
+  outline: var(--focus-outline-width, 2px) solid var(--focus-outline, var(--accent-strong));
+  outline-offset: 2px;
+}
+
 @media (hover: hover) and (pointer: fine) {
   .root:hover .handle {
     border-color: var(--border-strong);

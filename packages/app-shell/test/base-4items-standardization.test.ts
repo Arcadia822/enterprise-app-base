@@ -3,13 +3,17 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import React from 'react';
+import React, { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
 import { renderToStaticMarkup } from 'react-dom/server';
 import type { BiDomainPlugin, BiShellRuntimeContext } from '@local-bi/contracts';
 import {
+  AppShellHeaderStore,
   AppShellHost,
+  AppShellProvider,
   createDomainStorage,
   useAppShellHeader,
+  useAppShellHeaderConfig,
 } from '../src/shell.ts';
 import {
   DataTablePageLayout,
@@ -265,36 +269,321 @@ describe('BASE-STD4 Phase 1: 4-Item Layout / Table / Header / Lightbox Standardi
       /data-divider="true"/,
       'Table route keeps main header divider hidden so Helper Header sits seamlessly underneath',
     );
+
+    const detailPlugin = makeTestPlugin(
+      [
+        {
+          id: 'records',
+          path: '/records',
+          layout: 'detail',
+          render: () =>
+            React.createElement(EntityDetailPageLayout, {
+              testId: 'std-detail-route',
+              title: 'Record Detail',
+              children: React.createElement('div', null, 'Detail body'),
+            }),
+        },
+      ],
+      'records',
+    );
+    const detailRouteHtml = renderToStaticMarkup(
+      React.createElement(AppShellHost, {
+        plugin: detailPlugin,
+        runtime: makeRuntime(detailPlugin, 'zh'),
+      }),
+    );
+    assert.match(
+      detailRouteHtml,
+      /data-full-bleed="true"/,
+      'layout: detail routes must use fullBleed AppShell container to avoid double padding',
+    );
+    assert.match(
+      detailRouteHtml,
+      /data-header-hoisted="true"/,
+      'EntityDetailPageLayout inside AppShellHost must hoist header into AppShell',
+    );
+    assert.doesNotMatch(detailRouteHtml, /entity-detail-standalone-header/);
+
+    const permissionsPlugin = makeTestPlugin(
+      [
+        {
+          id: 'permissions',
+          path: '/permissions',
+          render: () => React.createElement('div', { 'data-testid': 'custom-perms' }, 'Perms'),
+        },
+      ],
+      'permissions',
+    );
+    const permsRouteHtml = renderToStaticMarkup(
+      React.createElement(AppShellHost, {
+        plugin: permissionsPlugin,
+        runtime: makeRuntime(permissionsPlugin, 'zh'),
+      }),
+    );
+    assert.match(
+      permsRouteHtml,
+      /data-full-bleed="true"/,
+      'Permissions route must default to fullBleed unless explicitly opted out',
+    );
   });
 
-  test('3. EntityDetailPageLayout removes duplicate inner topBar and exposes useAppShellHeader for single-line AppShell breadcrumbs', () => {
+  test('3. AppShellHeaderStore merges nested overrides cleanly, suppresses no-op notifications, and hoists/cleans up at runtime in DOM', () => {
     assert.equal(typeof useAppShellHeader, 'function');
 
-    const detailBodyHtml = renderToStaticMarkup(
-      React.createElement(EntityDetailPageLayout, {
-        testId: 'std-detail',
-        onBack: () => {},
-        breadcrumbs: [
-          { id: 'list', label: '台账', onSelect: () => {} },
-          { id: 'item', label: 'REC-001' },
+    // Unit test AppShellHeaderStore merging (M2: child detail inside parent Inbox)
+    const store = new AppShellHeaderStore();
+    let notifyCount = 0;
+    const unsub = store.subscribe(() => {
+      notifyCount += 1;
+    });
+    const backFn = () => {};
+    store.setOverride('child-detail', {
+      title: 'REC-001',
+      onBack: backFn,
+      breadcrumbs: [{ id: 'list', label: '台账' }],
+      fullBleed: true,
+    });
+    store.setOverride('parent-inbox', {
+      divider: true,
+      fullBleed: true,
+    });
+    const merged = store.getSnapshot();
+    assert.equal(merged?.title, 'REC-001');
+    assert.equal(merged?.divider, true);
+    assert.equal(merged?.fullBleed, true);
+    assert.equal(merged?.breadcrumbs?.length, 1);
+    assert.equal(notifyCount, 2);
+
+    // Identical re-registration must NOT re-notify subscribers
+    store.setOverride('parent-inbox', { divider: true, fullBleed: true });
+    assert.equal(notifyCount, 2);
+
+    // Unmounting child preserves parent divider
+    store.setOverride('child-detail', null);
+    assert.equal(store.getSnapshot()?.title, undefined);
+    assert.equal(store.getSnapshot()?.divider, true);
+    assert.equal(notifyCount, 3);
+
+    // Unmounting parent clears snapshot completely
+    store.setOverride('parent-inbox', null);
+    assert.equal(store.getSnapshot(), null);
+    assert.equal(notifyCount, 4);
+    unsub();
+
+    // Runtime React createRoot DOM test for useAppShellHeader hoisting, cleanup, and zero infinite loop
+    const g = globalThis as Record<string, unknown>;
+    const savedGlobals = new Map<string, unknown>();
+    const setGlobal = (k: string, v: unknown) => {
+      if (!savedGlobals.has(k)) savedGlobals.set(k, k in g ? g[k] : undefined);
+      g[k] = v;
+    };
+
+    const documentObj: Record<string, unknown> = {
+      nodeType: 9,
+      defaultView: null,
+      activeElement: null,
+      visibilityState: 'visible',
+      documentElement: null,
+      head: null,
+      body: null,
+      createElement: (tag: string) => makeEl(tag),
+      createTextNode: (text: string) => ({
+        nodeType: 3,
+        ownerDocument: documentObj,
+        textContent: text,
+        data: text,
+        parentNode: null,
+      }),
+      createComment: (text: string) => ({
+        nodeType: 8,
+        ownerDocument: documentObj,
+        textContent: text,
+        data: text,
+        parentNode: null,
+      }),
+      addEventListener() {},
+      removeEventListener() {},
+    };
+    function makeEl(tag: string): Record<string, unknown> {
+      const el: Record<string, unknown> = {
+        nodeType: 1,
+        ownerDocument: documentObj,
+        tagName: tag.toUpperCase(),
+        children: [] as unknown[],
+        parentNode: null,
+        style: {},
+        attributes: new Map<string, string>(),
+        appendChild(child: Record<string, unknown>) {
+          child.parentNode = el;
+          (el.children as unknown[]).push(child);
+          return child;
+        },
+        insertBefore(child: Record<string, unknown>) {
+          child.parentNode = el;
+          (el.children as unknown[]).push(child);
+          return child;
+        },
+        removeChild(child: Record<string, unknown>) {
+          const arr = el.children as Record<string, unknown>[];
+          const idx = arr.indexOf(child);
+          if (idx >= 0) arr.splice(idx, 1);
+          child.parentNode = null;
+          return child;
+        },
+        setAttribute(name: string, val: string) {
+          (el.attributes as Map<string, string>).set(name, String(val));
+        },
+        getAttribute(name: string) {
+          return (el.attributes as Map<string, string>).get(name) ?? null;
+        },
+        removeAttribute(name: string) {
+          (el.attributes as Map<string, string>).delete(name);
+        },
+        addEventListener() {},
+        removeEventListener() {},
+      };
+      return el;
+    }
+    documentObj.documentElement = makeEl('html');
+    documentObj.head = makeEl('head');
+    documentObj.body = makeEl('body');
+    const container = makeEl('div');
+    const windowObj = {
+      location: { href: 'http://127.0.0.1/records', origin: 'http://127.0.0.1', pathname: '/records', search: '', hash: '' },
+      HTMLIFrameElement: class HTMLIFrameElement {},
+      document: documentObj,
+      addEventListener() {},
+      removeEventListener() {},
+    };
+    documentObj.defaultView = windowObj;
+    setGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    setGlobal('window', windowObj);
+    setGlobal('document', documentObj);
+
+    let root: Root | null = null;
+    try {
+      const observedSnapshots: Array<ReturnType<typeof useAppShellHeaderConfig>> = [];
+      let renderCount = 0;
+
+      function HeaderReader() {
+        const cfg = useAppShellHeaderConfig();
+        observedSnapshots.push(cfg);
+        return React.createElement('div', null, String(cfg?.title ?? 'none'));
+      }
+
+      function DetailWithInlineCallbacks({ count }: { readonly count: number }) {
+        renderCount += 1;
+        // Intentionally reads header config AND pushes inline callbacks to verify zero render loop (B3)
+        useAppShellHeaderConfig();
+        useAppShellHeader({
+          title: `REC-${count}`,
+          onBack: () => {},
+          breadcrumbs: [{ id: 'list', label: '台账', onSelect: () => {} }],
+          fullBleed: true,
+        });
+        return React.createElement('div', null, 'detail');
+      }
+
+      const plugin = makeTestPlugin([], 'records');
+      const runtime = makeRuntime(plugin, 'zh');
+      root = createRoot(container as unknown as Element);
+
+      act(() => {
+        root!.render(
+          React.createElement(AppShellProvider, {
+            plugin,
+            runtime,
+            shell: { manageAppearance: false },
+            children: React.createElement(
+              React.Fragment,
+              null,
+              React.createElement(HeaderReader),
+              React.createElement(DetailWithInlineCallbacks, { count: 1 }),
+            ),
+          }),
+        );
+      });
+
+      assert.equal(observedSnapshots.at(-1)?.title, 'REC-1');
+      assert.equal(observedSnapshots.at(-1)?.breadcrumbs?.length, 1);
+      assert.equal(observedSnapshots.at(-1)?.fullBleed, true);
+      assert.ok(renderCount <= 3, `Expected bounded renders without loop, got ${renderCount}`);
+
+      // Unmounting detail clears hoisted header cleanly
+      act(() => {
+        root!.render(
+          React.createElement(AppShellProvider, {
+            plugin,
+            runtime,
+            shell: { manageAppearance: false },
+            children: React.createElement(HeaderReader),
+          }),
+        );
+      });
+      assert.equal(observedSnapshots.at(-1), null);
+    } finally {
+      if (root) {
+        act(() => {
+          root!.unmount();
+        });
+      }
+      for (const [k, prev] of savedGlobals.entries()) {
+        if (prev === undefined) delete g[k];
+        else g[k] = prev;
+      }
+    }
+  });
+
+  test('4. DataTablePageLayout updates functional summaryItems under client-side filtering and preserves legacy title/search', () => {
+    const rows = [
+      { id: 'REC-1', title: 'Alpha', status: 'OPEN', amount: 100 },
+      { id: 'REC-2', title: 'Beta', status: 'CLOSED', amount: 250 },
+    ];
+    const html = renderToStaticMarkup(
+      React.createElement(DataTablePageLayout<(typeof rows)[number]>, {
+        locale: 'zh',
+        title: '自定义标题',
+        bitable: true,
+        search: React.createElement('input', { 'data-testid': 'legacy-search-input' }),
+        filterFields: [
+          {
+            id: 'status',
+            label: '状态',
+            options: [
+              { value: 'OPEN', label: '处理中' },
+              { value: 'CLOSED', label: '已完成' },
+            ],
+          },
         ],
-        title: 'Alpha Task',
-        propertiesHeading: '基础属性',
-        properties: [{ key: 'status', label: '状态', value: '处理中' }],
-        children: React.createElement('div', null, 'Detail content'),
+        defaultConditions: [{ field: 'status', operator: 'in', values: ['OPEN'] }],
+        defaultShowSummaryBar: true,
+        rowCountLabel: (visibleRows) => `${visibleRows.length} 条可见`,
+        summaryItems: (visibleRows) => [
+          {
+            id: 'total',
+            label: '合计',
+            value: String(visibleRows.reduce((s, r) => s + r.amount, 0)),
+          },
+        ],
+        rows,
+        rowKey: 'id',
+        columns: [
+          { key: 'id', label: '编号', width: 100 },
+          { key: 'title', label: '标题', width: 160 },
+          { key: 'status', label: '状态', width: 100 },
+          { key: 'amount', label: '数值', numeric: true, width: 100 },
+        ],
       }),
     );
 
-    assert.doesNotMatch(
-      detailBodyHtml,
-      /entity-detail-topbar/,
-      'EntityDetailPageLayout must not render an inner topBar creating a two-line header',
-    );
-    assert.match(detailBodyHtml, /Alpha Task/);
-    assert.match(detailBodyHtml, /entity-detail-properties-rail/);
+    assert.match(html, /自定义标题/, 'title must be preserved in Helper Header');
+    assert.match(html, /data-testid="legacy-search-input"/, 'legacy ReactNode search must be preserved');
+    assert.match(html, /1 条可见/, 'rowCountLabel callback must reflect filtered rows');
+    assert.match(html, />100</, 'summaryItems callback must compute total on filtered rows only');
+    assert.doesNotMatch(html, />350</, 'summaryItems must not display unfiltered total');
   });
 
-  test('4. LightboxGallery, LightboxViewer, and ImageCompare are exported from @local-bi/app-shell/layouts with theme-token styling', () => {
+  test('5. LightboxGallery, LightboxViewer, and ImageCompare are exported from @local-bi/app-shell/layouts with theme-token styling', () => {
     assert.equal(typeof LightboxGallery, 'function');
     assert.equal(typeof LightboxViewer, 'function');
     assert.equal(typeof ImageCompare, 'function');
@@ -310,13 +599,13 @@ describe('BASE-STD4 Phase 1: 4-Item Layout / Table / Header / Lightbox Standardi
             width: 1200,
             height: 800,
             alt: 'Before photo',
-            title: '整改前',
+            title: '变更前',
           },
           {
             id: 'img-2',
             src: 'data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg"/>',
             alt: 'After photo without explicit dimensions',
-            title: '整改后',
+            title: '变更后',
           },
         ],
       }),
@@ -331,14 +620,14 @@ describe('BASE-STD4 Phase 1: 4-Item Layout / Table / Header / Lightbox Standardi
         testId: 'std-compare',
         before: React.createElement('img', { src: 'before.png', alt: 'Before' }),
         after: React.createElement('img', { src: 'after.png', alt: 'After' }),
-        labels: ['整改前', '整改后'],
-        label: '前后对比',
+        labels: ['变更前', '变更后'],
+        label: '变更前后对比',
       }),
     );
     assert.match(compareHtml, /data-testid="std-compare"/);
     assert.match(compareHtml, /role="slider"/);
-    assert.match(compareHtml, /整改前/);
-    assert.match(compareHtml, /整改后/);
+    assert.match(compareHtml, /变更前/);
+    assert.match(compareHtml, /变更后/);
 
     const lightboxCss = fs.readFileSync(
       path.join(REPO_ROOT, 'packages/ui-kit/src/arc/lightbox-gallery/lightbox-gallery.module.css'),

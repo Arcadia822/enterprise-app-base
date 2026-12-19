@@ -8,6 +8,7 @@ import {
 } from '@local-bi/ui-kit/arc/page-layouts';
 import {
   useAppShellHeader,
+  useOptionalAppShell,
   type AppShellHeaderConfig,
 } from '../../AppShellContext.tsx';
 
@@ -28,7 +29,7 @@ export function InboxPageLayout({
   ...rest
 }: ShellInboxPageLayoutProps) {
   const headerConfig = useMemo<AppShellHeaderConfig>(
-    () => ({ divider: headerDivider }),
+    () => ({ divider: headerDivider, fullBleed: true }),
     [headerDivider],
   );
   useAppShellHeader(headerConfig);
@@ -39,7 +40,9 @@ export function InboxPageLayout({
 /**
  * Shell-connected EntityDetailPageLayout: hoists `breadcrumbs`, `onBack`, `backLabel`,
  * `breadcrumbAriaLabel`, and `actions` directly into AppShell's native single-line ScreenShell header,
- * eliminating duplicate two-line headers.
+ * eliminating duplicate two-line headers, and promotes AppShell content to full-bleed so detail
+ * columns align cleanly at `--shell-pad-x` with full-height rail dividers and internal scrolling.
+ * Falls back to UiKitEntityDetailPageLayout's single-line standalone bar outside DefaultAppShellFrame.
  */
 export function EntityDetailPageLayout({
   breadcrumbs,
@@ -48,12 +51,20 @@ export function EntityDetailPageLayout({
   breadcrumbAriaLabel,
   actions,
   title,
+  headerHoisted: explicitHeaderHoisted,
   ...rest
 }: EntityDetailPageLayoutProps) {
+  const appShell = useOptionalAppShell();
+  const headerHoisted =
+    explicitHeaderHoisted ?? Boolean(appShell && !appShell.shell?.renderWorkspaceShell);
+
   const headerConfig = useMemo<AppShellHeaderConfig | null>(() => {
+    if (!headerHoisted) {
+      return null;
+    }
     const hasCrumbs = Boolean(breadcrumbs && breadcrumbs.length > 0);
     if (!hasCrumbs && !onBack && !actions) {
-      return null;
+      return { fullBleed: true };
     }
     const parentCrumbs =
       breadcrumbs && breadcrumbs.length > 1 ? breadcrumbs.slice(0, -1) : undefined;
@@ -69,12 +80,24 @@ export function EntityDetailPageLayout({
       onBack,
       backLabel,
       actions,
+      fullBleed: true,
     };
-  }, [actions, backLabel, breadcrumbAriaLabel, breadcrumbs, onBack, title]);
+  }, [actions, backLabel, breadcrumbAriaLabel, breadcrumbs, headerHoisted, onBack, title]);
 
   useAppShellHeader(headerConfig);
 
-  return <UiKitEntityDetailPageLayout title={title} {...rest} />;
+  return (
+    <UiKitEntityDetailPageLayout
+      title={title}
+      breadcrumbs={breadcrumbs}
+      onBack={onBack}
+      backLabel={backLabel}
+      breadcrumbAriaLabel={breadcrumbAriaLabel}
+      actions={actions}
+      headerHoisted={headerHoisted}
+      {...rest}
+    />
+  );
 }
 
 export { InboxListItem };

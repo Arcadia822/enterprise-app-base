@@ -101,7 +101,7 @@ export function ImageCompare({
   const vertical = orientation === "vertical";
   const [internal, setInternal] = useState(defaultPosition);
   const current = clamp(position ?? internal, 0, 100);
-  const afterShare = Math.round(100 - current);
+  const currentPercent = Math.round(current);
   const rootRef = useRef<HTMLDivElement>(null);
   const handleRef = useRef<HTMLDivElement>(null);
   const beforeChip = useRef<HTMLSpanElement>(null);
@@ -333,12 +333,13 @@ export function ImageCompare({
 
   function onKeyDown(event: KeyboardEvent<HTMLDivElement>) {
     const large = event.shiftKey ? 10 : 1;
+    // Monotonic with aria-valuenow (0..100 divider position from left/top).
     const toward: Record<string, number> = vertical
-      ? { ArrowUp: -large, ArrowDown: large, ArrowRight: -large, ArrowLeft: large, PageUp: -10, PageDown: 10 }
-      : { ArrowLeft: -large, ArrowRight: large, ArrowUp: -large, ArrowDown: large, PageUp: -10, PageDown: 10 };
+      ? { ArrowUp: -large, ArrowLeft: -large, ArrowDown: large, ArrowRight: large, PageUp: -10, PageDown: 10 }
+      : { ArrowLeft: -large, ArrowDown: -large, ArrowRight: large, ArrowUp: large, PageDown: -10, PageUp: 10 };
     let next: number;
-    if (event.key === "Home") next = 100;
-    else if (event.key === "End") next = 0;
+    if (event.key === "Home") next = 0;
+    else if (event.key === "End") next = 100;
     else if (event.key in toward) next = Math.round(latest.current) + toward[event.key]!;
     else return;
     event.preventDefault();
@@ -421,8 +422,8 @@ export function ImageCompare({
             aria-orientation={orientation}
             aria-valuemin={0}
             aria-valuemax={100}
-            aria-valuenow={afterShare}
-            aria-valuetext={`${afterShare}%`}
+            aria-valuenow={currentPercent}
+            aria-valuetext={`${currentPercent}%`}
             initial={false}
             animate={capsule}
             transition={reduced ? { duration: 0 } : spring.morph}

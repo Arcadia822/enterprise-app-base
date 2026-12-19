@@ -820,4 +820,49 @@ describe('domains/_template SPI, policies, MCP tools, and analytics bridge', () 
       JSON.stringify(badActionsRes.issues),
     );
   });
+
+  test('Intent: _template escapes XML in SVG sample data URIs, masks owner_name under privacyMask, uses distinct nav icons, and marks permissions fullBleed', async () => {
+    const { templateWebPlugin } = await loadTemplateWebRuntime();
+    const { buildRecordSampleImages, escapeXml } = await import(
+      '../web/TemplateWorkbenchPages.tsx'
+    );
+
+    assert.equal(escapeXml(`R&D <script>"x"</script> 'ok'`), 'R&amp;D &lt;script&gt;&quot;x&quot;&lt;/script&gt; &#39;ok&#39;');
+
+    const maliciousRecord = {
+      id: 'TPL-XSS',
+      source_id: 'TPL-XSS',
+      title: 'R&D <script>alert(1)</script>',
+      org_unit: 'org_north & south',
+      attribution_dept: 'DEPT_NORTH',
+      category: 'OPS' as const,
+      status: 'ARCHIVED' as const,
+      assignee_id: 'usr_1',
+      owner_name: 'Alice Secret',
+      metric_value: 42,
+      biz_date: '2026-12-19',
+    };
+
+    const maskedImages = buildRecordSampleImages(maliciousRecord, 'zh', true);
+    assert.equal(maskedImages.length, 3);
+    const decodedBefore = decodeURIComponent(maskedImages[0]!.src);
+    const decodedDetail = decodeURIComponent(maskedImages[2]!.src);
+    assert.doesNotMatch(decodedBefore, /<script>/, 'SVG data URI must escape injected tags');
+    assert.match(decodedBefore, /R&amp;D &lt;script&gt;alert\(1\)&lt;\/script&gt;/);
+    assert.doesNotMatch(decodedDetail, /Alice Secret/, 'SVG data URI must mask owner_name when privacyMasked is true');
+
+    // Distinct icons on every nav item & fullBleed on permissions route
+    const icons = templateWebPlugin.navigation.items.map((item) => item.icon);
+    assert.ok(icons.every(Boolean), 'Every _template nav item must provide an icon');
+    assert.equal(new Set(icons).size, icons.length, 'Each _template nav item must use a distinct icon');
+    const permsRoute = templateWebPlugin.shell?.routes?.find((r) => r.id === 'permissions');
+    assert.equal(permsRoute?.fullBleed, true, '_template permissions route must set fullBleed: true');
+
+    // Domain-neutral starter copy (zero site-inspection/remediation terminology)
+    const templateSource = readFileSync(
+      resolve(import.meta.dirname, '../web/TemplateWorkbenchPages.tsx'),
+      'utf-8',
+    );
+    assert.doesNotMatch(templateSource, /整改前|整改后|现场照片|Before Remediation|After Remediation/);
+  });
 });

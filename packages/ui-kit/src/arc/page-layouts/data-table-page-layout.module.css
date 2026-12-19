@@ -268,12 +268,29 @@
   border-right: 1px solid var(--border-subtle);
 }
 
-.bitableTable th.stickyCol {
+.stickyColAfterSelect {
+  position: sticky;
+  left: 44px;
+  z-index: 1;
+  border-right: 1px solid var(--border-subtle);
+}
+
+.stickySelectCol {
+  position: sticky;
+  left: 0;
+  z-index: 1;
+}
+
+.bitableTable th.stickyCol,
+.bitableTable th.stickyColAfterSelect,
+.bitableTable th.stickySelectCol {
   z-index: 4;
 }
 
-.selectCol {
+.bitableTable th.selectCol,
+.bitableTable td.selectCol {
   width: 44px;
+  padding: 0;
   text-align: center;
 }
 

@@ -9,7 +9,7 @@ All business applications built on `enterprise-app-base` MUST obey these hard ru
 
 ## 1. Mandatory Standard Page Layouts & Shell Primitives
 
-Never hand-roll page grids, custom tables, custom tab bars, or gray slide-over drawers when a base layout exists. Import directly from `@local-bi/app-shell/layouts` (or `@local-bi/ui-kit/arc/page-layouts`):
+Never hand-roll page grids, custom tables, custom tab bars, or gray slide-over drawers when a base layout exists. Inside `AppShell`, ALWAYS import `DataTablePageLayout`, `EntityDetailPageLayout`, and `InboxPageLayout` from `@local-bi/app-shell/layouts` (so shell header hoisting, dividers, and full-bleed geometry connect automatically); use `@local-bi/ui-kit/arc/page-layouts` only for standalone non-shell surfaces:
 
 | Page Archetype | Required Base Component | Notes |
 |---|---|---|

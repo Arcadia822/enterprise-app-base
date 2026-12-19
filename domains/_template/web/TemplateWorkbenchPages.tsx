@@ -17,7 +17,6 @@ import { formatDisplayAmount, maskDisplayValue } from '@local-bi/app-shell/shell
 import type { ActiveFilterCondition, FilterFieldDef } from '@local-bi/app-shell/workbench';
 import { Badge } from '@local-bi/ui-kit/arc/badge/badge.tsx';
 import { Button } from '@local-bi/ui-kit/arc/button/button.tsx';
-import { ScrollArea } from '@local-bi/ui-kit/arc/scroll-area';
 import {
   TEMPLATE_ORG_HIERARCHY_NODES,
   TEMPLATE_SAMPLE_DEPARTMENTS,
@@ -107,6 +106,23 @@ const INITIAL_FALLBACK_RECORDS: readonly TemplateClientRecord[] = [
   },
 ];
 
+export function escapeXml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function getStatusBadgeTone(
+  status: TemplateClientRecord['status'],
+): 'warning' | 'success' | 'neutral' {
+  if (status === 'OPEN') return 'warning';
+  if (status === 'CLOSED') return 'success';
+  return 'neutral';
+}
+
 function makeSampleSvgDataUri(
   title: string,
   subtitle: string,
@@ -114,17 +130,27 @@ function makeSampleSvgDataUri(
   bgStart: string,
   bgEnd: string,
 ): string {
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="800" viewBox="0 0 1200 800"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="${bgStart}"/><stop offset="100%" stop-color="${bgEnd}"/></linearGradient></defs><rect width="1200" height="800" fill="url(#g)"/><rect x="72" y="72" width="1056" height="656" rx="28" fill="none" stroke="${accent}" stroke-opacity="0.35" stroke-width="4"/><circle cx="960" cy="240" r="96" fill="${accent}" fill-opacity="0.18"/><rect x="132" y="180" width="420" height="24" rx="12" fill="${accent}" fill-opacity="0.55"/><rect x="132" y="232" width="300" height="16" rx="8" fill="${accent}" fill-opacity="0.3"/><text x="132" y="520" font-family="system-ui, sans-serif" font-size="52" font-weight="600" fill="#f8fafc">${title}</text><text x="132" y="582" font-family="system-ui, sans-serif" font-size="28" fill="#cbd5e1">${subtitle}</text></svg>`;
+  const safeTitle = escapeXml(title);
+  const safeSubtitle = escapeXml(subtitle);
+  const safeAccent = escapeXml(accent);
+  const safeBgStart = escapeXml(bgStart);
+  const safeBgEnd = escapeXml(bgEnd);
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="800" viewBox="0 0 1200 800"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="${safeBgStart}"/><stop offset="100%" stop-color="${safeBgEnd}"/></linearGradient></defs><rect width="1200" height="800" fill="url(#g)"/><rect x="72" y="72" width="1056" height="656" rx="28" fill="none" stroke="${safeAccent}" stroke-opacity="0.35" stroke-width="4"/><circle cx="960" cy="240" r="96" fill="${safeAccent}" fill-opacity="0.18"/><rect x="132" y="180" width="420" height="24" rx="12" fill="${safeAccent}" fill-opacity="0.55"/><rect x="132" y="232" width="300" height="16" rx="8" fill="${safeAccent}" fill-opacity="0.3"/><text x="132" y="520" font-family="system-ui, sans-serif" font-size="52" font-weight="600" fill="#f8fafc">${safeTitle}</text><text x="132" y="582" font-family="system-ui, sans-serif" font-size="28" fill="#cbd5e1">${safeSubtitle}</text></svg>`;
   return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
 }
 
-function buildRecordSampleImages(record: TemplateClientRecord, locale: Locale): readonly LightboxImage[] {
+export function buildRecordSampleImages(
+  record: TemplateClientRecord,
+  locale: Locale,
+  privacyMasked = false,
+): readonly LightboxImage[] {
   const isZh = locale === 'zh';
+  const safeOwner = maskDisplayValue(record.owner_name, privacyMasked, 'name');
   return [
     {
       id: `${record.id}-before`,
       src: makeSampleSvgDataUri(
-        `${record.id} · ${isZh ? '整改前现场' : 'Before Check'}`,
+        `${record.id} · ${isZh ? '变更前快照' : 'Before Snapshot'}`,
         `${record.title} · ${record.biz_date}`,
         '#f59e0b',
         '#1e293b',
@@ -133,13 +159,13 @@ function buildRecordSampleImages(record: TemplateClientRecord, locale: Locale): 
       width: 1200,
       height: 800,
       alt: `${record.title} before`,
-      title: isZh ? '整改前现场记录' : 'Before Remediation',
+      title: isZh ? '变更前快照' : 'Before Snapshot',
       caption: `${record.id} · ${record.biz_date}`,
     },
     {
       id: `${record.id}-after`,
       src: makeSampleSvgDataUri(
-        `${record.id} · ${isZh ? '整改后复核' : 'After Check'}`,
+        `${record.id} · ${isZh ? '变更后快照' : 'After Snapshot'}`,
         `${record.title} · ${record.org_unit}`,
         '#10b981',
         '#0f2922',
@@ -148,14 +174,14 @@ function buildRecordSampleImages(record: TemplateClientRecord, locale: Locale): 
       width: 1200,
       height: 800,
       alt: `${record.title} after`,
-      title: isZh ? '整改后复核记录' : 'After Remediation',
+      title: isZh ? '变更后快照' : 'After Snapshot',
       caption: `${record.id} · ${record.org_unit}`,
     },
     {
       id: `${record.id}-detail`,
       src: makeSampleSvgDataUri(
-        `${record.id} · ${isZh ? '细部核验' : 'Detail View'}`,
-        `${record.owner_name} · ${record.status}`,
+        `${record.id} · ${isZh ? '详情附件' : 'Detail Attachment'}`,
+        `${safeOwner} · ${record.status}`,
         '#38bdf8',
         '#172554',
         '#0f172a',
@@ -163,7 +189,7 @@ function buildRecordSampleImages(record: TemplateClientRecord, locale: Locale): 
       width: 1200,
       height: 800,
       alt: `${record.title} detail`,
-      title: isZh ? '细部核验附件' : 'Detail Attachment',
+      title: isZh ? '详情附件' : 'Detail Attachment',
       caption: `${record.id} · ${record.status}`,
     },
   ];
@@ -266,10 +292,10 @@ const WORKBENCH_COPY: Record<
     detailBack: '返回台账列表',
     detailBreadcrumbList: '工单台账',
     detailProperties: '基础属性',
-    detailGalleryHeading: '现场照片画廊',
-    detailCompareHeading: '前后对比',
-    detailBefore: '整改前',
-    detailAfter: '整改后',
+    detailGalleryHeading: '附件画廊',
+    detailCompareHeading: '变更前后对比',
+    detailBefore: '变更前',
+    detailAfter: '变更后',
   },
   en: {
     overviewIntro:
@@ -316,7 +342,7 @@ const WORKBENCH_COPY: Record<
     detailBack: 'Back to work items',
     detailBreadcrumbList: 'Work Items',
     detailProperties: 'Properties',
-    detailGalleryHeading: 'Evidence Gallery',
+    detailGalleryHeading: 'Attachments Gallery',
     detailCompareHeading: 'Before / After Compare',
     detailBefore: 'Before',
     detailAfter: 'After',
@@ -651,12 +677,7 @@ export function TemplateRecordsPage({
         label: copy.colStatus,
         width: 108,
         render: (_val, row) => (
-          <Badge
-            size="sm"
-            tone={
-              row.status === 'OPEN' ? 'warning' : row.status === 'CLOSED' ? 'success' : 'neutral'
-            }
-          >
+          <Badge size="sm" tone={getStatusBadgeTone(row.status)}>
             {plugin.i18n?.formatEnumLabel('status', row.status, locale) ?? row.status}
           </Badge>
         ),
@@ -714,11 +735,6 @@ export function TemplateRecordsPage({
     [copy, handleDelete, handleToggleStatus, locale, plugin.i18n, privacyMasked],
   );
 
-  const metricTotal = useMemo(
-    () => tableRows.reduce((sum, item) => sum + item.metric_value, 0),
-    [tableRows],
-  );
-
   const handleSelectBuiltInView = (viewId: string) => {
     setActiveViewId(viewId);
     setConditions([]);
@@ -740,17 +756,15 @@ export function TemplateRecordsPage({
 
   // Record detail mode -> single-line AppShell breadcrumb header + LightboxGallery + ImageCompare
   if (selectedRecord) {
-    const images = buildRecordSampleImages(selectedRecord, locale);
+    const images = buildRecordSampleImages(selectedRecord, locale, privacyMasked);
+    const statusTone = getStatusBadgeTone(selectedRecord.status);
     const properties: readonly EntityPropertyItem[] = [
       { key: 'id', label: copy.colId, value: <span className={styles.monoCell}>{selectedRecord.id}</span> },
       {
         key: 'status',
         label: copy.colStatus,
         value: (
-          <Badge
-            size="sm"
-            tone={selectedRecord.status === 'OPEN' ? 'warning' : 'success'}
-          >
+          <Badge size="sm" tone={statusTone}>
             {plugin.i18n?.formatEnumLabel('status', selectedRecord.status, locale) ??
               selectedRecord.status}
           </Badge>
@@ -778,72 +792,67 @@ export function TemplateRecordsPage({
     ];
 
     return (
-      <ScrollArea axis="vertical" className={styles.fullBleedScroll}>
-        <EntityDetailPageLayout
-          testId="template-record-detail-page"
-          onBack={closeDetail}
-          backLabel={copy.detailBack}
-          breadcrumbAriaLabel={locale === 'zh' ? '面包屑导航' : 'Breadcrumb'}
-          breadcrumbs={[
-            {
-              id: 'records',
-              label: copy.detailBreadcrumbList,
-              onSelect: closeDetail,
-              testId: 'template-detail-crumb-list',
-            },
-            {
-              id: selectedRecord.id,
-              label: selectedRecord.id,
-              testId: 'template-detail-crumb-current',
-            },
-          ]}
-          actions={
-            <Button
-              type="button"
-              variant="secondary"
-              size="sm"
-              onClick={() => void handleToggleStatus(selectedRecord)}
-              data-testid="template-detail-toggle-status"
-            >
-              {copy.toggleStatusBtn}
-            </Button>
-          }
-          title={selectedRecord.title}
-          badges={
-            <Badge
-              size="sm"
-              tone={selectedRecord.status === 'OPEN' ? 'warning' : 'success'}
-            >
-              {plugin.i18n?.formatEnumLabel('status', selectedRecord.status, locale) ??
-                selectedRecord.status}
-            </Badge>
-          }
-          propertiesHeading={copy.detailProperties}
-          properties={properties}
-        >
-          <section className={styles.detailSection}>
-            <h3 className={styles.cardTitle}>{copy.detailGalleryHeading}</h3>
-            <LightboxGallery
-              images={images}
-              locale={locale}
-              minColumnWidth={180}
-              gap={10}
-              testId="template-detail-lightbox"
-            />
-          </section>
+      <EntityDetailPageLayout
+        testId="template-record-detail-page"
+        onBack={closeDetail}
+        backLabel={copy.detailBack}
+        breadcrumbAriaLabel={locale === 'zh' ? '面包屑导航' : 'Breadcrumb'}
+        breadcrumbs={[
+          {
+            id: 'records',
+            label: copy.detailBreadcrumbList,
+            onSelect: closeDetail,
+            testId: 'template-detail-crumb-list',
+          },
+          {
+            id: selectedRecord.id,
+            label: selectedRecord.id,
+            testId: 'template-detail-crumb-current',
+          },
+        ]}
+        actions={
+          <Button
+            type="button"
+            variant="secondary"
+            size="sm"
+            onClick={() => void handleToggleStatus(selectedRecord)}
+            data-testid="template-detail-toggle-status"
+          >
+            {copy.toggleStatusBtn}
+          </Button>
+        }
+        title={selectedRecord.title}
+        badges={
+          <Badge size="sm" tone={statusTone}>
+            {plugin.i18n?.formatEnumLabel('status', selectedRecord.status, locale) ??
+              selectedRecord.status}
+          </Badge>
+        }
+        propertiesHeading={copy.detailProperties}
+        properties={properties}
+      >
+        <section className={styles.detailSection}>
+          <h3 className={styles.cardTitle}>{copy.detailGalleryHeading}</h3>
+          <LightboxGallery
+            images={images}
+            locale={locale}
+            minColumnWidth={180}
+            gap={10}
+            testId="template-detail-lightbox"
+          />
+        </section>
 
-          <section className={styles.detailSection}>
-            <h3 className={styles.cardTitle}>{copy.detailCompareHeading}</h3>
-            <ImageCompare
-              before={<img src={images[0]!.src} alt={images[0]!.alt} />}
-              after={<img src={images[1]!.src} alt={images[1]!.alt} />}
-              labels={[copy.detailBefore, copy.detailAfter]}
-              label={copy.detailCompareHeading}
-              testId="template-detail-compare"
-            />
-          </section>
-        </EntityDetailPageLayout>
-      </ScrollArea>
+        <section className={styles.detailSection}>
+          <h3 className={styles.cardTitle}>{copy.detailCompareHeading}</h3>
+          <ImageCompare
+            before={<img src={images[0]!.src} alt={images[0]!.alt} />}
+            after={<img src={images[1]!.src} alt={images[1]!.alt} />}
+            labels={[copy.detailBefore, copy.detailAfter]}
+            label={copy.detailCompareHeading}
+            testId="template-detail-compare"
+          />
+        </section>
+      </EntityDetailPageLayout>
     );
   }
 
@@ -1089,16 +1098,19 @@ export function TemplateRecordsPage({
       rowKey="id"
       defaultSort={{ key: 'biz_date', direction: 'desc' }}
       defaultShowSummaryBar
-      rowCountLabel={
-        locale === 'zh' ? `${tableRows.length} 条记录` : `${tableRows.length} records`
+      rowCountLabel={(visibleRows) =>
+        locale === 'zh' ? `${visibleRows.length} 条记录` : `${visibleRows.length} records`
       }
-      summaryItems={[
-        {
-          id: 'metric_total',
-          label: copy.summaryMetricTotal,
-          value: formatDisplayAmount(metricTotal, privacyMasked),
-        },
-      ]}
+      summaryItems={(visibleRows) => {
+        const filteredTotal = visibleRows.reduce((sum, item) => sum + item.metric_value, 0);
+        return [
+          {
+            id: 'metric_total',
+            label: copy.summaryMetricTotal,
+            value: formatDisplayAmount(filteredTotal, privacyMasked),
+          },
+        ];
+      }}
       emptyMessage={copy.emptyRecords}
       onRowClick={(row) => openDetail(row.id)}
       getRowTestId={(row) => `template-record-row-${row.id}`}
@@ -1136,7 +1148,7 @@ export function TemplatePermissionsPage({ runtime }: TemplatePermissionsPageProp
   }, [fetchClient, requestBaseUrl, roleAdmin, runtime.user?.userId]);
 
   return (
-    <div data-testid="template-permissions-page">
+    <div data-testid="template-permissions-page" className={styles.fullBleedHost}>
       <AppPermissionsPage
         domainId={runtime.plugin.domainId}
         locale={runtime.locale}

@@ -1,4 +1,4 @@
-import { Suspense, lazy, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
 import { Eye, EyeOff, LayoutGrid, Loader2, Star } from 'lucide-react';
 import { MotionConfig } from 'motion/react';
 import type {
@@ -249,6 +249,28 @@ function DefaultAppShellFrame({
       ? headerConfig.divider
       : headerDivider;
 
+  const effectiveFullBleed =
+    headerConfig?.fullBleed !== undefined
+      ? headerConfig.fullBleed
+      : fullBleed;
+
+  const handleScreenShellNavigate = useCallback(
+    (id: string) => {
+      if (id.startsWith('fav:')) {
+        const favId = id.slice(4);
+        const found = favorites.find((item) => item.id === favId);
+        if (found?.routeUrl) {
+          navigate(found.routeUrl);
+        } else if (found?.route) {
+          navigate(found.route);
+        }
+        return;
+      }
+      navigate(id);
+    },
+    [favorites, navigate],
+  );
+
   const shellActions = (
     <>
       {headerConfig?.actions ?? null}
@@ -342,7 +364,7 @@ function DefaultAppShellFrame({
         locale={locale}
         variant="inset"
         padding="none"
-        scroll={!fullBleed}
+        scroll={!effectiveFullBleed}
         collapsed={collapsed}
         onCollapsedChange={setCollapsed}
         workspace={{
@@ -352,19 +374,7 @@ function DefaultAppShellFrame({
         nav={navItems}
         sections={sections}
         activeId={routeId}
-        onNavigate={(id) => {
-          if (id.startsWith('fav:')) {
-            const favId = id.slice(4);
-            const found = favorites.find((item) => item.id === favId);
-            if (found?.routeUrl) {
-              navigate(found.routeUrl);
-            } else if (found?.route) {
-              navigate(found.route);
-            }
-            return;
-          }
-          navigate(id);
-        }}
+        onNavigate={handleScreenShellNavigate}
         search={false}
         header={screenHeader}
         sidebarFooter={
@@ -398,8 +408,8 @@ function DefaultAppShellFrame({
       >
         <main
           className={styles.main}
-          data-full-bleed={fullBleed ? 'true' : 'false'}
-          data-content-layout={fullBleed ? 'full-bleed' : 'standard'}
+          data-full-bleed={effectiveFullBleed ? 'true' : 'false'}
+          data-content-layout={effectiveFullBleed ? 'full-bleed' : 'standard'}
         >
           {children}
         </main>
@@ -671,13 +681,16 @@ function AppShellRouterView() {
           )
         : <DefaultSampleOverview />;
 
-  const isBuiltInPermissions =
-    !shell?.renderRoute && !matchedDescriptor && routeId === 'permissions' && permissionsRouteEnabled;
+  const isPermissionsRoute =
+    routeId === 'permissions' &&
+    permissionsRouteEnabled &&
+    matchedDescriptor?.fullBleed !== false;
   const routeFullBleed = Boolean(
     matchedDescriptor?.fullBleed ||
       matchedDescriptor?.layout === 'inbox' ||
       matchedDescriptor?.layout === 'table' ||
-      isBuiltInPermissions,
+      matchedDescriptor?.layout === 'detail' ||
+      isPermissionsRoute,
   );
   const routeHeaderDivider =
     matchedDescriptor?.headerDivider !== undefined

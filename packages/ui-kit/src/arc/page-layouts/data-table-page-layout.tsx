@@ -14,6 +14,7 @@ import {
 } from "react";
 import { ArrowDown, ArrowUp, ChevronDown, Table2 } from "lucide-react";
 import { EmptyState } from "../empty-state/empty-state.tsx";
+import { EntityRelationValue } from "../entity-relation/entity-relation-value";
 import {
   FilterToolbar,
   type FilterChip,
@@ -31,6 +32,7 @@ import {
   type SortState,
   type SortableDataTableProps,
 } from "../sortable-data-table/sortable-data-table.tsx";
+import { extractRowEntityRelation } from "../../lib/table-schema";
 import styles from "./data-table-page-layout.module.css";
 
 export type DataTableDensity = "compact" | "standard" | "comfortable";
@@ -143,10 +145,16 @@ export interface DataTablePageLayoutProps<T extends Record<string, unknown>> {
   readonly renderGroupMeta?: (groupKey: string, rows: readonly T[], groupBy: string) => ReactNode;
   /** Show bottom summary bar in Bitable mode (when summaryItems or rowCountLabel is provided). */
   readonly showSummaryBar?: boolean;
-  /** Declarative domain-agnostic summary metrics displayed in the bottom summary bar. */
-  readonly summaryItems?: readonly DataTableSummaryItem[];
-  /** Optional custom row count label in the bottom summary bar (e.g. "24 rows"). */
-  readonly rowCountLabel?: ReactNode;
+  /** Declarative domain-agnostic summary metrics displayed in the bottom summary bar (static or derived from active rows). */
+  readonly summaryItems?:
+    | readonly DataTableSummaryItem[]
+    | ((rows: readonly T[]) => readonly DataTableSummaryItem[]);
+  /** Optional custom row count label in the bottom summary bar (static or derived from active rows). */
+  readonly rowCountLabel?: ReactNode | ((rows: readonly T[]) => ReactNode);
+  /** Increment to reset uncontrolled interactive column widths back to column defaults. */
+  readonly resetWidthsKey?: number;
+  /** Optional locale for built-in table accessibility labels ('zh' | 'en', default 'en'). */
+  readonly locale?: "zh" | "en";
   /** Optional custom body renderer (e.g. for alternate Kanban/Timeline/Calendar view modes). */
   readonly renderBody?: (ctx: DataTableCustomBodyContext<T>) => ReactNode;
   /** Optional footer slot (e.g. pagination or batch actions). */
@@ -239,11 +247,14 @@ export function DataTablePageLayout<T extends Record<string, unknown>>({
   showSummaryBar = false,
   summaryItems,
   rowCountLabel,
+  resetWidthsKey,
+  locale = "en",
   renderBody,
   footer,
   className,
   testId,
 }: DataTablePageLayoutProps<T>) {
+  const isZh = locale === "zh";
   const useBitable =
     bitable ??
     Boolean(
@@ -271,6 +282,14 @@ export function DataTablePageLayout<T extends Record<string, unknown>>({
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
   const [internalWidths, setInternalWidths] = useState<Record<string, number>>({});
   const resizeCleanupRef = useRef<(() => void) | null>(null);
+  const lastResetWidthsKeyRef = useRef(resetWidthsKey);
+
+  useEffect(() => {
+    if (resetWidthsKey !== lastResetWidthsKeyRef.current) {
+      lastResetWidthsKeyRef.current = resetWidthsKey;
+      setInternalWidths({});
+    }
+  }, [resetWidthsKey]);
 
   useEffect(
     () => () => {
@@ -453,11 +472,48 @@ export function DataTablePageLayout<T extends Record<string, unknown>>({
   const renderBitableCell = (row: T, col: DataTableColumn<T>, isFirstDataCol: boolean) => {
     const rawValue = row[col.key];
     const alignEnd = col.align === "end" || col.numeric === true;
-    const cellContent = col.render ? col.render(rawValue, row) : rawValue == null ? "—" : String(rawValue);
+    let cellContent: ReactNode;
+    if (col.render) {
+      cellContent = col.render(rawValue, row);
+    } else if (col.entityRelation) {
+      const extracted = extractRowEntityRelation(row, {
+        id: col.key,
+        entityRelation: col.entityRelation,
+      });
+      const displayText =
+        extracted?.displayValue === null || extracted?.displayValue === undefined
+          ? ""
+          : String(extracted.displayValue);
+      cellContent = extracted ? (
+        <EntityRelationValue
+          entityType={extracted.entityType}
+          entityId={extracted.entityId}
+          relation={extracted.relation}
+          row={row}
+          label={displayText}
+          fallback="—"
+          sourceContext={col.entitySourceContext}
+          onBeforeNavigate={onBeforeEntityNavigate}
+        />
+      ) : rawValue == null ? (
+        "—"
+      ) : (
+        String(rawValue)
+      );
+    } else {
+      cellContent = rawValue == null ? "—" : String(rawValue);
+    }
+    const stickyClass =
+      stickyFirstColumn && isFirstDataCol
+        ? selectable
+          ? styles.stickyColAfterSelect
+          : styles.stickyCol
+        : undefined;
     return (
       <td
         key={col.key}
-        className={stickyFirstColumn && isFirstDataCol ? styles.stickyCol : undefined}
+        className={stickyClass}
+        data-sticky-col={stickyFirstColumn && isFirstDataCol ? "primary" : undefined}
         data-align={alignEnd ? "end" : undefined}
         data-col-key={col.key}
       >
@@ -466,11 +522,18 @@ export function DataTablePageLayout<T extends Record<string, unknown>>({
     );
   };
 
+  const resolvedRowCountLabel =
+    typeof rowCountLabel === "function" ? rowCountLabel(sortedRows) : rowCountLabel;
+  const resolvedSummaryItems =
+    typeof summaryItems === "function" ? summaryItems(sortedRows) : summaryItems;
+
   const defaultSummaryCount =
-    rowCountLabel ??
+    resolvedRowCountLabel ??
     (itemName
       ? `${sortedRows.length} ${sortedRows.length === 1 ? itemName.one : itemName.other}`
-      : `${sortedRows.length}`);
+      : isZh
+        ? `${sortedRows.length} 条记录`
+        : `${sortedRows.length} records`);
 
   const handleRowActivate = (
     row: T,
@@ -562,7 +625,7 @@ export function DataTablePageLayout<T extends Record<string, unknown>>({
               {emptyState ?? (
                 <EmptyState
                   icon={<Table2 size={20} strokeWidth={1.75} aria-hidden="true" />}
-                  title={emptyMessage ?? "No matching records"}
+                  title={emptyMessage ?? (isZh ? "暂无匹配记录" : "No matching records")}
                 />
               )}
             </div>
@@ -589,18 +652,26 @@ export function DataTablePageLayout<T extends Record<string, unknown>>({
                 <thead>
                   <tr>
                     {selectable ? (
-                      <th className={styles.selectCol}>
+                      <th
+                        className={[
+                          styles.selectCol,
+                          stickyFirstColumn ? styles.stickySelectCol : undefined,
+                        ]
+                          .filter(Boolean)
+                          .join(" ")}
+                        data-sticky-col={stickyFirstColumn ? "select" : undefined}
+                      >
                         <input
                           type="checkbox"
                           className={styles.selectCheckbox}
                           checked={allRowsSelected}
-                          aria-label="Select all rows"
+                          aria-label={isZh ? "全选" : "Select all rows"}
                           onChange={toggleAllRows}
                         />
                       </th>
                     ) : null}
                     {orderedVisibleColumns.map((col, idx) => {
-                      const isFirstDataCol = idx === 0 && !selectable;
+                      const isFirstDataCol = idx === 0;
                       const alignEnd = col.align === "end" || col.numeric === true;
                       const isSorted = activeSort?.key === col.key;
                       const sortable = col.sortable !== false;
@@ -609,12 +680,19 @@ export function DataTablePageLayout<T extends Record<string, unknown>>({
                           ? "ascending"
                           : "descending"
                         : undefined;
+                      const stickyClass =
+                        stickyFirstColumn && isFirstDataCol
+                          ? selectable
+                            ? styles.stickyColAfterSelect
+                            : styles.stickyCol
+                          : undefined;
                       return (
                         <th
                           key={col.key}
                           scope="col"
                           aria-sort={ariaSort}
-                          className={stickyFirstColumn && isFirstDataCol ? styles.stickyCol : undefined}
+                          className={stickyClass}
+                          data-sticky-col={stickyFirstColumn && isFirstDataCol ? "primary" : undefined}
                           data-align={alignEnd ? "end" : undefined}
                           data-col-key={col.key}
                         >
@@ -648,7 +726,9 @@ export function DataTablePageLayout<T extends Record<string, unknown>>({
                             <div
                               role="separator"
                               aria-orientation="vertical"
-                              aria-label={`Resize ${col.label}`}
+                              aria-label={
+                                isZh ? `调整 ${col.label} 列宽` : `Resize ${col.label}`
+                              }
                               aria-valuenow={effectiveWidths[col.key]}
                               aria-valuemin={col.minWidth ?? 84}
                               aria-valuemax={col.maxWidth ?? 640}
@@ -718,6 +798,7 @@ export function DataTablePageLayout<T extends Record<string, unknown>>({
                                   onKeyDown={
                                     onRowClick
                                       ? (e) => {
+                                          if (e.target !== e.currentTarget) return;
                                           if (e.key === "Enter" || e.key === " ") {
                                             e.preventDefault();
                                             handleRowActivate(row, e);
@@ -727,18 +808,26 @@ export function DataTablePageLayout<T extends Record<string, unknown>>({
                                   }
                                 >
                                   {selectable ? (
-                                    <td className={styles.selectCol}>
+                                    <td
+                                      className={[
+                                        styles.selectCol,
+                                        stickyFirstColumn ? styles.stickySelectCol : undefined,
+                                      ]
+                                        .filter(Boolean)
+                                        .join(" ")}
+                                      data-sticky-col={stickyFirstColumn ? "select" : undefined}
+                                    >
                                       <input
                                         type="checkbox"
                                         className={styles.selectCheckbox}
                                         checked={isSelected}
-                                        aria-label={`Select row ${id}`}
+                                        aria-label={isZh ? `选择第 ${id} 行` : `Select row ${id}`}
                                         onChange={() => toggleSingleRow(id)}
                                       />
                                     </td>
                                   ) : null}
                                   {orderedVisibleColumns.map((col, colIdx) =>
-                                    renderBitableCell(row, col, colIdx === 0 && !selectable),
+                                    renderBitableCell(row, col, colIdx === 0),
                                   )}
                                 </tr>
                               );
@@ -755,9 +844,9 @@ export function DataTablePageLayout<T extends Record<string, unknown>>({
           {showSummaryBar ? (
             <div className={styles.summaryBar} data-testid="data-table-summary-bar">
               <span className={styles.summaryCount}>{defaultSummaryCount}</span>
-              {summaryItems && summaryItems.length > 0 ? (
+              {resolvedSummaryItems && resolvedSummaryItems.length > 0 ? (
                 <div className={styles.summaryMetrics}>
-                  {summaryItems.map((item) => (
+                  {resolvedSummaryItems.map((item) => (
                     <span
                       key={item.id}
                       className={styles.summaryItem}
@@ -786,7 +875,12 @@ export function DataTablePageLayout<T extends Record<string, unknown>>({
             sort={activeSort}
             defaultSort={defaultSort}
             externalSort={externalSort}
-            onSortChange={onSortChange}
+            onSortChange={(next) => {
+              if (controlledSort === undefined) {
+                setInternalSort(next);
+              }
+              onSortChange?.(next);
+            }}
             selectable={selectable}
             selectedKeys={controlledSelectedKeys}
             defaultSelectedKeys={defaultSelectedKeys}

@@ -63,6 +63,8 @@ export interface AppShellHeaderConfig {
   readonly actions?: ReactNode;
   /** Optional explicit override for the AppShell header bottom divider (default false; true for inbox). */
   readonly divider?: boolean;
+  /** Optional explicit override promoting the AppShell content region to full-bleed (padding: 0, height: 100%). */
+  readonly fullBleed?: boolean;
 }
 
 interface HeaderOverrideEntry {
@@ -70,7 +72,83 @@ interface HeaderOverrideEntry {
   readonly config: AppShellHeaderConfig;
 }
 
-class AppShellHeaderStore {
+export function mergeAppShellHeaderConfigs(
+  entries: readonly HeaderOverrideEntry[],
+): AppShellHeaderConfig | null {
+  if (entries.length === 0) {
+    return null;
+  }
+  const merged: {
+    title?: ReactNode;
+    titleTestId?: string;
+    onBack?: () => void;
+    backLabel?: string;
+    breadcrumbs?: readonly AppShellBreadcrumbItem[];
+    breadcrumbAriaLabel?: string;
+    meta?: ReactNode;
+    actions?: ReactNode;
+    divider?: boolean;
+    fullBleed?: boolean;
+  } = {};
+  for (const { config } of entries) {
+    if (config.title !== undefined) merged.title = config.title;
+    if (config.titleTestId !== undefined) merged.titleTestId = config.titleTestId;
+    if (config.onBack !== undefined) merged.onBack = config.onBack;
+    if (config.backLabel !== undefined) merged.backLabel = config.backLabel;
+    if (config.breadcrumbs !== undefined) merged.breadcrumbs = config.breadcrumbs;
+    if (config.breadcrumbAriaLabel !== undefined) {
+      merged.breadcrumbAriaLabel = config.breadcrumbAriaLabel;
+    }
+    if (config.meta !== undefined) merged.meta = config.meta;
+    if (config.actions !== undefined) merged.actions = config.actions;
+    if (config.divider !== undefined) merged.divider = config.divider;
+    if (config.fullBleed !== undefined) merged.fullBleed = config.fullBleed;
+  }
+  return merged;
+}
+
+function areBreadcrumbsEqual(
+  a?: readonly AppShellBreadcrumbItem[],
+  b?: readonly AppShellBreadcrumbItem[],
+): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const left = a[i]!;
+    const right = b[i]!;
+    if (
+      left.id !== right.id ||
+      !Object.is(left.label, right.label) ||
+      !Object.is(left.onSelect, right.onSelect) ||
+      left.testId !== right.testId
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function areHeaderConfigsEqual(
+  a: AppShellHeaderConfig | null,
+  b: AppShellHeaderConfig | null,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    Object.is(a.title, b.title) &&
+    a.titleTestId === b.titleTestId &&
+    Object.is(a.onBack, b.onBack) &&
+    a.backLabel === b.backLabel &&
+    a.breadcrumbAriaLabel === b.breadcrumbAriaLabel &&
+    Object.is(a.meta, b.meta) &&
+    Object.is(a.actions, b.actions) &&
+    a.divider === b.divider &&
+    a.fullBleed === b.fullBleed &&
+    areBreadcrumbsEqual(a.breadcrumbs, b.breadcrumbs)
+  );
+}
+
+export class AppShellHeaderStore {
   private entries: HeaderOverrideEntry[] = [];
   private snapshot: AppShellHeaderConfig | null = null;
   private listeners = new Set<() => void>();
@@ -94,7 +172,7 @@ class AppShellHeaderStore {
     } else {
       const existingIdx = this.entries.findIndex((entry) => entry.ownerId === ownerId);
       if (existingIdx >= 0) {
-        if (this.entries[existingIdx]!.config === config) {
+        if (areHeaderConfigsEqual(this.entries[existingIdx]!.config, config)) {
           return;
         }
         nextEntries = [...this.entries];
@@ -104,8 +182,11 @@ class AppShellHeaderStore {
       }
     }
     this.entries = nextEntries;
-    this.snapshot =
-      nextEntries.length > 0 ? nextEntries[nextEntries.length - 1]!.config : null;
+    const nextSnapshot = mergeAppShellHeaderConfigs(nextEntries);
+    if (areHeaderConfigsEqual(this.snapshot, nextSnapshot)) {
+      return;
+    }
+    this.snapshot = nextSnapshot;
     for (const listener of this.listeners) {
       listener();
     }
@@ -480,11 +561,40 @@ export function useAppShellHeader(config: AppShellHeaderConfig | null): void {
   const shell = useOptionalAppShell();
   const ownerId = useId();
   const setHeaderOverride = shell?.setHeaderOverride;
+  const latestConfigRef = useRef<AppShellHeaderConfig | null>(config);
+  latestConfigRef.current = config;
+
+  const stableOnBack = useCallback(() => {
+    latestConfigRef.current?.onBack?.();
+  }, []);
+
+  const crumbHandlersRef = useRef<Map<number, () => void>>(new Map());
+  const getStableCrumbHandler = useCallback((idx: number) => {
+    let handler = crumbHandlersRef.current.get(idx);
+    if (!handler) {
+      handler = () => {
+        latestConfigRef.current?.breadcrumbs?.[idx]?.onSelect?.();
+      };
+      crumbHandlersRef.current.set(idx, handler);
+    }
+    return handler;
+  }, []);
 
   useIsoLayoutEffect(() => {
     if (!setHeaderOverride) return;
-    setHeaderOverride(ownerId, config);
-  }, [config, ownerId, setHeaderOverride]);
+    if (config === null) {
+      setHeaderOverride(ownerId, null);
+      return;
+    }
+    const normalizedBreadcrumbs = config.breadcrumbs?.map((crumb, idx) =>
+      crumb.onSelect ? { ...crumb, onSelect: getStableCrumbHandler(idx) } : crumb,
+    );
+    setHeaderOverride(ownerId, {
+      ...config,
+      onBack: config.onBack ? stableOnBack : undefined,
+      breadcrumbs: normalizedBreadcrumbs,
+    });
+  }, [config, getStableCrumbHandler, ownerId, setHeaderOverride, stableOnBack]);
 
   useIsoLayoutEffect(() => {
     if (!setHeaderOverride) return;

@@ -373,13 +373,13 @@ export function LightboxViewer({
     <Viewer
       images={images}
       start={safeStart}
-      controlledIndex={safeStart}
+      controlledIndex={onIndexChange ? safeStart : undefined}
       from={originRect ? { ...originRect } : null}
       label={resolvedLabel}
       labels={resolvedLabels}
       getThumb={getThumb ?? noopThumb}
-      onIndexChange={(next) => onIndexChange?.(next)}
-      onClosed={() => onClose()}
+      onIndexChange={onIndexChange}
+      onClosed={onClose}
       testId={testId}
     />
   );
@@ -418,7 +418,7 @@ type ViewerProps = {
   label: string;
   labels: LightboxViewerLabels;
   getThumb: (index: number) => HTMLElement | null;
-  onIndexChange: (index: number) => void;
+  onIndexChange?: (index: number) => void;
   onClosed: (index: number) => void;
   testId?: string;
 };
@@ -443,10 +443,17 @@ function Viewer({
       : { w: window.innerWidth, h: window.innerHeight },
   );
   const [index, setIndexState] = useState(start);
+  const safeIndex = clamp(index, 0, Math.max(0, images.length - 1));
   const [measuredDims, setMeasuredDims] = useState<Record<number, ImageDim>>({});
   const [zoomed, setZoomed] = useState(false);
   const [closing, setClosing] = useState(false);
-  const indexRef = useRef(start);
+  const indexRef = useRef(safeIndex);
+  indexRef.current = safeIndex;
+  const onIndexChangeRef = useRef(onIndexChange);
+  onIndexChangeRef.current = onIndexChange;
+  const onClosedRef = useRef(onClosed);
+  onClosedRef.current = onClosed;
+  const prevControlledRef = useRef<number | undefined>(controlledIndex);
   const vpRef = useRef(vp);
   const closingRef = useRef(false);
   const overlayRef = useRef<HTMLDivElement>(null);
@@ -471,7 +478,12 @@ function Viewer({
   useMotionValueEvent(zoomS, "change", (z) => setZoomed(z > 1.01));
 
   const dimsOf = useCallback(
-    (i: number) => resolveDimensions(images[i]!, measuredDims[i]),
+    (i: number) => {
+      const clampedIdx = clamp(i, 0, Math.max(0, images.length - 1));
+      const item = images[clampedIdx];
+      if (!item) return { width: DEFAULT_WIDTH, height: DEFAULT_HEIGHT };
+      return resolveDimensions(item, measuredDims[clampedIdx]);
+    },
     [images, measuredDims],
   );
   const frameOf = useCallback((i: number) => fit(dimsOf(i), vpRef.current), [dimsOf]);
@@ -579,7 +591,7 @@ function Viewer({
 
   const goTo = useCallback(
     (target: number, velocity = 0) => {
-      if (closingRef.current) return;
+      if (closingRef.current || images.length === 0) return;
       const w = vpRef.current.w;
       const previous = indexRef.current;
       const next = clamp(target, 0, images.length - 1);
@@ -590,18 +602,35 @@ function Viewer({
         }
         indexRef.current = next;
         setIndexState(next);
-        onIndexChange(next);
+        onIndexChangeRef.current?.(next);
       }
       if (reduced) stripX.jump(-next * w);
       else animate(stripX, -next * w, { ...slideSpring, velocity });
     },
-    [images.length, onIndexChange, reduced, resetZoom, stripX],
+    [images.length, reduced, resetZoom, stripX],
   );
 
-  // Sync controlled index changes from outside (LightboxViewer)
+  // Clamp internal state and strip position if the images array shrinks while open
   useEffect(() => {
-    if (controlledIndex === undefined) return;
-    const safe = clamp(controlledIndex, 0, images.length - 1);
+    if (images.length === 0) return;
+    if (index >= images.length) {
+      const clamped = images.length - 1;
+      indexRef.current = clamped;
+      setIndexState(clamped);
+      stripX.jump(-clamped * vpRef.current.w);
+      onIndexChangeRef.current?.(clamped);
+    }
+  }, [images.length, index, stripX]);
+
+  // Sync controlled index changes from outside (only when controlledIndex actually changes)
+  useEffect(() => {
+    if (controlledIndex === undefined) {
+      prevControlledRef.current = undefined;
+      return;
+    }
+    if (prevControlledRef.current === controlledIndex) return;
+    prevControlledRef.current = controlledIndex;
+    const safe = clamp(controlledIndex, 0, Math.max(0, images.length - 1));
     if (safe !== indexRef.current) {
       goTo(safe);
     }
@@ -626,7 +655,7 @@ function Viewer({
         slot.top < current.h &&
         slot.right > 0 &&
         slot.left < current.w;
-      const finish = () => onClosed(i);
+      const finish = () => onClosedRef.current(i);
       animate(veil, 0, { duration: reduced ? duration.standard : 0.3, ease: standardEase });
       if (reduced || !visible || !slot) {
         resetZoom(false);
@@ -688,35 +717,42 @@ function Viewer({
     [frameOf, resetZoom, zoomAround, zoomS],
   );
 
-  // Global keyboard handler so Escape / Arrows work even if focus leaves the viewer
+  // Global capture-phase keyboard handler so Escape / Arrows work cleanly without closing enclosing Dialogs/Sheets
+  // and without hijacking Cmd/Ctrl/Alt browser shortcuts (e.g. Cmd+=/- browser zoom or Alt+Arrow navigation).
   useEffect(() => {
     if (typeof window === "undefined") return;
     const onWindowKeyDown = (e: KeyboardEvent) => {
-      if (closingRef.current) return;
+      if (closingRef.current || e.metaKey || e.ctrlKey || e.altKey) return;
       if (e.key === "Escape") {
         e.preventDefault();
+        e.stopPropagation();
         close();
       } else if (e.key === "ArrowRight") {
         e.preventDefault();
+        e.stopPropagation();
         goTo(indexRef.current + 1);
       } else if (e.key === "ArrowLeft") {
         e.preventDefault();
+        e.stopPropagation();
         goTo(indexRef.current - 1);
       } else if (e.key === "+" || e.key === "=") {
         e.preventDefault();
+        e.stopPropagation();
         const f = frameOf(indexRef.current);
         zoomAround(f.left + f.width / 2, f.top + f.height / 2, zoomS.get() * 1.5, true);
       } else if (e.key === "-") {
         e.preventDefault();
+        e.stopPropagation();
         const f = frameOf(indexRef.current);
         zoomAround(f.left + f.width / 2, f.top + f.height / 2, zoomS.get() / 1.5, true);
       } else if (e.key === "0") {
         e.preventDefault();
+        e.stopPropagation();
         resetZoom(true);
       }
     };
-    window.addEventListener("keydown", onWindowKeyDown);
-    return () => window.removeEventListener("keydown", onWindowKeyDown);
+    window.addEventListener("keydown", onWindowKeyDown, true);
+    return () => window.removeEventListener("keydown", onWindowKeyDown, true);
   }, [close, frameOf, goTo, resetZoom, zoomAround, zoomS]);
 
   useEffect(() => {
@@ -1005,23 +1041,23 @@ function Viewer({
 
   useEffect(() => {
     const strip = stripRef.current;
-    const node = strip?.querySelector<HTMLElement>(`[data-index="${index}"]`);
+    const node = strip?.querySelector<HTMLElement>(`[data-index="${safeIndex}"]`);
     if (!strip || !node) return;
-    const dims = dimsOf(index);
+    const dims = dimsOf(safeIndex);
     const width = clamp((48 * dims.width) / dims.height, 36, 72);
     strip.scrollTo({
       left: node.offsetLeft + width / 2 - strip.clientWidth / 2,
       behavior: reduced ? "auto" : "smooth",
     });
-  }, [dimsOf, index, reduced]);
+  }, [dimsOf, safeIndex, reduced]);
 
-  if (typeof document === "undefined") {
+  if (typeof document === "undefined" || images.length === 0) {
     return null;
   }
 
   const c = chromeOf(vp);
-  const image = images[index]!;
-  const range = [index - 1, index, index + 1].filter((i) => i >= 0 && i < images.length);
+  const image = images[safeIndex]!;
+  const range = [safeIndex - 1, safeIndex, safeIndex + 1].filter((i) => i >= 0 && i < images.length);
 
   return createPortal(
     <div
@@ -1042,6 +1078,7 @@ function Viewer({
         onPointerMove={onPointerMove}
         onPointerUp={onPointerUp}
         onPointerCancel={onPointerUp}
+        onLostPointerCapture={onPointerUp}
         onDoubleClick={(e) => {
           if (!closingRef.current && isOnImage(e.clientX, e.clientY)) {
             toggleZoom(e.clientX, e.clientY);
@@ -1053,7 +1090,7 @@ function Viewer({
             const item = images[i]!;
             const dims = dimsOf(i);
             const frame = fit(dims, vp);
-            const active = i === index;
+            const active = i === safeIndex;
             return (
               <div
                 key={imageStableKey(item, i)}
@@ -1079,7 +1116,7 @@ function Viewer({
 
       <motion.div className={styles.topBar} style={{ opacity: chrome, height: c.top }}>
         <p className={styles.counter} aria-live="polite" data-testid="lightbox-counter">
-          {labels.counter(index + 1, images.length)}
+          {labels.counter(safeIndex + 1, images.length)}
         </p>
         <h2 id={titleId} className={styles.srOnly}>
           {label}: {image.title ?? image.alt}
@@ -1118,8 +1155,8 @@ function Viewer({
           className={styles.navButton}
           data-side="prev"
           data-testid="lightbox-prev-btn"
-          onClick={() => goTo(index - 1)}
-          disabled={index === 0}
+          onClick={() => goTo(safeIndex - 1)}
+          disabled={safeIndex === 0}
           aria-label={labels.previous}
         >
           <ChevronLeft size={20} strokeWidth={1.75} aria-hidden="true" />
@@ -1129,8 +1166,8 @@ function Viewer({
           className={styles.navButton}
           data-side="next"
           data-testid="lightbox-next-btn"
-          onClick={() => goTo(index + 1)}
-          disabled={index === images.length - 1}
+          onClick={() => goTo(safeIndex + 1)}
+          disabled={safeIndex === images.length - 1}
           aria-label={labels.next}
         >
           <ChevronRight size={20} strokeWidth={1.75} aria-hidden="true" />
@@ -1141,7 +1178,7 @@ function Viewer({
         <div className={styles.captions}>
           <AnimatePresence initial={false}>
             <motion.div
-              key={index}
+              key={safeIndex}
               className={styles.caption}
               initial={reduced ? { opacity: 0 } : { opacity: 0, y: 6 }}
               animate={{ opacity: 1, y: 0 }}
@@ -1168,11 +1205,11 @@ function Viewer({
                   type="button"
                   data-index={i}
                   className={styles.stripThumb}
-                  data-active={i === index || undefined}
-                  style={{ width: i === index ? width : 36 }}
+                  data-active={i === safeIndex || undefined}
+                  style={{ width: i === safeIndex ? width : 36 }}
                   onClick={() => goTo(i)}
                   aria-label={labels.showPhoto(item.title ?? item.alt)}
-                  aria-current={i === index ? "true" : undefined}
+                  aria-current={i === safeIndex ? "true" : undefined}
                 >
                   <ArcImage
                     src={item.src}
