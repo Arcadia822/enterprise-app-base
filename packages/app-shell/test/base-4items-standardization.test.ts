@@ -506,22 +506,48 @@ describe('BASE-STD4 Phase 1: 4-Item Layout / Table / Header / Lightbox Standardi
     try {
       const observedSnapshots: Array<ReturnType<typeof useAppShellHeaderConfig>> = [];
       let renderCount = 0;
+      const submittedDrafts: string[] = [];
 
       function HeaderReader() {
         const cfg = useAppShellHeaderConfig();
         observedSnapshots.push(cfg);
-        return React.createElement('div', null, String(cfg?.title ?? 'none'));
+        return React.createElement('div', null, cfg?.actions ?? null, String(cfg?.title ?? 'none'));
       }
 
-      function DetailWithInlineCallbacks({ count }: { readonly count: number }) {
+      function DetailWithInlineCallbacks({ count, draft }: { readonly count: number; readonly draft: string }) {
         renderCount += 1;
-        // Intentionally reads header config AND pushes inline callbacks + fresh JSX actions to verify zero render loop (B3/R2-I1)
+        // Intentionally reads header config AND pushes deeply nested (>depth 4) JSX actions with inline onClick closure
+        // to verify BOTH zero render loop AND zero stale closure when `draft` updates without changing Button key/props (R3-F1)
         useAppShellHeaderConfig();
         useAppShellHeader({
           title: `REC-${count}`,
           onBack: () => {},
           breadcrumbs: [{ id: 'list', label: '台账', onSelect: () => {} }],
-          actions: React.createElement('button', { type: 'button', onClick: () => {} }, 'Save'),
+          actions: React.createElement(
+            React.Fragment,
+            null,
+            React.createElement(
+              'div',
+              null,
+              React.createElement(
+                'div',
+                null,
+                React.createElement(
+                  'div',
+                  null,
+                  React.createElement(
+                    'button',
+                    {
+                      type: 'button',
+                      'data-testid': 'hoisted-submit-btn',
+                      onClick: () => submittedDrafts.push(draft),
+                    },
+                    'Submit',
+                  ),
+                ),
+              ),
+            ),
+          ),
           fullBleed: true,
         });
         return React.createElement('div', null, 'detail');
@@ -541,7 +567,7 @@ describe('BASE-STD4 Phase 1: 4-Item Layout / Table / Header / Lightbox Standardi
               React.Fragment,
               null,
               React.createElement(HeaderReader),
-              React.createElement(DetailWithInlineCallbacks, { count: 1 }),
+              React.createElement(DetailWithInlineCallbacks, { count: 1, draft: 'v1' }),
             ),
           }),
         );
@@ -551,6 +577,49 @@ describe('BASE-STD4 Phase 1: 4-Item Layout / Table / Header / Lightbox Standardi
       assert.equal(observedSnapshots.at(-1)?.breadcrumbs?.length, 1);
       assert.equal(observedSnapshots.at(-1)?.fullBleed, true);
       assert.ok(renderCount <= 3, `Expected bounded renders without loop, got ${renderCount}`);
+
+      // Re-render with updated closed-over `draft='v2'` (no key/prop change on Button):
+      // Hoisted button's stabilized onClick MUST invoke latest 'v2' closure without stale closure!
+      act(() => {
+        root!.render(
+          React.createElement(AppShellProvider, {
+            plugin,
+            runtime,
+            shell: { manageAppearance: false },
+            children: React.createElement(
+              React.Fragment,
+              null,
+              React.createElement(HeaderReader),
+              React.createElement(DetailWithInlineCallbacks, { count: 1, draft: 'v2' }),
+            ),
+          }),
+        );
+      });
+      const findActionOnClick = (node: unknown): (() => void) | null => {
+        if (!node || typeof node !== 'object') return null;
+        if (Array.isArray(node)) {
+          for (const item of node) {
+            const found = findActionOnClick(item);
+            if (found) return found;
+          }
+          return null;
+        }
+        if (React.isValidElement(node)) {
+          const props = node.props as Record<string, unknown>;
+          if (typeof props.onClick === 'function') return props.onClick as () => void;
+          return findActionOnClick(props.children);
+        }
+        return null;
+      };
+      const hoistedOnClick = findActionOnClick(observedSnapshots.at(-1)?.actions);
+      assert.ok(hoistedOnClick, 'Expected stabilized onClick on hoisted action button');
+      hoistedOnClick();
+      assert.deepEqual(
+        submittedDrafts,
+        ['v2'],
+        'Hoisted JSX action must invoke latest closed-over draft without requiring a synthetic key',
+      );
+      assert.ok(renderCount <= 5, `Expected bounded renders after state update, got ${renderCount}`);
 
       // Unmounting detail clears hoisted header cleanly
       act(() => {

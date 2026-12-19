@@ -818,7 +818,6 @@ export function TemplateRecordsPage({
         ]}
         actions={
           <Button
-            key={`${selectedRecord.id}-${selectedRecord.status}`}
             type="button"
             variant="secondary"
             size="sm"

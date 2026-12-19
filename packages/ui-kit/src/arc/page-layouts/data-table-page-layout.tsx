@@ -922,6 +922,7 @@ export function DataTablePageLayout<T extends Record<string, unknown>>({
             itemName={itemName}
             onRowClick={onRowClick}
             onBeforeEntityNavigate={onBeforeEntityNavigate}
+            privacyMask={privacyMask}
             tableTestId={tableTestId}
             getRowTestId={getRowTestId}
           />

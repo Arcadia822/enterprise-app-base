@@ -1,4 +1,5 @@
 import {
+  cloneElement,
   createContext,
   isValidElement,
   useCallback,
@@ -10,6 +11,7 @@ import {
   useRef,
   useState,
   useSyncExternalStore,
+  type ReactElement,
   type ReactNode,
 } from 'react';
 import type {
@@ -122,9 +124,11 @@ export function mergeAppShellHeaderConfigs(
   return merged;
 }
 
+const MAX_HEADER_NODE_DEPTH = 12;
+
 function areReactNodesStructurallyEqual(a: unknown, b: unknown, depth = 0): boolean {
   if (Object.is(a, b)) return true;
-  if (depth > 4) return false;
+  if (depth > MAX_HEADER_NODE_DEPTH) return false;
   if (Array.isArray(a) && Array.isArray(b)) {
     if (a.length !== b.length) return false;
     for (let i = 0; i < a.length; i += 1) {
@@ -141,12 +145,7 @@ function areReactNodesStructurallyEqual(a: unknown, b: unknown, depth = 0): bool
     if (keysA.length !== keysB.length) return false;
     for (const key of keysA) {
       if (!(key in propsB)) return false;
-      const valA = propsA[key];
-      const valB = propsB[key];
-      if (typeof valA === 'function' && typeof valB === 'function') {
-        continue;
-      }
-      if (!areReactNodesStructurallyEqual(valA, valB, depth + 1)) {
+      if (!areReactNodesStructurallyEqual(propsA[key], propsB[key], depth + 1)) {
         return false;
       }
     }
@@ -602,6 +601,65 @@ export function useAppShellHeaderConfig(): AppShellHeaderConfig | null {
   );
 }
 
+type AnyNodeFn = (...args: unknown[]) => unknown;
+
+function stabilizeReactNodeCallbacks(
+  node: ReactNode,
+  path: string,
+  nextFns: Map<string, AnyNodeFn>,
+  getStableFn: (fnPath: string) => AnyNodeFn,
+  depth = 0,
+): ReactNode {
+  if (depth > MAX_HEADER_NODE_DEPTH || node == null || typeof node !== 'object') {
+    return node;
+  }
+  if (Array.isArray(node)) {
+    let changed = false;
+    const mapped = node.map((item, idx) => {
+      const nextItem = stabilizeReactNodeCallbacks(
+        item as ReactNode,
+        `${path}[${idx}]`,
+        nextFns,
+        getStableFn,
+        depth + 1,
+      );
+      if (nextItem !== item) changed = true;
+      return nextItem;
+    });
+    return changed ? mapped : node;
+  }
+  if (!isValidElement(node)) {
+    return node;
+  }
+  const el = node as ReactElement<Record<string, unknown>>;
+  const props = el.props ?? {};
+  let changed = false;
+  const nextProps: Record<string, unknown> = {};
+  for (const key of Object.keys(props)) {
+    const val = props[key];
+    if (typeof val === 'function') {
+      const fnPath = `${path}.${key}`;
+      nextFns.set(fnPath, val as AnyNodeFn);
+      const stable = getStableFn(fnPath);
+      nextProps[key] = stable;
+      if (stable !== val) changed = true;
+    } else if (val !== null && typeof val === 'object' && (isValidElement(val) || Array.isArray(val))) {
+      const nextVal = stabilizeReactNodeCallbacks(
+        val as ReactNode,
+        `${path}.${key}`,
+        nextFns,
+        getStableFn,
+        depth + 1,
+      );
+      if (nextVal !== val) {
+        nextProps[key] = nextVal;
+        changed = true;
+      }
+    }
+  }
+  return changed ? cloneElement(el, nextProps) : el;
+}
+
 /**
  * Declaratively push single-line header breadcrumbs, back navigation, right actions, or divider state
  * into the enclosing AppShell header. Automatically cleans up on unmount without clobbering sibling pages.
@@ -612,6 +670,17 @@ export function useAppShellHeader(config: AppShellHeaderConfig | null): void {
   const setHeaderOverride = shell?.setHeaderOverride;
   const latestConfigRef = useRef<AppShellHeaderConfig | null>(config);
   latestConfigRef.current = config;
+
+  const latestNodeFnsRef = useRef<Map<string, AnyNodeFn>>(new Map());
+  const stableNodeFnsRef = useRef<Map<string, AnyNodeFn>>(new Map());
+  const getStableNodeFn = useCallback((fnPath: string): AnyNodeFn => {
+    let wrapper = stableNodeFnsRef.current.get(fnPath);
+    if (!wrapper) {
+      wrapper = (...args: unknown[]) => latestNodeFnsRef.current.get(fnPath)?.(...args);
+      stableNodeFnsRef.current.set(fnPath, wrapper);
+    }
+    return wrapper;
+  }, []);
 
   const stableOnBack = useCallback(() => {
     latestConfigRef.current?.onBack?.();
@@ -629,21 +698,40 @@ export function useAppShellHeader(config: AppShellHeaderConfig | null): void {
     return handler;
   }, []);
 
+  // Synchronously refresh ref-delegated JSX callback targets every render so hoisted buttons
+  // always invoke the latest closure without triggering redundant header store notifications.
+  const nextNodeFns = new Map<string, AnyNodeFn>();
+  const stabilizedConfig: AppShellHeaderConfig | null =
+    config === null
+      ? null
+      : {
+          ...config,
+          title: stabilizeReactNodeCallbacks(config.title, 'title', nextNodeFns, getStableNodeFn),
+          meta: stabilizeReactNodeCallbacks(config.meta, 'meta', nextNodeFns, getStableNodeFn),
+          actions: stabilizeReactNodeCallbacks(
+            config.actions,
+            'actions',
+            nextNodeFns,
+            getStableNodeFn,
+          ),
+          onBack: config.onBack ? stableOnBack : undefined,
+          breadcrumbs: config.breadcrumbs?.map((crumb, idx) => ({
+            ...crumb,
+            label: stabilizeReactNodeCallbacks(
+              crumb.label,
+              `crumbs[${idx}].label`,
+              nextNodeFns,
+              getStableNodeFn,
+            ),
+            onSelect: crumb.onSelect ? getStableCrumbHandler(idx) : undefined,
+          })),
+        };
+  latestNodeFnsRef.current = nextNodeFns;
+
   useIsoLayoutEffect(() => {
     if (!setHeaderOverride) return;
-    if (config === null) {
-      setHeaderOverride(ownerId, null);
-      return;
-    }
-    const normalizedBreadcrumbs = config.breadcrumbs?.map((crumb, idx) =>
-      crumb.onSelect ? { ...crumb, onSelect: getStableCrumbHandler(idx) } : crumb,
-    );
-    setHeaderOverride(ownerId, {
-      ...config,
-      onBack: config.onBack ? stableOnBack : undefined,
-      breadcrumbs: normalizedBreadcrumbs,
-    });
-  }, [config, getStableCrumbHandler, ownerId, setHeaderOverride, stableOnBack]);
+    setHeaderOverride(ownerId, stabilizedConfig);
+  }, [ownerId, setHeaderOverride, stabilizedConfig]);
 
   useIsoLayoutEffect(() => {
     if (!setHeaderOverride) return;

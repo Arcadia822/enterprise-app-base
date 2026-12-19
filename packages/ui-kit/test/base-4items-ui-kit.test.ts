@@ -480,5 +480,28 @@ describe('BASE-STD4: @local-bi/ui-kit ScreenShell breadcrumbs, Bitable DataTable
     assert.match(html, /data-testid="flat-row-1"/);
     assert.match(html, /data-select-cell="true"/);
     assert.doesNotMatch(html, /data-col-key="id"/, 'Unpinned column[0] with defaultVisible: false should stay hidden');
+
+    // R3-F3: Non-Bitable SortableDataTable fallback also forwards privacyMask to EntityRelationValue
+    const maskedFallbackHtml = renderToStaticMarkup(
+      React.createElement(DataTablePageLayout<{ id: string; owner: string; owner_id: string }>, {
+        bitable: false,
+        privacyMask: true,
+        rows: [{ id: 'R-1', owner: 'Alex Secret', owner_id: 'usr_1' }],
+        rowKey: 'id',
+        columns: [
+          { key: 'id', label: 'ID' },
+          {
+            key: 'owner',
+            label: 'Owner',
+            entityRelation: { entityType: 'user', keyField: 'owner_id', displayField: 'owner' },
+          },
+        ],
+      }),
+    );
+    assert.doesNotMatch(
+      maskedFallbackHtml,
+      /title="Alex Secret"/,
+      'Non-Bitable SortableDataTable fallback must forward privacyMask to EntityRelationValue',
+    );
   });
 });

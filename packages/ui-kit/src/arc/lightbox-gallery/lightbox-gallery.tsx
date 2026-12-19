@@ -369,27 +369,6 @@ export function LightboxViewer({
     [locale, labelOverrides],
   );
   const noopThumb = useCallback(() => null, []);
-  const previousFocusRef = useRef<HTMLElement | null>(null);
-  const wasOpenRef = useRef(false);
-
-  useEffect(() => {
-    if (open && !wasOpenRef.current && typeof document !== "undefined") {
-      previousFocusRef.current = document.activeElement as HTMLElement | null;
-    }
-    wasOpenRef.current = open;
-  }, [open]);
-
-  const handleClosed = useCallback(
-    (closedIndex: number) => {
-      onClose();
-      const restoreTarget = getThumb?.(closedIndex) ?? previousFocusRef.current;
-      previousFocusRef.current = null;
-      if (restoreTarget && restoreTarget.isConnected) {
-        restoreTarget.focus({ preventScroll: true });
-      }
-    },
-    [getThumb, onClose],
-  );
 
   if (!open || images.length === 0) {
     return null;
@@ -408,7 +387,7 @@ export function LightboxViewer({
       labels={resolvedLabels}
       getThumb={getThumb ?? noopThumb}
       onIndexChange={onIndexChange}
-      onClosed={handleClosed}
+      onClosed={onClose}
       testId={testId}
     />
   );
@@ -491,6 +470,7 @@ function Viewer({
   const closingRef = useRef(false);
   const overlayRef = useRef<HTMLDivElement>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
   const imageRef = useRef<HTMLDivElement>(null);
   const stripRef = useRef<HTMLDivElement>(null);
   const gesture = useRef<Gesture>({ mode: "idle" });
@@ -544,6 +524,13 @@ function Viewer({
       animate(heroS, 1, openSpring);
     }
     animate(veil, 1, { duration: reduced ? duration.standard : 0.34, ease: enterEase });
+    // Capture prior trigger focus synchronously BEFORE moving focus into the lightbox close button.
+    if (typeof document !== "undefined") {
+      const active = document.activeElement as HTMLElement | null;
+      if (active && active !== document.body && !overlayRef.current?.contains(active)) {
+        previousFocusRef.current = active;
+      }
+    }
     closeRef.current?.focus({ preventScroll: true });
     // Mount only: the open flight runs once from the rect the grid measured.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -710,7 +697,16 @@ function Viewer({
         slot.top < current.h &&
         slot.right > 0 &&
         slot.left < current.w;
-      const finish = () => onClosedRef.current(i);
+      const finish = () => {
+        onClosedRef.current(i);
+        if (!thumb) {
+          const restore = previousFocusRef.current;
+          previousFocusRef.current = null;
+          if (restore && restore.isConnected) {
+            restore.focus({ preventScroll: true });
+          }
+        }
+      };
       animate(veil, 0, { duration: reduced ? duration.standard : 0.3, ease: standardEase });
       if (reduced || !visible || !slot) {
         resetZoom(false);
@@ -781,14 +777,33 @@ function Viewer({
       const overlay = overlayRef.current;
       if (!overlay) return;
 
-      // Yield to any modal dialog stacked above this Lightbox (e.g. AppSettingsModal via Cmd+,).
+      // Yield immediately if this lightbox is hidden/inert (e.g., Radix Dialog mounted above it sets aria-hidden="true" on siblings).
+      if (
+        overlay.getAttribute("aria-hidden") === "true" ||
+        overlay.hasAttribute("inert") ||
+        Boolean(overlay.closest('[aria-hidden="true"], [inert]'))
+      ) {
+        return;
+      }
+
+      // Yield to any non-hidden modal or Radix open dialog stacked after this Lightbox in DOM order (e.g., AppSettingsModal via Cmd+,).
       const modalDialogs = Array.from(
         document.querySelectorAll(
-          '[role="dialog"][aria-modal="true"], [role="alertdialog"][aria-modal="true"]',
+          '[role="dialog"][aria-modal="true"], [role="alertdialog"][aria-modal="true"], [role="dialog"][data-state="open"], [role="alertdialog"][data-state="open"]',
         ),
       );
-      const topDialog = modalDialogs[modalDialogs.length - 1];
-      if (topDialog && topDialog !== overlay && !overlay.contains(topDialog)) {
+      const hasStackedModalAbove = modalDialogs.some((el) => {
+        if (el === overlay || overlay.contains(el)) return false;
+        if (
+          el.getAttribute("aria-hidden") === "true" ||
+          el.hasAttribute("inert") ||
+          Boolean(el.closest('[aria-hidden="true"], [inert]'))
+        ) {
+          return false;
+        }
+        return Boolean(overlay.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING);
+      });
+      if (hasStackedModalAbove) {
         return;
       }
 
