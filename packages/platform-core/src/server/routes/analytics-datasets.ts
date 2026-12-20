@@ -48,7 +48,6 @@ import {
 } from '../../auth/middleware.ts';
 
 import {
-  createDefaultPermissionsConfig,
   isExpressionLikeDataSourceRule,
   normalizePermissionsPolicyConfig,
 } from '../../auth/permissions-resolver.ts';
@@ -170,7 +169,8 @@ export async function handleAnalyticsDatasetRoutes(input: PlatformRouteRequest):
         ok: true,
         domainId: domainExtension.domainId,
         slices: domainSlices,
-        mcpTools: domainMcpTools,
+        mcpTools: rt.aiEnabled ? domainMcpTools : [],
+        aiEnabled: rt.aiEnabled,
         ...(domainExtension.drilldownConfig !== undefined
           ? { drilldownConfig: domainExtension.drilldownConfig }
           : {}),
@@ -1471,8 +1471,9 @@ export async function handleAnalyticsDatasetRoutes(input: PlatformRouteRequest):
           );
           const effectiveLayer1Config = rawSavedConfig
             ? normalizePermissionsPolicyConfig(rawSavedConfig, catalog)
-            : !domainExtension.cerbos && hasDomainPermissionsCatalog
-              ? createDefaultPermissionsConfig(catalog)
+            : rt.hasCustomDefaultPermissionsHook ||
+                (!domainExtension.cerbos && hasDomainPermissionsCatalog)
+              ? rt.createRuntimeDefaultPermissionsConfig(catalog)
               : null;
           if (effectiveLayer1Config) {
             const savedConfig = effectiveLayer1Config;

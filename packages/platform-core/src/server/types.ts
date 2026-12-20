@@ -1,14 +1,21 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type {
   ApiDomainExtension,
+  AuthProviderId,
   DcdnRoutingPolicySpec,
   DcdnSlicePathStyle,
+  DomainPermissionsCatalog,
   DomainSqlExecutor,
+  PermissionsPolicyConfig,
   ReportDeliveryAdapter,
 } from '@local-bi/contracts';
 import type { ReportDeliveryRegistry } from '../reports/delivery.ts';
 import type { AuthRuntimeConfig } from '../auth/config.ts';
 import type { EdgeSignatureMetricsCollector } from '../auth/edge-signature.ts';
+import type {
+  MockAuthCustomization,
+  MockProviderOptions,
+} from '../auth/mock-provider.ts';
 import type { OAuthTransactionStore } from '../auth/oauth-state.ts';
 import type { AuthProviderRegistry } from '../auth/provider-registry.ts';
 import type { ServerIdentityOrgProvider } from '../auth/provider-types.ts';
@@ -29,10 +36,35 @@ import type {
   OrgSyncService,
 } from '../org-sync/index.ts';
 
+export interface DomainDefaultPermissionsContext {
+  readonly authProvider: AuthProviderId | string;
+  readonly defaultMockAllowedUserIds?: readonly string[];
+}
+
+export type DomainDefaultPermissionsFactory = (
+  catalog: DomainPermissionsCatalog | undefined,
+  ctx: DomainDefaultPermissionsContext,
+) => PermissionsPolicyConfig;
+
+export interface PlatformDomainFeatureFlags {
+  readonly ai?: boolean;
+  readonly aiEnabled?: boolean;
+}
+
+export interface PlatformDomainBackendSpiHooks {
+  readonly createDefaultPermissionsConfig?: DomainDefaultPermissionsFactory;
+  readonly mockAuth?: MockAuthCustomization;
+  readonly aiEnabled?: boolean;
+  readonly features?: PlatformDomainFeatureFlags;
+}
+
+export type ApiDomainExtensionWithBackendSpi = ApiDomainExtension & PlatformDomainBackendSpiHooks;
+
 export interface PlatformAuthOptions {
   readonly config?: AuthRuntimeConfig;
   readonly provider?: ServerIdentityOrgProvider;
   readonly providerRegistry?: AuthProviderRegistry;
+  readonly mock?: MockProviderOptions;
   readonly sessionStore?: SessionStore;
   readonly oauthTransactionStore?: OAuthTransactionStore;
   readonly allowSimulateRevoked?: boolean;
@@ -121,7 +153,7 @@ export interface PlatformDomainDbOptions {
 }
 
 export interface PlatformServerOptions {
-  readonly domainExtension: ApiDomainExtension;
+  readonly domainExtension: ApiDomainExtensionWithBackendSpi;
   readonly lakeRoot: string;
   readonly objectStorage?: ObjectStorageAdapter;
   readonly slicePruner?: ServerSlicePruner;
@@ -133,6 +165,14 @@ export interface PlatformServerOptions {
   readonly mcp?: PlatformMcpOptions;
   readonly reports?: PlatformReportsOptions;
   readonly domainDb?: PlatformDomainDbOptions;
+  readonly createDefaultPermissionsConfig?: DomainDefaultPermissionsFactory;
+  /**
+   * Enable or disable backend AI / Agent / MCP routes and LLM report synthesis.
+   * Defaults to `true` for backward compatibility unless disabled via this option or
+   * domain feature flags (`domainExtension.features?.ai === false`, `domainExtension.features?.aiEnabled === false`,
+   * or `domainExtension.aiEnabled === false`).
+   */
+  readonly aiEnabled?: boolean;
 }
 
 export type PlatformRequestHandler = ((

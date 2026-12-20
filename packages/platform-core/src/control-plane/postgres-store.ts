@@ -2883,6 +2883,33 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
       }
       const epochState = mapEpochRow(epochRow);
 
+      if (input.initialConfigIfMissing) {
+        const seedConfig = normalizePermissionsPolicyConfig({
+          ...input.initialConfigIfMissing,
+          revision: epochState.policyRevision,
+          updatedAt: epochState.updatedAt,
+          updatedBy: input.actorUserId,
+        });
+        const seedBlob = buildSlimPermissionsConfigBlob(seedConfig);
+        const insertedRes = await tx.query<{ readonly domain_id: string }>(
+          `INSERT INTO control.permissions_policy_config (
+            domain_id, config_json, updated_by, updated_at
+          ) VALUES ($1, $2::jsonb, $3, $4::timestamptz)
+          ON CONFLICT (domain_id) DO NOTHING
+          RETURNING domain_id;`,
+          [domainId, JSON.stringify(seedBlob), input.actorUserId, epochState.updatedAt],
+        );
+        if (insertedRes.rows.length > 0) {
+          await this.seedNormalizedPermissionsRows(
+            tx,
+            domainId,
+            seedConfig,
+            input.actorUserId,
+            epochState.updatedAt,
+          );
+        }
+      }
+
       const delRes = await tx.query<{ readonly user_id: string }>(
         `DELETE FROM control.user_role_assignments
          WHERE domain_id = $1 AND lower(user_id) = ANY($2::text[])

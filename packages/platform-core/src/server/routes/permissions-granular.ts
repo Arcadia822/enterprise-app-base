@@ -169,6 +169,7 @@ export async function handleGranularPermissionsRoutes(
   const buildAdminAssignmentsSnapshot = async (
     targetAliases: readonly string[],
     isProtectedSuperAdmin: (candidateUserId: string) => boolean,
+    defaultFallbackAssignments?: Readonly<Record<string, readonly string[]>> | null,
   ): Promise<Record<string, readonly string[]>> => {
     const adminUserIds = await controlPlaneStore.listRoleMemberUserIds(
       domainExtension.domainId,
@@ -178,6 +179,17 @@ export async function handleGranularPermissionsRoutes(
     for (const adminUid of adminUserIds) {
       if (!isProtectedSuperAdmin(adminUid)) {
         snapshot[adminUid] = [PLATFORM_ADMIN_ROLE_ID];
+      }
+    }
+    if (defaultFallbackAssignments) {
+      for (const [uid, roles] of Object.entries(defaultFallbackAssignments)) {
+        if (
+          roles.includes(PLATFORM_ADMIN_ROLE_ID) &&
+          !Object.hasOwn(snapshot, uid) &&
+          !isProtectedSuperAdmin(uid)
+        ) {
+          snapshot[uid] = [...roles];
+        }
       }
     }
     for (const alias of targetAliases) {
@@ -190,6 +202,14 @@ export async function handleGranularPermissionsRoutes(
       );
       if (lookup.hasExplicitAssignment) {
         snapshot[alias] = lookup.roleIds;
+      } else if (defaultFallbackAssignments) {
+        const aliasLower = alias.toLowerCase();
+        for (const [uid, roles] of Object.entries(defaultFallbackAssignments)) {
+          if (uid.toLowerCase() === aliasLower) {
+            snapshot[alias] = [...roles];
+            break;
+          }
+        }
       }
     }
     return snapshot;
@@ -218,6 +238,7 @@ export async function handleGranularPermissionsRoutes(
         return true;
       }
 
+      const { saved, config: metaConfig } = await loadEffectivePermissionsMetadata();
       const group = resolveUserAliasEquivalenceGroup(
         targetUserId,
         orgStore,
@@ -240,6 +261,22 @@ export async function handleGranularPermissionsRoutes(
             lookup = {
               userId: group.canonicalUserId,
               roleIds: aliasLookup.roleIds,
+              hasExplicitAssignment: true,
+            };
+            break;
+          }
+        }
+      }
+      if (!lookup.hasExplicitAssignment && saved === null && metaConfig.userRoleAssignments) {
+        const aliasLowerSet = new Set([
+          group.canonicalUserId.toLowerCase(),
+          ...group.aliases.map((a) => a.toLowerCase()),
+        ]);
+        for (const [uid, roleIds] of Object.entries(metaConfig.userRoleAssignments)) {
+          if (aliasLowerSet.has(uid.toLowerCase())) {
+            lookup = {
+              userId: group.canonicalUserId,
+              roleIds: [...roleIds],
               hasExplicitAssignment: true,
             };
             break;
@@ -285,7 +322,7 @@ export async function handleGranularPermissionsRoutes(
         return true;
       }
 
-      const { config: metaConfig } = await loadEffectivePermissionsMetadata();
+      const { saved: savedMeta, config: metaConfig } = await loadEffectivePermissionsMetadata();
       const protectedAdmins = collectProtectedAdmins(authed.session.user);
       const isProtectedSuperAdmin = buildProtectedSuperAdminPredicate(protectedAdmins);
 
@@ -329,6 +366,7 @@ export async function handleGranularPermissionsRoutes(
       const currentAssignments = await buildAdminAssignmentsSnapshot(
         group.aliases,
         isProtectedSuperAdmin,
+        savedMeta === null ? metaConfig.userRoleAssignments : null,
       );
       const nextAssignments: Record<string, readonly string[]> = { ...currentAssignments };
       for (const existingKey of Object.keys(nextAssignments)) {
@@ -458,10 +496,12 @@ export async function handleGranularPermissionsRoutes(
         return true;
       }
 
+      const { saved, config: metaConfig } = await loadEffectivePermissionsMetadata();
       const aliasLowerSet = new Set(group.aliases.map((a) => a.toLowerCase()));
       const currentAssignments = await buildAdminAssignmentsSnapshot(
         group.aliases,
         isProtectedSuperAdmin,
+        saved === null ? metaConfig.userRoleAssignments : null,
       );
       const nextAssignments: Record<string, readonly string[]> = { ...currentAssignments };
       for (const existingKey of Object.keys(nextAssignments)) {
@@ -495,6 +535,7 @@ export async function handleGranularPermissionsRoutes(
           aliasUserIdsToClear: group.aliases,
           actorUserId: authed.session.user.userId,
           reason: 'PERMISSIONS_USER_ROLE_DELETED',
+          ...(saved === null ? { initialConfigIfMissing: metaConfig } : {}),
           guardLastAdmin: {
             adminRoleId: PLATFORM_ADMIN_ROLE_ID,
             activeProtectedAdminCount: protectedAdmins.length,

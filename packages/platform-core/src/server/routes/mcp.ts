@@ -88,6 +88,9 @@ import type { PlatformRouteRequest } from './types.ts';
 
 export async function handleMcpRoutes(input: PlatformRouteRequest): Promise<boolean> {
   const { rt, req, res, method, path, parsedUrl } = input;
+  if (!rt.aiEnabled) {
+    return false;
+  }
   const {
     options,
     domainExtension,

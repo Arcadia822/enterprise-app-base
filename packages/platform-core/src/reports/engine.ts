@@ -49,6 +49,7 @@ export interface ReportRoutineExecutionInput {
   readonly allowPrivateNetworkUrls?: boolean;
   readonly deliveryIdempotencyKey?: string;
   readonly leaseGuard?: ReportLeaseFenceGuard;
+  readonly aiEnabled?: boolean;
   readonly nowMs?: () => number;
 }
 
@@ -139,10 +140,10 @@ export async function executeReportRoutine(
   };
 
   let snapshot: ReportDataSnapshot | null = null;
-  const configuredProvider = resolveReportAiProviderConfig(
-    input.env ?? process.env,
-    input.routine.model,
-  );
+  const aiEnabled = input.aiEnabled !== false;
+  const configuredProvider = aiEnabled
+    ? resolveReportAiProviderConfig(input.env ?? process.env, input.routine.model)
+    : null;
   const expectedAiMode: ReportRunAiMode = configuredProvider ? 'llm' : 'structured_fallback';
 
   const catalogSourceKeys = (input.domainExtension.dataSourceCatalog ?? []).map((ds) => ds.key);
@@ -155,6 +156,7 @@ export async function executeReportRoutine(
     const analysis = await synthesizeReportAnalysis({
       routine: input.routine,
       snapshot,
+      aiEnabled,
       ...(input.env !== undefined ? { env: input.env } : {}),
       ...(input.fetchImpl !== undefined ? { fetchImpl: input.fetchImpl } : {}),
     });

@@ -3,8 +3,10 @@ import { createDuckDbNodeSlicePruner } from '@local-bi/analytics-core/server';
 import {
   createControlPlaneStoreFromConfig,
   createPlatformServer,
+  resolveAiEnabledFromEnv,
   resolveAuthConfigFromEnv,
   resolveDcdnConfigFromEnv,
+  resolvePlatformAiEnabled,
 } from '@local-bi/platform-core';
 import { resolveActiveApiDomainId, resolveApiDomainExtensionAsync } from './domain-registry.ts';
 
@@ -110,6 +112,8 @@ if (args.includes('--help') || args.includes('-h')) {
         'REPORT_FEISHU_WEBHOOK_SECRET',
         'REPORT_FEISHU_RECEIVE_ID',
         'REPORT_FEISHU_RECEIVE_ID_TYPE',
+        'AI_ENABLED',
+        'PLATFORM_AI_ENABLED',
       ],
     }),
   );
@@ -124,6 +128,7 @@ const lakeRoot = resolve(readFlag(args, '--lake-root') ?? process.env.LAKE_ROOT 
 const port = Number(readFlag(args, '--port') ?? process.env.API_PORT ?? '3001');
 const authConfig = resolveAuthConfigFromEnv(process.env);
 const dcdnConfig = resolveDcdnConfigFromEnv(process.env);
+const envAiEnabled = resolveAiEnabledFromEnv(process.env);
 
 const defaultControlPlaneStatePath =
   authConfig.controlPlane.statePath ?? join(lakeRoot, '_platform', 'control-plane-state.json');
@@ -152,9 +157,16 @@ if (controlPlaneHandle.driver === 'postgres') {
   }
 }
 
+const resolvedAiEnabled = resolvePlatformAiEnabled({
+  domainExtension,
+  lakeRoot,
+  ...(envAiEnabled !== undefined ? { aiEnabled: envAiEnabled } : {}),
+});
+
 const server = createPlatformServer({
   domainExtension,
   lakeRoot,
+  ...(envAiEnabled !== undefined ? { aiEnabled: envAiEnabled } : {}),
   slicePruner: createDuckDbNodeSlicePruner(),
   auth: {
     config: authConfig,
@@ -236,6 +248,7 @@ server.listen(port, '127.0.0.1', () => {
       dcdnEnabled: dcdnConfig.enabled,
       dcdnSlicePathStyle: dcdnConfig.edgeSlicePathStyle,
       dcdnEnforceActiveVersion: dcdnConfig.enforceActiveVersion,
+      aiEnabled: resolvedAiEnabled,
     }),
   );
 });

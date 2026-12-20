@@ -10,7 +10,11 @@ import {
   sendError,
   sendJson,
 } from './http-helpers.ts';
-import { createPlatformServerRuntime } from './runtime.ts';
+import {
+  createPlatformServerRuntime,
+  resolveAiEnabledFromEnv,
+  resolvePlatformAiEnabled,
+} from './runtime.ts';
 import {
   slimDirectoryUserItem,
   slimOrgDirectorySnapshotForHttp,
@@ -26,11 +30,16 @@ import { handlePermissionsAdminRoutes } from './routes/permissions-admin.ts';
 import { handleReportRoutes } from './routes/reports.ts';
 import { handleSavedViewRoutes } from './routes/saved-views.ts';
 import type {
+  ApiDomainExtensionWithBackendSpi,
+  DomainDefaultPermissionsContext,
+  DomainDefaultPermissionsFactory,
   PlatformAuthOptions,
   PlatformCerbosOptions,
   PlatformControlPlaneOptions,
   PlatformDcdnOptions,
+  PlatformDomainBackendSpiHooks,
   PlatformDomainDbOptions,
+  PlatformDomainFeatureFlags,
   PlatformMcpOptions,
   PlatformOrgSyncOptions,
   PlatformReportsOptions,
@@ -43,6 +52,8 @@ export {
   computeWeakEtag,
   matchesIfNoneMatch,
   negotiateResponseEncoding,
+  resolveAiEnabledFromEnv,
+  resolvePlatformAiEnabled,
   slimDirectoryUserItem,
   slimOrgDirectorySnapshotForHttp,
 };
@@ -75,11 +86,16 @@ export {
   type MountedDomainRouter,
 } from './domain-router.ts';
 export type {
+  ApiDomainExtensionWithBackendSpi,
+  DomainDefaultPermissionsContext,
+  DomainDefaultPermissionsFactory,
   PlatformAuthOptions,
   PlatformCerbosOptions,
   PlatformControlPlaneOptions,
   PlatformDcdnOptions,
+  PlatformDomainBackendSpiHooks,
   PlatformDomainDbOptions,
+  PlatformDomainFeatureFlags,
   PlatformMcpOptions,
   PlatformOrgSyncOptions,
   PlatformReportsOptions,
@@ -103,6 +119,9 @@ const PLATFORM_ROUTE_HANDLERS = [
 
 function buildPlatformRuntimeAndHandler(options: PlatformServerOptions) {
   const rt = createPlatformServerRuntime(options);
+  const activeRouteHandlers = rt.aiEnabled
+    ? PLATFORM_ROUTE_HANDLERS
+    : PLATFORM_ROUTE_HANDLERS.filter((routeHandler) => routeHandler !== handleMcpRoutes);
   const domainRouter = createDomainRouter(rt.domainExtension.domainId);
   if (typeof rt.domainExtension.registerRoutes === 'function') {
     rt.domainExtension.registerRoutes(domainRouter, {
@@ -137,7 +156,7 @@ function buildPlatformRuntimeAndHandler(options: PlatformServerOptions) {
         rawUrlPath,
       };
 
-      for (const routeHandler of PLATFORM_ROUTE_HANDLERS) {
+      for (const routeHandler of activeRouteHandlers) {
         if (await routeHandler(routeInput)) {
           return;
         }

@@ -1133,6 +1133,9 @@ export async function handleAuthSessionRoutes(input: PlatformRouteRequest): Prom
           continue;
         }
         const kind: AccountSessionKind = entry.clientType === 'MCP' ? 'mcp' : 'browser';
+        if (kind === 'mcp' && !rt.aiEnabled) {
+          continue;
+        }
         const isCurrent = entry.sessionId === currentSessionId;
         let label: string;
         if (kind === 'mcp') {

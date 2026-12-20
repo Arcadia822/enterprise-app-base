@@ -238,6 +238,7 @@ export interface DeleteUserRoleAssignmentInput {
   readonly aliasUserIdsToClear?: readonly string[];
   readonly actorUserId: string;
   readonly reason?: string;
+  readonly initialConfigIfMissing?: PermissionsPolicyConfig;
   readonly guardLastAdmin?: LastAdminGuardInput;
 }
 

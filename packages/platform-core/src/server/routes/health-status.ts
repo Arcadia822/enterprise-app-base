@@ -120,7 +120,10 @@ export async function handleHealthStatusRoutes(input: PlatformRouteRequest): Pro
 
   let fellThrough = false;
   const dispatch = async (): Promise<void> => {
-      if (rawUrlPath === '/agent-guide' || rawUrlPath.startsWith('/agent-guide/')) {
+      if (
+        rt.aiEnabled &&
+        (rawUrlPath === '/agent-guide' || rawUrlPath.startsWith('/agent-guide/'))
+      ) {
         const docFilename = parseAgentGuideDocFilename(rawUrl);
         if (!docFilename || !agentGuideRegistry.has(docFilename)) {
           res.writeHead(404, {
@@ -188,6 +191,7 @@ export async function handleHealthStatusRoutes(input: PlatformRouteRequest): Pro
           ok: true,
           status: 'ok',
           domainId: domainExtension.domainId,
+          aiEnabled: rt.aiEnabled,
           checkedAt: new Date(nowMs()).toISOString(),
         });
         return;
@@ -499,7 +503,7 @@ export async function handleHealthStatusRoutes(input: PlatformRouteRequest): Pro
             securityEpoch: epochState.globalEpoch,
             policyRevision: epochState.policyRevision,
             killSwitchActive: epochState.killSwitchActive,
-            mcpEnabled: epochState.mcpEnabled,
+            mcpEnabled: rt.aiEnabled ? epochState.mcpEnabled : false,
             updatedAt: epochState.updatedAt,
             authProvider: activeProviderId,
             controlPlaneDriver: authConfig.controlPlane.driver,

@@ -6,6 +6,7 @@ import { createDuckDbNodeSlicePruner } from '@local-bi/analytics-core/server';
 import {
   createControlPlaneStoreFromConfig,
   createPlatformRequestHandler,
+  resolveAiEnabledFromEnv,
   resolveAuthConfigFromEnv,
   resolveDcdnConfigFromEnv,
   type ControlPlaneStore,
@@ -147,6 +148,7 @@ export function createVercelHandler(
 
   const authConfig = resolveAuthConfigFromEnv(env);
   const dcdnConfig = resolveDcdnConfigFromEnv(env);
+  const envAiEnabled = resolveAiEnabledFromEnv(env);
   const slicePruner = createDuckDbNodeSlicePruner(
     duckdbDistDir ? { distDir: duckdbDistDir } : undefined,
   );
@@ -183,6 +185,7 @@ export function createVercelHandler(
     createPlatformRequestHandler({
       domainExtension,
       lakeRoot,
+      ...(envAiEnabled !== undefined ? { aiEnabled: envAiEnabled } : {}),
       slicePruner,
       auth: {
         config: authConfig,

@@ -1637,8 +1637,13 @@ export class InMemoryControlPlaneStore implements ControlPlaneStore {
     const clearLowerSet = new Set<string>(Array.from(clearSet, (u) => u.toLowerCase()));
 
     const base = this.permissionsConfigs.get(domainId);
-    if (base) {
-      this.ensureNormalizedPermissionsDomain(domainId, input.actorUserId, updatedAt);
+    if (base || input.initialConfigIfMissing) {
+      this.ensureNormalizedPermissionsDomain(
+        domainId,
+        input.actorUserId,
+        updatedAt,
+        input.initialConfigIfMissing,
+      );
     }
 
     const existingRows = this.userRoleAssignments.get(domainId) ?? [];

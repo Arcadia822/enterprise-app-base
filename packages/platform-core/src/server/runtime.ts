@@ -89,7 +89,11 @@ import {
   authenticateRequest,
   type AuthenticateRequestResult,
 } from '../auth/middleware.ts';
-import { createMockIdentityProvider } from '../auth/mock-provider.ts';
+import {
+  createMockIdentityProvider,
+  type MockAuthCustomization,
+  type MockProviderOptions,
+} from '../auth/mock-provider.ts';
 import {
   ControlPlaneOAuthTransactionStore,
 } from '../auth/oauth-state.ts';
@@ -221,10 +225,78 @@ import {
   SlicePrunerUnavailableError,
   type PrunedSliceCacheEntry,
 } from './sanitizers.ts';
-import type { PlatformServerOptions } from './types.ts';
+import type {
+  ApiDomainExtensionWithBackendSpi,
+  PlatformServerOptions,
+} from './types.ts';
+
+function parseOptionalBooleanEnv(raw: string | undefined): boolean | undefined {
+  if (typeof raw !== 'string') {
+    return undefined;
+  }
+  const normalized = raw.trim().toLowerCase();
+  if (!normalized) {
+    return undefined;
+  }
+  if (normalized === 'false' || normalized === '0' || normalized === 'off' || normalized === 'no') {
+    return false;
+  }
+  if (normalized === 'true' || normalized === '1' || normalized === 'on' || normalized === 'yes') {
+    return true;
+  }
+  return undefined;
+}
+
+export function resolveAiEnabledFromEnv(
+  env: Readonly<Record<string, string | undefined>>,
+): boolean | undefined {
+  const explicit = parseOptionalBooleanEnv(env.PLATFORM_AI_ENABLED);
+  if (explicit !== undefined) {
+    return explicit;
+  }
+  return parseOptionalBooleanEnv(env.AI_ENABLED);
+}
+
+export function resolvePlatformAiEnabled(options: PlatformServerOptions): boolean {
+  if (typeof options.aiEnabled === 'boolean') {
+    return options.aiEnabled;
+  }
+  const ext = options.domainExtension as ApiDomainExtensionWithBackendSpi;
+  if (typeof ext.features?.aiEnabled === 'boolean') {
+    return ext.features.aiEnabled;
+  }
+  if (typeof ext.features?.ai === 'boolean') {
+    return ext.features.ai;
+  }
+  if (typeof ext.aiEnabled === 'boolean') {
+    return ext.aiEnabled;
+  }
+  return true;
+}
+
+function resolveEffectiveMockProviderOptions(
+  authMock: MockProviderOptions | undefined,
+  domainMockAuth: MockAuthCustomization | undefined,
+): MockProviderOptions | undefined {
+  if (!authMock && !domainMockAuth) {
+    return undefined;
+  }
+  return {
+    ...(domainMockAuth ?? {}),
+    ...(authMock ?? {}),
+  };
+}
 
 export function createPlatformServerRuntime(options: PlatformServerOptions) {
   const { domainExtension, lakeRoot } = options;
+  const domainSpi = domainExtension as ApiDomainExtensionWithBackendSpi;
+  const aiEnabled = resolvePlatformAiEnabled(options);
+  const customDefaultPermissionsFactory =
+    options.createDefaultPermissionsConfig ??
+    (typeof domainSpi.createDefaultPermissionsConfig === 'function'
+      ? domainSpi.createDefaultPermissionsConfig
+      : undefined);
+  const hasCustomDefaultPermissionsHook = typeof customDefaultPermissionsFactory === 'function';
   const domainSlices = domainExtension.slices ?? [];
   const domainColumnWhitelists = domainExtension.columnWhitelists ?? {};
   const domainMcpTools = domainExtension.mcpTools ?? [];
@@ -317,11 +389,19 @@ export function createPlatformServerRuntime(options: PlatformServerOptions) {
     options.auth?.allowSimulateRevoked ?? authConfig.allowSimulateRevoked;
 
   const providerRegistry = options.auth?.providerRegistry ?? defaultAuthProviderRegistry;
+  const effectiveMockOptions = resolveEffectiveMockProviderOptions(
+    options.auth?.mock,
+    domainSpi.mockAuth,
+  );
   const provider: ServerIdentityOrgProvider =
     options.auth?.provider ??
     (authConfig.providerId === 'feishu' && authConfig.feishu
       ? createFeishuIdentityProvider(authConfig.feishu)
-      : providerRegistry.resolve(authConfig));
+      : authConfig.providerId === 'mock' &&
+          effectiveMockOptions !== undefined &&
+          !options.auth?.providerRegistry
+        ? createMockIdentityProvider(effectiveMockOptions)
+        : providerRegistry.resolve(authConfig));
 
   const activeProviderId: AuthProviderId =
     normalizeAuthProviderId(provider.providerId) ?? provider.providerId;
@@ -1306,6 +1386,15 @@ export function createPlatformServerRuntime(options: PlatformServerOptions) {
         return true;
       }
     }
+    if (hasCustomDefaultPermissionsHook) {
+      const rawSaved = await controlPlaneStore.getPermissionsConfig(domainExtension.domainId);
+      if (!rawSaved) {
+        const defaultConfig = createRuntimeDefaultPermissionsConfig(getPermissionsCatalog());
+        if (hasAssignedPlatformAdminRole({ identity, config: defaultConfig, orgStore: lookup })) {
+          return true;
+        }
+      }
+    }
     return false;
   }
 
@@ -1604,14 +1693,22 @@ export function createPlatformServerRuntime(options: PlatformServerOptions) {
   function createRuntimeDefaultPermissionsConfig(
     catalog?: DomainPermissionsCatalog,
   ): PermissionsPolicyConfig {
+    const defaultMockAllowedUserIds = isMockProvider(provider)
+      ? provider
+          .listSyntheticPersonas?.()
+          .filter((persona) => !persona.roles.includes('platform_admin'))
+          .map((persona) => persona.userId)
+      : undefined;
+    if (customDefaultPermissionsFactory) {
+      const customConfig = customDefaultPermissionsFactory(catalog, {
+        authProvider: activeProviderId,
+        defaultMockAllowedUserIds,
+      });
+      return normalizePermissionsPolicyConfig(customConfig, catalog);
+    }
     return createDefaultPermissionsConfig(catalog, {
       authProvider: activeProviderId,
-      defaultMockAllowedUserIds: isMockProvider(provider)
-        ? provider
-            .listSyntheticPersonas?.()
-            .filter((persona) => !persona.roles.includes('platform_admin'))
-            .map((persona) => persona.userId)
-        : undefined,
+      defaultMockAllowedUserIds,
     });
   }
 
@@ -1690,7 +1787,7 @@ export function createPlatformServerRuntime(options: PlatformServerOptions) {
     if (saved) {
       return normalizePermissionsPolicyConfig(saved, domainExtension.permissionsCatalog);
     }
-    if (domainExtension.permissionsCatalog) {
+    if (domainExtension.permissionsCatalog || hasCustomDefaultPermissionsHook) {
       return createRuntimeDefaultPermissionsConfig(domainExtension.permissionsCatalog);
     }
     return null;
@@ -1751,9 +1848,19 @@ export function createPlatformServerRuntime(options: PlatformServerOptions) {
               : null;
           })()
       : null;
+    const effectiveConfigForV3 =
+      savedConfig ??
+      (hasCustomDefaultPermissionsHook || (!domainExtension.cerbos && hasDomainPermissionsCatalog)
+        ? createRuntimeDefaultPermissionsConfig(catalog)
+        : null);
     const isConfiguredAdmin = !isGuest && checkUserIsConfiguredAdmin(identity);
     const isAssignedAdmin =
-      !isGuest && hasAssignedPlatformAdminRole({ identity, config: savedConfig, orgStore });
+      !isGuest &&
+      hasAssignedPlatformAdminRole({
+        identity,
+        config: savedConfig ?? (hasCustomDefaultPermissionsHook ? effectiveConfigForV3 : null),
+        orgStore,
+      });
     if ((isConfiguredAdmin || isAssignedAdmin) && principal.attr.status === 'active') {
       const nextCustom = { ...(principal.attr.custom ?? {}) };
       delete nextCustom.allowDetailDrilldown;
@@ -1772,11 +1879,6 @@ export function createPlatformServerRuntime(options: PlatformServerOptions) {
     }
     const isAdmin =
       !isGuest && (principal.roles.includes('platform_admin') || isConfiguredAdmin || isAssignedAdmin);
-    const effectiveConfigForV3 =
-      savedConfig ??
-      (!domainExtension.cerbos && hasDomainPermissionsCatalog
-        ? createRuntimeDefaultPermissionsConfig(catalog)
-        : null);
     if (!isGuest && !isAdmin) {
       if (effectiveConfigForV3) {
         const effectivePolicyRevision =
@@ -1833,7 +1935,7 @@ export function createPlatformServerRuntime(options: PlatformServerOptions) {
           ...principal,
           attr: {
             ...principal.attr,
-            ...(!domainExtension.cerbos
+            ...(!domainExtension.cerbos || hasCustomDefaultPermissionsHook
               ? { allowed_menus: [...effectivePerms.allowedPages] }
               : {}),
             custom: {
@@ -1864,7 +1966,7 @@ export function createPlatformServerRuntime(options: PlatformServerOptions) {
     const rawSavedConfig = await controlPlaneStore.getPermissionsConfig(domainExtension.domainId);
     const savedConfig = rawSavedConfig
       ? normalizePermissionsPolicyConfig(rawSavedConfig, catalog)
-      : !domainExtension.cerbos && hasDomainPermissionsCatalog
+      : hasCustomDefaultPermissionsHook || (!domainExtension.cerbos && hasDomainPermissionsCatalog)
         ? createRuntimeDefaultPermissionsConfig(catalog)
         : null;
     if (!savedConfig) {
@@ -2523,6 +2625,7 @@ export function createPlatformServerRuntime(options: PlatformServerOptions) {
         effectivePermissions,
         readAuthorizedDataSourceRows: reader.readAuthorizedDataSourceRows,
         readAuthorizedSliceRows: reader.readAuthorizedSliceRows,
+        aiEnabled,
         ...(options.reports?.aiEnv !== undefined ? { env: options.reports.aiEnv } : {}),
         ...(options.reports?.aiFetchImpl !== undefined
           ? { fetchImpl: options.reports.aiFetchImpl }
@@ -3607,7 +3710,7 @@ export function createPlatformServerRuntime(options: PlatformServerOptions) {
     const catalog = getPermissionsCatalog();
     const enforcementMeta = rawMeta
       ? normalizePermissionsPolicyConfig(rawMeta, catalog)
-      : domainExtension.permissionsCatalog
+      : domainExtension.permissionsCatalog || hasCustomDefaultPermissionsHook
         ? createRuntimeDefaultPermissionsConfig(domainExtension.permissionsCatalog)
         : null;
     if (!enforcementMeta) {
@@ -3890,7 +3993,7 @@ export function createPlatformServerRuntime(options: PlatformServerOptions) {
       }
       return false;
     }
-    if (!epochState.mcpEnabled) {
+    if (!aiEnabled || !epochState.mcpEnabled) {
       if (includeOAuthAccessDenied) {
         sendJson(res, 403, {
           ok: false,
@@ -4349,6 +4452,8 @@ export function createPlatformServerRuntime(options: PlatformServerOptions) {
   return {
     options,
     domainExtension,
+    aiEnabled,
+    hasCustomDefaultPermissionsHook,
     lakeRoot,
     domainSlices,
     domainColumnWhitelists,
@@ -4422,6 +4527,7 @@ export function createPlatformServerRuntime(options: PlatformServerOptions) {
     buildCurrentAdminUserPredicate,
     collectAllowedLegacyScopeUserTokens,
     validateAdminRoleAssignmentGuardrails,
+    createRuntimeDefaultPermissionsConfig,
     loadEffectivePermissionsConfig,
     loadEffectivePermissionsMetadata,
     savePermissionsConfigMutation,

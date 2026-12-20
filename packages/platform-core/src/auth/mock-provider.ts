@@ -156,28 +156,6 @@ const SYNTHETIC_DEPARTMENTS: readonly OrgDepartmentNode[] = [
   },
 ];
 
-const DEFAULT_SYNTHETIC_USERS: readonly OrgUserNode[] = SYNTHETIC_PERSONAS.map(
-  ({ summary, identity }) => ({
-    userId: identity.userId,
-    displayName: identity.displayName,
-    primaryDeptId: identity.departmentId,
-    status: 'active',
-    externalProvider: 'mock',
-    externalSubjectId: identity.externalSubjectId ?? identity.userId,
-    ...(identity.externalIdentities ? { externalIdentities: { ...identity.externalIdentities } } : {}),
-    attributes: {
-      deptIds: [identity.departmentId],
-      roles: [...identity.roles],
-      isSynthetic: true,
-      ...(summary.allowDetailDrilldown !== undefined
-        ? { allowDetailDrilldown: summary.allowDetailDrilldown }
-        : {}),
-      ...(identity.email ? { email: identity.email } : {}),
-      ...(identity.avatarUrl ? { avatarUrl: identity.avatarUrl } : {}),
-    },
-  }),
-);
-
 const VALID_ORG_SYNC_EVENT_TYPES = new Set<OrgSyncEventType>([
   'department.created',
   'department.updated',
@@ -304,11 +282,279 @@ function computeVerifiedAcyclicAncestors(
   return reversedChain.reverse();
 }
 
-export interface MockProviderOptions {
+export interface MockPersonaOverride {
+  /** Match a built-in mock persona by personaId (e.g. 'synth-analyst') or userId (e.g. 'usr_synth_analyst'). */
+  readonly personaId?: string;
+  readonly userId?: string;
+  readonly displayName?: string;
+  readonly email?: string;
+  readonly avatarUrl?: string;
+  readonly departmentId?: string;
+  readonly departmentName?: string;
+  readonly ancestorDeptIds?: readonly string[];
+  readonly scopeSummary?: string;
+  readonly allowDetailDrilldown?: boolean;
+}
+
+export interface MockDepartmentProfile {
+  readonly deptId: string;
+  readonly parentDeptId?: string | null;
+  readonly name: string;
+  readonly ancestorDeptIds?: readonly string[];
+  readonly externalId?: string;
+  readonly departmentId?: string;
+}
+
+export interface MockAuthCustomization {
+  /**
+   * Optional email domain replacing the default synthetic domain for personas
+   * that do not specify an explicit `email` override (e.g. `demo.example.com`).
+   */
+  readonly mockEmailDomain?: string;
+  /**
+   * Optional department display name / hierarchy overrides or replacement org profiles.
+   * Matching `deptId` entries update built-in departments; new `deptId` entries are added.
+   * Set `replaceDefaultDepartments: true` to replace built-in departments entirely.
+   */
+  readonly mockOrgProfiles?: readonly MockDepartmentProfile[];
+  /** When true and `mockOrgProfiles` is non-empty, replaces built-in departments instead of merging. */
+  readonly replaceDefaultDepartments?: boolean;
+  /**
+   * Optional per-persona overrides keyed by `personaId` or `userId` (array or record).
+   */
+  readonly mockUsers?:
+    | readonly MockPersonaOverride[]
+    | Readonly<Record<string, MockPersonaOverride>>;
+}
+
+export interface MockProviderOptions extends MockAuthCustomization {
   readonly eventPageSize?: number;
   readonly initialDepartments?: readonly OrgDepartmentNode[];
   readonly initialUsers?: readonly OrgUserNode[];
   readonly initialEvents?: readonly OrgChangeEvent[];
+}
+
+function normalizeMockEmailDomain(raw: string | undefined): string | undefined {
+  if (typeof raw !== 'string') {
+    return undefined;
+  }
+  const trimmed = raw.trim().replace(/^@+/, '').trim();
+  if (!trimmed || /[\s@]/.test(trimmed)) {
+    return undefined;
+  }
+  return trimmed;
+}
+
+function buildPersonaOverrideLookup(
+  mockUsers: MockAuthCustomization['mockUsers'],
+): ReadonlyMap<string, MockPersonaOverride> {
+  const byKey = new Map<string, MockPersonaOverride>();
+  if (!mockUsers) {
+    return byKey;
+  }
+  if (Array.isArray(mockUsers)) {
+    for (const entry of mockUsers) {
+      if (!entry || typeof entry !== 'object') continue;
+      const personaId = nonEmptyString(entry.personaId);
+      const userId = nonEmptyString(entry.userId);
+      if (personaId) byKey.set(personaId, entry);
+      if (userId) byKey.set(userId, entry);
+    }
+    return byKey;
+  }
+  for (const [key, entry] of Object.entries(mockUsers)) {
+    if (!entry || typeof entry !== 'object') continue;
+    const trimmedKey = nonEmptyString(key);
+    if (trimmedKey) byKey.set(trimmedKey, entry);
+    const personaId = nonEmptyString(entry.personaId);
+    const userId = nonEmptyString(entry.userId);
+    if (personaId) byKey.set(personaId, entry);
+    if (userId) byKey.set(userId, entry);
+  }
+  return byKey;
+}
+
+function resolveInitialDepartments(options: MockProviderOptions): OrgDepartmentNode[] {
+  const hasOrgProfiles = Array.isArray(options.mockOrgProfiles) && options.mockOrgProfiles.length > 0;
+  const baseDepartments: OrgDepartmentNode[] = options.initialDepartments
+    ? options.initialDepartments.map(cloneDepartmentNode)
+    : options.replaceDefaultDepartments && hasOrgProfiles
+      ? []
+      : SYNTHETIC_DEPARTMENTS.map(cloneDepartmentNode);
+
+  if (!hasOrgProfiles) {
+    return baseDepartments;
+  }
+
+  const orderedIds: string[] = [];
+  const byId = new Map<string, OrgDepartmentNode>();
+  const explicitAncestorsById = new Map<string, readonly string[]>();
+
+  for (const dept of baseDepartments) {
+    orderedIds.push(dept.deptId);
+    byId.set(dept.deptId, dept);
+  }
+
+  for (const profile of options.mockOrgProfiles!) {
+    const deptId = nonEmptyString(profile.deptId);
+    const name = nonEmptyString(profile.name);
+    if (!deptId || !name) {
+      continue;
+    }
+    const existing = byId.get(deptId);
+    const parentDeptId =
+      profile.parentDeptId !== undefined
+        ? profile.parentDeptId === null
+          ? null
+          : (nonEmptyString(profile.parentDeptId) ?? null)
+        : existing
+          ? existing.parentDeptId
+          : !options.replaceDefaultDepartments && deptId !== 'dept_root' && byId.has('dept_root')
+            ? 'dept_root'
+            : null;
+    const explicitAncestors = Array.isArray(profile.ancestorDeptIds)
+      ? profile.ancestorDeptIds
+          .map((id: unknown) => nonEmptyString(id))
+          .filter((id: string | undefined): id is string => id !== undefined)
+      : [];
+    if (explicitAncestors.length > 0) {
+      explicitAncestorsById.set(deptId, explicitAncestors);
+    }
+    const departmentId = nonEmptyString(profile.departmentId) ?? existing?.departmentId;
+    const externalId = nonEmptyString(profile.externalId) ?? existing?.externalId ?? `mock_${deptId}`;
+    const node: OrgDepartmentNode = {
+      deptId,
+      parentDeptId,
+      name,
+      ancestorDeptIds: explicitAncestors.length > 0 ? explicitAncestors : [deptId],
+      externalId,
+      ...(departmentId !== undefined ? { departmentId } : {}),
+    };
+    if (!existing) {
+      orderedIds.push(deptId);
+    }
+    byId.set(deptId, node);
+  }
+
+  return orderedIds.map((deptId) => {
+    const dept = byId.get(deptId)!;
+    const explicitAncestors = explicitAncestorsById.get(deptId);
+    return {
+      ...cloneDepartmentNode(dept),
+      ancestorDeptIds:
+        explicitAncestors ?? computeVerifiedAcyclicAncestors(dept.deptId, byId),
+    };
+  });
+}
+
+function resolveCustomizedPersonas(
+  options: MockProviderOptions,
+  departments: readonly OrgDepartmentNode[],
+): readonly MockPersonaRecord[] {
+  const emailDomain = normalizeMockEmailDomain(options.mockEmailDomain);
+  const overrideByKey = buildPersonaOverrideLookup(options.mockUsers);
+  const deptById = new Map<string, OrgDepartmentNode>(
+    departments.map((dept) => [dept.deptId, dept]),
+  );
+
+  return SYNTHETIC_PERSONAS.map((base) => {
+    const override =
+      overrideByKey.get(base.summary.personaId) ?? overrideByKey.get(base.summary.userId);
+    const displayName = nonEmptyString(override?.displayName) ?? base.identity.displayName;
+    const avatarUrl = nonEmptyString(override?.avatarUrl) ?? base.identity.avatarUrl;
+    const overriddenDeptId = nonEmptyString(override?.departmentId);
+    const departmentId = overriddenDeptId ?? base.identity.departmentId;
+    const deptNode = deptById.get(departmentId);
+
+    const departmentName =
+      nonEmptyString(override?.departmentName) ??
+      deptNode?.name ??
+      (overriddenDeptId ? departmentId : base.identity.departmentName);
+
+    const explicitAncestors = Array.isArray(override?.ancestorDeptIds)
+      ? override.ancestorDeptIds
+          .map((id: unknown) => nonEmptyString(id))
+          .filter((id: string | undefined): id is string => id !== undefined)
+      : [];
+    const ancestorDeptIds: readonly string[] =
+      explicitAncestors.length > 0
+        ? explicitAncestors
+        : deptNode
+          ? computeVerifiedAcyclicAncestors(departmentId, deptById)
+          : overriddenDeptId
+            ? [departmentId]
+            : [...base.identity.ancestorDeptIds];
+
+    let email = nonEmptyString(override?.email);
+    if (!email) {
+      if (emailDomain && base.identity.email) {
+        const atIndex = base.identity.email.indexOf('@');
+        const localPart =
+          atIndex > 0 ? base.identity.email.slice(0, atIndex) : base.summary.personaId;
+        email = `${localPart}@${emailDomain}`;
+      } else {
+        email = base.identity.email;
+      }
+    }
+
+    const scopeSummary = nonEmptyString(override?.scopeSummary) ?? base.summary.scopeSummary;
+    const allowDetailDrilldown =
+      override?.allowDetailDrilldown !== undefined
+        ? override.allowDetailDrilldown
+        : base.summary.allowDetailDrilldown;
+
+    const summary: MockPersonaSummary = {
+      ...base.summary,
+      displayName,
+      ...(avatarUrl !== undefined ? { avatarUrl } : {}),
+      departmentId,
+      ...(allowDetailDrilldown !== undefined ? { allowDetailDrilldown } : {}),
+      ...(scopeSummary !== undefined ? { scopeSummary } : {}),
+    };
+
+    const identity: AuthUserIdentity = {
+      ...base.identity,
+      displayName,
+      ...(email !== undefined ? { email } : {}),
+      ...(avatarUrl !== undefined ? { avatarUrl } : {}),
+      departmentId,
+      ...(departmentName !== undefined ? { departmentName } : {}),
+      ancestorDeptIds: [...ancestorDeptIds],
+      roles: [...base.identity.roles],
+      ...(base.identity.externalIdentities
+        ? { externalIdentities: { ...base.identity.externalIdentities } }
+        : {}),
+    };
+
+    return { summary, identity };
+  });
+}
+
+function buildSyntheticUsersFromPersonas(
+  personas: readonly MockPersonaRecord[],
+): readonly OrgUserNode[] {
+  return personas.map(({ summary, identity }) => ({
+    userId: identity.userId,
+    displayName: identity.displayName,
+    primaryDeptId: identity.departmentId,
+    status: 'active',
+    externalProvider: 'mock',
+    externalSubjectId: identity.externalSubjectId ?? identity.userId,
+    ...(identity.externalIdentities
+      ? { externalIdentities: { ...identity.externalIdentities } }
+      : {}),
+    attributes: {
+      deptIds: [identity.departmentId],
+      ancestorDeptIds: [...identity.ancestorDeptIds],
+      roles: [...identity.roles],
+      isSynthetic: true,
+      ...(summary.allowDetailDrilldown !== undefined
+        ? { allowDetailDrilldown: summary.allowDetailDrilldown }
+        : {}),
+      ...(identity.email ? { email: identity.email } : {}),
+      ...(identity.avatarUrl ? { avatarUrl: identity.avatarUrl } : {}),
+    },
+  }));
 }
 
 export interface MockIdentityProvider extends ServerIdentityOrgProvider {
@@ -326,25 +572,37 @@ export function createMockIdentityProvider(
     throw new Error('MockProviderOptions.eventPageSize must be a positive integer');
   }
 
+  let syntheticDepartments: OrgDepartmentNode[] = resolveInitialDepartments(options);
+  const resolvedPersonas = resolveCustomizedPersonas(options, syntheticDepartments);
   const personaById = new Map<string, MockPersonaRecord>(
-    SYNTHETIC_PERSONAS.map((entry) => [entry.summary.personaId, entry]),
+    resolvedPersonas.map((entry) => [entry.summary.personaId, entry]),
   );
   const pendingCodes = new Map<string, PendingMockAuthCode>();
-  let syntheticDepartments: OrgDepartmentNode[] = (
-    options.initialDepartments ?? SYNTHETIC_DEPARTMENTS
-  ).map(cloneDepartmentNode);
-  let syntheticUsers: OrgUserNode[] = (options.initialUsers ?? DEFAULT_SYNTHETIC_USERS).map(
-    cloneUserNode,
-  );
+  let syntheticUsers: OrgUserNode[] = (
+    options.initialUsers ?? buildSyntheticUsersFromPersonas(resolvedPersonas)
+  ).map(cloneUserNode);
   const queuedEvents: OrgChangeEvent[] = (options.initialEvents ?? []).map(cloneOrgChangeEvent);
 
   function listSyntheticPersonas(): readonly MockPersonaSummary[] {
-    return SYNTHETIC_PERSONAS.map((entry) => entry.summary);
+    return resolvedPersonas.map((entry) => ({
+      ...entry.summary,
+      roles: [...entry.summary.roles],
+    }));
   }
 
   function resolvePersonaIdentity(personaId: string): AuthUserIdentity | null {
     const entry = personaById.get(personaId);
-    return entry ? entry.identity : null;
+    if (!entry) {
+      return null;
+    }
+    return {
+      ...entry.identity,
+      ancestorDeptIds: [...entry.identity.ancestorDeptIds],
+      roles: [...entry.identity.roles],
+      ...(entry.identity.externalIdentities
+        ? { externalIdentities: { ...entry.identity.externalIdentities } }
+        : {}),
+    };
   }
 
   function buildAuthorizeUrl(params: AuthorizeUrlParams): string {

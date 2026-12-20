@@ -152,7 +152,9 @@ export function resolveReportAiProviderConfig(
 export function buildStructuredFallbackAnalysis(
   routine: ReportRoutineRecord,
   snapshot: ReportDataSnapshot,
+  options?: { readonly aiEnabled?: boolean },
 ): ReportRunAnalysis {
+  const aiEnabled = options?.aiEnabled !== false;
   const totalRows = Object.values(snapshot.rowCounts).reduce((sum, count) => sum + count, 0);
   const title = `${routine.name} · ${snapshot.capturedAt.slice(0, 10)}`;
 
@@ -173,29 +175,32 @@ export function buildStructuredFallbackAnalysis(
   const summaryParts = snapshot.metrics
     .slice(0, 3)
     .map((m) => `${m.label.zh} ${m.formattedValue}`);
+  const summaryPrefix = aiEnabled ? '结构化快照诊断（未配置 LLM）' : '结构化数据快照';
   const summary =
     summaryParts.length > 0
-      ? `结构化快照诊断（未配置 LLM）：${summaryParts.join(' · ')}`
-      : `结构化快照诊断（未配置 LLM）：共采集 ${totalRows} 条授权记录`;
+      ? `${summaryPrefix}：${summaryParts.join(' · ')}`
+      : `${summaryPrefix}：共采集 ${totalRows} 条授权记录`;
 
-  const fallbackNotice = {
-    zh: '当前运行环境未配置大语言模型 API Key，本次报告由真实湖仓指标自动生成确定性结构化诊断（未调用 LLM）。配置 REPORT_AI_API_KEY（或 OPENAI_API_KEY / GEMINI_API_KEY / ANTHROPIC_API_KEY）后将启用 AI 深度分析。',
-    en: 'No LLM API key is configured in this environment. This report is a deterministic structured diagnostic generated strictly from the verified lakehouse snapshot (no LLM was invoked). Configure REPORT_AI_API_KEY (or OPENAI_API_KEY / GEMINI_API_KEY / ANTHROPIC_API_KEY) to enable AI synthesis.',
-    envVars: [
-      'REPORT_AI_API_KEY',
-      'REPORT_AI_BASE_URL',
-      'REPORT_AI_MODEL',
-      'OPENAI_API_KEY',
-      'GEMINI_API_KEY',
-      'ANTHROPIC_API_KEY',
-    ],
-  } as const;
+  const fallbackNotice = aiEnabled
+    ? ({
+        zh: '当前运行环境未配置大语言模型 API Key，本次报告由真实湖仓指标自动生成确定性结构化诊断（未调用 LLM）。配置 REPORT_AI_API_KEY（或 OPENAI_API_KEY / GEMINI_API_KEY / ANTHROPIC_API_KEY）后将启用 AI 深度分析。',
+        en: 'No LLM API key is configured in this environment. This report is a deterministic structured diagnostic generated strictly from the verified lakehouse snapshot (no LLM was invoked). Configure REPORT_AI_API_KEY (or OPENAI_API_KEY / GEMINI_API_KEY / ANTHROPIC_API_KEY) to enable AI synthesis.',
+        envVars: [
+          'REPORT_AI_API_KEY',
+          'REPORT_AI_BASE_URL',
+          'REPORT_AI_MODEL',
+          'OPENAI_API_KEY',
+          'GEMINI_API_KEY',
+          'ANTHROPIC_API_KEY',
+        ],
+      } as const)
+    : undefined;
 
   const lines: string[] = [
     title,
     ...highlights.map((item) => `- ${item}`),
     `数据版本 ${snapshot.dataVersion} · 授权范围：${snapshot.scopeSummary.zh}。`,
-    `说明：${fallbackNotice.zh}`,
+    ...(fallbackNotice ? [`说明：${fallbackNotice.zh}`] : []),
   ];
 
   return {
@@ -206,7 +211,7 @@ export function buildStructuredFallbackAnalysis(
     provider: null,
     model: null,
     aiMode: 'structured_fallback',
-    fallbackNotice,
+    ...(fallbackNotice ? { fallbackNotice } : {}),
   };
 }
 
@@ -443,15 +448,19 @@ export interface SynthesizeReportAnalysisInput {
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly fetchImpl?: typeof fetch;
   readonly timeoutMs?: number;
+  readonly aiEnabled?: boolean;
 }
 
 export async function synthesizeReportAnalysis(
   input: SynthesizeReportAnalysisInput,
 ): Promise<ReportRunAnalysis> {
+  if (input.aiEnabled === false) {
+    return buildStructuredFallbackAnalysis(input.routine, input.snapshot, { aiEnabled: false });
+  }
   const env = input.env ?? process.env;
   const provider = resolveReportAiProviderConfig(env, input.routine.model);
   if (!provider) {
-    return buildStructuredFallbackAnalysis(input.routine, input.snapshot);
+    return buildStructuredFallbackAnalysis(input.routine, input.snapshot, { aiEnabled: true });
   }
   const fetchImpl = input.fetchImpl ?? globalThis.fetch;
   const prompts = buildLlmPrompts(input.routine, input.snapshot);

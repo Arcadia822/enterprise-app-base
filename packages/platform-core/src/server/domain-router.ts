@@ -33,6 +33,7 @@ export class DomainRouteShadowingError extends Error {
 }
 
 export const RESERVED_PLATFORM_ROUTE_PREFIXES: readonly string[] = [
+  '/api/ai',
   '/api/auth',
   '/api/permissions',
   '/api/admin',
