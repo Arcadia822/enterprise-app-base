@@ -56,7 +56,7 @@ import {
   buildJsonRpcSuccess,
   buildMcpToolCallProtocolResult,
   executeMcpTool,
-  findMatchingMcpDataSource,
+  findMatchingMcpDataSources,
   isPlainObject,
   JSON_RPC_ERROR_CODES,
   MCP_PROTOCOL_VERSION,
@@ -1133,8 +1133,10 @@ export async function handleMcpRoutes(input: PlatformRouteRequest): Promise<bool
       try {
         for (const tool of registeredTools) {
           mcpRegistry.verifyLiveReadOnly(tool.name, domainExtension);
-          const matchedMcpDs = findMatchingMcpDataSource(tool, domainExtension);
-          const resolvedDsKey = matchedMcpDs?.key ?? tool.dataSourceKey?.trim() ?? '';
+          const matchedMcpSources = findMatchingMcpDataSources(tool, domainExtension);
+          const explicitDsKey = tool.dataSourceKey?.trim() || '';
+          const resolvedDsKey =
+            explicitDsKey || (matchedMcpSources.length === 1 ? matchedMcpSources[0]!.key : '');
           let toolPrincipal = principalByDsKey.get(resolvedDsKey);
           if (!toolPrincipal) {
             const dsBuilt = await buildEffectivePrincipal(mcpAuthed.session, {
@@ -1269,10 +1271,13 @@ export async function handleMcpRoutes(input: PlatformRouteRequest): Promise<bool
 
       try {
         const toolDef = mcpRegistry.get(toolName);
-        const matchedMcpDs = toolDef
-          ? findMatchingMcpDataSource(toolDef, domainExtension)
-          : undefined;
-        const resolvedDsKey = matchedMcpDs?.key ?? toolDef?.dataSourceKey?.trim() ?? undefined;
+        const matchedMcpSources = toolDef
+          ? findMatchingMcpDataSources(toolDef, domainExtension)
+          : [];
+        const explicitDsKey = toolDef?.dataSourceKey?.trim() || '';
+        const resolvedDsKey =
+          explicitDsKey ||
+          (matchedMcpSources.length === 1 ? matchedMcpSources[0]!.key : undefined);
         const builtPrincipal = await buildEffectivePrincipal(mcpAuthed.session, {
           activeDrilldownDataSourceKey: resolvedDsKey,
         });
@@ -1621,8 +1626,10 @@ export async function handleMcpRoutes(input: PlatformRouteRequest): Promise<bool
         try {
           for (const tool of registeredTools) {
             mcpRegistry.verifyLiveReadOnly(tool.name, domainExtension);
-            const matchedMcpDs = findMatchingMcpDataSource(tool, domainExtension);
-            const resolvedDsKey = matchedMcpDs?.key ?? tool.dataSourceKey?.trim() ?? '';
+            const matchedMcpSources = findMatchingMcpDataSources(tool, domainExtension);
+            const explicitDsKey = tool.dataSourceKey?.trim() || '';
+            const resolvedDsKey =
+              explicitDsKey || (matchedMcpSources.length === 1 ? matchedMcpSources[0]!.key : '');
             let toolPrincipal = principalByDsKey.get(resolvedDsKey);
             if (!toolPrincipal) {
               const dsBuilt = await buildEffectivePrincipal(mcpAuthed.session, {
@@ -1797,10 +1804,13 @@ export async function handleMcpRoutes(input: PlatformRouteRequest): Promise<bool
 
         try {
           const toolDef = mcpRegistry.get(toolName);
-          const matchedMcpDs = toolDef
-            ? findMatchingMcpDataSource(toolDef, domainExtension)
-            : undefined;
-          const resolvedDsKey = matchedMcpDs?.key ?? toolDef?.dataSourceKey?.trim() ?? undefined;
+          const matchedMcpSources = toolDef
+            ? findMatchingMcpDataSources(toolDef, domainExtension)
+            : [];
+          const explicitDsKey = toolDef?.dataSourceKey?.trim() || '';
+          const resolvedDsKey =
+            explicitDsKey ||
+            (matchedMcpSources.length === 1 ? matchedMcpSources[0]!.key : undefined);
           const builtPrincipal = await buildEffectivePrincipal(mcpAuthed.session, {
             activeDrilldownDataSourceKey: resolvedDsKey,
           });

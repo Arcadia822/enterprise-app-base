@@ -25,15 +25,55 @@ function isEffectiveAdmin(ctx: McpToolExecutionContext): boolean {
   );
 }
 
+function getCustomWorkItemReadableFieldsLower(ctx: McpToolExecutionContext): ReadonlySet<string> | null {
+  if (isEffectiveAdmin(ctx) || ctx.principal.attr.custom?.isGuest === true) {
+    return null;
+  }
+  const fp = ctx.effectivePermissions?.dataSources?.work_items?.fieldPermissions;
+  if (!fp || fp.mode !== 'custom') {
+    return null;
+  }
+  return new Set(
+    (fp.readableFields ?? []).map((field) => field.trim().toLowerCase()).filter(Boolean),
+  );
+}
+
+function projectTemplateRowToReadableFields(
+  row: Record<string, unknown>,
+  readableFieldsLower: ReadonlySet<string> | null,
+): Record<string, unknown> | null {
+  if (readableFieldsLower === null) {
+    return row;
+  }
+  if (readableFieldsLower.size === 0) {
+    return null;
+  }
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(row)) {
+    if (readableFieldsLower.has(key.toLowerCase())) {
+      out[key] = value;
+    }
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
 function matchesTemplateSyntheticScope(
   row: Record<string, unknown>,
   principal: McpToolExecutionContext['principal'],
+  allowPreProjectedMissingFlag = false,
 ): boolean {
-  const hasOwnFlag = Object.hasOwn(row, 'is_synthetic') && typeof row.is_synthetic === 'boolean';
-  if (!hasOwnFlag || typeof principal.attr.is_synthetic !== 'boolean') {
+  if (typeof principal.attr.is_synthetic !== 'boolean') {
     return false;
   }
-
+  const hasOwnFlag = Object.hasOwn(row, 'is_synthetic');
+  if (!hasOwnFlag) {
+    // When ctx.readSliceRows already projected custom readableFields, executor.ts verified
+    // is_synthetic on the unpruned raw row before stripping internal columns.
+    return allowPreProjectedMissingFlag;
+  }
+  if (typeof row.is_synthetic !== 'boolean') {
+    return false;
+  }
   return row.is_synthetic === principal.attr.is_synthetic;
 }
 
@@ -177,11 +217,20 @@ export function createTemplateMcpTools(store: TemplateRecordStore): readonly Dom
         }
 
         const isAdmin = isEffectiveAdmin(ctx);
+        const readableFieldsLower = getCustomWorkItemReadableFieldsLower(ctx);
+        if (readableFieldsLower !== null && readableFieldsLower.size === 0) {
+          return {
+            rows: [],
+            totalRows: 0,
+            appliedFilters,
+            dataVersion: ctx.dataVersion,
+          };
+        }
         const rawSliceRows = await readAllTemplateSliceRows(ctx, 'summary_cube');
 
         if (rawSliceRows.length > 0) {
           const syntheticSafe = rawSliceRows.filter((row) =>
-            matchesTemplateSyntheticScope(row, ctx.principal),
+            matchesTemplateSyntheticScope(row, ctx.principal, readableFieldsLower !== null),
           );
           const authorizedRows = ctx.effectivePermissions
             ? filterTemplateRowsByV3Rls(syntheticSafe, {
@@ -302,6 +351,15 @@ export function createTemplateMcpTools(store: TemplateRecordStore): readonly Dom
         }
 
         const isAdmin = isEffectiveAdmin(ctx);
+        const readableFieldsLower = getCustomWorkItemReadableFieldsLower(ctx);
+        if (readableFieldsLower !== null && readableFieldsLower.size === 0) {
+          return {
+            records: [],
+            totalCount: 0,
+            appliedFilters,
+            dataVersion: ctx.dataVersion,
+          };
+        }
         if (!ctx.effectivePermissions && ctx.principal.attr.allow_detail_drilldown !== true) {
           return {
             records: [],
@@ -313,25 +371,37 @@ export function createTemplateMcpTools(store: TemplateRecordStore): readonly Dom
 
         const rawSliceRows = await readAllTemplateSliceRows(ctx, 'row_detail');
         if (rawSliceRows.length > 0) {
-          const syntheticSafe = rawSliceRows.filter((row) =>
-            matchesTemplateSyntheticScope(row, ctx.principal),
-          );
-          const authorizedRows = ctx.effectivePermissions
-            ? filterTemplateRowsByV3Rls(syntheticSafe, {
-                isAdmin,
-                effectivePermissions: ctx.effectivePermissions,
-                principal: ctx.principal,
-              })
-            : (() => {
-                const allowedDepts = Array.isArray(ctx.principal.attr.allowed_dept_ids)
-                  ? ctx.principal.attr.allowed_dept_ids
-                  : [];
-                const wildcardAllowed = allowedDepts.includes('*');
-                return syntheticSafe.filter((row) => {
-                  const dept = readStringField(row, ['org_unit', 'attribution_dept', 'owner_dept_id', 'dept']);
-                  return wildcardAllowed || (dept !== '' && allowedDepts.includes(dept));
-                });
-              })();
+          let authorizedRows: readonly Record<string, unknown>[];
+          if (ctx.filterRowsForTargetKind) {
+            // Route through ctx.filterRowsForTargetKind so V3 RLS evaluates on unpruned raw rows
+            // (including non-readable filter columns) before re-projecting to readableFields.
+            const targetFiltered = await ctx.filterRowsForTargetKind('ledger_row', rawSliceRows, {
+              action: 'view_detail',
+            });
+            authorizedRows = targetFiltered.filter((row) =>
+              matchesTemplateSyntheticScope(row, ctx.principal, readableFieldsLower !== null),
+            );
+          } else {
+            const syntheticSafe = rawSliceRows.filter((row) =>
+              matchesTemplateSyntheticScope(row, ctx.principal, readableFieldsLower !== null),
+            );
+            authorizedRows = ctx.effectivePermissions
+              ? filterTemplateRowsByV3Rls(syntheticSafe, {
+                  isAdmin,
+                  effectivePermissions: ctx.effectivePermissions,
+                  principal: ctx.principal,
+                })
+              : (() => {
+                  const allowedDepts = Array.isArray(ctx.principal.attr.allowed_dept_ids)
+                    ? ctx.principal.attr.allowed_dept_ids
+                    : [];
+                  const wildcardAllowed = allowedDepts.includes('*');
+                  return syntheticSafe.filter((row) => {
+                    const dept = readStringField(row, ['org_unit', 'attribution_dept', 'owner_dept_id', 'dept']);
+                    return wildcardAllowed || (dept !== '' && allowedDepts.includes(dept));
+                  });
+                })();
+          }
 
           const filtered = authorizedRows.filter((row) => {
             const dept = readStringField(row, ['org_unit', 'attribution_dept', 'owner_dept_id', 'dept']);
@@ -356,7 +426,7 @@ export function createTemplateMcpTools(store: TemplateRecordStore): readonly Dom
           };
         }
 
-        // Zero-Parquet OLTP fallback driven by generic V3 RLS
+        // Zero-Parquet OLTP fallback driven by generic V3 RLS + V3 fieldPermissions projection
         const oltpRows = await store.list(ctx.domainDb);
         const v3Visible = ctx.effectivePermissions
           ? filterTemplateRecordsByV3Rls(oltpRows, {
@@ -381,9 +451,18 @@ export function createTemplateMcpTools(store: TemplateRecordStore): readonly Dom
           return true;
         });
 
+        const projected = filtered
+          .map((row) =>
+            projectTemplateRowToReadableFields(
+              row as unknown as Record<string, unknown>,
+              readableFieldsLower,
+            ),
+          )
+          .filter((row): row is Record<string, unknown> => row !== null);
+
         return {
-          records: filtered.slice(0, limit),
-          totalCount: filtered.length,
+          records: projected.slice(0, limit),
+          totalCount: projected.length,
           appliedFilters,
           dataVersion: ctx.dataVersion,
           storageMode: resolveTripleStorageMode(ctx.domainDb),

@@ -82,29 +82,44 @@ export function resolveMatchingCatalogDataSources(input: {
   }
 
   if (sliceName) {
-    const bySlice = dataSources.filter((ds) => ds.sliceNames?.includes(sliceName));
-    if (bySlice.length > 0) {
-      return bySlice;
-    }
-    const mcpBySlice = (input.dataSourceCatalog ?? [])
-      .filter(
-        (m) =>
-          (m.sliceName === sliceName ||
-            m.fallbackSliceName === sliceName ||
-            Boolean(m.additionalSliceNames?.includes(sliceName)) ||
-            Boolean(
-              m.sliceFieldExclusionMap &&
-                Object.prototype.hasOwnProperty.call(m.sliceFieldExclusionMap, sliceName),
-            )) &&
-          typeof m.permissionDataSourceKey === 'string' &&
-          m.permissionDataSourceKey.trim().length > 0,
-      )
-      .map((m) => m.permissionDataSourceKey!.trim());
-    if (mcpBySlice.length > 0) {
-      const matched = dataSources.filter((ds) => mcpBySlice.includes(ds.key));
-      if (matched.length > 0) {
-        return matched;
+    const matchedKeySet = new Set<string>();
+    const combined: DomainPermissionDataSourceMeta[] = [];
+    const addSource = (ds: DomainPermissionDataSourceMeta): void => {
+      if (!matchedKeySet.has(ds.key)) {
+        matchedKeySet.add(ds.key);
+        combined.push(ds);
       }
+    };
+    for (const ds of dataSources) {
+      if (ds.sliceNames?.includes(sliceName)) {
+        addSource(ds);
+      }
+    }
+    const mcpBySlice = new Set(
+      (input.dataSourceCatalog ?? [])
+        .filter(
+          (m) =>
+            (m.sliceName === sliceName ||
+              m.fallbackSliceName === sliceName ||
+              Boolean(m.additionalSliceNames?.includes(sliceName)) ||
+              Boolean(
+                m.sliceFieldExclusionMap &&
+                  Object.prototype.hasOwnProperty.call(m.sliceFieldExclusionMap, sliceName),
+              )) &&
+            typeof m.permissionDataSourceKey === 'string' &&
+            m.permissionDataSourceKey.trim().length > 0,
+        )
+        .map((m) => m.permissionDataSourceKey!.trim()),
+    );
+    if (mcpBySlice.size > 0) {
+      for (const ds of dataSources) {
+        if (mcpBySlice.has(ds.key)) {
+          addSource(ds);
+        }
+      }
+    }
+    if (combined.length > 0) {
+      return combined;
     }
   }
 

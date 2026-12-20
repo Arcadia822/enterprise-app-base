@@ -15,6 +15,7 @@ import type {
 import {
   buildCerbosPrincipal,
   ControlPlaneOAuthTransactionStore,
+  ControlPlaneSessionStoreBridge,
   createDefaultPermissionsConfig,
   createMcpToolRegistry,
   createMockIdentityProvider,
@@ -22,6 +23,7 @@ import {
   createReadOnlyDomainDbExecutor,
   DomainDbAccessDeniedError,
   executeMcpTool,
+  FileControlPlaneStore,
   hashOAuthBindToken,
   InMemoryControlPlaneStore,
   InMemoryOrgDirectoryStore,
@@ -869,7 +871,7 @@ describe('BASE-WAVEC-P0-A: Upstream Starter fixes for CARBON-S2-001, 002, 004, a
         assert.deepEqual(Object.keys(rows[0]!).sort(), ['item_id', 'title']);
       }
 
-      // 6. Empty readableFields fails closed (policy_denied on declarative tool, [] on readSliceRows)
+      // 6. Empty readableFields fails closed (policy_denied BEFORE tool.execute on both declarative & custom readOnly tools)
       const zeroFieldPrincipal = makePrincipal({
         id: 'user_zero',
         roles: ['platform_user'],
@@ -888,10 +890,10 @@ describe('BASE-WAVEC-P0-A: Upstream Starter fixes for CARBON-S2-001, 002, 004, a
       if (!deniedDecl.allowed) {
         assert.equal(deniedDecl.reason, 'policy_denied');
       }
-      const emptyCustom = await runTool('custom_read_only_items', zeroFieldPrincipal);
-      assert.equal(emptyCustom.allowed, true);
-      if (emptyCustom.allowed) {
-        assert.deepEqual((emptyCustom.result.data as { rows: unknown[] }).rows, []);
+      const deniedCustom = await runTool('custom_read_only_items', zeroFieldPrincipal);
+      assert.equal(deniedCustom.allowed, false);
+      if (!deniedCustom.allowed) {
+        assert.equal(deniedCustom.reason, 'policy_denied');
       }
 
       // 7. platform_admin still receives all columns unpruned
@@ -2037,6 +2039,800 @@ describe('BASE-WAVEC-P0-A: Upstream Starter fixes for CARBON-S2-001, 002, 004, a
       } finally {
         await replicaA.close();
         await replicaB.close();
+      }
+    } finally {
+      rmSync(lakeRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('Carbon CR Round 2 regressions: targetKind-only drilldown column exclusions, multiplexed MCP HTTP routes, pre-projection synthetic filtering, session-bridge concurrency, atomic domain-scoped policy reload, and bounded oauthTransactions', async () => {
+    const lakeRoot = mkdtempSync(join(tmpdir(), 'wavec-cr2-'));
+    try {
+      const domainId = 'cr2-multiplex-domain';
+      const version = '20261220_000006';
+      writeTestLakeVersion(lakeRoot, domainId, version, {
+        'dwd/shared_ledger.json': {
+          rows: [
+            {
+              row_id: 'OP-1',
+              record_type: 'operating',
+              dept_id: 'DEPT_A',
+              amount: 12000,
+              payroll_secret: null,
+              is_synthetic: true,
+            },
+            {
+              row_id: 'PAY-LOW',
+              record_type: 'payroll',
+              dept_id: 'DEPT_A',
+              amount: 3000,
+              payroll_secret: 'SENSITIVE_3000',
+              is_synthetic: true,
+            },
+            {
+              row_id: 'PAY-HIGH',
+              record_type: 'payroll',
+              dept_id: 'DEPT_B',
+              amount: 45000,
+              payroll_secret: 'SENSITIVE_45000',
+              is_synthetic: true,
+            },
+            {
+              row_id: 'REAL-ONLY',
+              record_type: 'operating',
+              dept_id: 'DEPT_A',
+              amount: 777,
+              payroll_secret: 'REAL_SECRET',
+              is_synthetic: false,
+            },
+          ],
+        },
+        'dwd/shared_parquet.parquet': 'PARQUET_STUB',
+      });
+
+      const domainExtension: ApiDomainExtension = {
+        domainId,
+        slices: [
+          {
+            name: 'shared_ledger',
+            lakeArtifact: 'dwd/shared_ledger.json',
+            wave: 2,
+            cerbosResource: 'ledger_row',
+            cerbosAction: 'view_detail',
+            targetKind: 'ledger_row',
+            orderBy: ['row_id'],
+          },
+          {
+            name: 'shared_parquet',
+            lakeArtifact: 'dwd/shared_parquet.parquet',
+            wave: 2,
+            cerbosResource: 'ledger_parquet_row',
+            cerbosAction: 'view_detail',
+            targetKind: 'ledger_parquet_row',
+            orderBy: ['row_id'],
+          },
+        ],
+        columnWhitelists: {
+          ledger_row: {
+            row_id: { col: 'row_id', duckdbType: 'VARCHAR' },
+            record_type: { col: 'record_type', duckdbType: 'VARCHAR' },
+            dept_id: { col: 'dept_id', duckdbType: 'VARCHAR' },
+            amount: { col: 'amount', duckdbType: 'DOUBLE' },
+            payroll_secret: { col: 'payroll_secret', duckdbType: 'VARCHAR' },
+            is_synthetic: { col: 'is_synthetic', duckdbType: 'BOOLEAN' },
+          },
+          ledger_parquet_row: {
+            row_id: { col: 'row_id', duckdbType: 'VARCHAR' },
+            record_type: { col: 'record_type', duckdbType: 'VARCHAR' },
+            amount: { col: 'amount', duckdbType: 'DOUBLE' },
+            payroll_secret: { col: 'payroll_secret', duckdbType: 'VARCHAR' },
+            is_synthetic: { col: 'is_synthetic', duckdbType: 'BOOLEAN' },
+          },
+        },
+        permissionsCatalog: {
+          pages: [{ id: 'ledger', group: 'detail', label: bi('Ledger') }],
+          departmentOptions: [],
+          dataSources: [
+            {
+              key: 'general_ops',
+              label: bi('General Ops'),
+              sliceNames: ['shared_ledger', 'shared_parquet'],
+              targetKinds: ['ledger_row', 'ledger_parquet_row'],
+              fields: [
+                { key: 'row_id', label: bi('Row ID'), type: 'string' },
+                { key: 'record_type', label: bi('Type'), type: 'enum' },
+                { key: 'amount', label: bi('Amount'), type: 'number' },
+              ],
+            },
+            {
+              key: 'payroll_ops',
+              label: bi('Payroll Ops'),
+              sliceNames: ['shared_ledger', 'shared_parquet'],
+              targetKinds: ['ledger_row', 'ledger_parquet_row'],
+              fields: [
+                { key: 'row_id', label: bi('Row ID'), type: 'string' },
+                { key: 'amount', label: bi('Amount'), type: 'number' },
+                { key: 'payroll_secret', label: bi('Payroll Secret'), type: 'string' },
+              ],
+            },
+          ],
+        },
+        dataSourceCatalog: [
+          {
+            key: 'general_ops',
+            label: bi('General Ops'),
+            description: bi('Operating rows'),
+            primaryEntityType: 'ledger',
+            sliceName: 'general_ops_dedicated',
+            targetKind: 'ledger_row',
+            permissionDataSourceKey: 'general_ops',
+            sliceFieldExclusionMap: {
+              shared_ledger: { row_id: ['row_id'], amount: ['amount'] },
+              shared_parquet: { row_id: ['row_id'], amount: ['amount'] },
+            },
+            fields: [
+              { key: 'row_id', label: bi('Row ID'), type: 'string', filterable: true, sortable: true },
+              { key: 'amount', label: bi('Amount'), type: 'currency', filterable: true, sortable: true },
+            ],
+          },
+          {
+            key: 'payroll_ops',
+            label: bi('Payroll Ops'),
+            description: bi('Payroll rows'),
+            primaryEntityType: 'ledger',
+            sliceName: 'payroll_ops_dedicated',
+            targetKind: 'ledger_row',
+            permissionDataSourceKey: 'payroll_ops',
+            sliceFieldExclusionMap: {
+              shared_ledger: { row_id: ['row_id'], payroll_secret: ['payroll_secret'] },
+              shared_parquet: { row_id: ['row_id'], payroll_secret: ['payroll_secret'] },
+            },
+            fields: [
+              { key: 'row_id', label: bi('Row ID'), type: 'string', filterable: true, sortable: true },
+              { key: 'payroll_secret', label: bi('Payroll Secret'), type: 'string', filterable: true, sortable: true },
+            ],
+          },
+        ],
+        mcpTools: [
+          {
+            name: 'query_shared_ledger',
+            description: 'Query shared multiplexed ledger slice',
+            readOnly: true,
+            sliceName: 'shared_ledger',
+          },
+        ],
+        filterRowsByDataSourcePermissions: ({ dataSourcePermissions, principal, rows }) =>
+          rows.filter((row) => {
+            if (!matchesSyntheticScope(row, principal)) {
+              return false;
+            }
+            if (row.record_type === 'operating') {
+              return Boolean(dataSourcePermissions.general_ops?.allowed);
+            }
+            if (row.record_type === 'payroll') {
+              if (!dataSourcePermissions.payroll_ops?.allowed) {
+                return false;
+              }
+              if (dataSourcePermissions.payroll_ops.mode === 'expression') {
+                return Number(row.amount) <= 5000;
+              }
+              return true;
+            }
+            return false;
+          }),
+      };
+
+      const cpStore = new InMemoryControlPlaneStore();
+      const authConfig = makeAuthConfig({
+        PLATFORM_ADMIN_SUBJECT_IDS: 'usr_synth_admin',
+        MCP_ALLOWED_CLIENT_IDS: 'cli-cr2',
+      });
+      const sharedIdp = createMockIdentityProvider();
+      // Mock pruner that intentionally returns forbidden payroll_secret column to verify defense-in-depth stripping
+      const leakyParquetPruner: McpSlicePruner = {
+        async queryParquetRows() {
+          return {
+            rows: [
+              {
+                row_id: 'PAY-LOW',
+                record_type: 'payroll',
+                amount: 3000,
+                payroll_secret: 'SHOULD_BE_STRIPPED_BY_SERVER',
+                is_synthetic: true,
+              },
+            ],
+            totalCount: 1,
+          };
+        },
+      };
+
+      const srv = await startTestServer({
+        domainExtension,
+        lakeRoot,
+        auth: { config: authConfig, provider: sharedIdp },
+        controlPlane: { store: cpStore },
+        cerbos: { config: authConfig.cerbos },
+        slicePruner: leakyParquetPruner as never,
+      });
+
+      try {
+        const baseConfig = createDefaultPermissionsConfig(domainExtension.permissionsCatalog!);
+        await cpStore.savePermissionsConfig(
+          domainId,
+          {
+            ...baseConfig,
+            schemaVersion: 3,
+            roles: [
+              ...(baseConfig.roles ?? []),
+              { id: 'role_restricted_payroll', name: 'Restricted Payroll', isBuiltin: false, createdAt: '2026-12-20T00:00:00.000Z', updatedAt: '2026-12-20T00:00:00.000Z' },
+              { id: 'role_payroll_only', name: 'Payroll Only', isBuiltin: false, createdAt: '2026-12-20T00:00:00.000Z', updatedAt: '2026-12-20T00:00:00.000Z' },
+            ],
+            rules: [
+              {
+                id: 'r1',
+                name: 'General open, payroll restricted + hide payroll_secret',
+                enabled: true,
+                scope: {
+                  combinator: 'and',
+                  conditions: [{ dimension: 'role', operator: 'in', values: ['role_restricted_payroll'] }],
+                },
+                pageConfigs: { ledger: {} },
+                dataSourcePolicies: {
+                  general_ops: { enabled: true, actions: ['read'], recordScope: { kind: 'all' } },
+                  payroll_ops: {
+                    enabled: true,
+                    actions: ['read'],
+                    recordScope: {
+                      kind: 'conditions',
+                      conditionGroup: {
+                        combinator: 'and',
+                        conditions: [
+                          { field: 'amount', operator: 'lte', valueSource: { kind: 'literal', values: ['5000'] } },
+                        ],
+                      },
+                    },
+                    fieldPermissions: { mode: 'custom', readableFields: ['row_id'] },
+                  },
+                },
+                createdAt: '2026-12-20T00:00:00.000Z',
+                updatedAt: '2026-12-20T00:00:00.000Z',
+              },
+              {
+                id: 'r2',
+                name: 'General denied, payroll allowed',
+                enabled: true,
+                scope: {
+                  combinator: 'and',
+                  conditions: [{ dimension: 'role', operator: 'in', values: ['role_payroll_only'] }],
+                },
+                pageConfigs: { ledger: {} },
+                dataSourcePolicies: {
+                  general_ops: { enabled: false, actions: [], recordScope: { kind: 'all' } },
+                  payroll_ops: { enabled: true, actions: ['read'], recordScope: { kind: 'all' } },
+                },
+                createdAt: '2026-12-20T00:00:00.000Z',
+                updatedAt: '2026-12-20T00:00:00.000Z',
+              },
+            ],
+            loginAllowlist: {
+              mode: 'allowlist',
+              allowedUserIds: ['usr_synth_admin', 'usr_synth_analyst'],
+              allowedEmails: [],
+              allowedDeptIds: [],
+            },
+          },
+          'usr_synth_admin',
+          'seed-cr2',
+        );
+        await cpStore.upsertLoginAllowlistEntry({
+          domainId,
+          entryType: 'user_id',
+          entryValue: 'usr_synth_analyst',
+          actorUserId: 'usr_synth_admin',
+        });
+
+        const getWebAndMcpTokens = async (roleId: string) => {
+          await cpStore.setUserRoleAssignment({
+            domainId,
+            userId: 'usr_synth_analyst',
+            roleIds: [roleId],
+            actorUserId: 'usr_synth_admin',
+          });
+          const loginRes = await fetch(`${srv.baseUrl}/api/auth/mock/login`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', origin: srv.baseUrl },
+            body: JSON.stringify({ personaId: 'synth-analyst' }),
+          });
+          assert.equal(loginRes.status, 200);
+          const cookie = cookiePair(extractSetCookies(loginRes), 'bi_sid');
+
+          const devStartRes = await fetch(`${srv.baseUrl}/api/auth/device/code`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ client_id: 'cli-cr2', scope: 'mcp:read' }),
+          });
+          assert.equal(devStartRes.status, 200);
+          const devStart = (await devStartRes.json()) as { device_code: string; user_code: string };
+
+          const verifyRes = await fetch(`${srv.baseUrl}/api/auth/device/verify`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', origin: srv.baseUrl, cookie },
+            body: JSON.stringify({ user_code: devStart.user_code, decision: 'approve' }),
+          });
+          assert.equal(verifyRes.status, 200);
+
+          const tokenRes = await fetch(`${srv.baseUrl}/api/auth/device/token`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              grant_type: 'urn:ietf:params:oauth:grant-type:device_code',
+              device_code: devStart.device_code,
+              client_id: 'cli-cr2',
+            }),
+          });
+          assert.equal(tokenRes.status, 200);
+          const { access_token } = (await tokenRes.json()) as { access_token: string };
+          return { cookie, accessToken: access_token };
+        };
+
+        // 1. [HIGH #1] targetKind-only POST /api/analytics/drilldown (NO sliceName!) enforces sliceFieldExclusionMap
+        // AND Parquet drilldown applies defense-in-depth column stripping even when pruner returns extra columns
+        const restrictedAuth = await getWebAndMcpTokens('role_restricted_payroll');
+        const ddTargetKindOnly = await fetch(`${srv.baseUrl}/api/analytics/drilldown`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', origin: srv.baseUrl, cookie: restrictedAuth.cookie },
+          body: JSON.stringify({ targetKind: 'ledger_row', includeRows: true }),
+        });
+        assert.equal(ddTargetKindOnly.status, 200, await ddTargetKindOnly.clone().text());
+        const ddTkBody = (await ddTargetKindOnly.json()) as { rows: Record<string, unknown>[] };
+        assert.deepEqual(ddTkBody.rows.map((r) => r.row_id).sort(), ['OP-1', 'PAY-LOW']);
+        for (const row of ddTkBody.rows) {
+          assert.equal('payroll_secret' in row, false, 'targetKind-only drilldown MUST strip payroll_secret');
+        }
+
+        const ddParquet = await fetch(`${srv.baseUrl}/api/analytics/drilldown`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', origin: srv.baseUrl, cookie: restrictedAuth.cookie },
+          body: JSON.stringify({ targetKind: 'ledger_parquet_row', includeRows: true }),
+        });
+        assert.equal(ddParquet.status, 200, await ddParquet.clone().text());
+        const ddPqBody = (await ddParquet.json()) as { rows: Record<string, unknown>[] };
+        assert.equal(ddPqBody.rows.length, 1);
+        assert.equal('payroll_secret' in ddPqBody.rows[0]!, false, 'Parquet drilldown MUST strip forbidden columns in defense-in-depth');
+
+        // 2. [HIGH #2] Multiplexed MCP HTTP routes (REST + Streamable HTTP) for role_restricted_payroll AND role_payroll_only
+        // 2a. role_restricted_payroll: general_ops=all, payroll_ops=restricted -> must NOT leak PAY-HIGH or payroll_secret
+        const restCallRestricted = await fetch(`${srv.baseUrl}/api/mcp/tools/call`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            authorization: `Bearer ${restrictedAuth.accessToken}`,
+          },
+          body: JSON.stringify({ name: 'query_shared_ledger', arguments: {} }),
+        });
+        assert.equal(restCallRestricted.status, 200, await restCallRestricted.clone().text());
+        const restRestrictedBody = (await restCallRestricted.json()) as {
+          data: { rows: Record<string, unknown>[] };
+        };
+        assert.deepEqual(
+          restRestrictedBody.data.rows.map((r) => r.row_id).sort(),
+          ['OP-1', 'PAY-LOW'],
+        );
+        for (const row of restRestrictedBody.data.rows) {
+          assert.equal('payroll_secret' in row, false, 'MCP REST call must exclude payroll_secret on multiplexed slice');
+        }
+
+        // 2b. role_payroll_only: general_ops=denied, payroll_ops=allowed -> MUST appear in tools list & succeed on call!
+        const payrollOnlyAuth = await getWebAndMcpTokens('role_payroll_only');
+        const restToolsRes = await fetch(`${srv.baseUrl}/api/mcp/tools`, {
+          headers: { authorization: `Bearer ${payrollOnlyAuth.accessToken}` },
+        });
+        assert.equal(restToolsRes.status, 200);
+        const restToolsBody = (await restToolsRes.json()) as { tools: Array<{ name: string }> };
+        assert.ok(
+          restToolsBody.tools.some((t) => t.name === 'query_shared_ledger'),
+          'GET /api/mcp/tools must expose multiplexed tool when sibling dataSource is allowed',
+        );
+
+        const restCallPayroll = await fetch(`${srv.baseUrl}/api/mcp/tools/call`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            authorization: `Bearer ${payrollOnlyAuth.accessToken}`,
+          },
+          body: JSON.stringify({ name: 'query_shared_ledger', arguments: {} }),
+        });
+        assert.equal(restCallPayroll.status, 200, await restCallPayroll.clone().text());
+        const restPayrollBody = (await restCallPayroll.json()) as {
+          data: { rows: Record<string, unknown>[] };
+        };
+        assert.deepEqual(
+          restPayrollBody.data.rows.map((r) => r.row_id).sort(),
+          ['PAY-HIGH', 'PAY-LOW'],
+        );
+
+        // Streamable HTTP /mcp tools/list + tools/call
+        const streamListRes = await fetch(`${srv.baseUrl}/mcp`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            accept: 'application/json, text/event-stream',
+            authorization: `Bearer ${payrollOnlyAuth.accessToken}`,
+          },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }),
+        });
+        assert.equal(streamListRes.status, 200);
+        const streamListText = await streamListRes.text();
+        assert.ok(
+          streamListText.includes('query_shared_ledger'),
+          `POST /mcp tools/list must include query_shared_ledger, got: ${streamListText}`,
+        );
+
+        const streamCallRes = await fetch(`${srv.baseUrl}/mcp`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            accept: 'application/json, text/event-stream',
+            authorization: `Bearer ${payrollOnlyAuth.accessToken}`,
+          },
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 3,
+            method: 'tools/call',
+            params: { name: 'query_shared_ledger', arguments: {} },
+          }),
+        });
+        assert.equal(streamCallRes.status, 200);
+        const streamCallText = await streamCallRes.text();
+        assert.ok(streamCallText.includes('PAY-LOW') && streamCallText.includes('PAY-HIGH'));
+        assert.equal(streamCallText.includes('OP-1'), false);
+
+        // 3. [HIGH #3] readSliceRows checks matchesSyntheticScope BEFORE projecting away is_synthetic
+        const customToolDef: DomainMcpToolDef = {
+          name: 'read_custom_real_only',
+          description: 'Reads shared_ledger with custom readableFields omitting is_synthetic',
+          readOnly: true,
+          dataSourceKey: 'general_ops',
+          sliceName: 'shared_ledger',
+          async execute(_args, ctx) {
+            const rows = await ctx.readSliceRows('shared_ledger');
+            return { rows, totalCount: rows.length };
+          },
+        };
+        const extWithCustom: ApiDomainExtension = {
+          ...domainExtension,
+          dataSourceCatalog: undefined,
+          mcpTools: [...(domainExtension.mcpTools ?? []), customToolDef],
+        };
+        const realPrincipal = makePrincipal({
+          id: 'usr_real_1',
+          roles: ['platform_user'],
+          deptIds: ['DEPT_A'],
+          isSynthetic: false,
+          env: 'ops-staging',
+          dsPerms: {
+            general_ops: {
+              allowed: true,
+              mode: 'all',
+              allowedValues: ['*'],
+              fieldPermissions: { mode: 'custom', readableFields: ['row_id'] },
+            },
+            payroll_ops: {
+              allowed: false,
+              mode: 'denied',
+              allowedValues: [],
+            },
+          },
+        });
+        const realSession: PlatformSession = {
+          sessionId: 'sess-real-preproj',
+          providerId: 'oidc',
+          clientType: 'MCP',
+          deviceCodeId: 'dc-real',
+          user: {
+            userId: 'usr_real_1',
+            displayName: 'Real User',
+            departmentId: 'DEPT_A',
+            ancestorDeptIds: ['DEPT_A'],
+            roles: ['platform_user'],
+            activeSecurityEpoch: 1,
+            permVersion: 1,
+            isSynthetic: false,
+          },
+          status: 'active',
+          securityEpoch: 1,
+          permVersion: 1,
+          permHash: 'ph-real',
+          createdAtMs: Date.now(),
+          expiresAtMs: Date.now() + 60_000,
+        };
+        const preProjPdp = new V3PermissionsPdp({
+          catalog: extWithCustom.permissionsCatalog,
+          slices: extWithCustom.slices,
+          dataSourceCatalog: extWithCustom.dataSourceCatalog,
+          columnWhitelists: extWithCustom.columnWhitelists,
+        });
+        const preProjRes = await executeMcpTool({
+          toolName: 'read_custom_real_only',
+          args: {},
+          registry: createMcpToolRegistry(extWithCustom),
+          domainExtension: extWithCustom,
+          session: realSession,
+          orgStore: new InMemoryOrgDirectoryStore(),
+          cerbosRuntimeEnv: 'ops-staging',
+          authorizer: new TwoLayerAuthorizer(preProjPdp),
+          cerbosService: preProjPdp,
+          principalOverride: realPrincipal,
+          lakeRoot,
+          dataVersion: version,
+          maxRows: 100,
+        });
+        assert.equal(preProjRes.allowed, true);
+        if (preProjRes.allowed) {
+          const rows = (preProjRes.result.data as { rows: Record<string, unknown>[] }).rows;
+          assert.deepEqual(rows.map((r) => r.row_id), ['REAL-ONLY'], 'Synthetic rows must be excluded BEFORE is_synthetic is projected away');
+          assert.equal('is_synthetic' in rows[0]!, false);
+        }
+
+        // 4. [MEDIUM #6] Atomic declarative policy reload filters other domains & respects row-level disabled:true
+        // Upsert a restrictive policy for a DIFFERENT domain -> must NOT deny this domain!
+        await cpStore.upsertPolicy(
+          {
+            id: 'other.domain.ledger_row',
+            domainId: 'unrelated-other-domain',
+            kind: 'resource',
+            resource: 'ledger_row',
+            version: 'default',
+            scope: '',
+            description: 'Policy belonging to another domain',
+            disabled: false,
+            policy: {
+              id: 'other.domain.ledger_row',
+              kind: 'resource',
+              resource: 'ledger_row',
+              version: 'default',
+              layer: 'layer2_row',
+              description: 'Deny all in other domain',
+              rules: [{ actions: ['view_detail'], roles: ['platform_admin'], effect: 'EFFECT_DENY' }],
+            },
+            updatedAt: new Date().toISOString(),
+          },
+          'usr_synth_admin',
+        );
+        const ddAfterOtherDomain = await fetch(`${srv.baseUrl}/api/analytics/drilldown`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', origin: srv.baseUrl, cookie: restrictedAuth.cookie },
+          body: JSON.stringify({ targetKind: 'ledger_row', includeRows: true }),
+        });
+        assert.equal(ddAfterOtherDomain.status, 200, 'Policies for other domainId must not leak into current domain');
+
+        // Upsert an ALLOW policy for THIS domain with row-level disabled: true (policy.disabled omitted)
+        // -> CBI-122 fail-closed lockdown invariant requires disabled policy to lock down resource (403), NOT stay active!
+        await cpStore.upsertPolicy(
+          {
+            id: 'this.domain.disabled_allow',
+            domainId,
+            kind: 'resource',
+            resource: 'ledger_row',
+            version: 'default',
+            scope: '',
+            description: 'Row-level disabled allow rule locks down resource fail-closed',
+            disabled: true,
+            policy: {
+              id: 'this.domain.disabled_allow',
+              kind: 'resource',
+              resource: 'ledger_row',
+              version: 'default',
+              layer: 'layer2_row',
+              description: 'Allow rule disabled at stored row level',
+              rules: [{ actions: ['view_detail'], roles: ['platform_user'], effect: 'EFFECT_ALLOW' }],
+            },
+            updatedAt: new Date().toISOString(),
+          },
+          'usr_synth_admin',
+        );
+        const ddAfterDisabledAllow = await fetch(`${srv.baseUrl}/api/analytics/drilldown`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', origin: srv.baseUrl, cookie: restrictedAuth.cookie },
+          body: JSON.stringify({ targetKind: 'ledger_row', includeRows: true }),
+        });
+        assert.equal(
+          ddAfterDisabledAllow.status,
+          403,
+          'Row-level disabled:true policy must propagate disabled:true and lock down resource fail-closed (403)',
+        );
+      } finally {
+        await srv.close();
+      }
+
+      // 5. [HIGH #4 & MEDIUM #7] ControlPlaneSessionStoreBridge concurrency & OAuth cap tests
+      const bridgeCp = new InMemoryControlPlaneStore();
+      const baseNowMs = 1_700_000_000_000;
+      const makeTestSession = (sessionId: string, expiresAtMs: number): PlatformSession => ({
+        sessionId,
+        providerId: 'mock',
+        clientType: 'WEB',
+        user: {
+          userId: 'u-bridge',
+          displayName: 'Bridge User',
+          departmentId: 'DEPT_A',
+          ancestorDeptIds: ['DEPT_A'],
+          roles: ['platform_user'],
+          activeSecurityEpoch: 1,
+          permVersion: 1,
+          isSynthetic: true,
+        },
+        status: 'active',
+        securityEpoch: 1,
+        permVersion: 1,
+        permHash: 'ph-bridge',
+        createdAtMs: baseNowMs - 10_000,
+        expiresAtMs,
+      });
+
+      // 5a. Cold-start hydrate() skips expired sessions when nowMs is provided
+      const toPersisted = (s: PlatformSession) => ({
+        sessionId: s.sessionId,
+        userId: s.user.userId,
+        providerId: s.providerId,
+        clientType: s.clientType ?? ('WEB' as const),
+        deviceCodeId: s.deviceCodeId ?? null,
+        user: s.user,
+        status: s.status,
+        securityEpoch: s.securityEpoch,
+        permVersion: s.permVersion,
+        permHash: s.permHash,
+        createdAtMs: s.createdAtMs,
+        expiresAtMs: s.expiresAtMs,
+      });
+      await bridgeCp.createSession(toPersisted(makeTestSession('sess-expired', baseNowMs - 1)));
+      await bridgeCp.createSession(toPersisted(makeTestSession('sess-live', baseNowMs + 60_000)));
+      const bridge = new ControlPlaneSessionStoreBridge(bridgeCp, {
+        nowMs: () => baseNowMs,
+      });
+      await bridge.hydrate();
+      assert.equal(bridge.getSession('sess-expired'), null, 'Expired session must be skipped on cold-start hydrate');
+      assert.ok(bridge.getSession('sess-live'), 'Active session must be hydrated');
+
+      // 5b. enqueueSessionWrite no-op (+0) must NOT alias away a concurrent remote +1 session_revision bump!
+      const revBeforeNoOp = (await bridgeCp.getSecurityEpoch()).sessionRevision ?? 1;
+      // Simulate a remote revoke bumping sessionRevision by +1 while local bridge executes a no-op revoke
+      const remoteTargetRec = toPersisted(makeTestSession('sess-remote-target', baseNowMs + 60_000));
+      await bridgeCp.createSession(remoteTargetRec);
+      const hydratedRemote = await bridge.hydrateSession(remoteTargetRec);
+      assert.ok(hydratedRemote);
+      await bridge.flush();
+      const revAfterPut = (await bridgeCp.getSecurityEpoch()).sessionRevision ?? 1;
+      await bridge.invalidateCacheForRevision(revAfterPut);
+      await bridge.hydrateSession(remoteTargetRec);
+      assert.ok(bridge.getSession('sess-remote-target'));
+
+      // Remote replica revokes sess-remote-target directly in control plane (+1 revision)
+      await bridgeCp.revokeSession('sess-remote-target', 'remote-logout');
+      const remoteRevAfterLogout = (await bridgeCp.getSecurityEpoch()).sessionRevision ?? 1;
+      assert.equal(remoteRevAfterLogout, revAfterPut + 1);
+
+      // Local bridge executes a no-op revoke on a nonexistent session (didBump = false -> expectedDelta = 0)
+      bridge.revokeSession('sess-nonexistent-noop');
+      await bridge.flush();
+      // Local hydratedSessionRevision must NOT have falsely jumped to remoteRevAfterLogout!
+      assert.ok(
+        bridge.hydratedSessionRevision < remoteRevAfterLogout,
+        `No-op local write must not advance hydratedSessionRevision (${bridge.hydratedSessionRevision}) past remote bump (${remoteRevAfterLogout})`,
+      );
+      await bridge.invalidateCacheForRevision(remoteRevAfterLogout);
+      assert.equal(
+        bridge.getSession('sess-remote-target'),
+        null,
+        'Remote revocation must still invalidate local L1 cache after no-op local write',
+      );
+      assert.ok(revBeforeNoOp >= 1);
+
+      // 5c. hydrateSession concurrent CAS token rotation must NOT roll back upstreamVault to stale v1!
+      const casRec = toPersisted(makeTestSession('sess-cas', baseNowMs + 60_000));
+      await bridgeCp.createSession(casRec);
+      await bridgeCp.setUpstreamTokens('sess-cas', {
+        accessToken: 'at-v1',
+        refreshToken: 'rt-v1',
+        expiresAtMs: baseNowMs + 60_000,
+        tokenVersion: 1,
+      });
+      await bridge.hydrateSession(casRec);
+      assert.equal(bridge.getUpstreamTokens('sess-cas')?.tokenVersion, 1);
+
+      // Intercept controlPlane.getUpstreamTokens to simulate a slow read returning stale v1 AFTER local CAS advances to v2
+      let releaseSlowTokenRead!: () => void;
+      const slowTokenReadStarted = new Promise<void>((resolve) => {
+        const origGetTokens = bridgeCp.getUpstreamTokens.bind(bridgeCp);
+        let intercepted = false;
+        bridgeCp.getUpstreamTokens = async (sid: string) => {
+          const result = await origGetTokens(sid);
+          if (!intercepted && sid === 'sess-cas') {
+            intercepted = true;
+            resolve();
+            await new Promise<void>((r) => {
+              releaseSlowTokenRead = r;
+            });
+          }
+          return result;
+        };
+      });
+
+      const slowHydratePromise = bridge.hydrateSession(casRec);
+      await slowTokenReadStarted;
+      // While slow hydrate is paused holding v1, local CAS rotates tokens to v2
+      const casOk = bridge.compareAndSwapUpstreamTokens('sess-cas', 1, {
+        accessToken: 'at-v2',
+        refreshToken: 'rt-v2',
+        expiresAtMs: baseNowMs + 120_000,
+        tokenVersion: 2,
+      });
+      assert.equal(casOk, true);
+      releaseSlowTokenRead();
+      await slowHydratePromise;
+      assert.equal(
+        bridge.getUpstreamTokens('sess-cas')?.tokenVersion,
+        2,
+        'Stale hydrateSession returning v1 must NOT roll back local CAS v2 tokens',
+      );
+      assert.equal(bridge.getUpstreamTokens('sess-cas')?.refreshToken, 'rt-v2');
+
+      // 5d. Bounded oauthTransactions cap (4096) in InMemoryControlPlaneStore & FileControlPlaneStore
+      const memCapStore = new InMemoryControlPlaneStore();
+      for (let i = 0; i < 4100; i += 1) {
+        await memCapStore.createOAuthTransaction({
+          state: `st-${i}`,
+          bindTokenHash: `hash-${i}`,
+          providerId: 'mock',
+          returnTo: '/',
+          codeVerifier: 'cv',
+          codeChallenge: 'cc',
+          redirectUri: 'http://127.0.0.1/cb',
+          nonce: 'n',
+          createdAtMs: baseNowMs + i,
+          expiresAtMs: baseNowMs + 600_000,
+        });
+      }
+      assert.equal(
+        await memCapStore.consumeOAuthTransaction('st-0', 'hash-0', baseNowMs + 5000),
+        null,
+        'Oldest OAuth transaction beyond 4096 cap must be evicted',
+      );
+      assert.ok(
+        await memCapStore.consumeOAuthTransaction('st-4099', 'hash-4099', baseNowMs + 5000),
+        'Newest OAuth transaction within 4096 cap must be retained',
+      );
+
+      const fileCapDir = mkdtempSync(join(tmpdir(), 'wavec-file-cap-'));
+      try {
+        const fileCapStore = new FileControlPlaneStore({
+          filePath: join(fileCapDir, 'cp-state.json'),
+        });
+        // Test quick cap behavior via a small verification of persistence & consume
+        await fileCapStore.createOAuthTransaction({
+          state: 'file-st-1',
+          bindTokenHash: 'file-hash-1',
+          providerId: 'mock',
+          returnTo: '/',
+          codeVerifier: 'cv',
+          codeChallenge: 'cc',
+          redirectUri: 'http://127.0.0.1/cb',
+          nonce: 'n',
+          createdAtMs: baseNowMs,
+          expiresAtMs: baseNowMs + 600_000,
+        });
+        assert.equal(
+          await fileCapStore.consumeOAuthTransaction('file-st-1', 'wrong-hash', baseNowMs + 1000),
+          null,
+        );
+        const consumedFileTx = await fileCapStore.consumeOAuthTransaction(
+          'file-st-1',
+          'file-hash-1',
+          baseNowMs + 1000,
+        );
+        assert.equal(consumedFileTx?.state, 'file-st-1');
+      } finally {
+        rmSync(fileCapDir, { recursive: true, force: true });
       }
     } finally {
       rmSync(lakeRoot, { recursive: true, force: true });

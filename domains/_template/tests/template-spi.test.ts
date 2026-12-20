@@ -23,9 +23,13 @@ import {
   TEMPLATE_WHITELISTS,
 } from '../contracts/index.ts';
 import {
+  InMemoryOrgDirectoryStore,
   LocalCerbosPolicyEngine,
   TwoLayerAuthorizer,
+  V3PermissionsPdp,
   createMcpToolRegistry,
+  executeMcpTool,
+  type PlatformSession,
 } from '../../../packages/platform-core/src/index.ts';
 import { templateApiExtension } from '../api/index.ts';
 import { TEMPLATE_MCP_TOOLS } from '../api/mcp-tools.ts';
@@ -867,5 +871,149 @@ describe('domains/_template SPI, policies, MCP tools, and analytics bridge', () 
       'utf-8',
     );
     assert.doesNotMatch(templateSource, /整改前|整改后|现场照片|Before Remediation|After Remediation/);
+  });
+
+  test('Intent: list_template_records enforces V3 custom readableFields on lake & OLTP fallback and fails closed when readableFields is empty', async () => {
+    const registry = createMcpToolRegistry(templateApiExtension);
+    const pdp = new V3PermissionsPdp({
+      catalog: templateApiExtension.permissionsCatalog,
+      slices: templateApiExtension.slices,
+      columnWhitelists: templateApiExtension.columnWhitelists,
+    });
+    const authorizer = new TwoLayerAuthorizer(pdp);
+    const orgStore = new InMemoryOrgDirectoryStore();
+    const session: PlatformSession = {
+      sessionId: 'sess-tpl-fields',
+      providerId: 'mock',
+      clientType: 'MCP',
+      deviceCodeId: 'dc-tpl',
+      user: {
+        userId: 'usr_tpl_scoped',
+        displayName: 'Scoped User',
+        departmentId: 'DEPT_NORTH',
+        ancestorDeptIds: ['DEPT_NORTH'],
+        roles: ['platform_user'],
+        activeSecurityEpoch: 1,
+        permVersion: 1,
+        isSynthetic: true,
+      },
+      status: 'active',
+      securityEpoch: 1,
+      permVersion: 1,
+      permHash: 'ph-tpl',
+      createdAtMs: Date.now(),
+      expiresAtMs: Date.now() + 60_000,
+    };
+
+    const customFieldsPerms = {
+      isAdmin: false,
+      pages: { records: {} },
+      dataSources: {
+        work_items: {
+          allowed: true,
+          mode: 'all' as const,
+          allowedValues: ['*'],
+          allowedActions: ['read' as const],
+          fieldPermissions: {
+            mode: 'custom' as const,
+            readableFields: ['category', 'status'],
+          },
+        },
+      },
+    };
+    const customPrincipal = buildPrincipal({
+      id: 'usr_tpl_scoped',
+      roles: ['platform_user'],
+      attr: {
+        status: 'active',
+        is_synthetic: true,
+        dept_ids: ['DEPT_NORTH'],
+        allowed_dept_ids: ['DEPT_NORTH'],
+        allow_detail_drilldown: true,
+        custom: {
+          dataSourcePermissions: customFieldsPerms.dataSources,
+        },
+      },
+    });
+
+    // 1. OLTP fallback (no lakeRoot) projects records to readableFields and strips owner_name / metric_value
+    const oltpRes = await executeMcpTool({
+      toolName: 'list_template_records',
+      args: {},
+      registry,
+      domainExtension: templateApiExtension,
+      session,
+      orgStore,
+      cerbosRuntimeEnv: 'ops-staging',
+      authorizer,
+      cerbosService: pdp,
+      principalOverride: customPrincipal,
+      effectivePermissions: customFieldsPerms as never,
+      lakeRoot: resolve(import.meta.dirname, '.nonexistent-lake'),
+      dataVersion: 'uninitialized',
+      maxRows: 100,
+    });
+    assert.equal(oltpRes.allowed, true);
+    if (oltpRes.allowed) {
+      const records = (oltpRes.result.data as { records: Record<string, unknown>[] }).records;
+      assert.ok(records.length > 0, 'OLTP fallback should return projected records');
+      for (const rec of records) {
+        assert.deepEqual(Object.keys(rec).sort(), ['category', 'status']);
+        assert.equal('owner_name' in rec, false);
+        assert.equal('metric_value' in rec, false);
+      }
+    }
+
+    // 2. Empty readableFields fails closed BEFORE tool.execute (zero OLTP leak)
+    const emptyFieldsPerms = {
+      isAdmin: false,
+      pages: { records: {} },
+      dataSources: {
+        work_items: {
+          allowed: true,
+          mode: 'all' as const,
+          allowedValues: ['*'],
+          allowedActions: ['read' as const],
+          fieldPermissions: {
+            mode: 'custom' as const,
+            readableFields: [],
+          },
+        },
+      },
+    };
+    const emptyPrincipal = buildPrincipal({
+      id: 'usr_tpl_empty',
+      roles: ['platform_user'],
+      attr: {
+        status: 'active',
+        is_synthetic: true,
+        dept_ids: ['DEPT_NORTH'],
+        allowed_dept_ids: ['DEPT_NORTH'],
+        allow_detail_drilldown: true,
+        custom: {
+          dataSourcePermissions: emptyFieldsPerms.dataSources,
+        },
+      },
+    });
+    const deniedRes = await executeMcpTool({
+      toolName: 'list_template_records',
+      args: {},
+      registry,
+      domainExtension: templateApiExtension,
+      session,
+      orgStore,
+      cerbosRuntimeEnv: 'ops-staging',
+      authorizer,
+      cerbosService: pdp,
+      principalOverride: emptyPrincipal,
+      effectivePermissions: emptyFieldsPerms as never,
+      lakeRoot: resolve(import.meta.dirname, '.nonexistent-lake'),
+      dataVersion: 'uninitialized',
+      maxRows: 100,
+    });
+    assert.equal(deniedRes.allowed, false);
+    if (!deniedRes.allowed) {
+      assert.equal(deniedRes.reason, 'policy_denied');
+    }
   });
 });

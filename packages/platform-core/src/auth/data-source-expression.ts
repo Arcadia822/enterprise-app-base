@@ -1923,11 +1923,56 @@ export function extractPrincipalDataSourcePermissions(
   return raw as Readonly<Record<string, EffectiveDataSourcePermission>>;
 }
 
+function collectSliceMatchedCatalogSources(
+  dataSources: readonly DomainPermissionDataSourceMeta[],
+  dataSourceCatalog: readonly McpStarterDataSourceDescriptor[] | undefined,
+  sliceName: string,
+): readonly DomainPermissionDataSourceMeta[] {
+  const seen = new Set<string>();
+  const out: DomainPermissionDataSourceMeta[] = [];
+  const add = (ds: DomainPermissionDataSourceMeta): void => {
+    if (!seen.has(ds.key)) {
+      seen.add(ds.key);
+      out.push(ds);
+    }
+  };
+  for (const ds of dataSources) {
+    if (ds.sliceNames?.includes(sliceName)) {
+      add(ds);
+    }
+  }
+  const mcpKeys = new Set(
+    (dataSourceCatalog ?? [])
+      .filter(
+        (m) =>
+          (m.sliceName === sliceName ||
+            m.fallbackSliceName === sliceName ||
+            Boolean(m.additionalSliceNames?.includes(sliceName)) ||
+            Boolean(
+              m.sliceFieldExclusionMap &&
+                Object.prototype.hasOwnProperty.call(m.sliceFieldExclusionMap, sliceName),
+            )) &&
+          typeof m.permissionDataSourceKey === 'string' &&
+          m.permissionDataSourceKey.trim().length > 0,
+      )
+      .map((m) => m.permissionDataSourceKey!.trim()),
+  );
+  if (mcpKeys.size > 0) {
+    for (const ds of dataSources) {
+      if (mcpKeys.has(ds.key)) {
+        add(ds);
+      }
+    }
+  }
+  return out;
+}
+
 export function hasActiveDataSourceExpressions(
   dsPerms: Readonly<Record<string, EffectiveDataSourcePermission>> | null | undefined,
   opts?: {
     readonly activeDataSourceKey?: string;
     readonly catalog?: DomainPermissionsCatalog;
+    readonly dataSourceCatalog?: readonly McpStarterDataSourceDescriptor[];
     readonly sliceName?: string;
     readonly targetKind?: string;
     readonly layer?: 'layer1_summary' | 'layer2_row';
@@ -1957,7 +2002,11 @@ export function hasActiveDataSourceExpressions(
   }
 
   if (sliceName) {
-    const bySlice = dataSources.filter((ds) => ds.sliceNames?.includes(sliceName));
+    const bySlice = collectSliceMatchedCatalogSources(
+      dataSources,
+      opts?.dataSourceCatalog,
+      sliceName,
+    );
     if (bySlice.length > 0) {
       return bySlice.some((ds) => dsPerms[ds.key]?.mode === 'expression');
     }
@@ -2033,6 +2082,7 @@ export function hasScopedDataSourcePolicy(
   opts?: {
     readonly activeDataSourceKey?: string;
     readonly catalog?: DomainPermissionsCatalog;
+    readonly dataSourceCatalog?: readonly McpStarterDataSourceDescriptor[];
     readonly sliceName?: string;
     readonly targetKind?: string;
     readonly layer?: 'layer1_summary' | 'layer2_row';
@@ -2072,7 +2122,11 @@ export function hasScopedDataSourcePolicy(
   }
 
   if (sliceName) {
-    const bySlice = dataSources.filter((ds) => ds.sliceNames?.includes(sliceName));
+    const bySlice = collectSliceMatchedCatalogSources(
+      dataSources,
+      opts?.dataSourceCatalog,
+      sliceName,
+    );
     if (bySlice.length > 0) {
       return bySlice.some((ds) =>
         isScopedEffectiveDataSourcePerm(dsPerms[ds.key], opts?.layer, enforceV3Layer1),

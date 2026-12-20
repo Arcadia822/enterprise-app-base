@@ -93,6 +93,7 @@ import type {
 const PERSISTED_SCHEMA_VERSION = 1;
 const MAX_PERSISTED_AUDIT_LOGS = 1000;
 const MAX_PERSISTED_REPORT_LEASES = 500;
+const MAX_PERSISTED_OAUTH_TRANSACTIONS = 4096;
 const TOKEN_ENVELOPE_VERSION = 0x01;
 const AES_GCM_IV_BYTES = 12;
 const AES_GCM_TAG_BYTES = 16;
@@ -2049,7 +2050,12 @@ export class FileControlPlaneStore extends InMemoryControlPlaneStore {
       sessions: durable.sessions,
       ...(upstreamTokensEnc !== undefined ? { upstreamTokensEnc } : {}),
       ...(durable.oauthTransactions && durable.oauthTransactions.length > 0
-        ? { oauthTransactions: durable.oauthTransactions }
+        ? {
+            oauthTransactions:
+              durable.oauthTransactions.length > MAX_PERSISTED_OAUTH_TRANSACTIONS
+                ? durable.oauthTransactions.slice(-MAX_PERSISTED_OAUTH_TRANSACTIONS)
+                : durable.oauthTransactions,
+          }
         : {}),
       departments: durable.departments,
       users: durable.users,

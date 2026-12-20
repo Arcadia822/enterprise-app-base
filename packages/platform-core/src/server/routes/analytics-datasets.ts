@@ -2481,6 +2481,7 @@ export async function handleAnalyticsDatasetRoutes(input: PlatformRouteRequest):
           const hasActiveExpr =
             hasActiveDataSourceExpressions(extractedDsPerms, {
               catalog,
+              dataSourceCatalog: domainExtension.dataSourceCatalog,
               activeDataSourceKey,
               sliceName: sliceDesc?.name,
               targetKind,
@@ -2488,6 +2489,7 @@ export async function handleAnalyticsDatasetRoutes(input: PlatformRouteRequest):
             }) ||
             hasScopedDataSourcePolicy(extractedDsPerms, {
               catalog,
+              dataSourceCatalog: domainExtension.dataSourceCatalog,
               activeDataSourceKey,
               sliceName: sliceDesc?.name,
               targetKind,
@@ -2704,6 +2706,23 @@ export async function handleAnalyticsDatasetRoutes(input: PlatformRouteRequest):
                   continue;
                 }
 
+                const candidateColPerms =
+                  candidateSliceName !== sliceDesc?.name
+                    ? resolveAllowedColumnsForSlice(extractedDsPerms, {
+                        activeDataSourceKey,
+                        catalog,
+                        dataSourceCatalog: domainExtension.dataSourceCatalog,
+                        sliceName: candidateSliceName,
+                        targetKind,
+                        principal: built.principal,
+                        effectivePermissions: drilldownEffectivePerms,
+                      })
+                    : drilldownColPerms;
+                if (candidateColPerms.denied) {
+                  sawDeniedCandidate = true;
+                  continue;
+                }
+
                 const candidateWhere =
                   hasActiveExpr && candidateSliceName !== sliceDesc?.name
                     ? compileEffectiveWhereWithDataSourceExpressions({
@@ -2761,12 +2780,12 @@ export async function handleAnalyticsDatasetRoutes(input: PlatformRouteRequest):
                       compiledWhere: parquetWhere,
                       limit,
                       offset,
-                      ...(drilldownColPerms.allowedColumns
-                        ? { allowedColumns: drilldownColPerms.allowedColumns }
+                      ...(candidateColPerms.allowedColumns
+                        ? { allowedColumns: candidateColPerms.allowedColumns }
                         : {}),
-                      ...(drilldownColPerms.excludedColumns &&
-                      drilldownColPerms.excludedColumns.length > 0
-                        ? { excludedColumns: drilldownColPerms.excludedColumns }
+                      ...(candidateColPerms.excludedColumns &&
+                      candidateColPerms.excludedColumns.length > 0
+                        ? { excludedColumns: candidateColPerms.excludedColumns }
                         : {}),
                     });
                   } catch (error) {
@@ -2775,8 +2794,24 @@ export async function handleAnalyticsDatasetRoutes(input: PlatformRouteRequest):
                     }
                     throw new SlicePrunerUnavailableError('Failed to execute Parquet drilldown query');
                   }
+                  let projectedParquetRows: readonly Record<string, unknown>[] =
+                    candidateColPerms.allowedColumns
+                      ? queryRes.rows
+                          .map((row) =>
+                            projectRowToAllowedColumns(row, candidateColPerms.allowedColumns!),
+                          )
+                          .filter((row) => Object.keys(row).length > 0)
+                      : queryRes.rows;
+                  if (
+                    candidateColPerms.excludedColumns &&
+                    candidateColPerms.excludedColumns.length > 0
+                  ) {
+                    projectedParquetRows = projectedParquetRows.map((row) =>
+                      excludeRowColumns(row, candidateColPerms.excludedColumns!),
+                    );
+                  }
                   effectiveWhere = parquetWhere;
-                  rows = queryRes.rows;
+                  rows = projectedParquetRows;
                   totalCount = queryRes.totalCount;
                   truncated = offset + rows.length < totalCount;
                   executed = true;
@@ -2814,19 +2849,19 @@ export async function handleAnalyticsDatasetRoutes(input: PlatformRouteRequest):
                       dataSourcePermissions: extractedDsPerms ?? undefined,
                     })
                   : cerbosFiltered;
-                let projected = drilldownColPerms.allowedColumns
+                let projected = candidateColPerms.allowedColumns
                   ? filtered
                       .map((row) =>
-                        projectRowToAllowedColumns(row, drilldownColPerms.allowedColumns!),
+                        projectRowToAllowedColumns(row, candidateColPerms.allowedColumns!),
                       )
                       .filter((row) => Object.keys(row).length > 0)
                   : filtered;
                 if (
-                  drilldownColPerms.excludedColumns &&
-                  drilldownColPerms.excludedColumns.length > 0
+                  candidateColPerms.excludedColumns &&
+                  candidateColPerms.excludedColumns.length > 0
                 ) {
                   projected = projected.map((row) =>
-                    excludeRowColumns(row, drilldownColPerms.excludedColumns!),
+                    excludeRowColumns(row, candidateColPerms.excludedColumns!),
                   );
                 }
                 effectiveWhere = candidateWhere;

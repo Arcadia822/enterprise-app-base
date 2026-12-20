@@ -890,6 +890,8 @@ export class InMemoryControlPlaneStore implements ControlPlaneStore {
     return true;
   }
 
+  private static readonly MAX_OAUTH_TRANSACTIONS = 4096;
+
   async createOAuthTransaction(
     record: PersistedOAuthTransactionRecord,
     nowMs: number = this.nowMs(),
@@ -898,6 +900,13 @@ export class InMemoryControlPlaneStore implements ControlPlaneStore {
       if (existing.expiresAtMs <= nowMs) {
         this.oauthTransactions.delete(key);
       }
+    }
+    while (this.oauthTransactions.size >= InMemoryControlPlaneStore.MAX_OAUTH_TRANSACTIONS) {
+      const oldestKey = this.oauthTransactions.keys().next().value;
+      if (oldestKey === undefined) {
+        break;
+      }
+      this.oauthTransactions.delete(oldestKey);
     }
     this.oauthTransactions.set(record.state, { ...record });
   }

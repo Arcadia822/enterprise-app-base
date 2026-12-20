@@ -289,7 +289,8 @@ export function createPlatformServerRuntime(options: PlatformServerOptions) {
   );
 
   const sessionStore: SessionStore =
-    options.auth?.sessionStore ?? new ControlPlaneSessionStoreBridge(controlPlaneStore);
+    options.auth?.sessionStore ??
+    new ControlPlaneSessionStoreBridge(controlPlaneStore, { nowMs });
   const sessionBridge =
     sessionStore instanceof ControlPlaneSessionStoreBridge ? sessionStore : null;
   const sessionBrowserLabelById = new Map<string, string>();
@@ -3164,7 +3165,7 @@ export function createPlatformServerRuntime(options: PlatformServerOptions) {
         const startupEpoch = await controlPlaneStore.getSecurityEpoch();
         const storedPolicies = await controlPlaneStore.listPolicies();
         if (storedPolicies.length > 0 && isInProcessDeclarativePolicyEngine(cerbosService)) {
-          await cerbosService.upsertPolicies(storedPolicies.map((p) => p.policy));
+          cerbosService.replacePolicies(buildMergedDeclarativePolicies(storedPolicies));
         }
         hydratedPolicyRevision = startupEpoch.policyRevision;
       })().catch((err) => {
@@ -3173,6 +3174,26 @@ export function createPlatformServerRuntime(options: PlatformServerOptions) {
       });
     }
     await hydratePromise;
+  }
+
+  function buildMergedDeclarativePolicies(
+    storedPolicies: Awaited<ReturnType<ControlPlaneStore['listPolicies']>>,
+  ): readonly DeclarativeCerbosPolicy[] {
+    const merged = new Map<string, DeclarativeCerbosPolicy>();
+    for (const basePolicy of initialPolicies) {
+      merged.set(basePolicy.id, basePolicy);
+    }
+    for (const stored of storedPolicies) {
+      if (stored.domainId !== null && stored.domainId !== domainExtension.domainId) {
+        continue;
+      }
+      const normalized: DeclarativeCerbosPolicy = {
+        ...stored.policy,
+        disabled: stored.disabled || Boolean(stored.policy.disabled),
+      };
+      merged.set(normalized.id, normalized);
+    }
+    return Array.from(merged.values());
   }
 
   function applyEpochToSessionStore(epochState: SecurityEpochState): void {
@@ -3209,21 +3230,17 @@ export function createPlatformServerRuntime(options: PlatformServerOptions) {
     const epochBefore = await controlPlaneStore.getSecurityEpoch();
     if (isInProcessDeclarativePolicyEngine(cerbosService)) {
       const storedPolicies = await controlPlaneStore.listPolicies();
-      cerbosService.replacePolicies(initialPolicies);
-      if (storedPolicies.length > 0) {
-        await cerbosService.upsertPolicies(storedPolicies.map((p) => p.policy));
-      }
+      // Atomic single synchronous replacePolicies avoids any transient permissive microtask window.
+      cerbosService.replacePolicies(buildMergedDeclarativePolicies(storedPolicies));
     }
     hydratedPolicyRevision = epochBefore.policyRevision;
     clearPrunedSliceCache();
   }
 
-  async function syncControlPlaneEpoch(): Promise<SecurityEpochState> {
-    await ensureHydrated();
-    let epochState = await controlPlaneStore.getSecurityEpoch();
-
-    // Evict stale L1 session cache BEFORE applying epoch/policy revision so passive replicas
-    // never reuse pre-revocation or pre-demotion cached sessions (O(1) invalidation + per-session hydration).
+  async function syncSessionCacheRevision(
+    currentEpoch: SecurityEpochState,
+  ): Promise<SecurityEpochState> {
+    let epochState = currentEpoch;
     const remoteSessionRevision = epochState.sessionRevision ?? 1;
     if (sessionBridge && remoteSessionRevision > sessionBridge.hydratedSessionRevision) {
       if (!sessionRehydratePromise) {
@@ -3240,6 +3257,16 @@ export function createPlatformServerRuntime(options: PlatformServerOptions) {
         await sessionBridge.invalidateCacheForRevision(latestSessionRevision);
       }
     }
+    return epochState;
+  }
+
+  async function syncControlPlaneEpoch(): Promise<SecurityEpochState> {
+    await ensureHydrated();
+    let epochState = await controlPlaneStore.getSecurityEpoch();
+
+    // Evict stale L1 session cache BEFORE applying epoch/policy revision so passive replicas
+    // never reuse pre-revocation or pre-demotion cached sessions (O(1) invalidation + per-session hydration).
+    epochState = await syncSessionCacheRevision(epochState);
 
     const remoteOrgRevision = epochState.orgRevision ?? 1;
     if (orgBridge && remoteOrgRevision > orgBridge.hydratedOrgRevision) {
@@ -3275,6 +3302,10 @@ export function createPlatformServerRuntime(options: PlatformServerOptions) {
       }
       epochState = latestEpoch;
     }
+
+    // Re-check sessionRevision in case a compound org/policy mutation bumped session_revision
+    // while orgBridge or declarative policies were reloading.
+    epochState = await syncSessionCacheRevision(epochState);
 
     applyEpochToSessionStore(epochState);
     return epochState;
