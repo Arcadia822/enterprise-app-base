@@ -469,6 +469,7 @@ export function createPlatformServerRuntime(options: PlatformServerOptions) {
       options.cerbos?.config ||
       domainExtension.cerbos ||
       hasDomainPermissionsCatalog ||
+      hasCustomDefaultPermissionsHook ||
       domainSlices.some(isLayer2SliceDescriptor) ||
       Boolean(domainExtension.dataSourceCatalog?.length) ||
       cerbosConfig.externalCerbosEnabled ||
@@ -1335,6 +1336,7 @@ export function createPlatformServerRuntime(options: PlatformServerOptions) {
   async function hasAssignedPlatformAdminRoleForIdentity(
     identity: AuthUserIdentity,
     lookup: PermissionsOrgLookup = orgStore,
+    hasSavedPolicyRow?: boolean,
   ): Promise<boolean> {
     if (identity.isGuest === true || identity.userId === GUEST_USER_ID) {
       return false;
@@ -1386,9 +1388,11 @@ export function createPlatformServerRuntime(options: PlatformServerOptions) {
         return true;
       }
     }
-    if (hasCustomDefaultPermissionsHook) {
-      const rawSaved = await controlPlaneStore.getPermissionsConfig(domainExtension.domainId);
-      if (!rawSaved) {
+    if (hasCustomDefaultPermissionsHook && hasSavedPolicyRow !== true) {
+      const rawMeta = await controlPlaneStore.getPermissionsPolicyMetadata(
+        domainExtension.domainId,
+      );
+      if (!rawMeta) {
         const defaultConfig = createRuntimeDefaultPermissionsConfig(getPermissionsCatalog());
         if (hasAssignedPlatformAdminRole({ identity, config: defaultConfig, orgStore: lookup })) {
           return true;
@@ -2218,7 +2222,7 @@ export function createPlatformServerRuntime(options: PlatformServerOptions) {
     epochState: SecurityEpochState,
   ): Promise<EffectivePermissionsResponse | null> {
     const { saved, config } = await loadEffectivePermissionsConfig();
-    if (!saved && !hasReportsPageDeclared) {
+    if (!saved && !hasReportsPageDeclared && !hasCustomDefaultPermissionsHook) {
       return null;
     }
     const catalog = getPermissionsCatalog();
@@ -3723,7 +3727,7 @@ export function createPlatformServerRuntime(options: PlatformServerOptions) {
     if (
       identity.roles.includes('platform_admin') ||
       isIdentityConfiguredAdmin(identity, orgStore) ||
-      (await hasAssignedPlatformAdminRoleForIdentity(identity, orgStore))
+      (await hasAssignedPlatformAdminRoleForIdentity(identity, orgStore, rawMeta !== null))
     ) {
       return true;
     }
@@ -4227,7 +4231,7 @@ export function createPlatformServerRuntime(options: PlatformServerOptions) {
       );
       return null;
     }
-    if (!epochState.mcpEnabled) {
+    if (!aiEnabled || !epochState.mcpEnabled) {
       sendError(
         res,
         403,

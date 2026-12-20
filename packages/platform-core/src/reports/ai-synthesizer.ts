@@ -451,13 +451,69 @@ export interface SynthesizeReportAnalysisInput {
   readonly aiEnabled?: boolean;
 }
 
+function parseOptionalReportAiBooleanEnv(raw: string | undefined): boolean | undefined {
+  if (typeof raw !== 'string') {
+    return undefined;
+  }
+  const normalized = raw.trim().toLowerCase();
+  if (!normalized) {
+    return undefined;
+  }
+  if (normalized === 'false' || normalized === '0' || normalized === 'off' || normalized === 'no') {
+    return false;
+  }
+  if (normalized === 'true' || normalized === '1' || normalized === 'on' || normalized === 'yes') {
+    return true;
+  }
+  return undefined;
+}
+
+export function resolveReportAiEnabledFlag(input: {
+  readonly explicitAiEnabled?: boolean;
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly domainExtension?: {
+    readonly aiEnabled?: boolean;
+    readonly features?: { readonly ai?: boolean; readonly aiEnabled?: boolean };
+  };
+}): boolean {
+  if (typeof input.explicitAiEnabled === 'boolean') {
+    return input.explicitAiEnabled;
+  }
+  const env = input.env;
+  if (env) {
+    const platformFlag = parseOptionalReportAiBooleanEnv(env.PLATFORM_AI_ENABLED);
+    if (platformFlag !== undefined) {
+      return platformFlag;
+    }
+    const aiFlag = parseOptionalReportAiBooleanEnv(env.AI_ENABLED);
+    if (aiFlag !== undefined) {
+      return aiFlag;
+    }
+  }
+  const ext = input.domainExtension;
+  if (typeof ext?.features?.aiEnabled === 'boolean') {
+    return ext.features.aiEnabled;
+  }
+  if (typeof ext?.features?.ai === 'boolean') {
+    return ext.features.ai;
+  }
+  if (typeof ext?.aiEnabled === 'boolean') {
+    return ext.aiEnabled;
+  }
+  return true;
+}
+
 export async function synthesizeReportAnalysis(
   input: SynthesizeReportAnalysisInput,
 ): Promise<ReportRunAnalysis> {
-  if (input.aiEnabled === false) {
+  const env = input.env ?? process.env;
+  const aiEnabled = resolveReportAiEnabledFlag({
+    explicitAiEnabled: input.aiEnabled,
+    env,
+  });
+  if (!aiEnabled) {
     return buildStructuredFallbackAnalysis(input.routine, input.snapshot, { aiEnabled: false });
   }
-  const env = input.env ?? process.env;
   const provider = resolveReportAiProviderConfig(env, input.routine.model);
   if (!provider) {
     return buildStructuredFallbackAnalysis(input.routine, input.snapshot, { aiEnabled: true });

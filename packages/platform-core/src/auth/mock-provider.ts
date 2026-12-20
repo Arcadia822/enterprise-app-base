@@ -374,7 +374,10 @@ function buildPersonaOverrideLookup(
   return byKey;
 }
 
-function resolveInitialDepartments(options: MockProviderOptions): OrgDepartmentNode[] {
+function resolveInitialDepartments(options: MockProviderOptions): {
+  readonly departments: OrgDepartmentNode[];
+  readonly explicitAncestorsById: Set<string>;
+} {
   const hasOrgProfiles = Array.isArray(options.mockOrgProfiles) && options.mockOrgProfiles.length > 0;
   const baseDepartments: OrgDepartmentNode[] = options.initialDepartments
     ? options.initialDepartments.map(cloneDepartmentNode)
@@ -382,13 +385,14 @@ function resolveInitialDepartments(options: MockProviderOptions): OrgDepartmentN
       ? []
       : SYNTHETIC_DEPARTMENTS.map(cloneDepartmentNode);
 
+  const explicitAncestorsById = new Set<string>();
   if (!hasOrgProfiles) {
-    return baseDepartments;
+    return { departments: baseDepartments, explicitAncestorsById };
   }
 
   const orderedIds: string[] = [];
   const byId = new Map<string, OrgDepartmentNode>();
-  const explicitAncestorsById = new Map<string, readonly string[]>();
+  const explicitAncestorsMap = new Map<string, readonly string[]>();
 
   for (const dept of baseDepartments) {
     orderedIds.push(dept.deptId);
@@ -418,7 +422,8 @@ function resolveInitialDepartments(options: MockProviderOptions): OrgDepartmentN
           .filter((id: string | undefined): id is string => id !== undefined)
       : [];
     if (explicitAncestors.length > 0) {
-      explicitAncestorsById.set(deptId, explicitAncestors);
+      explicitAncestorsMap.set(deptId, explicitAncestors);
+      explicitAncestorsById.add(deptId);
     }
     const departmentId = nonEmptyString(profile.departmentId) ?? existing?.departmentId;
     const externalId = nonEmptyString(profile.externalId) ?? existing?.externalId ?? `mock_${deptId}`;
@@ -436,26 +441,32 @@ function resolveInitialDepartments(options: MockProviderOptions): OrgDepartmentN
     byId.set(deptId, node);
   }
 
-  return orderedIds.map((deptId) => {
+  const departments = orderedIds.map((deptId) => {
     const dept = byId.get(deptId)!;
-    const explicitAncestors = explicitAncestorsById.get(deptId);
+    const explicitAncestors = explicitAncestorsMap.get(deptId);
     return {
       ...cloneDepartmentNode(dept),
       ancestorDeptIds:
         explicitAncestors ?? computeVerifiedAcyclicAncestors(dept.deptId, byId),
     };
   });
+  return { departments, explicitAncestorsById };
 }
 
 function resolveCustomizedPersonas(
   options: MockProviderOptions,
   departments: readonly OrgDepartmentNode[],
+  explicitAncestorsById: ReadonlySet<string>,
 ): readonly MockPersonaRecord[] {
   const emailDomain = normalizeMockEmailDomain(options.mockEmailDomain);
   const overrideByKey = buildPersonaOverrideLookup(options.mockUsers);
   const deptById = new Map<string, OrgDepartmentNode>(
     departments.map((dept) => [dept.deptId, dept]),
   );
+  const rootFallbackDept =
+    departments.find((dept) => dept.parentDeptId === null) ?? departments[0] ?? null;
+  const nonRootFallbackDepts = departments.filter((dept) => dept.parentDeptId !== null);
+  let nonAdminFallbackIndex = 0;
 
   return SYNTHETIC_PERSONAS.map((base) => {
     const override =
@@ -463,13 +474,35 @@ function resolveCustomizedPersonas(
     const displayName = nonEmptyString(override?.displayName) ?? base.identity.displayName;
     const avatarUrl = nonEmptyString(override?.avatarUrl) ?? base.identity.avatarUrl;
     const overriddenDeptId = nonEmptyString(override?.departmentId);
-    const departmentId = overriddenDeptId ?? base.identity.departmentId;
-    const deptNode = deptById.get(departmentId);
+    let departmentId = overriddenDeptId ?? base.identity.departmentId;
+    let deptNode = deptById.get(departmentId);
+    let usedReplacedDeptFallback = false;
+
+    if (
+      !overriddenDeptId &&
+      !deptNode &&
+      options.replaceDefaultDepartments &&
+      departments.length > 0
+    ) {
+      const isPlatformAdmin = base.summary.roles.includes('platform_admin');
+      const fallbackDept = isPlatformAdmin
+        ? rootFallbackDept
+        : (nonRootFallbackDepts[nonAdminFallbackIndex % nonRootFallbackDepts.length] ??
+            rootFallbackDept);
+      if (!isPlatformAdmin) {
+        nonAdminFallbackIndex += 1;
+      }
+      if (fallbackDept) {
+        departmentId = fallbackDept.deptId;
+        deptNode = fallbackDept;
+        usedReplacedDeptFallback = true;
+      }
+    }
 
     const departmentName =
       nonEmptyString(override?.departmentName) ??
       deptNode?.name ??
-      (overriddenDeptId ? departmentId : base.identity.departmentName);
+      (overriddenDeptId || usedReplacedDeptFallback ? departmentId : base.identity.departmentName);
 
     const explicitAncestors = Array.isArray(override?.ancestorDeptIds)
       ? override.ancestorDeptIds
@@ -480,7 +513,9 @@ function resolveCustomizedPersonas(
       explicitAncestors.length > 0
         ? explicitAncestors
         : deptNode
-          ? computeVerifiedAcyclicAncestors(departmentId, deptById)
+          ? explicitAncestorsById.has(departmentId)
+            ? [...deptNode.ancestorDeptIds]
+            : computeVerifiedAcyclicAncestors(departmentId, deptById)
           : overriddenDeptId
             ? [departmentId]
             : [...base.identity.ancestorDeptIds];
@@ -572,8 +607,14 @@ export function createMockIdentityProvider(
     throw new Error('MockProviderOptions.eventPageSize must be a positive integer');
   }
 
-  let syntheticDepartments: OrgDepartmentNode[] = resolveInitialDepartments(options);
-  const resolvedPersonas = resolveCustomizedPersonas(options, syntheticDepartments);
+  const initialDeptsResult = resolveInitialDepartments(options);
+  let syntheticDepartments: OrgDepartmentNode[] = initialDeptsResult.departments;
+  const explicitDeptAncestorsById = initialDeptsResult.explicitAncestorsById;
+  const resolvedPersonas = resolveCustomizedPersonas(
+    options,
+    syntheticDepartments,
+    explicitDeptAncestorsById,
+  );
   const personaById = new Map<string, MockPersonaRecord>(
     resolvedPersonas.map((entry) => [entry.summary.personaId, entry]),
   );
@@ -669,6 +710,7 @@ export function createMockIdentityProvider(
   }
 
   function setSyntheticDepartments(departments: readonly OrgDepartmentNode[]): void {
+    explicitDeptAncestorsById.clear();
     syntheticDepartments = departments.map(cloneDepartmentNode);
   }
 
@@ -689,7 +731,9 @@ export function createMockIdentityProvider(
     }
     return syntheticDepartments.map((dept) => ({
       ...cloneDepartmentNode(dept),
-      ancestorDeptIds: computeVerifiedAcyclicAncestors(dept.deptId, byId),
+      ancestorDeptIds: explicitDeptAncestorsById.has(dept.deptId)
+        ? [...dept.ancestorDeptIds]
+        : computeVerifiedAcyclicAncestors(dept.deptId, byId),
     }));
   }
 

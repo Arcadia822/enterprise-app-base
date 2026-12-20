@@ -1637,6 +1637,9 @@ export class InMemoryControlPlaneStore implements ControlPlaneStore {
     const clearLowerSet = new Set<string>(Array.from(clearSet, (u) => u.toLowerCase()));
 
     const base = this.permissionsConfigs.get(domainId);
+    const prevConfig = base;
+    const prevRoleRows = this.userRoleAssignments.get(domainId);
+    const prevAllowlistRows = this.loginAllowlistEntries.get(domainId);
     if (base || input.initialConfigIfMissing) {
       this.ensureNormalizedPermissionsDomain(
         domainId,
@@ -1667,6 +1670,21 @@ export class InMemoryControlPlaneStore implements ControlPlaneStore {
         }
       }
       if (remainingAdmins.size === 0) {
+        if (prevConfig === undefined) {
+          this.permissionsConfigs.delete(domainId);
+        } else {
+          this.permissionsConfigs.set(domainId, prevConfig);
+        }
+        if (prevRoleRows === undefined) {
+          this.userRoleAssignments.delete(domainId);
+        } else {
+          this.userRoleAssignments.set(domainId, prevRoleRows);
+        }
+        if (prevAllowlistRows === undefined) {
+          this.loginAllowlistEntries.delete(domainId);
+        } else {
+          this.loginAllowlistEntries.set(domainId, prevAllowlistRows);
+        }
         throw new LastAdminLockoutError();
       }
     }

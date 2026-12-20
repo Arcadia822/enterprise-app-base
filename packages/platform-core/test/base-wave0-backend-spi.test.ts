@@ -20,12 +20,14 @@ import {
   createPlatformServer,
   executeReportRoutine,
   InMemoryControlPlaneStore,
+  LastAdminLockoutError,
   PostgresControlPlaneStore,
   resolveAiEnabledFromEnv,
   resolveAuthConfigFromEnv,
   resolvePlatformAiEnabled,
   synthesizeReportAnalysis,
   type ApiDomainExtensionWithBackendSpi,
+  type DomainDefaultPermissionsFactory,
   type PgPoolLike,
   type PgQueryResult,
   type PgSqlExecutor,
@@ -152,6 +154,7 @@ async function startTestServer(
     readonly aiEnabled?: boolean;
     readonly authMock?: Parameters<typeof createMockIdentityProvider>[0];
     readonly controlPlaneStore?: InMemoryControlPlaneStore;
+    readonly createDefaultPermissionsConfig?: DomainDefaultPermissionsFactory;
     readonly reportsAiEnv?: Readonly<Record<string, string | undefined>>;
     readonly reportsAiFetchImpl?: typeof fetch;
   },
@@ -168,6 +171,9 @@ async function startTestServer(
     domainExtension,
     lakeRoot,
     ...(extraOptions?.aiEnabled !== undefined ? { aiEnabled: extraOptions.aiEnabled } : {}),
+    ...(extraOptions?.createDefaultPermissionsConfig
+      ? { createDefaultPermissionsConfig: extraOptions.createDefaultPermissionsConfig }
+      : {}),
     auth: {
       config: authConfig,
       ...(extraOptions?.authMock ? { mock: extraOptions.authMock } : {}),
@@ -343,6 +349,7 @@ describe('Wave 0B Backend SPI — BASE-01/02 createDefaultPermissionsConfig & Gr
 
   test('PostgresControlPlaneStore.deleteUserRoleAssignment seeds initialConfigIfMissing atomically and preserves Wave C epoch columns', async () => {
     const executedSql: string[] = [];
+    let remainingAdminCount = 1;
     const mockExecutor: PgSqlExecutor = {
       async query<Row = Record<string, unknown>>(
         sql: string,
@@ -381,7 +388,7 @@ describe('Wave 0B Backend SPI — BASE-01/02 createDefaultPermissionsConfig & Gr
         }
         if (sql.includes('COUNT(DISTINCT lower(user_id))')) {
           return {
-            rows: [{ remaining: 1 } as Row],
+            rows: [{ remaining: remainingAdminCount } as Row],
             rowCount: 1,
           };
         }
@@ -408,7 +415,7 @@ describe('Wave 0B Backend SPI — BASE-01/02 createDefaultPermissionsConfig & Gr
       initialConfigIfMissing: seedConfig,
       guardLastAdmin: {
         adminRoleId: PLATFORM_ADMIN_ROLE_ID,
-        activeProtectedAdminCount: 1,
+        activeProtectedAdminCount: 0,
       },
     });
 
@@ -424,6 +431,10 @@ describe('Wave 0B Backend SPI — BASE-01/02 createDefaultPermissionsConfig & Gr
       executedSql.some((s) => s.includes('INSERT INTO control.user_role_assignments')),
       'expected normalized user_role_assignments seeding from initialConfigIfMissing',
     );
+    assert.ok(
+      executedSql.some((s) => s.includes('COUNT(DISTINCT lower(user_id))')),
+      'expected last-admin guard SQL check when activeProtectedAdminCount === 0',
+    );
     const seedIdx = executedSql.findIndex((s) =>
       s.includes('INSERT INTO control.permissions_policy_config'),
     );
@@ -431,6 +442,141 @@ describe('Wave 0B Backend SPI — BASE-01/02 createDefaultPermissionsConfig & Gr
       s.includes('DELETE FROM control.user_role_assignments'),
     );
     assert.ok(seedIdx >= 0 && deleteIdx > seedIdx, 'seed must run before DELETE');
+
+    // Verify LastAdminLockoutError is thrown when remaining admin count drops to 0
+    remainingAdminCount = 0;
+    await assert.rejects(
+      () =>
+        pgStore.deleteUserRoleAssignment({
+          domainId: 'ops-pg-demo',
+          userId: 'usr_synth_analyst',
+          actorUserId: 'usr_synth_admin',
+          reason: 'PERMISSIONS_USER_ROLE_DELETED',
+          initialConfigIfMissing: seedConfig,
+          guardLastAdmin: {
+            adminRoleId: PLATFORM_ADMIN_ROLE_ID,
+            activeProtectedAdminCount: 0,
+          },
+        }),
+      LastAdminLockoutError,
+    );
+  });
+
+  test('InMemoryControlPlaneStore.deleteUserRoleAssignment rolls back seeded config cleanly on LastAdminLockoutError', async () => {
+    const store = new InMemoryControlPlaneStore();
+    const seedConfig = createCustomDefaultPermissionsConfig(
+      TEST_CATALOG,
+      { authProvider: 'mock', defaultMockAllowedUserIds: ['usr_synth_analyst'] },
+      { usr_synth_analyst: [PLATFORM_ADMIN_ROLE_ID] },
+    );
+    await assert.rejects(
+      () =>
+        store.deleteUserRoleAssignment({
+          domainId: 'ops-mem-rollback',
+          userId: 'usr_synth_analyst',
+          actorUserId: 'usr_synth_analyst',
+          reason: 'PERMISSIONS_USER_ROLE_DELETED',
+          initialConfigIfMissing: seedConfig,
+          guardLastAdmin: {
+            adminRoleId: PLATFORM_ADMIN_ROLE_ID,
+            activeProtectedAdminCount: 0,
+          },
+        }),
+      LastAdminLockoutError,
+    );
+    assert.equal(await store.getPermissionsConfig('ops-mem-rollback'), null);
+    assert.equal(await store.getPermissionsPolicyMetadata('ops-mem-rollback'), null);
+    const lookup = await store.getUserRoleAssignment('ops-mem-rollback', 'usr_synth_analyst');
+    assert.equal(lookup.hasExplicitAssignment, false);
+  });
+
+  test('options.createDefaultPermissionsConfig overrides domainExtension, activates PDP without catalog, supports PUT/PATCH & stays O(1) after save', async () => {
+    const store = new InMemoryControlPlaneStore();
+    let getPermissionsConfigCalls = 0;
+    const origGetPermissionsConfig = store.getPermissionsConfig.bind(store);
+    store.getPermissionsConfig = async (domainId: string) => {
+      getPermissionsConfigCalls += 1;
+      return origGetPermissionsConfig(domainId);
+    };
+
+    const ext: ApiDomainExtensionWithBackendSpi = {
+      domainId: 'ops-options-override-demo',
+      // Deliberately omit permissionsCatalog to verify pdpActive activates from custom factory
+      createDefaultPermissionsConfig: (catalog, ctx) =>
+        createCustomDefaultPermissionsConfig(catalog, ctx),
+    };
+    const srv = await startTestServer(ext, {
+      controlPlaneStore: store,
+      createDefaultPermissionsConfig: (catalog, ctx) =>
+        createCustomDefaultPermissionsConfig(catalog, ctx, {
+          usr_synth_analyst: ['role_reviewer'],
+        }),
+    });
+    try {
+      const admin = await mockLogin(srv.baseUrl, 'synth-admin');
+      const analyst = await mockLogin(srv.baseUrl, 'synth-analyst');
+
+      // 1. options.createDefaultPermissionsConfig took precedence over domainExtension
+      const getRolesRes = await fetch(
+        `${srv.baseUrl}/api/permissions/users/usr_synth_analyst/roles`,
+        { headers: { authorization: `Bearer ${admin.accessToken}` } },
+      );
+      assert.equal(getRolesRes.status, 200);
+      const getRolesBody = (await getRolesRes.json()) as {
+        hasExplicitAssignment: boolean;
+        roleIds: string[];
+      };
+      assert.equal(getRolesBody.hasExplicitAssignment, true);
+      assert.deepEqual(getRolesBody.roleIds, ['role_reviewer']);
+
+      // 2. PDP is active even without permissionsCatalog -> /api/datasets/manifest returns uiPermissions.allowedMenus
+      const manifestRes = await fetch(`${srv.baseUrl}/api/datasets/manifest`, {
+        headers: { authorization: `Bearer ${analyst.accessToken}` },
+      });
+      assert.equal(manifestRes.status, 200);
+      const manifestBody = (await manifestRes.json()) as {
+        uiPermissions?: { allowedMenus?: string[] };
+      };
+      assert.ok(
+        Array.isArray(manifestBody.uiPermissions?.allowedMenus),
+        'PDP must populate uiPermissions.allowedMenus',
+      );
+      assert.deepEqual([...manifestBody.uiPermissions!.allowedMenus!].sort(), [
+        'overview',
+        'work-orders',
+      ]);
+
+      // 3. Granular PUT on unsaved domain persists policy + updates role cleanly
+      const putRes = await fetch(
+        `${srv.baseUrl}/api/permissions/users/usr_synth_analyst/roles`,
+        {
+          method: 'PUT',
+          headers: {
+            authorization: `Bearer ${admin.accessToken}`,
+            'content-type': 'application/json',
+            origin: 'http://localhost:3000',
+          },
+          body: JSON.stringify({ roleIds: ['role_inspector'] }),
+        },
+      );
+      assert.equal(putRes.status, 200);
+      const putBody = (await putRes.json()) as { roleIds: string[] };
+      assert.deepEqual(putBody.roleIds, ['role_inspector']);
+
+      // 4. Once policy is saved, authenticated non-admin GET /api/meta/domain performs 0 full getPermissionsConfig hydrations
+      getPermissionsConfigCalls = 0;
+      const metaRes = await fetch(`${srv.baseUrl}/api/meta/domain`, {
+        headers: { authorization: `Bearer ${analyst.accessToken}` },
+      });
+      assert.equal(metaRes.status, 200);
+      assert.equal(
+        getPermissionsConfigCalls,
+        0,
+        'non-admin auth & allowlist fast path must not hydrate full getPermissionsConfig',
+      );
+    } finally {
+      await srv.close();
+    }
   });
 });
 
@@ -600,6 +746,94 @@ describe('Wave 0B Backend SPI — BASE-05 Mock Provider Org/Department & Email C
     assert.equal(viewer?.departmentName, 'Field Services');
     assert.equal(viewer?.email, 'taylor.wu@team.example.org');
   });
+
+  test('replaceDefaultDepartments: true without mockUsers never leaks BI departments and preserves explicit ancestorDeptIds', async () => {
+    const provider = createMockIdentityProvider({
+      mockEmailDomain: 'ops.example.com',
+      replaceDefaultDepartments: true,
+      mockOrgProfiles: [
+        {
+          deptId: 'org_root',
+          parentDeptId: null,
+          name: '集团运营总部',
+          ancestorDeptIds: ['org_enterprise', 'org_root'],
+        },
+        {
+          deptId: 'org_east',
+          parentDeptId: 'org_root',
+          name: '华东园区',
+          ancestorDeptIds: ['org_enterprise', 'org_root', 'org_east'],
+        },
+        {
+          deptId: 'org_south',
+          parentDeptId: 'org_root',
+          name: '华南园区',
+        },
+      ],
+    });
+
+    const depts = await provider.syncDepartments!();
+    assert.deepEqual(
+      depts.find((d) => d.deptId === 'org_east')?.ancestorDeptIds,
+      ['org_enterprise', 'org_root', 'org_east'],
+    );
+    const users = await provider.syncUsers!();
+    const personas = provider.listSyntheticPersonas?.() ?? [];
+    const serialized = JSON.stringify({
+      depts,
+      users,
+      personas,
+      identities: personas.map((p) => provider.resolvePersonaIdentity(p.personaId)),
+    });
+    for (const forbidden of [
+      '@synthetic.local',
+      'Analytics Department',
+      'Platform Department',
+      'Operations Department',
+      'dept_analytics',
+      'dept_platform',
+      'dept_operations',
+      'dept_root',
+    ]) {
+      assert.equal(serialized.includes(forbidden), false, `must not leak "${forbidden}"`);
+    }
+
+    const admin = provider.resolvePersonaIdentity('synth-admin');
+    const analyst = provider.resolvePersonaIdentity('synth-analyst');
+    const viewer = provider.resolvePersonaIdentity('synth-viewer');
+    assert.equal(admin?.departmentId, 'org_root');
+    assert.equal(admin?.departmentName, '集团运营总部');
+    assert.deepEqual(admin?.ancestorDeptIds, ['org_enterprise', 'org_root']);
+    assert.equal(analyst?.departmentId, 'org_east');
+    assert.equal(analyst?.departmentName, '华东园区');
+    assert.deepEqual(analyst?.ancestorDeptIds, ['org_enterprise', 'org_root', 'org_east']);
+    assert.equal(viewer?.departmentId, 'org_south');
+    assert.equal(viewer?.departmentName, '华南园区');
+  });
+
+  test('options.auth.mock overrides domainExtension.mockAuth precedence', async () => {
+    const ext: ApiDomainExtensionWithBackendSpi = {
+      domainId: 'ops-mock-precedence',
+      mockAuth: {
+        mockEmailDomain: 'domain-default.example.com',
+      },
+    };
+    const srv = await startTestServer(ext, {
+      authMock: {
+        mockEmailDomain: 'bootstrap-override.example.com',
+      },
+    });
+    try {
+      const analyst = await mockLogin(srv.baseUrl, 'synth-analyst');
+      const sessionRes = await fetch(`${srv.baseUrl}/api/auth/session`, {
+        headers: { authorization: `Bearer ${analyst.accessToken}` },
+      });
+      const sessionBody = (await sessionRes.json()) as { user: { email?: string } };
+      assert.equal(sessionBody.user.email, 'alex.chen@bootstrap-override.example.com');
+    } finally {
+      await srv.close();
+    }
+  });
 });
 
 describe('Wave 0B Backend SPI — Zero-Residue Configurable AI Route Gate (aiEnabled)', () => {
@@ -708,12 +942,18 @@ describe('Wave 0B Backend SPI — Zero-Residue Configurable AI Route Gate (aiEna
         );
       }
 
-      // 2. Zero AI capability advertised in /api/health, /healthz, /api/meta/domain, /api/status
+      // 2. Zero AI capability advertised in /api/health, /healthz, /api/meta/domain, /api/status, and admin epoch/kill-switch
       const healthRes = await fetch(`${srv.baseUrl}/api/health`);
       assert.equal(healthRes.status, 200);
       const healthBody = (await healthRes.json()) as { ok: boolean; aiEnabled: boolean };
       assert.equal(healthBody.ok, true);
       assert.equal(healthBody.aiEnabled, false);
+
+      const healthzRes = await fetch(`${srv.baseUrl}/healthz`);
+      assert.equal(healthzRes.status, 200);
+      const healthzBody = (await healthzRes.json()) as { ok: boolean; aiEnabled: boolean };
+      assert.equal(healthzBody.ok, true);
+      assert.equal(healthzBody.aiEnabled, false);
 
       const metaRes = await fetch(`${srv.baseUrl}/api/meta/domain`, {
         headers: { authorization: `Bearer ${admin.accessToken}` },
@@ -733,7 +973,97 @@ describe('Wave 0B Backend SPI — Zero-Residue Configurable AI Route Gate (aiEna
       const statusBody = (await statusRes.json()) as PlatformStatusResponse;
       assert.equal(statusBody.controlPlaneHealth.mcpEnabled, false);
 
-      // 3. Report synthesis never calls LLM and emits zero LLM/AI env prompts when aiEnabled=false
+      const epochRes = await fetch(`${srv.baseUrl}/api/admin/security-epoch`, {
+        headers: { authorization: `Bearer ${admin.accessToken}` },
+      });
+      assert.equal(epochRes.status, 200);
+      const epochBody = (await epochRes.json()) as { mcpEnabled: boolean };
+      assert.equal(epochBody.mcpEnabled, false);
+
+      const bumpRes = await fetch(`${srv.baseUrl}/api/admin/security-epoch/bump`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${admin.accessToken}`,
+          'content-type': 'application/json',
+          origin: 'http://localhost:3000',
+        },
+        body: JSON.stringify({ confirm: true, reason: 'verify no-ai mask' }),
+      });
+      assert.equal(bumpRes.status, 200);
+      const bumpBody = (await bumpRes.json()) as { mcpEnabled: boolean };
+      assert.equal(bumpBody.mcpEnabled, false);
+
+      // Re-login after security epoch bump
+      const adminAfterBump = await mockLogin(srv.baseUrl, 'synth-admin');
+      const ksTriggerRes = await fetch(`${srv.baseUrl}/api/admin/kill-switch`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${adminAfterBump.accessToken}`,
+          'content-type': 'application/json',
+          origin: 'http://localhost:3000',
+        },
+        body: JSON.stringify({ action: 'trigger', confirm: true, reason: 'drill', disableMcp: false }),
+      });
+      assert.equal(ksTriggerRes.status, 200);
+      assert.equal(((await ksTriggerRes.json()) as { mcpEnabled: boolean }).mcpEnabled, false);
+
+      const adminAfterTrigger = await mockLogin(srv.baseUrl, 'synth-admin');
+      const ksClearRes = await fetch(`${srv.baseUrl}/api/admin/kill-switch`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${adminAfterTrigger.accessToken}`,
+          'content-type': 'application/json',
+          origin: 'http://localhost:3000',
+        },
+        body: JSON.stringify({ action: 'clear', confirm: true, reason: 'restore', enableMcp: true }),
+      });
+      assert.equal(ksClearRes.status, 200);
+      assert.equal(((await ksClearRes.json()) as { mcpEnabled: boolean }).mcpEnabled, false);
+
+      // HTTP POST /api/reports/routines + /run never invokes LLM when aiEnabled=false
+      const createRoutineRes = await fetch(`${srv.baseUrl}/api/reports/routines`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${adminAfterTrigger.accessToken}`,
+          'content-type': 'application/json',
+          origin: 'http://localhost:3000',
+        },
+        body: JSON.stringify({
+          name: 'Daily Snapshot',
+          instruction: 'Summarize counts',
+          schedule: { frequency: 'daily', time: '09:00', timezone: 'Asia/Shanghai' },
+          sources: ['work_orders'],
+          destination: 'workspace',
+          model: 'gpt-4o-mini',
+        }),
+      });
+      assert.equal(createRoutineRes.status, 201);
+      const createdRoutine = (await createRoutineRes.json()) as { routine: { id: string } };
+      const runRoutineRes = await fetch(
+        `${srv.baseUrl}/api/reports/routines/${encodeURIComponent(createdRoutine.routine.id)}/run`,
+        {
+          method: 'POST',
+          headers: {
+            authorization: `Bearer ${adminAfterTrigger.accessToken}`,
+            origin: 'http://localhost:3000',
+          },
+        },
+      );
+      assert.equal(runRoutineRes.status, 200);
+      const runRoutineBody = (await runRoutineRes.json()) as {
+        run: {
+          aiMode: string;
+          model: string | null;
+          analysis?: { fallbackNotice?: unknown; markdown: string; summary: string };
+        };
+      };
+      assert.equal(llmFetchCalls, 0);
+      assert.equal(runRoutineBody.run.aiMode, 'structured_fallback');
+      assert.equal(runRoutineBody.run.model, null);
+      assert.equal(runRoutineBody.run.analysis?.fallbackNotice, undefined);
+      assert.equal(runRoutineBody.run.analysis?.markdown.includes('LLM'), false);
+
+      // 3. Direct programmatic report synthesis & routine execution respect domainExtension.features.ai=false and AI_ENABLED=false even when input.aiEnabled is omitted
       const routine: ReportRoutineRecord = {
         id: 'rtn_no_ai_1',
         domainId: 'no-ai-ops-demo',
@@ -763,9 +1093,8 @@ describe('Wave 0B Backend SPI — Zero-Residue Configurable AI Route Gate (aiEna
           metrics: [],
           sections: [],
         },
-        env: { OPENAI_API_KEY: 'sk-should-never-be-called' },
+        env: { OPENAI_API_KEY: 'sk-should-never-be-called', AI_ENABLED: 'false' },
         fetchImpl: mockLlmFetch,
-        aiEnabled: false,
       });
       assert.equal(llmFetchCalls, 0);
       assert.equal(directAnalysis.aiMode, 'structured_fallback');
@@ -807,13 +1136,13 @@ describe('Wave 0B Backend SPI — Zero-Residue Configurable AI Route Gate (aiEna
         readAuthorizedSliceRows: async () => ({ authorized: true, rows: [] }),
         env: { OPENAI_API_KEY: 'sk-should-never-be-called' },
         fetchImpl: mockLlmFetch,
-        aiEnabled: false,
       });
       assert.equal(llmFetchCalls, 0);
       assert.equal(engineOutcome.run.aiMode, 'structured_fallback');
       assert.equal(engineOutcome.run.model, null);
       assert.equal(engineOutcome.run.analysis?.fallbackNotice, undefined);
       // 4. GET /api/auth/sessions filters out any pre-existing MCP session when aiEnabled=false
+      const currentEpoch = (await srv.controlPlaneStore.getSecurityEpoch()).globalEpoch;
       await srv.controlPlaneStore.createSession({
         sessionId: 'mcp_session_should_hide',
         providerId: 'mock',
@@ -826,11 +1155,11 @@ describe('Wave 0B Backend SPI — Zero-Residue Configurable AI Route Gate (aiEna
           departmentId: 'dept_platform',
           ancestorDeptIds: ['dept_root', 'dept_platform'],
           roles: ['platform_admin'],
-          activeSecurityEpoch: 1,
+          activeSecurityEpoch: currentEpoch,
           permVersion: 1,
           isSynthetic: true,
         },
-        securityEpoch: 1,
+        securityEpoch: currentEpoch,
         permVersion: 1,
         permHash: 'ph_hidden',
         status: 'active',
@@ -838,7 +1167,7 @@ describe('Wave 0B Backend SPI — Zero-Residue Configurable AI Route Gate (aiEna
         expiresAtMs: Date.now() + 60_000,
       });
       const sessionsRes = await fetch(`${srv.baseUrl}/api/auth/sessions`, {
-        headers: { authorization: `Bearer ${admin.accessToken}` },
+        headers: { authorization: `Bearer ${adminAfterTrigger.accessToken}` },
       });
       assert.equal(sessionsRes.status, 200);
       const sessionsBody = (await sessionsRes.json()) as {

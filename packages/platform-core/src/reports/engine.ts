@@ -18,6 +18,7 @@ import type {
 import type { ControlPlaneStore } from '../control-plane/store.ts';
 import {
   redactReportSecrets,
+  resolveReportAiEnabledFlag,
   resolveReportAiProviderConfig,
   synthesizeReportAnalysis,
 } from './ai-synthesizer.ts';
@@ -140,9 +141,17 @@ export async function executeReportRoutine(
   };
 
   let snapshot: ReportDataSnapshot | null = null;
-  const aiEnabled = input.aiEnabled !== false;
+  const effectiveEnv = input.env ?? process.env;
+  const aiEnabled = resolveReportAiEnabledFlag({
+    explicitAiEnabled: input.aiEnabled,
+    env: effectiveEnv,
+    domainExtension: input.domainExtension as {
+      readonly aiEnabled?: boolean;
+      readonly features?: { readonly ai?: boolean; readonly aiEnabled?: boolean };
+    },
+  });
   const configuredProvider = aiEnabled
-    ? resolveReportAiProviderConfig(input.env ?? process.env, input.routine.model)
+    ? resolveReportAiProviderConfig(effectiveEnv, input.routine.model)
     : null;
   const expectedAiMode: ReportRunAiMode = configuredProvider ? 'llm' : 'structured_fallback';
 
