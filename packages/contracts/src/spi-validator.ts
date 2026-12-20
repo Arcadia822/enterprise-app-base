@@ -2723,6 +2723,81 @@ export function validateApiDomainExtension(
             message: `fallbackSliceName "${String(ds.fallbackSliceName)}" must reference a declared slice`,
           });
         }
+        if (ds.additionalSliceNames !== undefined) {
+          if (!Array.isArray(ds.additionalSliceNames)) {
+            issues.push({
+              code: 'API_EXT_INVALID_STARTER_DS_ADDITIONAL_SLICES',
+              path: `${dPath}.additionalSliceNames`,
+              message: 'additionalSliceNames must be an array of declared slice names',
+            });
+          } else {
+            ds.additionalSliceNames.forEach((extraSlice, extraIdx) => {
+              if (!isNonEmptyString(extraSlice) || !sliceNames.has(extraSlice)) {
+                issues.push({
+                  code: 'API_EXT_UNKNOWN_STARTER_DS_ADDITIONAL_SLICE',
+                  path: `${dPath}.additionalSliceNames[${extraIdx}]`,
+                  message: `additionalSliceNames[${extraIdx}] ("${String(extraSlice)}") must reference a declared slice`,
+                });
+              }
+            });
+          }
+        }
+        if (ds.sliceFieldExclusionMap !== undefined) {
+          const SAFE_EXCLUSION_COL_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+          if (!isObjectRecord(ds.sliceFieldExclusionMap)) {
+            issues.push({
+              code: 'API_EXT_INVALID_STARTER_DS_EXCLUSION_MAP',
+              path: `${dPath}.sliceFieldExclusionMap`,
+              message: 'sliceFieldExclusionMap must be an object keyed by declared slice name',
+            });
+          } else {
+            for (const [mappedSlice, fieldColMap] of Object.entries(ds.sliceFieldExclusionMap)) {
+              const sPath = `${dPath}.sliceFieldExclusionMap.${mappedSlice}`;
+              if (!isNonEmptyString(mappedSlice) || !sliceNames.has(mappedSlice)) {
+                issues.push({
+                  code: 'API_EXT_UNKNOWN_STARTER_DS_EXCLUSION_SLICE',
+                  path: sPath,
+                  message: `sliceFieldExclusionMap slice "${mappedSlice}" must reference a declared slice`,
+                });
+              }
+              if (!isObjectRecord(fieldColMap)) {
+                issues.push({
+                  code: 'API_EXT_INVALID_STARTER_DS_EXCLUSION_SLICE_MAP',
+                  path: sPath,
+                  message: 'sliceFieldExclusionMap entry must be an object mapping field keys to column arrays',
+                });
+                continue;
+              }
+              for (const [fieldKey, cols] of Object.entries(fieldColMap)) {
+                const fPath = `${sPath}.${fieldKey}`;
+                if (!isNonEmptyString(fieldKey)) {
+                  issues.push({
+                    code: 'API_EXT_INVALID_STARTER_DS_EXCLUSION_FIELD_KEY',
+                    path: fPath,
+                    message: 'sliceFieldExclusionMap field key must be a non-empty string',
+                  });
+                }
+                if (!Array.isArray(cols) || cols.length === 0) {
+                  issues.push({
+                    code: 'API_EXT_INVALID_STARTER_DS_EXCLUSION_COLUMNS',
+                    path: fPath,
+                    message: 'sliceFieldExclusionMap columns must be a non-empty array of SQL identifiers',
+                  });
+                  continue;
+                }
+                cols.forEach((col, colIdx) => {
+                  if (typeof col !== 'string' || !SAFE_EXCLUSION_COL_RE.test(col)) {
+                    issues.push({
+                      code: 'API_EXT_INVALID_STARTER_DS_EXCLUSION_COLUMN_IDENT',
+                      path: `${fPath}[${colIdx}]`,
+                      message: `sliceFieldExclusionMap column "${String(col)}" must be a safe SQL identifier`,
+                    });
+                  }
+                });
+              }
+            }
+          }
+        }
         if (
           ds.targetKind !== undefined &&
           (!isNonEmptyString(ds.targetKind) ||

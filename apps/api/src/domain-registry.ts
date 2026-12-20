@@ -76,18 +76,32 @@ function extractApiDomainExtension(
   return fallback;
 }
 
+function resolveEffectiveDomainsRoot(
+  domainsRoot?: string,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): { readonly root: string; readonly isCustom: boolean } {
+  if (domainsRoot !== undefined) {
+    return { root: resolve(domainsRoot), isCustom: true };
+  }
+  const envDir = env.BI_DOMAINS_DIR?.trim();
+  if (envDir) {
+    return { root: resolve(envDir), isCustom: true };
+  }
+  return { root: DEFAULT_DOMAINS_ROOT, isCustom: false };
+}
+
 export function discoverApiDomainManifests(
-  domainsRoot: string = process.env.BI_DOMAINS_DIR?.trim()
-    ? resolve(process.env.BI_DOMAINS_DIR.trim())
-    : DEFAULT_DOMAINS_ROOT,
+  domainsRoot?: string,
+  env: Readonly<Record<string, string | undefined>> = process.env,
 ): readonly DiscoveredApiDomain[] {
-  if (!existsSync(domainsRoot)) {
+  const effectiveRoot = resolveEffectiveDomainsRoot(domainsRoot, env).root;
+  if (!existsSync(effectiveRoot)) {
     return [];
   }
 
   let canonicalRoot: string;
   try {
-    canonicalRoot = realpathSync(domainsRoot);
+    canonicalRoot = realpathSync(effectiveRoot);
   } catch {
     return [];
   }
@@ -162,12 +176,13 @@ export function discoverApiDomainManifests(
 export function findDiscoveredApiDomain(
   domainId: string,
   domainsRoot?: string,
+  env: Readonly<Record<string, string | undefined>> = process.env,
 ): DiscoveredApiDomain | null {
   const normalized = domainId.trim();
   if (!normalized) {
     return null;
   }
-  const discovered = discoverApiDomainManifests(domainsRoot);
+  const discovered = discoverApiDomainManifests(domainsRoot, env);
   return (
     discovered.find((entry) => entry.domainId === normalized) ??
     discovered.find((entry) => entry.aliases.includes(normalized)) ??
@@ -189,13 +204,17 @@ export function getBundledDefaultDomainId(): string | null {
 export function resolveDefaultApiDomainId(
   domainsRoot?: string,
   env: Readonly<Record<string, string | undefined>> = process.env,
+  options?: { readonly bundledDefaultDomainId?: string | null },
 ): string {
-  const customDomainsRoot =
-    domainsRoot ?? (env.BI_DOMAINS_DIR?.trim() ? resolve(env.BI_DOMAINS_DIR.trim()) : undefined);
-  if (!customDomainsRoot && BUNDLED_DEFAULT_DOMAIN_ID?.trim()) {
-    return BUNDLED_DEFAULT_DOMAIN_ID.trim();
+  const { root, isCustom } = resolveEffectiveDomainsRoot(domainsRoot, env);
+  const bundledDefault =
+    options?.bundledDefaultDomainId !== undefined
+      ? options.bundledDefaultDomainId
+      : BUNDLED_DEFAULT_DOMAIN_ID;
+  if (!isCustom && bundledDefault?.trim()) {
+    return bundledDefault.trim();
   }
-  const discovered = discoverApiDomainManifests(customDomainsRoot ?? DEFAULT_DOMAINS_ROOT);
+  const discovered = discoverApiDomainManifests(root);
   const firstBusinessDomain = discovered.find(
     (entry) => !entry.dirName.startsWith('_') && entry.status !== 'template',
   );
@@ -207,6 +226,7 @@ export interface ResolveActiveApiDomainIdOptions {
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly domainsRoot?: string;
   readonly allowViteDomainFallback?: boolean;
+  readonly bundledDefaultDomainId?: string | null;
 }
 
 /**
@@ -232,10 +252,15 @@ export function resolveActiveApiDomainId(options?: ResolveActiveApiDomainIdOptio
       return envVite;
     }
   }
-  return resolveDefaultApiDomainId(options?.domainsRoot, env);
+  return resolveDefaultApiDomainId(options?.domainsRoot, env, {
+    ...(options?.bundledDefaultDomainId !== undefined
+      ? { bundledDefaultDomainId: options.bundledDefaultDomainId }
+      : {}),
+  });
 }
 
-export const DEFAULT_API_DOMAIN_ID: string = resolveDefaultApiDomainId();
+// Compute repo-static default (without freezing transient ambient BI_DOMAINS_DIR).
+export const DEFAULT_API_DOMAIN_ID: string = resolveDefaultApiDomainId(undefined, {});
 
 export function registerApiDomainExtension(
   ext: ApiDomainExtension,
@@ -253,12 +278,17 @@ export function getRegisteredApiDomainExtension(domainId: string): ApiDomainExte
   return runtimeCache.get(domainId.trim()) ?? null;
 }
 
-export function assertSupportedApiDomain(domainId: string, domainsRoot?: string): void {
+export function assertSupportedApiDomain(
+  domainId: string,
+  domainsRoot?: string,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): void {
   const normalized = domainId.trim();
-  if (!domainsRoot && runtimeCache.has(normalized)) {
+  const { root, isCustom } = resolveEffectiveDomainsRoot(domainsRoot, env);
+  if (!isCustom && runtimeCache.has(normalized)) {
     return;
   }
-  const found = findDiscoveredApiDomain(normalized, domainsRoot);
+  const found = findDiscoveredApiDomain(normalized, root);
   if (!found) {
     throw new Error(`Unsupported BI_ACTIVE_DOMAIN "${domainId}"`);
   }
@@ -283,23 +313,27 @@ export async function loadApiDomainExtensionFromDir(
 
 export async function resolveApiDomainExtensionAsync(
   domainId: string,
-  options?: { readonly domainsRoot?: string },
+  options?: {
+    readonly domainsRoot?: string;
+    readonly env?: Readonly<Record<string, string | undefined>>;
+  },
 ): Promise<ApiDomainExtension> {
   const normalized = domainId.trim();
-  if (!options?.domainsRoot) {
+  const { root, isCustom } = resolveEffectiveDomainsRoot(options?.domainsRoot, options?.env);
+  if (!isCustom) {
     const cached = runtimeCache.get(normalized);
     if (cached) {
       return cached;
     }
   }
 
-  const entry = findDiscoveredApiDomain(normalized, options?.domainsRoot);
+  const entry = findDiscoveredApiDomain(normalized, root);
   if (!entry) {
     throw new Error(`Unsupported BI_ACTIVE_DOMAIN "${domainId}"`);
   }
 
   const ext = await loadApiDomainExtensionFromDir(entry.domainDir, entry.domainId);
-  if (!options?.domainsRoot) {
+  if (!isCustom) {
     registerApiDomainExtension(ext, entry.aliases);
   }
   return ext;

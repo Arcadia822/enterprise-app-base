@@ -2197,12 +2197,21 @@ export function resolveAllowedColumnsForSlice(
   const catalogDataSources = opts?.catalog?.dataSources ?? [];
   const mcpCatalog = opts?.dataSourceCatalog ?? [];
 
+  const SAFE_SQL_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+  const mcpMatchesSameSchemaSlice = (
+    ds: McpStarterDataSourceDescriptor,
+    targetSlice: string,
+  ): boolean =>
+    ds.sliceName === targetSlice ||
+    ds.fallbackSliceName === targetSlice ||
+    Boolean(ds.additionalSliceNames?.includes(targetSlice));
+
   // Check custom filterAllowedFields hooks on matching dataSourceCatalog descriptors (e.g. summary cubes).
   // Strip ONLY the rejected field keys + aliases so non-MCP structural cube columns remain intact.
   if (sliceName && opts?.principal && opts?.effectivePermissions) {
     const matchingHookDs = mcpCatalog.filter(
       (ds) =>
-        (ds.sliceName === sliceName || ds.fallbackSliceName === sliceName) &&
+        mcpMatchesSameSchemaSlice(ds, sliceName) &&
         !ds.permissionDataSourceKey &&
         typeof ds.filterAllowedFields === 'function',
     );
@@ -2238,17 +2247,8 @@ export function resolveAllowedColumnsForSlice(
     return { restricted: false, denied: false, allowedColumns: null, excludedColumns: null };
   }
 
-  const SAFE_SQL_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
-  const mcpMatchesSameSchemaSlice = (
-    ds: McpStarterDataSourceDescriptor,
-    targetSlice: string,
-  ): boolean =>
-    ds.sliceName === targetSlice ||
-    ds.fallbackSliceName === targetSlice ||
-    Boolean(ds.additionalSliceNames?.includes(targetSlice));
-
   // Alternate-schema slices governed via explicit `sliceFieldExclusionMap` (consistent across
-  // `/api/datasets/manifest`, `/slices/*`, and `POST /api/analytics/drilldown` even when `activeKey` is set).
+  // `/api/datasets/manifest`, `/slices/*`, and `POST /api/analytics/drilldown`, including multi-source slices).
   if (sliceName) {
     const mappedMcpDescriptors = mcpCatalog.filter((ds) => {
       if (!ds.sliceFieldExclusionMap || !Object.prototype.hasOwnProperty.call(ds.sliceFieldExclusionMap, sliceName)) {
@@ -2257,35 +2257,60 @@ export function resolveAllowedColumnsForSlice(
       if (mcpMatchesSameSchemaSlice(ds, sliceName)) {
         return false;
       }
-      const key = ds.permissionDataSourceKey ?? ds.key;
-      return activeKey ? key === activeKey : Boolean(ds.permissionDataSourceKey);
+      return Boolean(ds.permissionDataSourceKey) || Boolean(activeKey && ds.key === activeKey);
     });
     if (mappedMcpDescriptors.length > 0) {
-      const enabledCustomDescriptors: Array<{
-        readonly ds: McpStarterDataSourceDescriptor;
-        readonly perm: EffectiveDataSourcePermission;
-      }> = [];
-      let anyEnabledUnrestrictedMapped = false;
+      let enabledDescriptorCount = 0;
+      let anyExplicitlyDenied = false;
+      let totalValidReadableFields = 0;
+      const permittedPhysicalColsLower = new Set<string>();
+      const omittedPhysicalCols = new Map<string, string>();
+
+      const recordPermittedCol = (rawCol: string): void => {
+        const trimmed = rawCol.trim();
+        if (trimmed) {
+          permittedPhysicalColsLower.add(trimmed.toLowerCase());
+        }
+      };
+      const recordOmittedCol = (rawCol: string): void => {
+        const trimmed = rawCol.trim();
+        const lower = trimmed.toLowerCase();
+        // Record even empty/unsafe entries so invalid denylist specs fail closed rather than silently exposing columns.
+        if (!omittedPhysicalCols.has(lower)) {
+          omittedPhysicalCols.set(lower, trimmed);
+        }
+      };
+
       for (const ds of mappedMcpDescriptors) {
         const key = ds.permissionDataSourceKey ?? ds.key;
+        const sliceMap = ds.sliceFieldExclusionMap?.[sliceName] ?? {};
         const perm = dsPerms[key];
         if (!perm || !perm.allowed || perm.mode === 'denied') {
+          if (perm && (!perm.allowed || perm.mode === 'denied')) {
+            anyExplicitlyDenied = true;
+          }
+          // Monotonicity: a denied/revoked sibling descriptor never permits its mapped physical columns.
+          for (const cols of Object.values(sliceMap)) {
+            for (const col of cols) {
+              recordOmittedCol(col);
+            }
+          }
           continue;
         }
-        if (perm.fieldPermissions?.mode === 'custom') {
-          enabledCustomDescriptors.push({ ds, perm });
-        } else {
-          anyEnabledUnrestrictedMapped = true;
+
+        enabledDescriptorCount += 1;
+        if (perm.fieldPermissions?.mode !== 'custom') {
+          // Unrestricted mode permits ALL physical columns mapped by THIS descriptor, without bypassing
+          // restrictions on distinct physical columns governed only by other sibling descriptors.
+          totalValidReadableFields += Math.max(1, ds.fields.length);
+          for (const cols of Object.values(sliceMap)) {
+            for (const col of cols) {
+              recordPermittedCol(col);
+            }
+          }
+          continue;
         }
-      }
-      if (enabledCustomDescriptors.length === 0 || anyEnabledUnrestrictedMapped) {
-        return { restricted: false, denied: false, allowedColumns: null, excludedColumns: null };
-      }
-      let totalValidReadableFields = 0;
-      const permittedPhysicalCols = new Set<string>();
-      const omittedPhysicalCols = new Set<string>();
-      for (const { ds, perm } of enabledCustomDescriptors) {
-        const sliceMap = ds.sliceFieldExclusionMap?.[sliceName] ?? {};
+
         const readable = perm.fieldPermissions?.readableFields ?? [];
         const readableLower = new Set(readable.map((f) => f.trim().toLowerCase()).filter(Boolean));
         const catalogDs = catalogDataSources.find(
@@ -2301,11 +2326,11 @@ export function resolveAllowedColumnsForSlice(
           if (isReadable) {
             totalValidReadableFields += 1;
             for (const col of sliceMap[field.key] ?? []) {
-              permittedPhysicalCols.add(col);
+              recordPermittedCol(col);
             }
           } else {
             for (const col of sliceMap[field.key] ?? []) {
-              omittedPhysicalCols.add(col);
+              recordOmittedCol(col);
             }
           }
         }
@@ -2315,12 +2340,29 @@ export function resolveAllowedColumnsForSlice(
           }
         }
       }
+
+      if (enabledDescriptorCount === 0) {
+        if (anyExplicitlyDenied) {
+          return { restricted: true, denied: true, allowedColumns: [], excludedColumns: null };
+        }
+        return { restricted: false, denied: false, allowedColumns: null, excludedColumns: null };
+      }
       if (totalValidReadableFields === 0) {
         return { restricted: true, denied: true, allowedColumns: [], excludedColumns: null };
       }
-      const excludedColumns = Array.from(omittedPhysicalCols).filter(
-        (col) => !permittedPhysicalCols.has(col) && SAFE_SQL_IDENT_RE.test(col),
-      );
+
+      const excludedColumns: string[] = [];
+      for (const [colLower, col] of omittedPhysicalCols.entries()) {
+        if (permittedPhysicalColsLower.has(colLower)) {
+          continue;
+        }
+        // Fail closed on invalid/unsafe denylist column identifiers so sensitive columns are never leaked.
+        if (!col || !SAFE_SQL_IDENT_RE.test(col)) {
+          return { restricted: true, denied: true, allowedColumns: [], excludedColumns: null };
+        }
+        excludedColumns.push(col);
+      }
+
       if (excludedColumns.length === 0) {
         return { restricted: false, denied: false, allowedColumns: null, excludedColumns: null };
       }
@@ -2345,10 +2387,10 @@ export function resolveAllowedColumnsForSlice(
       }
       for (const ds of catalogDataSources) {
         if (ds.sliceNames?.includes(sliceName)) {
-          // Only apply a data source's fieldPermissions to slices whose schema matches its MCP
-          // descriptor (avoid clobbering unrelated schemas like account_managers or calendar_milestones).
-          const mcpDs = mcpCatalog.find((m) => (m.permissionDataSourceKey ?? m.key) === ds.key);
-          if (!mcpDs || mcpMatchesSameSchemaSlice(mcpDs, sliceName)) {
+          // Only apply a data source's fieldPermissions to slices whose schema matches at least one of its
+          // MCP descriptors (avoid clobbering unrelated schemas like account_managers or calendar_milestones).
+          const matchingMcp = mcpCatalog.filter((m) => (m.permissionDataSourceKey ?? m.key) === ds.key);
+          if (matchingMcp.length === 0 || matchingMcp.some((m) => mcpMatchesSameSchemaSlice(m, sliceName))) {
             matchedKeys.add(ds.key);
           }
         }
@@ -2373,12 +2415,12 @@ export function resolveAllowedColumnsForSlice(
       }
       for (const ds of catalogDataSources) {
         if (ds.targetKinds?.includes(targetKind)) {
-          const mcpDs = mcpCatalog.find((m) => (m.permissionDataSourceKey ?? m.key) === ds.key);
+          const matchingMcp = mcpCatalog.filter((m) => (m.permissionDataSourceKey ?? m.key) === ds.key);
           if (
             sliceName &&
-            (hasSliceScopedMcpForTarget || Boolean(mcpDs?.sliceName)) &&
-            mcpDs &&
-            !mcpMatchesSameSchemaSlice(mcpDs, sliceName)
+            (hasSliceScopedMcpForTarget || matchingMcp.some((m) => Boolean(m.sliceName))) &&
+            matchingMcp.length > 0 &&
+            !matchingMcp.some((m) => mcpMatchesSameSchemaSlice(m, sliceName))
           ) {
             continue;
           }
@@ -2415,7 +2457,10 @@ export function resolveAllowedColumnsForSlice(
     const perm = dsPerms[key]!;
     const readable = perm.fieldPermissions?.readableFields ?? [];
     const readableLower = new Set(readable.map((f) => f.trim().toLowerCase()).filter(Boolean));
-    const mcpDs = mcpCatalog.find((d) => (d.permissionDataSourceKey ?? d.key) === key);
+    const matchingMcp = mcpCatalog.filter((d) => (d.permissionDataSourceKey ?? d.key) === key);
+    const mcpDs =
+      (sliceName ? matchingMcp.find((d) => mcpMatchesSameSchemaSlice(d, sliceName)) : undefined) ??
+      matchingMcp[0];
     if (mcpDs && mcpDs.fields.length > 0) {
       for (const field of mcpDs.fields) {
         if (

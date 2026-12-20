@@ -2305,10 +2305,11 @@
   --scrim: oklch(10% 0 0 / 46%);
 }
 
-:root[data-theme="dark"][data-palette] {
-  /* Calibrated dark text hierarchy (secondary >= 6:1, muted >= 4.5:1) preserving each dark palette's hue */
-  --text-secondary: color-mix(in oklab, var(--foreground) 82%, var(--background));
-  --text-muted: color-mix(in oklab, var(--foreground) 70%, var(--background));
+:root[data-theme="dark"][data-palette],
+:root[data-palette="midnight"]:not([data-theme="light"]) {
+  /* Calibrated dark text hierarchy (secondary >= 6:1, muted >= 4.5:1 across all 54 dark palettes & all 3 surface layers) */
+  --text-secondary: color-mix(in oklab, var(--foreground) 87%, var(--background));
+  --text-muted: color-mix(in oklab, var(--foreground) 78%, var(--background));
 
   /* Strengthened structural borders & dividers across all dark palettes */
   --border: color-mix(in oklab, var(--foreground) 17%, var(--panel));

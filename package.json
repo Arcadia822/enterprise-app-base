@@ -12,7 +12,7 @@
     "typecheck:workspace": "pnpm --filter \"@local-bi/*\" typecheck",
     "build:web": "pnpm --filter @local-bi/web build",
     "build:status-page": "pnpm --filter @local-bi/status-page build",
-    "test:ts": "bun test packages/contracts/test packages/analytics-core/test packages/platform-core/test packages/bi-shell/test packages/app-shell/test packages/mcp-bridge/test packages/ui-kit/test apps/status-page/test domains/*/tests",
+    "test:ts": "bun test packages/contracts/test packages/analytics-core/test packages/platform-core/test packages/bi-shell/test packages/app-shell/test packages/mcp-bridge/test packages/ui-kit/test apps/api/test apps/status-page/test domains/*/tests",
     "test:py": "PYTHONPATH=packages/feishu-bitable/src:services/etl-core/src:services/pipeline/src:. python3 -m unittest discover -s packages/feishu-bitable/tests -p \"test_*.py\" && PYTHONPATH=packages/feishu-bitable/src:services/etl-core/src:services/pipeline/src:. python3 -m unittest discover -s services/etl-core/tests -p \"test_*.py\" && PYTHONPATH=packages/feishu-bitable/src:services/etl-core/src:services/pipeline/src:. python3 -m unittest discover -s domains/_template/tests -p \"test_*.py\" && PYTHONPATH=packages/feishu-bitable/src:services/etl-core/src:services/pipeline/src:. python3 -m unittest discover -s services/pipeline/tests -p \"test_*.py\"",
     "verify:spi": "bun scripts/verify-domain-spi.mjs",
     "scaffold:domain": "bun scripts/scaffold-domain.mjs",

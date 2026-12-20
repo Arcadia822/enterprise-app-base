@@ -89,7 +89,13 @@ export function resolveMatchingCatalogDataSources(input: {
     const mcpBySlice = (input.dataSourceCatalog ?? [])
       .filter(
         (m) =>
-          (m.sliceName === sliceName || m.fallbackSliceName === sliceName) &&
+          (m.sliceName === sliceName ||
+            m.fallbackSliceName === sliceName ||
+            Boolean(m.additionalSliceNames?.includes(sliceName)) ||
+            Boolean(
+              m.sliceFieldExclusionMap &&
+                Object.prototype.hasOwnProperty.call(m.sliceFieldExclusionMap, sliceName),
+            )) &&
           typeof m.permissionDataSourceKey === 'string' &&
           m.permissionDataSourceKey.trim().length > 0,
       )

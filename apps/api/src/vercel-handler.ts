@@ -141,7 +141,7 @@ export function createVercelHandler(
     );
   }
 
-  assertSupportedApiDomain(domainId, domainsRoot);
+  assertSupportedApiDomain(domainId, domainsRoot, env);
 
   const authConfig = resolveAuthConfigFromEnv(env);
   const dcdnConfig = resolveDcdnConfigFromEnv(env);
@@ -216,10 +216,10 @@ export function createVercelHandler(
       return resolvedHandler;
     }
     if (!pendingHandlerPromise) {
-      pendingHandlerPromise = resolveApiDomainExtensionAsync(
-        domainId,
-        domainsRoot ? { domainsRoot } : undefined,
-      )
+      pendingHandlerPromise = resolveApiDomainExtensionAsync(domainId, {
+        ...(domainsRoot ? { domainsRoot } : {}),
+        env,
+      })
         .then((ext) => {
           resolvedHandler = buildPlatformHandler(ext);
           return resolvedHandler;

@@ -23,6 +23,7 @@ if (args.includes('--help') || args.includes('-h')) {
       usage: 'bun apps/api/src/server.ts [--domain <id>] [--lake-root <dir>] [--port <num>]',
       env: [
         'BI_ACTIVE_DOMAIN',
+        'BI_DOMAINS_DIR',
         'LAKE_ROOT',
         'API_PORT',
         'AUTH_PROVIDER',

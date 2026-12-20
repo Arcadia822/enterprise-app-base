@@ -2639,7 +2639,9 @@ export function createPlatformServerRuntime(options: PlatformServerOptions) {
     }
     return domainExtension.dataSourceCatalog.find(
       (ds) =>
-        (ds.sliceName === sliceName || ds.fallbackSliceName === sliceName) &&
+        (ds.sliceName === sliceName ||
+          ds.fallbackSliceName === sliceName ||
+          Boolean(ds.additionalSliceNames?.includes(sliceName))) &&
         !ds.permissionDataSourceKey &&
         (typeof ds.authorizeAccess === 'function' ||
           typeof ds.filterRowsByPrincipal === 'function' ||
