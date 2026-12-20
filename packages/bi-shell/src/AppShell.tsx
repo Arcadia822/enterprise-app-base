@@ -955,6 +955,14 @@ function AppShellRouterView() {
     [enforcedAllowedPages, permissionsRouteEnabled, plugin.navigation.items, routeId],
   );
 
+  const allowedMobileNavItems = useMemo(
+    () =>
+      [...filterNavItemsByAllowedPages(plugin.navigation.items, enforcedAllowedPages)].sort(
+        (a, b) => a.order - b.order,
+      ),
+    [enforcedAllowedPages, plugin.navigation.items],
+  );
+
   // Dynamically sync browser document.title and <html lang> whenever locale, brandName, or route changes.
   useEffect(() => {
     if (typeof document === 'undefined') return;
@@ -1301,14 +1309,6 @@ function AppShellRouterView() {
         : matchedDescriptor?.layout === 'inbox'
           ? true
           : undefined;
-
-  const allowedMobileNavItems = useMemo(
-    () =>
-      [...filterNavItemsByAllowedPages(plugin.navigation.items, enforcedAllowedPages)].sort(
-        (a, b) => a.order - b.order,
-      ),
-    [enforcedAllowedPages, plugin.navigation.items],
-  );
 
   const mobileBottomNavNode =
     shell?.renderMobileBottomNav && !waitingPermissionsGate && !showNoPageAccessState
