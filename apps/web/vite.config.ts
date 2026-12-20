@@ -70,7 +70,9 @@ export function discoverWebDomains(
   domainsRoot: string = process.env.BI_DOMAINS_DIR?.trim()
     ? resolve(process.env.BI_DOMAINS_DIR.trim())
     : DEFAULT_DOMAINS_ROOT,
+  options?: { readonly strict?: boolean },
 ): readonly DiscoveredWebDomain[] {
+  const strict = options?.strict === true;
   if (!existsSync(domainsRoot)) {
     return [];
   }
@@ -105,10 +107,6 @@ export function discoverWebDomains(
     if (!existsSync(manifestPath)) {
       continue;
     }
-    const webEntryPath = findWebEntryPath(domainDir);
-    if (!webEntryPath) {
-      continue;
-    }
 
     let parsed: {
       readonly domainId?: unknown;
@@ -117,21 +115,52 @@ export function discoverWebDomains(
       readonly displayName?: { readonly zh?: unknown; readonly en?: unknown };
     };
     try {
-      parsed = JSON.parse(readFileSync(manifestPath, 'utf-8')) as {
+      const rawParsed: unknown = JSON.parse(readFileSync(manifestPath, 'utf-8'));
+      if (!rawParsed || typeof rawParsed !== 'object' || Array.isArray(rawParsed)) {
+        if (strict) {
+          throw new Error(
+            `Malformed domain.manifest.json at "${manifestPath}": expected a JSON object`,
+          );
+        }
+        continue;
+      }
+      parsed = rawParsed as {
         readonly domainId?: unknown;
         readonly status?: unknown;
         readonly defaultLocale?: unknown;
         readonly displayName?: { readonly zh?: unknown; readonly en?: unknown };
       };
-    } catch {
+    } catch (err) {
+      if (strict) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.startsWith('Malformed domain.manifest.json')) {
+          throw err;
+        }
+        throw new Error(`Malformed domain.manifest.json at "${manifestPath}": ${msg}`);
+      }
       continue;
     }
     if (typeof parsed.domainId !== 'string') {
+      if (strict) {
+        throw new Error(
+          `Invalid domain.manifest.json at "${manifestPath}": missing string "domainId"`,
+        );
+      }
       continue;
     }
 
     const domainId = parsed.domainId.trim();
     if (!DOMAIN_ID_RE.test(domainId)) {
+      if (strict) {
+        throw new Error(
+          `Invalid domainId "${domainId}" in "${manifestPath}": must match ${DOMAIN_ID_RE}`,
+        );
+      }
+      continue;
+    }
+
+    const webEntryPath = findWebEntryPath(domainDir);
+    if (!webEntryPath) {
       continue;
     }
     const existingDir = seenDomainIds.get(domainId);
@@ -177,7 +206,7 @@ export function resolveActiveWebDomain(
   domainsRoot?: string,
 ): DiscoveredWebDomain {
   const normalized = requestedDomainId.trim();
-  const discovered = discoverWebDomains(domainsRoot);
+  const discovered = discoverWebDomains(domainsRoot, { strict: true });
   if (!normalized) {
     const defaultDomain =
       discovered.find((entry) => !entry.dirName.startsWith('_') && entry.status !== 'template') ??

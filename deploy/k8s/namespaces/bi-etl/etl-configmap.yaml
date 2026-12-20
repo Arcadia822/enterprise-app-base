@@ -7,6 +7,7 @@ metadata:
     app.kubernetes.io/component: etl-config
 data:
   BI_ACTIVE_DOMAIN: "template-demo"
+  BI_DATA_SOURCE: "feishu-bitable"
   LAKE_ROOT: "/data/lake"
   ETL_SCHEDULE_TIMEZONE: "Asia/Shanghai"
   ETL_SCHEDULE_WINDOW_ID: "1900"
@@ -22,4 +23,4 @@ data:
   OBJECT_STORAGE_ALLOW_INSECURE_HTTP: "false"
   LAKE_ARTIFACT_FORMAT: "both"
   LAKE_PARQUET_COMPRESSION: "uncompressed"
-  VICTORIA_METRICS_ENDPOINT: "http://victoria-metrics.monitoring.svc.cluster.local:8428"
+  VICTORIA_METRICS_ENDPOINT: "http://vm-single.observability.svc.cluster.local:8428"

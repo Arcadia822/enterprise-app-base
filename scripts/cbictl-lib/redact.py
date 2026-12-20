@@ -82,7 +82,7 @@ NON_SECRET_KEYS = frozenset(
     }
 )
 
-_URL_CRED_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s@]+)@")
+_URL_CRED_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s?#\"'<>]+)@")
 _INLINE_KV_SECRET_RE = re.compile(
     r"(?i)(^|[^A-Za-z0-9_])"
     r"([A-Za-z0-9_]*(?:token|secret|password|passwd|pass|api_?key|access_?key|private_?key|dsn|jwt|authorization|cookie|signature|webhook_?url|encrypt_?key))"
@@ -156,6 +156,29 @@ def redact_value(value: Any, known_secrets: Iterable[str] = ()) -> Any:
     return value
 
 
+def extract_url_secret_components(value: str, *, include_username: bool = False) -> list[str]:
+    """Extract embedded credential components (password, unquoted password, optional user) from a URL."""
+    raw = value.strip()
+    if "://" not in raw or "@" not in raw:
+        return []
+    out: list[str] = []
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+    except ValueError:
+        return out
+    if parsed.password:
+        out.append(parsed.password)
+        unquoted_pw = urllib.parse.unquote(parsed.password)
+        if unquoted_pw and unquoted_pw != parsed.password:
+            out.append(unquoted_pw)
+    if include_username and parsed.username and parsed.scheme in ("http", "https", "postgres", "postgresql", "redis"):
+        out.append(parsed.username)
+        unquoted_user = urllib.parse.unquote(parsed.username)
+        if unquoted_user and unquoted_user != parsed.username:
+            out.append(unquoted_user)
+    return out
+
+
 def extract_known_secrets(env_vars: dict[str, str]) -> list[str]:
     """Collect non-empty values for sensitive keys so they can be scrubbed from arbitrary text."""
     secrets: list[str] = []
@@ -164,12 +187,11 @@ def extract_known_secrets(env_vars: dict[str, str]) -> list[str]:
             continue
         if is_sensitive_key(k):
             secrets.append(v)
+            # Also register parsed URL passwords (e.g., DB passwords containing '@') so standalone password
+            # echoes from psql/libpq or URL-split error messages are always scrubbed.
+            secrets.extend(extract_url_secret_components(v, include_username=False))
         else:
-            parsed = urllib.parse.urlsplit(v)
-            if parsed.password:
-                secrets.append(parsed.password)
-            if parsed.username and parsed.scheme in ("http", "https", "postgres", "postgresql", "redis"):
-                secrets.append(parsed.username)
+            secrets.extend(extract_url_secret_components(v, include_username=True))
     return secrets
 
 

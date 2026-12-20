@@ -86,12 +86,14 @@ def _make_stub_kubectl(
     active_slot: str | None = None,
     web_slot: str | None = None,
     fail_web_patch: bool = False,
+    fail_rollout_status_target: str | None = None,
     max_unavailable: int = 0,
     pod_image_api: str | None = None,
     pod_digest_api: str = SAMPLE_DIGEST_API,
     pod_image_web: str | None = None,
     pod_digest_web: str = SAMPLE_DIGEST_WEB,
     include_standby_pod: bool = False,
+    include_postgres_pod: bool = False,
 ) -> tuple[Path, Path]:
     """Create a hermetic stub kubectl that records all invocations, staged kustomizations, & stdin."""
     log_file = td / "kubectl-invocations.jsonl"
@@ -102,12 +104,14 @@ def _make_stub_kubectl(
                 "api_slot": active_slot,
                 "web_slot": active_slot if web_slot is None else web_slot,
                 "fail_web_patch": fail_web_patch,
+                "fail_rollout_status_target": fail_rollout_status_target,
                 "max_unavailable": max_unavailable,
                 "pod_image_api": pod_image_api or "registry.example.internal/app-base/api:preview-abc",
                 "pod_digest_api": pod_digest_api,
                 "pod_image_web": pod_image_web or "registry.example.internal/app-base/web:preview-abc",
                 "pod_digest_web": pod_digest_web,
                 "include_standby_pod": include_standby_pod,
+                "include_postgres_pod": include_postgres_pod,
             }
         ),
         encoding="utf-8",
@@ -123,7 +127,7 @@ state = json.loads(state_file.read_text(encoding="utf-8"))
 argv = sys.argv[1:]
 stdin_data = ""
 staged_kustomization = ""
-if "-f" in argv and "-" in argv:
+if ("-f" in argv and "-" in argv) or ("exec" in argv and "-i" in argv):
     stdin_data = sys.stdin.read()
 if "-k" in argv:
     k_idx = argv.index("-k")
@@ -269,7 +273,29 @@ if cmd == "get":
                 "metadata": {{"name": f"app-base-api-{{other}}-old", "labels": {{"app.kubernetes.io/component": "api", "app.kubernetes.io/slot": other}}}},
                 "status": {{"containerStatuses": [{{"name": "api", "ready": True, "image": state["pod_image_api"], "imageID": "docker-pullable://" + state["pod_image_api"] + "@" + {SAMPLE_DIGEST_OTHER!r}}}]}}
             }})
+        if state.get("include_postgres_pod"):
+            pod_list.append({{
+                "metadata": {{"name": "app-base-postgres-0", "labels": {{"app.kubernetes.io/component": "postgres"}}}},
+                "status": {{"phase": "Running", "containerStatuses": [{{"name": "postgres", "ready": True, "image": "postgres:16-alpine", "imageID": "docker-pullable://postgres:16-alpine@" + {SAMPLE_DIGEST_API!r}}}]}}
+            }})
         print(json.dumps({{"items": pod_list}}))
+        sys.exit(0)
+
+if cmd == "rollout" and sub == "status":
+    fail_target = state.get("fail_rollout_status_target")
+    if fail_target and target == fail_target:
+        print(f"simulated rollout failure on {{target}}", file=sys.stderr)
+        sys.exit(1)
+    print(f"deployment {{target}} successfully rolled out")
+    sys.exit(0)
+
+if cmd == "exec":
+    if "cbictl-pg-dump" in clean:
+        sys.stdout.buffer.write(b"PGDMP_IN_CLUSTER_SNAPSHOT_V1")
+        sys.exit(0)
+    if "cbictl-psql" in clean:
+        sys.exit(0)
+    if "cbictl-pg-restore" in clean:
         sys.exit(0)
 
 if cmd == "patch" and sub == "service":
@@ -1200,6 +1226,12 @@ class TestCbictlAndOpsDeliverables(unittest.TestCase):
         self.assertIn("pnpm install --frozen-lockfile", api_df)
         self.assertIn("apps/web/package.json", api_df)
         self.assertIn("api-entrypoint.mjs", api_df)
+        pipeline_df = (DOCKER_ROOT / "Dockerfile.pipeline").read_text(encoding="utf-8")
+        self.assertIn("psycopg[binary]", pipeline_df)
+        self.assertIn("oven/bun", pipeline_df)
+        self.assertIn("packages/platform-core", pipeline_df)
+        self.assertIn("packages/contracts", pipeline_df)
+        self.assertIn("COPY db ./db", pipeline_df)
         if shutil.which("node"):
             self.assertEqual(
                 subprocess.run(["node", "--check", str(DOCKER_ROOT / "api-entrypoint.mjs")], check=False).returncode,
@@ -1246,7 +1278,13 @@ class TestCbictlAndOpsDeliverables(unittest.TestCase):
             self.assertEqual(app_cm["data"]["OBJECT_STORAGE_ENDPOINT"], "https://s3.example.internal")
             self.assertEqual(app_cm["data"]["OBJECT_STORAGE_SIGNING_SERVICE"], "s3")
             self.assertEqual(app_cm["data"]["OBJECT_STORAGE_ADDRESSING_STYLE"], "virtual-hosted")
-            self.assertIn("app-base-pg-backups", {p["metadata"]["name"] for p in pvcs})
+            self.assertEqual(
+                app_cm["data"]["VICTORIA_METRICS_ENDPOINT"],
+                "http://vm-single.observability.svc.cluster.local:8428",
+            )
+            pg_backup_pvc = next(p for p in pvcs if p["metadata"]["name"] == "app-base-pg-backups")
+            expected_pvc_size = "5Gi" if overlay_name == "preview" else "20Gi"
+            self.assertEqual(pg_backup_pvc["spec"]["resources"]["requests"]["storage"], expected_pvc_size)
             ing_paths = {p["path"] for p in ingresses[0]["spec"]["rules"][0]["http"]["paths"]}
             for required_path in ("/api", "/mcp", "/agent-guide", "/slices", "/healthz", "/readyz", "/"):
                 self.assertIn(required_path, ing_paths)
@@ -1292,6 +1330,17 @@ class TestCbictlAndOpsDeliverables(unittest.TestCase):
         bg_docs = _load_yaml_docs(
             subprocess.check_output(["kubectl", "kustomize", str(K8S_ROOT / "overlays" / "prod-blue-green")], text=True, timeout=30)
         )
+        bg_pvcs = [d for d in bg_docs if d.get("kind") == "PersistentVolumeClaim"]
+        bg_backup_pvc = next(p for p in bg_pvcs if p["metadata"]["name"] == "app-base-pg-backups")
+        self.assertEqual(bg_backup_pvc["spec"]["resources"]["requests"]["storage"], "20Gi")
+        bg_prev_docs = _load_yaml_docs(
+            subprocess.check_output(["kubectl", "kustomize", str(K8S_ROOT / "overlays" / "preview-blue-green")], text=True, timeout=30)
+        )
+        bg_prev_pvc = next(
+            p for p in bg_prev_docs
+            if p.get("kind") == "PersistentVolumeClaim" and p["metadata"]["name"] == "app-base-pg-backups"
+        )
+        self.assertEqual(bg_prev_pvc["spec"]["resources"]["requests"]["storage"], "5Gi")
         bg_deps = [d for d in bg_docs if d.get("kind") == "Deployment"]
         bg_names = {d["metadata"]["name"] for d in bg_deps}
         self.assertEqual(
@@ -1323,10 +1372,17 @@ class TestCbictlAndOpsDeliverables(unittest.TestCase):
         self.assertEqual(len(etl_pvcs), 1)
         self.assertEqual(etl_pvcs[0]["metadata"]["name"], "bi-lake-pvc")
         self.assertEqual(etl_cms[0]["data"]["LAKE_ROOT"], "/data/lake")
+        self.assertEqual(etl_cms[0]["data"]["BI_DATA_SOURCE"], "feishu-bitable")
+        self.assertEqual(
+            etl_cms[0]["data"]["VICTORIA_METRICS_ENDPOINT"],
+            "http://vm-single.observability.svc.cluster.local:8428",
+        )
         self.assertEqual(etl_cms[0]["data"]["OBJECT_STORAGE_DRIVER"], "tos")
         self.assertEqual(etl_cms[0]["data"]["OBJECT_STORAGE_ENDPOINT"], "https://s3.example.internal")
         self.assertEqual(etl_cms[0]["data"]["OBJECT_STORAGE_SIGNING_SERVICE"], "s3")
         self.assertEqual(etl_cms[0]["data"]["OBJECT_STORAGE_ADDRESSING_STYLE"], "virtual-hosted")
+        report_push_cj = next(c for c in etl_cjs if c["metadata"]["name"] == "app-base-report-push")
+        self.assertIs(report_push_cj["spec"].get("suspend"), True)
 
         # 6) Addendum #2: validate deploy/k8s/base/db-migrate-job.yaml (app-base-db-admin + app-base-pg-backups + pg_dump initContainer)
         db_job_docs = _load_yaml_docs((K8S_ROOT / "base" / "db-migrate-job.yaml").read_text(encoding="utf-8"))
@@ -1341,9 +1397,17 @@ class TestCbictlAndOpsDeliverables(unittest.TestCase):
         self.assertIn("--format=custom", init_cmd)
         self.assertIn("PGHOST", init_cmd)
         self.assertIn("PGPASSWORD", init_cmd)
+        main_cmd = " ".join(main_c["command"])
+        self.assertIn("/app/db/domain-migrations", main_cmd)
+        self.assertIn("MIGRATION_DATABASE_URL", init_cmd)
+        self.assertIn("MIGRATION_DATABASE_URL", main_cmd)
         self.assertEqual(init_c["env"][0]["valueFrom"]["secretKeyRef"]["name"], "app-base-db-admin")
         self.assertEqual(main_c["env"][0]["valueFrom"]["secretKeyRef"]["name"], "app-base-db-admin")
         self.assertEqual(pod_spec["volumes"][0]["persistentVolumeClaim"]["claimName"], "app-base-pg-backups")
+        grants_sql = (REPO_ROOT / "db" / "domain-migrations" / "0002_domain_triples_grants.sql").read_text(encoding="utf-8")
+        self.assertIn("GRANT USAGE ON SCHEMA domain_oltp TO app_domain_rw", grants_sql)
+        self.assertIn("GRANT SELECT, INSERT, UPDATE, DELETE ON domain_oltp.entity_triples TO app_domain_rw", grants_sql)
+        self.assertIn("REVOKE ALL PRIVILEGES ON domain_oltp.entity_triples FROM PUBLIC", grants_sql)
         self.assertEqual(len(etl_cjs), 2)
         for cj in etl_cjs:
             self.assertEqual(cj["metadata"]["namespace"], "bi-etl")
@@ -1385,7 +1449,7 @@ class TestCbictlAndOpsDeliverables(unittest.TestCase):
             for flag in ("--env", "--home", "--json", "--dry-run", "--yes", "--reason", "--to-slot", "--scope", "--build-manifest", "--db-migrate-manifest", "--receipt-out"):
                 self.assertIn(flag, deploy_help)
             build_help = self._run_cli(["help", "build"], home=home).stdout
-            for flag in ("--component", "--registry", "--tag", "--builder", "--manifest-out", "--dry-run", "--yes", "--reason"):
+            for flag in ("--component", "--registry", "--tag", "--builder", "--platform", "--manifest-out", "--dry-run", "--yes", "--reason"):
                 self.assertIn(flag, build_help)
             verify_help = self._run_cli(["help", "verify"], home=home).stdout
             for flag in ("--expected-digest", "--build-manifest", "--harbor-verify", "--harbor-registry", "--harbor-project-id"):
@@ -1662,6 +1726,312 @@ class TestCbictlAndOpsDeliverables(unittest.TestCase):
             self.assertEqual(app_rb.returncode, 0, app_rb.stderr)
             self.assertFalse(pg_log.exists(), "Standard cbictl rollback MUST NEVER invoke pg_restore or mutate DB!")
             self.assertFalse(json.loads(app_rb.stdout)["details"]["db_rollback_performed"])
+
+    def test_12_carbon_s2_015_pre_cutover_rollback_and_etl_scope_guards(self) -> None:
+        with _MockOpsHttpServer() as srv, tempfile.TemporaryDirectory() as raw_td:
+            td = Path(raw_td)
+            home = td / "cbictl-home"
+            env_file = self._write_env_file(
+                td,
+                base_url=srv.base_url,
+                extra_lines=["CBI_STRATEGY=blue-green", "CBI_DEFAULT_SLOT=blue"],
+            )
+            self.assertEqual(self._run_cli(["env", "create", "--env", "preview", "--file", str(env_file)], home=home).returncode, 0)
+            pg_env, _ = _make_stub_pg_tools(td)
+
+            # 1) --scope etl rollback MUST fail closed (exit 2) rather than silently exiting 0
+            for extra_args in (["--dry-run"], ["--yes", "--reason", "try etl rollback"]):
+                etl_rb = self._run_cli(
+                    ["--env", "preview", "rollback", "--scope", "etl", *extra_args, "--json"],
+                    home=home,
+                )
+                self.assertEqual(etl_rb.returncode, 2, f"Expected exit 2 for etl rollback: {etl_rb.stdout} {etl_rb.stderr}")
+
+            # 2) _load_latest_build_images without build manifest includes all 4 components
+            sys.path.insert(0, str(REPO_ROOT / "scripts" / "cbictl-lib"))
+            from k8s import _load_latest_build_images
+
+            fallback_imgs = _load_latest_build_images(home, "preview", "registry.example.internal", "app-base", None)
+            self.assertEqual([i["component"] for i in fallback_imgs], ["api", "web", "pipeline", "status-page"])
+
+            # 3) Blue/Green pre-cutover failure: upgrade to green fails during rollout status before Service patch
+            bg_td = td / "bg_pre_cutover"
+            bg_td.mkdir()
+            bg_kubectl, bg_log = _make_stub_kubectl(
+                bg_td,
+                active_slot="blue",
+                fail_rollout_status_target="deployment/app-base-api-green",
+            )
+            failed_up = self._run_cli(
+                ["--env", "preview", "upgrade", "--yes", "--reason", "failing green standby", "--json"],
+                home=home,
+                extra_env={"CBICTL_KUBECTL_BIN": str(bg_kubectl), **pg_env},
+            )
+            self.assertEqual(failed_up.returncode, 1)
+            latest_rec = json.loads((home / "receipts" / "latest-preview-deployment-receipt-v1.json").read_text(encoding="utf-8"))
+            self.assertEqual(latest_rec["outcome"], "failed")
+            self.assertTrue(latest_rec["details"]["apply_executed"])
+            self.assertFalse(latest_rec["details"]["cutover_completed"])
+
+            # Subsequent rollback MUST scale down broken standby green instead of flipping Services onto green!
+            bg_log.unlink(missing_ok=True)
+            safe_rb = self._run_cli(
+                ["--env", "preview", "rollback", "--yes", "--reason", "auto rollback pre-cutover", "--json"],
+                home=home,
+                extra_env={"CBICTL_KUBECTL_BIN": str(bg_kubectl), **pg_env},
+            )
+            self.assertEqual(safe_rb.returncode, 0, safe_rb.stderr)
+            rb_rec = json.loads(safe_rb.stdout)
+            self.assertEqual(rb_rec["slot"], "blue")
+            self.assertEqual(rb_rec["details"]["rollback_mode"], "standby_cleanup_pre_cutover")
+            self.assertEqual(rb_rec["details"]["scaled_down_slot"], "green")
+            rb_calls = [json.loads(l)["argv"] for l in bg_log.read_text(encoding="utf-8").splitlines()]
+            self.assertFalse(any("patch" in argv and "service" in argv for argv in rb_calls), "Must NOT flip Services onto broken standby!")
+            self.assertTrue(any("scale" in argv and "deployment/app-base-api-green" in argv and "--replicas=0" in argv for argv in rb_calls))
+            self.assertTrue(any("scale" in argv and "deployment/app-base-web-green" in argv and "--replicas=0" in argv for argv in rb_calls))
+
+            # 4) Rolling pre-apply failure: upgrade fails during DB migration BEFORE kubectl apply -k
+            roll_home = td / "roll-home"
+            roll_env_file = self._write_env_file(td, base_url=srv.base_url, extra_lines=["CBI_STRATEGY=rolling"])
+            self.assertEqual(self._run_cli(["env", "create", "--env", "preview", "--file", str(roll_env_file)], home=roll_home).returncode, 0)
+            roll_td = td / "roll_pre_apply"
+            roll_td.mkdir()
+            roll_kubectl, roll_log = _make_stub_kubectl(roll_td, active_slot=None)
+            drift_pg_env, _ = _make_stub_pg_tools(roll_td, checksum_drift=True)
+            failed_roll = self._run_cli(
+                ["--env", "preview", "upgrade", "--yes", "--reason", "fail before apply", "--json"],
+                home=roll_home,
+                extra_env={"CBICTL_KUBECTL_BIN": str(roll_kubectl), **drift_pg_env},
+            )
+            self.assertEqual(failed_roll.returncode, 1)
+            roll_rec = json.loads((roll_home / "receipts" / "latest-preview-deployment-receipt-v1.json").read_text(encoding="utf-8"))
+            self.assertFalse(roll_rec["details"]["apply_executed"])
+
+            roll_log.unlink(missing_ok=True)
+            noop_rb = self._run_cli(
+                ["--env", "preview", "rollback", "--yes", "--reason", "auto rollback pre-apply", "--json"],
+                home=roll_home,
+                extra_env={"CBICTL_KUBECTL_BIN": str(roll_kubectl), **pg_env},
+            )
+            self.assertEqual(noop_rb.returncode, 0, noop_rb.stderr)
+            noop_obj = json.loads(noop_rb.stdout)
+            self.assertEqual(noop_obj["details"]["rollback_mode"], "noop_pre_apply_failure")
+            self.assertTrue(noop_obj["details"]["rollout_undo_skipped"])
+            noop_calls = [json.loads(l)["argv"] for l in roll_log.read_text(encoding="utf-8").splitlines()]
+            self.assertFalse(any("undo" in argv for argv in noop_calls), "Must NOT run kubectl rollout undo when apply never executed!")
+
+    def test_13_carbon_s2_016_022_023_domain_migrations_redaction_redirect_and_scanners(self) -> None:
+        sys.path.insert(0, str(REPO_ROOT / "scripts" / "cbictl-lib"))
+        from k8s import OperationalError
+        from redact import extract_known_secrets, redact_text
+        from release_ops import RegistryV2Client, _NoHttpsDowngradeRedirectHandler
+
+        # 1) CARBON-S2-023: URL redaction with '@' inside DB password & standalone password scrubbing
+        pg_at_url = "postgres://pg_migrator:p@ss@word!99@db.internal:5432/bi?sslmode=require"
+        scrubbed_url = redact_text(
+            f'connect failed for "{pg_at_url}" and raw p@ss@word!99 contact ops@example.com',
+            extract_known_secrets({"CONTROL_PLANE_ADMIN_PG_URL": pg_at_url}),
+        )
+        self.assertNotIn("p@ss@word!99", scrubbed_url)
+        self.assertNotIn("ss@word", scrubbed_url)
+        self.assertIn("postgres://[REDACTED]@db.internal:5432/bi", scrubbed_url)
+        self.assertIn("ops@example.com", scrubbed_url)
+
+        # 2) CARBON-S2-023: RegistryV2Client refuses https -> http auth downgrade (Location, realm, and 3xx redirect)
+        https_client = RegistryV2Client("https://registry.example.internal/app-base", username="robot", password="secret")
+        with self.assertRaises(OperationalError):
+            https_client.request("PUT", "http://registry.example.internal/v2/app-base/api/blobs/uploads/1")
+        with self.assertRaises(OperationalError):
+            https_client._exchange_bearer_token('Bearer realm="http://registry.example.internal/service/token",service="reg"')
+        import urllib.request as _urlreq
+
+        redir_handler = _NoHttpsDowngradeRedirectHandler()
+        orig_req = _urlreq.Request("https://registry.example.internal/v2/app-base/api/manifests/latest")
+        with self.assertRaises(OperationalError):
+            redir_handler.redirect_request(orig_req, None, 307, "Temporary Redirect", {}, "http://registry.example.internal/v2/other")
+
+        # 3) CARBON-S2-016: db status & db migrate integrate db/domain-migrations/* with checksum tracking
+        with _MockOpsHttpServer() as srv, tempfile.TemporaryDirectory() as raw_td:
+            td = Path(raw_td)
+            home = td / "cbictl-home"
+            env_file = self._write_env_file(td, base_url=srv.base_url)
+            self.assertEqual(self._run_cli(["env", "create", "--env", "preview", "--file", str(env_file)], home=home).returncode, 0)
+            pg_env, _ = _make_stub_pg_tools(td)
+
+            st_before = json.loads(
+                self._run_cli(["--env", "preview", "db", "status", "--json"], home=home, extra_env=pg_env).stdout
+            )
+            self.assertIn("domain:0001_domain_triples", st_before["pending_migrations"])
+            self.assertIn("domain:0002_domain_triples_grants", st_before["pending_migrations"])
+            self.assertEqual(st_before["target_domain_schema_version"], "domain:0002_domain_triples_grants")
+
+            mig_res = self._run_cli(
+                ["--env", "preview", "db", "migrate", "--yes", "--reason", "apply control+domain migrations", "--json"],
+                home=home,
+                extra_env=pg_env,
+            )
+            self.assertEqual(mig_res.returncode, 0, mig_res.stderr)
+            mig_obj = json.loads(mig_res.stdout)
+            self.assertIn("domain:0001_domain_triples", mig_obj["applied_migrations"])
+            self.assertIn("domain:0002_domain_triples_grants", mig_obj["applied_migrations"])
+            self.assertEqual(mig_obj["domain_schema_version"], "domain:0002_domain_triples_grants")
+
+            st_after = json.loads(
+                self._run_cli(["--env", "preview", "db", "status", "--json"], home=home, extra_env=pg_env).stdout
+            )
+            self.assertEqual(st_after["pending_count"], 0)
+            self.assertEqual(st_after["current_domain_schema_version"], "domain:0002_domain_triples_grants")
+
+            # 4) CARBON-S2-023: check-no-prod-leakage.py scans deploy/ including Dockerfile.*
+            leak_repo = td / "leak-repo"
+            (leak_repo / "deploy" / "docker").mkdir(parents=True)
+            fake_local_path = "/Users" + "/alice/secret.csv"
+            (leak_repo / "deploy" / "docker" / "Dockerfile.test").write_text(
+                f"FROM python:3.12-slim\n# bad path {fake_local_path}\n",
+                encoding="utf-8",
+            )
+            scan_proc = subprocess.run(
+                [sys.executable, str(REPO_ROOT / "scripts" / "check-no-prod-leakage.py"), "--repo-root", str(leak_repo), "--json"],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=15,
+            )
+            self.assertEqual(scan_proc.returncode, 1)
+            scan_payload = json.loads(scan_proc.stdout)
+            self.assertTrue(any("deploy/docker/Dockerfile.test" in v for v in scan_payload["violations"]))
+
+            # 5) CARBON-S2-022: apps/web/vite.config.ts resolveActiveWebDomain fails loud on malformed domain.manifest.json
+            if shutil.which("bun"):
+                bad_domains = td / "bad-domains"
+                (bad_domains / "valid" / "web").mkdir(parents=True)
+                (bad_domains / "valid" / "domain.manifest.json").write_text(
+                    json.dumps({"domainId": "valid-app", "displayName": {"zh": "V", "en": "V"}}),
+                    encoding="utf-8",
+                )
+                (bad_domains / "valid" / "web" / "index.tsx").write_text("export const p = {};\n", encoding="utf-8")
+                (bad_domains / "broken" / "web").mkdir(parents=True)
+                (bad_domains / "broken" / "domain.manifest.json").write_text("{not-json", encoding="utf-8")
+                (bad_domains / "broken" / "web" / "index.tsx").write_text("export const p = {};\n", encoding="utf-8")
+                vite_check = subprocess.run(
+                    [
+                        "bun",
+                        "-e",
+                        f"import {{ resolveActiveWebDomain }} from {json.dumps(str(REPO_ROOT / 'apps' / 'web' / 'vite.config.ts'))}; "
+                        f"resolveActiveWebDomain('', {json.dumps(str(bad_domains))});",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=15,
+                )
+                self.assertNotEqual(vite_check.returncode, 0, "resolveActiveWebDomain MUST fail loud on malformed domain.manifest.json")
+                self.assertIn("Malformed domain.manifest.json", vite_check.stderr + vite_check.stdout)
+
+    def test_14_waved_pre01_pre02_cli_upgrades(self) -> None:
+        with _MockOpsHttpServer() as srv, tempfile.TemporaryDirectory() as raw_td:
+            td = Path(raw_td)
+            home = td / "cbictl-home"
+
+            # 1) PRE-01: MIGRATION_DATABASE_URL fallback + auto in-cluster kubectl exec on ClusterIP service
+            kc = td / "kubeconfig.yaml"
+            kc.write_text("apiVersion: v1\nkind: Config\n", encoding="utf-8")
+            at_secret = "mig@pass@999"
+            env_file = td / "preview-clusterip.env.k8s"
+            env_file.write_text(
+                "\n".join(
+                    [
+                        f"CBI_KUBECONFIG={kc}",
+                        "CBI_CONTEXT=k3s-app-base",
+                        "CBI_NAMESPACE=bi-preview",
+                        "CBI_REGISTRY=registry.example.internal",
+                        "CBI_REPLICAS=2",
+                        f"CBI_APP_BASE_URL={srv.base_url}",
+                        f"MIGRATION_DATABASE_URL=postgres://pg_migrator:{at_secret}@app-base-postgres.bi-preview.svc.cluster.local:5432/bi",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                self._run_cli(["env", "create", "--env", "preview", "--file", str(env_file)], home=home).returncode,
+                0,
+            )
+            stub_kubectl, klog = _make_stub_kubectl(td, include_postgres_pod=True)
+
+            st_cluster = self._run_cli(
+                ["--env", "preview", "db", "status", "--json"],
+                home=home,
+                extra_env={"CBICTL_KUBECTL_BIN": str(stub_kubectl)},
+            )
+            self.assertEqual(st_cluster.returncode, 0, st_cluster.stderr)
+            st_obj = json.loads(st_cluster.stdout)
+            self.assertTrue(st_obj["in_cluster_psql"])
+            self.assertNotIn(at_secret, st_cluster.stdout)
+
+            # Verify kubectl exec was invoked on discovered app-base-postgres-0 with ZERO password in argv!
+            kcalls = [json.loads(l) for l in klog.read_text(encoding="utf-8").splitlines()]
+            exec_call = next(c for c in kcalls if "exec" in c["argv"])
+            self.assertIn("app-base-postgres-0", exec_call["argv"])
+            self.assertNotIn(at_secret, " ".join(exec_call["argv"]))
+            self.assertTrue(exec_call["stdin"].startswith(f"{at_secret}\n"))
+
+            # Verify in-cluster pg_dump via kubectl exec writes non-empty verified custom dump
+            bk_cluster = self._run_cli(
+                [
+                    "--env", "preview", "db", "backup",
+                    "--in-cluster-psql", "--pg-pod", "app-base-postgres-0",
+                    "--yes", "--reason", "in-cluster backup smoke", "--json",
+                ],
+                home=home,
+                extra_env={"CBICTL_KUBECTL_BIN": str(stub_kubectl)},
+            )
+            self.assertEqual(bk_cluster.returncode, 0, bk_cluster.stderr)
+            bk_obj = json.loads(bk_cluster.stdout)
+            self.assertTrue(bk_obj["in_cluster_psql"])
+            self.assertGreater(bk_obj["dump_bytes"], 0)
+            self.assertNotIn(at_secret, bk_cluster.stdout)
+
+            # 2) PRE-02: cbictl build --platform default linux/amd64, DOCKER_DEFAULT_PLATFORM, explicit override, & guard
+            stub_docker, dlog = _make_stub_builder(td)
+            b_default = self._run_cli(
+                ["build", "--env", "preview", "--component", "api", "--builder", "docker", "--dry-run", "--json"],
+                home=home,
+                extra_env={"CBICTL_DOCKER_BIN": str(stub_docker)},
+            )
+            self.assertEqual(b_default.returncode, 0, b_default.stderr)
+            b_def_obj = json.loads(b_default.stdout)
+            self.assertEqual(b_def_obj["platform"], "linux/amd64")
+            self.assertIn("--platform linux/amd64", b_def_obj["components"][0]["planned_commands"][0])
+
+            b_env = self._run_cli(
+                ["build", "--env", "preview", "--component", "api", "--builder", "docker", "--dry-run", "--json"],
+                home=home,
+                extra_env={"CBICTL_DOCKER_BIN": str(stub_docker), "DOCKER_DEFAULT_PLATFORM": "linux/arm64"},
+            )
+            self.assertEqual(b_env.returncode, 0, b_env.stderr)
+            self.assertEqual(json.loads(b_env.stdout)["platform"], "linux/arm64")
+
+            b_live = self._run_cli(
+                [
+                    "build", "--env", "preview", "--component", "api", "--builder", "docker",
+                    "--platform", "linux/amd64,linux/arm64",
+                    "--yes", "--reason", "multi-arch build", "--json",
+                ],
+                home=home,
+                extra_env={"CBICTL_DOCKER_BIN": str(stub_docker)},
+            )
+            self.assertEqual(b_live.returncode, 0, b_live.stderr)
+            self.assertEqual(json.loads(b_live.stdout)["platform"], "linux/amd64,linux/arm64")
+            dcalls = [json.loads(l)["argv"] for l in dlog.read_text(encoding="utf-8").splitlines()]
+            self.assertIn("--platform", dcalls[0])
+            self.assertIn("linux/amd64,linux/arm64", dcalls[0])
+
+            b_bad = self._run_cli(
+                ["build", "--env", "preview", "--component", "api", "--platform", "--evil", "--dry-run", "--json"],
+                home=home,
+            )
+            self.assertEqual(b_bad.returncode, 2)
 
 
 if __name__ == "__main__":

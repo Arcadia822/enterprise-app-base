@@ -6,7 +6,8 @@
 # `CONTROL_PLANE_AUTO_MIGRATE=false` (DDL fails closed with SQLSTATE 42501).
 # This Job runs exclusively under Secret `app-base-db-admin` and stores
 # mandatory custom-format `pg_dump --format=custom` snapshots on PVC `app-base-pg-backups`
-# BEFORE applying db/migrations/0001..N.sql with `control.schema_migrations` sha256 verification.
+# BEFORE applying db/migrations/0001..N.sql and db/domain-migrations/0001..N.sql
+# with `control.schema_migrations` sha256 verification.
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -45,10 +46,10 @@ spec:
             - |
               import datetime as dt, hashlib, os, subprocess, sys, urllib.parse
               from pathlib import Path
-              url = os.environ["CONTROL_PLANE_ADMIN_PG_URL"].strip()
+              url = (os.environ.get("CONTROL_PLANE_ADMIN_PG_URL") or os.environ.get("MIGRATION_DATABASE_URL") or "").strip()
               u = urllib.parse.urlsplit(url)
               if u.scheme not in ("postgres", "postgresql") or not u.hostname:
-                  sys.exit("invalid CONTROL_PLANE_ADMIN_PG_URL")
+                  sys.exit("invalid CONTROL_PLANE_ADMIN_PG_URL / MIGRATION_DATABASE_URL")
               dbname = urllib.parse.unquote(u.path.lstrip("/")) or "postgres"
               qs = urllib.parse.parse_qs(u.query)
               env = {**os.environ, "PGHOST": u.hostname, "PGPORT": str(u.port or 5432), "PGDATABASE": dbname}
@@ -98,15 +99,30 @@ spec:
               BACKUP_ID="$(cat /backups/.latest-pre-migration-backup-id)"
               test -s "/backups/${BACKUP_ID}.dump"
               bun -e '
+                import { existsSync } from "node:fs";
                 import { createPgPoolExecutor } from "./packages/platform-core/src/control-plane/pg-pool.ts";
                 import { loadControlPlaneMigrations, runControlPlaneMigrations } from "./packages/platform-core/src/control-plane/pg-executor.ts";
-                const url = process.env.CONTROL_PLANE_ADMIN_PG_URL;
-                if (!url) throw new Error("CONTROL_PLANE_ADMIN_PG_URL missing");
+                const url = (process.env.CONTROL_PLANE_ADMIN_PG_URL || process.env.MIGRATION_DATABASE_URL || "").trim();
+                if (!url) throw new Error("CONTROL_PLANE_ADMIN_PG_URL / MIGRATION_DATABASE_URL missing");
                 const pool = createPgPoolExecutor({ connectionString: url, max: 2, applicationName: "cbictl-db-migrate" });
                 try {
-                  const migrations = loadControlPlaneMigrations("/app/db/migrations");
-                  const res = await runControlPlaneMigrations(pool, migrations);
-                  console.log(JSON.stringify({ ok: true, applied: res.applied, skipped: res.skipped, total: res.total, schemaVersion: migrations.at(-1)?.version ?? null }));
+                  const controlMigrations = loadControlPlaneMigrations("/app/db/migrations");
+                  const domainMigrations = existsSync("/app/db/domain-migrations")
+                    ? loadControlPlaneMigrations("/app/db/domain-migrations").map((m) => ({
+                        ...m,
+                        version: `domain:${m.version}`,
+                      }))
+                    : [];
+                  const allMigrations = [...controlMigrations, ...domainMigrations];
+                  const res = await runControlPlaneMigrations(pool, allMigrations);
+                  console.log(JSON.stringify({
+                    ok: true,
+                    applied: res.applied,
+                    skipped: res.skipped,
+                    total: res.total,
+                    schemaVersion: controlMigrations.at(-1)?.version ?? null,
+                    domainSchemaVersion: domainMigrations.at(-1)?.version ?? null,
+                  }));
                 } finally {
                   await pool.close?.();
                 }

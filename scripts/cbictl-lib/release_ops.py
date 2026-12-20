@@ -402,6 +402,27 @@ def _split_registry_url(registry: str) -> tuple[str, str, str]:
     return scheme, host_port, prefix.strip("/")
 
 
+class _NoHttpsDowngradeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse https -> http protocol downgrades on HTTP 3xx redirects."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        orig_scheme = urllib.parse.urlparse(req.full_url).scheme.lower()
+        next_scheme = urllib.parse.urlparse(newurl).scheme.lower()
+        if orig_scheme == "https" and next_scheme != "https":
+            raise OperationalError(
+                f"Registry v2 安全护栏拒绝协议降级重定向 ({orig_scheme} -> {next_scheme or 'unknown'})"
+            )
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 class RegistryV2Client:
     """Pure stdlib Docker Registry HTTP API v2 client supporting Basic + Bearer token auth (Harbor & internal)."""
 
@@ -425,7 +446,7 @@ class RegistryV2Client:
             self._basic_auth = f"Basic {raw}"
         self._bearer_token: str | None = None
 
-        handlers: list[urllib.request.BaseHandler] = []
+        handlers: list[urllib.request.BaseHandler] = [_NoHttpsDowngradeRedirectHandler()]
         if self.scheme == "https":
             ctx = ssl.create_default_context(cafile=ca_file or None)
             handlers.append(urllib.request.HTTPSHandler(context=ctx))
@@ -438,6 +459,11 @@ class RegistryV2Client:
         realm = params.get("realm")
         if not realm:
             return None
+        realm_scheme = urllib.parse.urlparse(realm).scheme.lower()
+        if self.scheme == "https" and realm_scheme != "https":
+            raise OperationalError(
+                f"Registry v2 安全护栏拒绝通过明文 {realm_scheme or 'unknown'}:// realm 交换认证凭据"
+            )
         query: dict[str, str] = {}
         if params.get("service"):
             query["service"] = params["service"]
@@ -455,6 +481,8 @@ class RegistryV2Client:
                 data = json.loads(resp.read().decode("utf-8"))
                 tok = data.get("token") or data.get("access_token")
                 return str(tok) if tok else None
+        except OperationalError:
+            raise
         except Exception:
             return None
 
@@ -468,11 +496,16 @@ class RegistryV2Client:
         retry_auth: bool = True,
     ) -> tuple[int, dict[str, str], bytes]:
         url = path_or_url if path_or_url.startswith(("http://", "https://")) else self.base + path_or_url
+        parsed = urllib.parse.urlparse(url)
+        req_scheme = parsed.scheme.lower()
+        if self.scheme == "https" and req_scheme != "https":
+            raise OperationalError(
+                f"Registry v2 安全护栏拒绝在 HTTPS 仓库上降级至 {req_scheme or 'unknown'}:// ({parsed.netloc})"
+            )
         req = urllib.request.Request(url, data=body, method=method)
         req.add_unredirected_header("Accept", ACCEPT_MANIFEST_TYPES)
-        parsed = urllib.parse.urlparse(url)
-        # Never leak credentials to third-party redirected upload hosts!
-        if parsed.netloc == self.host:
+        # Never leak credentials to third-party hosts or downgraded schemes!
+        if req_scheme == self.scheme and parsed.netloc == self.host:
             if self._bearer_token:
                 req.add_unredirected_header("Authorization", f"Bearer {self._bearer_token}")
             elif self._basic_auth:

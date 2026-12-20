@@ -77,7 +77,12 @@ SCAN_EXTS = {
     ".yml",
     ".html",
     ".sql",
+    ".conf",
+    ".sh",
+    ".toml",
 }
+SCAN_EXACT_NAMES = frozenset(("Dockerfile", "cbictl"))
+SCAN_NAME_PREFIXES = ("Dockerfile.",)
 JS_TS_EXTS = {".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"}
 PKG_DEP_SECTIONS = ("dependencies", "devDependencies", "peerDependencies", "optionalDependencies")
 
@@ -192,6 +197,13 @@ class ScanReport:
         }
 
 
+def _is_scannable_file(path: Path) -> bool:
+    if path.suffix.lower() in SCAN_EXTS:
+        return True
+    name = path.name
+    return name in SCAN_EXACT_NAMES or name.startswith(SCAN_NAME_PREFIXES)
+
+
 def _iter_files(repo_root: Path, rel_roots: tuple[str, ...]) -> list[Path]:
     out: list[Path] = []
     seen: set[Path] = set()
@@ -200,7 +212,7 @@ def _iter_files(repo_root: Path, rel_roots: tuple[str, ...]) -> list[Path]:
         if not base.exists():
             continue
         if base.is_file():
-            if base.suffix.lower() in SCAN_EXTS and base not in seen:
+            if _is_scannable_file(base) and base not in seen:
                 seen.add(base)
                 out.append(base)
             continue
@@ -214,7 +226,7 @@ def _iter_files(repo_root: Path, rel_roots: tuple[str, ...]) -> list[Path]:
             )
             for fname in sorted(filenames):
                 p = dir_path / fname
-                if p.suffix.lower() in SCAN_EXTS and p not in seen:
+                if _is_scannable_file(p) and p not in seen:
                     seen.add(p)
                     out.append(p)
     return sorted(out)

@@ -350,8 +350,20 @@ def _load_latest_build_images(
             "tag": tag_val,
             "digest": None,
         }
-        for comp in ("api", "web")
+        for comp in ("api", "web", "pipeline", "status-page")
     ]
+
+
+def _load_latest_deployment_receipt(home: Path, env_name: str) -> dict[str, Any] | None:
+    """Load latest-<env>-deployment-receipt-v1.json if present and valid."""
+    latest_path = resolve_home(home) / "receipts" / f"latest-{env_name}-deployment-receipt-v1.json"
+    if not latest_path.is_file() or latest_path.is_symlink():
+        return None
+    try:
+        data = json.loads(latest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
 
 
 def _probe_http_simple(url: str, timeout: float = 5.0) -> dict[str, Any]:
@@ -573,6 +585,11 @@ def execute_rollout_action(
         raise SafetyGuardError(f"--to-slot 仅支持 blue 或 green, 当前值: {to_slot!r}")
     if scope != "app" and to_slot is not None:
         raise SafetyGuardError(f"--scope {scope} 不支持蓝绿 --to-slot 切流")
+    if action == "rollback" and scope == "etl":
+        raise SafetyGuardError(
+            "安全护栏拒绝: --scope etl (Kubernetes CronJob) 不支持 kubectl rollout undo; "
+            "请改用 cbictl --env <env> deploy --scope etl --image-tag <previous-tag> (或 --build-manifest) 重新锁定旧镜像版本"
+        )
     if timeout <= 0:
         raise SafetyGuardError(f"--timeout 必须为正整数, 当前值: {timeout}")
     if image_tag:
@@ -712,7 +729,12 @@ def execute_rollout_action(
         from db_ops import load_repo_migrations
 
         repo_migs = load_repo_migrations(repo_root)
-        dry_db_ver = repo_migs[-1]["version"] if repo_migs else None
+        control_migs = [m for m in repo_migs if m.get("scope", "control") == "control"]
+        dry_db_ver = (
+            control_migs[-1]["version"]
+            if control_migs
+            else (repo_migs[-1]["version"] if repo_migs else None)
+        )
 
         return build_deployment_receipt(
             env=env_name,
@@ -736,13 +758,63 @@ def execute_rollout_action(
         )
 
     # Live execution path (--yes AND non-empty --reason verified above)
+    rollback_mode: str | None = None
+    scaled_down_slot: str | None = None
+    latest_receipt = _load_latest_deployment_receipt(home, env_name) if action == "rollback" else None
+    latest_details = (latest_receipt.get("details") or {}) if isinstance(latest_receipt, dict) else {}
+    latest_failed_same_scope = (
+        isinstance(latest_receipt, dict)
+        and latest_receipt.get("action") in ("deploy", "upgrade")
+        and latest_receipt.get("outcome") == "failed"
+        and str(latest_details.get("scope") or "app") == scope
+    )
+
     if scope == "app":
         previous_slot = detect_active_slot(profile, known_secrets=known_secrets)
         if previous_slot.startswith("split:"):
             raise OperationalError(f"检测到 api/web Service 槽位分裂 ({previous_slot}), 请先显式指定 --to-slot 修复")
-        if action == "rollback" and resolved_to_slot is None and previous_slot in ("blue", "green"):
-            target_slot = "green" if previous_slot == "blue" else "blue"
-            target_deployments = [f"{dep}-{target_slot}" for dep in WORKLOAD_DEPLOYMENTS]
+        if action == "rollback":
+            prev_apply_executed = latest_details.get("apply_executed") if latest_failed_same_scope else None
+            prev_cutover_completed = latest_details.get("cutover_completed") if latest_failed_same_scope else None
+            failed_target_slot = latest_receipt.get("slot") if latest_failed_same_scope else None
+
+            if (
+                latest_failed_same_scope
+                and prev_apply_executed is False
+                and to_slot is None
+            ):
+                # Upgrade/deploy failed before `kubectl apply -k` ran (e.g., DB migration or pre-check).
+                # Keep live traffic & workloads untouched rather than flipping slots or undoing healthy v(N).
+                rollback_mode = "noop_pre_apply_failure"
+                if previous_slot in ("blue", "green"):
+                    target_slot = previous_slot
+                    target_deployments = [f"{dep}-{previous_slot}" for dep in WORKLOAD_DEPLOYMENTS]
+                else:
+                    target_slot = "rolling"
+                    target_deployments = list(WORKLOAD_DEPLOYMENTS)
+            elif (
+                latest_failed_same_scope
+                and prev_apply_executed is True
+                and prev_cutover_completed is False
+                and previous_slot in ("blue", "green")
+                and failed_target_slot in ("blue", "green")
+                and failed_target_slot != previous_slot
+                and (to_slot is None or to_slot == previous_slot)
+            ):
+                # Blue/Green standby rollout failed BEFORE Service cutover: live Services still point to
+                # healthy `previous_slot`. Scale down the failed standby slot instead of flipping Services onto it!
+                rollback_mode = "standby_cleanup_pre_cutover"
+                scaled_down_slot = str(failed_target_slot)
+                target_slot = previous_slot
+                target_deployments = [f"{dep}-{previous_slot}" for dep in WORKLOAD_DEPLOYMENTS]
+            elif resolved_to_slot is None and previous_slot in ("blue", "green"):
+                target_slot = "green" if previous_slot == "blue" else "blue"
+                target_deployments = [f"{dep}-{target_slot}" for dep in WORKLOAD_DEPLOYMENTS]
+                rollback_mode = "slot_cutover"
+            elif target_slot in ("blue", "green"):
+                rollback_mode = "slot_cutover"
+            else:
+                rollback_mode = "rollout_undo"
 
         pre_checks.append(
             {
@@ -753,6 +825,11 @@ def execute_rollout_action(
         )
         if not pre_checks[-1]["ok"]:
             raise SafetyGuardError(f"命名空间 {namespace!r} 不在允许列表内")
+    elif action == "rollback":
+        if latest_failed_same_scope and latest_details.get("apply_executed") is False:
+            rollback_mode = "noop_pre_apply_failure"
+        else:
+            rollback_mode = "rollout_undo"
 
     for dep_name in target_deployments:
         dep_obj = run_kubectl_json(
@@ -783,6 +860,8 @@ def execute_rollout_action(
     error_message: str | None = None
     db_schema_version: str | None = None
     pre_migration_backup_id: str | None = None
+    apply_executed = False
+    cutover_completed = False
 
     try:
         if action in ("deploy", "upgrade"):
@@ -830,7 +909,12 @@ def execute_rollout_action(
                 from db_ops import load_repo_migrations
 
                 repo_migs = load_repo_migrations(repo_root)
-                db_schema_version = repo_migs[-1]["version"] if repo_migs else None
+                control_migs = [m for m in repo_migs if m.get("scope", "control") == "control"]
+                db_schema_version = (
+                    control_migs[-1]["version"]
+                    if control_migs
+                    else (repo_migs[-1]["version"] if repo_migs else None)
+                )
 
             # Only seed Service selector during apply on first-time uninitialized bootstrap.
             # Live Rolling -> Blue/Green transitions keep existing Service selector untouched until rollout status succeeds!
@@ -851,6 +935,7 @@ def execute_rollout_action(
                     bootstrap_slot_selector=bootstrap_slot,
                     scope=scope,
                 )
+                apply_executed = True
                 run_kubectl(
                     profile,
                     ["apply", "-k", str(stage_dir)],
@@ -877,14 +962,22 @@ def execute_rollout_action(
                     previous_slot=previous_slot,
                     known_secrets=known_secrets,
                 )
+                cutover_completed = True
                 for svc_name in WORKLOAD_DEPLOYMENTS:
                     post_checks.append({"name": f"slot_cutover:{svc_name}", "ok": True, "detail": target_slot})
+            else:
+                cutover_completed = True
         else:
             # rollback: application version / Blue-Green traffic slot ONLY (NEVER drop tables or run pg_restore!)
             from db_ops import load_repo_migrations
 
             repo_migs = load_repo_migrations(repo_root)
-            db_schema_version = repo_migs[-1]["version"] if repo_migs else None
+            control_migs = [m for m in repo_migs if m.get("scope", "control") == "control"]
+            db_schema_version = (
+                control_migs[-1]["version"]
+                if control_migs
+                else (repo_migs[-1]["version"] if repo_migs else None)
+            )
             pre_checks.append(
                 {
                     "name": "db_schema_preserved_expand_contract",
@@ -892,7 +985,49 @@ def execute_rollout_action(
                     "detail": "application/slot rollback only; database untouched",
                 }
             )
-            if scope == "app" and target_slot in ("blue", "green"):
+            if rollback_mode == "noop_pre_apply_failure":
+                for dep_name in target_deployments:
+                    run_kubectl(
+                        profile,
+                        ["rollout", "status", f"deployment/{dep_name}", f"--timeout={timeout}s"],
+                        namespace=namespace,
+                        timeout=timeout + 15,
+                        known_secrets=known_secrets,
+                    )
+                    post_checks.append(
+                        {
+                            "name": f"pre_apply_rollback_verified:{dep_name}",
+                            "ok": True,
+                            "detail": "skipped undo/cutover because previous upgrade failed before apply",
+                        }
+                    )
+            elif rollback_mode == "standby_cleanup_pre_cutover" and scaled_down_slot in ("blue", "green"):
+                for dep_base in WORKLOAD_DEPLOYMENTS:
+                    standby_dep = f"{dep_base}-{scaled_down_slot}"
+                    run_kubectl(
+                        profile,
+                        ["scale", f"deployment/{standby_dep}", "--replicas=0"],
+                        namespace=namespace,
+                        timeout=60,
+                        known_secrets=known_secrets,
+                    )
+                    post_checks.append(
+                        {
+                            "name": f"standby_scaled_down:{standby_dep}",
+                            "ok": True,
+                            "detail": f"scaled failed pre-cutover standby slot {scaled_down_slot} to 0",
+                        }
+                    )
+                for dep_name in target_deployments:
+                    run_kubectl(
+                        profile,
+                        ["rollout", "status", f"deployment/{dep_name}", f"--timeout={timeout}s"],
+                        namespace=namespace,
+                        timeout=timeout + 15,
+                        known_secrets=known_secrets,
+                    )
+                    post_checks.append({"name": f"active_slot_verified:{dep_name}", "ok": True, "detail": target_slot})
+            elif scope == "app" and target_slot in ("blue", "green"):
                 for dep_name in target_deployments:
                     run_kubectl(
                         profile,
@@ -909,6 +1044,7 @@ def execute_rollout_action(
                     previous_slot=previous_slot,
                     known_secrets=known_secrets,
                 )
+                cutover_completed = True
                 for svc_name in WORKLOAD_DEPLOYMENTS:
                     post_checks.append({"name": f"slot_rollback:{svc_name}", "ok": True, "detail": target_slot})
             else:
@@ -928,6 +1064,7 @@ def execute_rollout_action(
                         known_secrets=known_secrets,
                     )
                     post_checks.append({"name": f"rollout_undo_ready:{dep_name}", "ok": True})
+                cutover_completed = True
 
         if scope == "app":
             api_base = (profile.get("api_base_url") or "").rstrip("/")
@@ -975,6 +1112,11 @@ def execute_rollout_action(
             "scope": scope,
             "replicas": profile_replicas,
             "db_rollback_performed": False,
+            "apply_executed": apply_executed,
+            "cutover_completed": cutover_completed,
+            **({"rollback_mode": rollback_mode} if rollback_mode else {}),
+            **({"scaled_down_slot": scaled_down_slot} if scaled_down_slot else {}),
+            **({"rollout_undo_skipped": True} if rollback_mode == "noop_pre_apply_failure" else {}),
             **({"error": error_message} if error_message else {}),
         },
     )

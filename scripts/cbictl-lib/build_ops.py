@@ -36,6 +36,19 @@ COMPONENT_DOCKERFILES = {
     "status-page": "deploy/docker/Dockerfile.status-page",
 }
 DIGEST_RE = re.compile(r"(sha256:[0-9a-f]{64})")
+DEFAULT_BUILD_PLATFORM = "linux/amd64"
+PLATFORM_RE = re.compile(
+    r"^[a-z0-9_.-]+/[a-z0-9_.-]+(?:/[a-z0-9_.-]+)?(?:,[a-z0-9_.-]+/[a-z0-9_.-]+(?:/[a-z0-9_.-]+)?)*$"
+)
+
+
+def validate_build_platform(platform: str) -> str:
+    clean = platform.strip()
+    if not clean or clean.startswith("-") or not PLATFORM_RE.fullmatch(clean):
+        raise SafetyGuardError(
+            f"非法的目标架构平台 --platform: {platform!r} (示例: linux/amd64 或 linux/arm64)"
+        )
+    return clean
 
 
 def _resolve_builder(requested: str | None) -> str:
@@ -83,6 +96,7 @@ def run_build(
     registry: str | None,
     tag: str | None,
     builder: str | None,
+    platform: str | None = None,
     yes: bool,
     dry_run: bool,
     reason: str | None,
@@ -131,6 +145,12 @@ def run_build(
 
     components = list(ALL_COMPONENTS) if component == "all" else [component]
     builder_bin = _resolve_builder(builder)
+    resolved_platform = validate_build_platform(
+        (platform or "").strip()
+        or os.environ.get("DOCKER_DEFAULT_PLATFORM", "").strip()
+        or str((profile or {}).get("env_vars", {}).get("CBI_BUILD_PLATFORM", "")).strip()
+        or DEFAULT_BUILD_PLATFORM
+    )
 
     built_items: list[dict[str, Any]] = []
     for comp in components:
@@ -142,6 +162,8 @@ def run_build(
         build_cmd = [
             builder_bin,
             "build",
+            "--platform",
+            resolved_platform,
             "-f",
             str(dockerfile_path),
             "--build-arg",
@@ -237,6 +259,7 @@ def run_build(
         "env": env_name,
         "registry": resolved_registry,
         "builder": Path(builder_bin).name,
+        "platform": resolved_platform,
         "git_sha": git_sha,
         "tag": primary_tag,
         "dry_run": is_dry,

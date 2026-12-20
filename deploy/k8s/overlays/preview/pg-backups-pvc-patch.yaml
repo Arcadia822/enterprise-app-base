@@ -1,0 +1,8 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: app-base-pg-backups
+spec:
+  resources:
+    requests:
+      storage: 5Gi

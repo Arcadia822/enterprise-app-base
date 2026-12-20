@@ -182,6 +182,11 @@ def build_parser() -> argparse.ArgumentParser:
     build_p.add_argument("--registry", default="", help=f"私有镜像仓库地址 (默认 {DEFAULT_REGISTRY})")
     build_p.add_argument("--tag", default="", help="镜像标签 (默认 <env>-<git-sha>)")
     build_p.add_argument("--builder", choices=("docker", "nerdctl"), default=None, help="容器构建工具")
+    build_p.add_argument(
+        "--platform",
+        default="",
+        help="目标镜像架构平台 (默认读取 DOCKER_DEFAULT_PLATFORM 或 linux/amd64, 确保 Apple Silicon 构建适配 x86_64 K3s)",
+    )
     build_p.add_argument("--dry-run", action="store_true", help="仅输出构建与推送计划 (默认)")
     build_p.add_argument("--yes", action="store_true", help="确认执行构建并推送至私有仓库")
     build_p.add_argument("--reason", default="", help="审计原因 (与 --yes 同时必填)")
@@ -258,21 +263,27 @@ def build_parser() -> argparse.ArgumentParser:
     db_status_p = db_sub.add_parser("status", help="只读查看 control.schema_migrations 校验和、待迁移脚本与备份快照")
     _add_shared_flags(db_status_p, suppress_defaults=True)
     db_status_p.add_argument("--backup-dir", type=Path, default=None, help="持久化备份目录 (默认 CBI_PG_BACKUP_DIR 或 <home>/db-backups)")
+    db_status_p.add_argument("--in-cluster-psql", action="store_true", default=None, help="通过 kubectl exec 在集群 Postgres Pod 内执行 psql (ClusterIP 地址自动启用)")
+    db_status_p.add_argument("--pg-pod", default="", help="可选显式指定集群内 PostgreSQL Pod 名称 (与 --in-cluster-psql 配合使用)")
 
     db_backup_p = db_sub.add_parser("backup", help="执行 pg_dump --format=custom 备份快照 (默认 --dry-run; 实写需 --yes --reason)")
     _add_shared_flags(db_backup_p, suppress_defaults=True)
     db_backup_p.add_argument("--backup-id", default="", help="可选自定义备份 ID")
     db_backup_p.add_argument("--backup-dir", type=Path, default=None, help="持久化备份目录 (默认 CBI_PG_BACKUP_DIR 或 <home>/db-backups)")
     db_backup_p.add_argument("--meta-out", type=Path, default=None, help="可选同步写出备份元数据的路径")
+    db_backup_p.add_argument("--in-cluster-psql", action="store_true", default=None, help="通过 kubectl exec 在集群 Postgres Pod 内执行 pg_dump (ClusterIP 地址自动启用)")
+    db_backup_p.add_argument("--pg-pod", default="", help="可选显式指定集群内 PostgreSQL Pod 名称")
     db_backup_p.add_argument("--dry-run", action="store_true", help="仅预演 (默认)")
     db_backup_p.add_argument("--yes", action="store_true", help="确认执行 pg_dump")
     db_backup_p.add_argument("--reason", default="", help="审计原因 (与 --yes 同时必填)")
 
-    db_migrate_p = db_sub.add_parser("migrate", help="强制先 pg_dump --format=custom 备份再校验 sha256 并执行 db/migrations/*.sql")
+    db_migrate_p = db_sub.add_parser("migrate", help="强制先 pg_dump --format=custom 备份再校验 sha256 并执行 db/migrations 与 db/domain-migrations")
     _add_shared_flags(db_migrate_p, suppress_defaults=True)
     db_migrate_p.add_argument("--backup-id", default="", help="可选已通过校验的前置备份 ID (省略时自动先执行 pg_dump)")
     db_migrate_p.add_argument("--backup-dir", type=Path, default=None, help="持久化备份目录 (默认 CBI_PG_BACKUP_DIR 或 <home>/db-backups)")
     db_migrate_p.add_argument("--meta-out", type=Path, default=None, help="可选同步写出迁移回执的路径")
+    db_migrate_p.add_argument("--in-cluster-psql", action="store_true", default=None, help="通过 kubectl exec 在集群 Postgres Pod 内执行 psql/pg_dump (ClusterIP 地址自动启用)")
+    db_migrate_p.add_argument("--pg-pod", default="", help="可选显式指定集群内 PostgreSQL Pod 名称")
     db_migrate_p.add_argument("--dry-run", action="store_true", help="仅预演 (默认)")
     db_migrate_p.add_argument("--yes", action="store_true", help="确认执行备份与迁移")
     db_migrate_p.add_argument("--reason", default="", help="审计原因 (与 --yes 同时必填)")
@@ -284,6 +295,8 @@ def build_parser() -> argparse.ArgumentParser:
     _add_shared_flags(db_rollback_p, suppress_defaults=True)
     db_rollback_p.add_argument("--backup-id", default="", help="待恢复的 pg_dump 备份 ID (必填)")
     db_rollback_p.add_argument("--backup-dir", type=Path, default=None, help="持久化备份目录 (默认 CBI_PG_BACKUP_DIR 或 <home>/db-backups)")
+    db_rollback_p.add_argument("--in-cluster-psql", action="store_true", default=None, help="通过 kubectl exec 在集群 Postgres Pod 内执行 pg_restore (ClusterIP 地址自动启用)")
+    db_rollback_p.add_argument("--pg-pod", default="", help="可选显式指定集群内 PostgreSQL Pod 名称")
     db_rollback_p.add_argument("--confirm-data-loss", action="store_true", help="明确确认备份点之后的数据丢失风险 (实执行必填)")
     db_rollback_p.add_argument("--dry-run", action="store_true", help="仅校验备份完整性并预演 (默认)")
     db_rollback_p.add_argument("--yes", action="store_true", help="确认执行 pg_restore")
@@ -551,6 +564,7 @@ def main(argv: list[str] | None = None) -> int:
                 registry=args.registry or None,
                 tag=args.tag or None,
                 builder=args.builder,
+                platform=args.platform or None,
                 yes=args.yes,
                 dry_run=args.dry_run,
                 reason=args.reason,
@@ -643,7 +657,14 @@ def main(argv: list[str] | None = None) -> int:
             profile = load_profile(home, env_name)
             active_secrets.extend(extract_known_secrets(dict(profile.get("env_vars") or {})))
             if args.db_command == "status":
-                result = run_db_status(repo_root=REPO_ROOT, home=home, profile=profile, backup_dir=args.backup_dir)
+                result = run_db_status(
+                    repo_root=REPO_ROOT,
+                    home=home,
+                    profile=profile,
+                    backup_dir=args.backup_dir,
+                    in_cluster_psql=args.in_cluster_psql,
+                    pg_pod=args.pg_pod or None,
+                )
                 _emit("db:status", result, as_json=as_json)
                 return EXIT_OK if result.get("ok") else EXIT_OP_ERROR
             if args.db_command == "backup":
@@ -657,6 +678,8 @@ def main(argv: list[str] | None = None) -> int:
                     dry_run=args.dry_run,
                     reason=args.reason,
                     meta_out=args.meta_out,
+                    in_cluster_psql=args.in_cluster_psql,
+                    pg_pod=args.pg_pod or None,
                 )
                 _emit("db:backup", result, as_json=as_json)
                 return EXIT_OK
@@ -671,6 +694,8 @@ def main(argv: list[str] | None = None) -> int:
                     dry_run=args.dry_run,
                     reason=args.reason,
                     meta_out=args.meta_out,
+                    in_cluster_psql=args.in_cluster_psql,
+                    pg_pod=args.pg_pod or None,
                 )
                 _emit("db:migrate", result, as_json=as_json)
                 return EXIT_OK
@@ -684,6 +709,8 @@ def main(argv: list[str] | None = None) -> int:
                     yes=args.yes,
                     dry_run=args.dry_run,
                     reason=args.reason,
+                    in_cluster_psql=args.in_cluster_psql,
+                    pg_pod=args.pg_pod or None,
                 )
                 _emit("db:rollback", result, as_json=as_json)
                 return EXIT_OK
