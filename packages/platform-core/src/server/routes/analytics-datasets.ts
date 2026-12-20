@@ -2578,11 +2578,17 @@ export async function handleAnalyticsDatasetRoutes(input: PlatformRouteRequest):
                 readonly path: string;
                 readonly sliceName?: string;
               }> = [];
-              const candidatePathsSeen = new Set<string>();
+              const candidateKeysSeen = new Set<string>();
               const resolveLogicalSliceNameForPath = (
                 artifactPath: string,
                 fallbackName?: string,
               ): string | undefined => {
+                if (
+                  fallbackName !== undefined &&
+                  domainSlices.some((s) => s.name === fallbackName)
+                ) {
+                  return fallbackName;
+                }
                 const stem = stripArtifactExtension(artifactPath);
                 const exactTargetMatch = domainSlices.find(
                   (s) =>
@@ -2604,9 +2610,13 @@ export async function handleAnalyticsDatasetRoutes(input: PlatformRouteRequest):
                 return fallbackName;
               };
               const addCandidate = (p: string | undefined, candidateSliceName?: string): void => {
-                if (p && !candidatePathsSeen.has(p)) {
-                  candidatePathsSeen.add(p);
-                  const logicalSliceName = resolveLogicalSliceNameForPath(p, candidateSliceName);
+                if (!p) {
+                  return;
+                }
+                const logicalSliceName = resolveLogicalSliceNameForPath(p, candidateSliceName);
+                const dedupKey = `${p}\0${logicalSliceName ?? ''}`;
+                if (!candidateKeysSeen.has(dedupKey)) {
+                  candidateKeysSeen.add(dedupKey);
                   candidates.push({
                     path: p,
                     ...(logicalSliceName !== undefined ? { sliceName: logicalSliceName } : {}),

@@ -3428,4 +3428,263 @@ describe('BASE-WAVEC-P0-A: Upstream Starter fixes for CARBON-S2-001, 002, 004, a
       rmSync(lakeRoot, { recursive: true, force: true });
     }
   });
+
+  test('Carbon CR Round 4 regressions: shared-lakeArtifact SliceDescriptors preserve explicit/preferred logical sliceName and never shadow allowed sibling descriptors', async () => {
+    const lakeRoot = mkdtempSync(join(tmpdir(), 'wavec-cr4-'));
+    try {
+      const domainId = 'cr4-shared-artifact-domain';
+      const version = '20261220_000008';
+      writeTestLakeVersion(lakeRoot, domainId, version, {
+        'dwd/shared_rows.json': {
+          rows: [
+            { row_id: 'R-LOW', amount: 1000, secret_col: 'TOP_SECRET_1', is_synthetic: true },
+            { row_id: 'R-HIGH', amount: 99999, secret_col: 'TOP_SECRET_2', is_synthetic: true },
+          ],
+        },
+      });
+
+      const domainExtension: ApiDomainExtension = {
+        domainId,
+        slices: [
+          {
+            name: 'slice_open',
+            lakeArtifact: 'dwd/shared_rows.json',
+            wave: 2,
+            layer: 'layer2_row',
+            cerbosResource: 'ledger_row',
+            cerbosAction: 'view_detail',
+            targetKind: 'ledger_row',
+            orderBy: ['row_id'],
+          },
+          {
+            name: 'slice_restricted',
+            lakeArtifact: 'dwd/shared_rows.json',
+            wave: 2,
+            layer: 'layer2_row',
+            cerbosResource: 'ledger_row',
+            cerbosAction: 'view_detail',
+            targetKind: 'ledger_row',
+            orderBy: ['row_id'],
+          },
+        ],
+        columnWhitelists: {
+          ledger_row: {
+            row_id: { col: 'row_id', duckdbType: 'VARCHAR' },
+            amount: { col: 'amount', duckdbType: 'DOUBLE' },
+            secret_col: { col: 'secret_col', duckdbType: 'VARCHAR' },
+            is_synthetic: { col: 'is_synthetic', duckdbType: 'BOOLEAN' },
+          },
+        },
+        permissionsCatalog: {
+          pages: [{ id: 'ledger', group: 'detail', label: bi('Ledger') }],
+          departmentOptions: [],
+          dataSources: [
+            {
+              key: 'ds_open',
+              label: bi('Open DS'),
+              sliceNames: ['slice_open'],
+              targetKinds: ['ledger_row'],
+              fields: [
+                { key: 'row_id', label: bi('Row ID'), type: 'string' },
+                { key: 'amount', label: bi('Amount'), type: 'number' },
+                { key: 'secret_col', label: bi('Secret'), type: 'string' },
+              ],
+            },
+            {
+              key: 'ds_restricted',
+              label: bi('Restricted DS'),
+              sliceNames: ['slice_restricted'],
+              targetKinds: ['ledger_row'],
+              fields: [
+                { key: 'row_id', label: bi('Row ID'), type: 'string' },
+                { key: 'amount', label: bi('Amount'), type: 'number' },
+                { key: 'secret_col', label: bi('Secret'), type: 'string' },
+              ],
+            },
+          ],
+        },
+      };
+
+      const cpStore = new InMemoryControlPlaneStore();
+      const authConfig = makeAuthConfig({
+        PLATFORM_ADMIN_SUBJECT_IDS: 'usr_synth_admin',
+      });
+      const srv = await startTestServer({
+        domainExtension,
+        lakeRoot,
+        auth: { config: authConfig, provider: createMockIdentityProvider() },
+        controlPlane: { store: cpStore },
+        cerbos: { config: authConfig.cerbos },
+      });
+
+      try {
+        const baseConfig = createDefaultPermissionsConfig(domainExtension.permissionsCatalog!);
+        await cpStore.savePermissionsConfig(
+          domainId,
+          {
+            ...baseConfig,
+            schemaVersion: 3,
+            roles: [
+              ...(baseConfig.roles ?? []),
+              {
+                id: 'role_open_and_restricted',
+                name: 'Open And Restricted',
+                isBuiltin: false,
+                createdAt: '2026-12-20T00:00:00.000Z',
+                updatedAt: '2026-12-20T00:00:00.000Z',
+              },
+              {
+                id: 'role_restricted_only',
+                name: 'Restricted Only',
+                isBuiltin: false,
+                createdAt: '2026-12-20T00:00:00.000Z',
+                updatedAt: '2026-12-20T00:00:00.000Z',
+              },
+            ],
+            rules: [
+              {
+                id: 'r-open-and-restricted',
+                name: 'ds_open all, ds_restricted <= 5000 & row_id only',
+                enabled: true,
+                scope: {
+                  combinator: 'and',
+                  conditions: [{ dimension: 'role', operator: 'in', values: ['role_open_and_restricted'] }],
+                },
+                pageConfigs: { ledger: {} },
+                dataSourcePolicies: {
+                  ds_open: { enabled: true, actions: ['read'], recordScope: { kind: 'all' } },
+                  ds_restricted: {
+                    enabled: true,
+                    actions: ['read'],
+                    recordScope: {
+                      kind: 'conditions',
+                      conditionGroup: {
+                        combinator: 'and',
+                        conditions: [
+                          { field: 'amount', operator: 'lte', valueSource: { kind: 'literal', values: ['5000'] } },
+                        ],
+                      },
+                    },
+                    fieldPermissions: { mode: 'custom', readableFields: ['row_id'] },
+                  },
+                },
+                createdAt: '2026-12-20T00:00:00.000Z',
+                updatedAt: '2026-12-20T00:00:00.000Z',
+              },
+              {
+                id: 'r-restricted-only',
+                name: 'ds_open denied, ds_restricted allowed',
+                enabled: true,
+                scope: {
+                  combinator: 'and',
+                  conditions: [{ dimension: 'role', operator: 'in', values: ['role_restricted_only'] }],
+                },
+                pageConfigs: { ledger: {} },
+                dataSourcePolicies: {
+                  ds_open: { enabled: false, actions: [], recordScope: { kind: 'all' } },
+                  ds_restricted: {
+                    enabled: true,
+                    actions: ['read'],
+                    recordScope: {
+                      kind: 'conditions',
+                      conditionGroup: {
+                        combinator: 'and',
+                        conditions: [
+                          { field: 'amount', operator: 'lte', valueSource: { kind: 'literal', values: ['5000'] } },
+                        ],
+                      },
+                    },
+                    fieldPermissions: { mode: 'custom', readableFields: ['row_id'] },
+                  },
+                },
+                createdAt: '2026-12-20T00:00:00.000Z',
+                updatedAt: '2026-12-20T00:00:00.000Z',
+              },
+            ],
+            loginAllowlist: {
+              mode: 'allowlist',
+              allowedUserIds: ['usr_synth_admin', 'usr_synth_analyst'],
+              allowedEmails: [],
+              allowedDeptIds: [],
+            },
+          },
+          'usr_synth_admin',
+          'seed-cr4',
+        );
+        await cpStore.upsertLoginAllowlistEntry({
+          domainId,
+          entryType: 'user_id',
+          entryValue: 'usr_synth_analyst',
+          actorUserId: 'usr_synth_admin',
+        });
+
+        const loginAsRole = async (roleId: string) => {
+          await cpStore.setUserRoleAssignment({
+            domainId,
+            userId: 'usr_synth_analyst',
+            roleIds: [roleId],
+            actorUserId: 'usr_synth_admin',
+          });
+          const loginRes = await fetch(`${srv.baseUrl}/api/auth/mock/login`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', origin: srv.baseUrl },
+            body: JSON.stringify({ personaId: 'synth-analyst' }),
+          });
+          assert.equal(loginRes.status, 200);
+          return cookiePair(extractSetCookies(loginRes), 'bi_sid');
+        };
+
+        // Case 1a: Explicit sliceName='slice_restricted' must NOT be overwritten with 'slice_open'
+        const cookie1 = await loginAsRole('role_open_and_restricted');
+        const resExplicit = await fetch(`${srv.baseUrl}/api/analytics/drilldown`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', origin: srv.baseUrl, cookie: cookie1 },
+          body: JSON.stringify({ sliceName: 'slice_restricted', includeRows: true }),
+        });
+        assert.equal(resExplicit.status, 200, await resExplicit.clone().text());
+        const bodyExplicit = (await resExplicit.json()) as {
+          scopeMode: string;
+          rows: Record<string, unknown>[];
+        };
+        assert.equal(bodyExplicit.scopeMode, 'scoped');
+        assert.deepEqual(
+          bodyExplicit.rows.map((r) => r.row_id),
+          ['R-LOW'],
+          'slice_restricted V3 row filter (amount <= 5000) must NOT be bypassed by slice_open',
+        );
+        assert.deepEqual(
+          Object.keys(bodyExplicit.rows[0]!).sort(),
+          ['row_id'],
+          'slice_restricted column restriction must strip secret_col and amount',
+        );
+
+        // Case 1b: ds_open disabled, ds_restricted enabled -> BOTH explicit & targetKind-only drilldown return 200 (not false 403!)
+        const cookie2 = await loginAsRole('role_restricted_only');
+        const resExplicit2 = await fetch(`${srv.baseUrl}/api/analytics/drilldown`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', origin: srv.baseUrl, cookie: cookie2 },
+          body: JSON.stringify({ sliceName: 'slice_restricted', includeRows: true }),
+        });
+        assert.equal(resExplicit2.status, 200, await resExplicit2.clone().text());
+        const bodyExplicit2 = (await resExplicit2.json()) as { rows: Record<string, unknown>[] };
+        assert.deepEqual(bodyExplicit2.rows.map((r) => r.row_id), ['R-LOW']);
+
+        const resTargetKindOnly = await fetch(`${srv.baseUrl}/api/analytics/drilldown`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', origin: srv.baseUrl, cookie: cookie2 },
+          body: JSON.stringify({ targetKind: 'ledger_row', includeRows: true }),
+        });
+        assert.equal(resTargetKindOnly.status, 200, await resTargetKindOnly.clone().text());
+        const bodyTargetKindOnly = (await resTargetKindOnly.json()) as {
+          rows: Record<string, unknown>[];
+        };
+        assert.deepEqual(bodyTargetKindOnly.rows.map((r) => r.row_id), ['R-LOW']);
+        assert.deepEqual(Object.keys(bodyTargetKindOnly.rows[0]!).sort(), ['row_id']);
+      } finally {
+        await srv.close();
+      }
+    } finally {
+      rmSync(lakeRoot, { recursive: true, force: true });
+    }
+  });
 });

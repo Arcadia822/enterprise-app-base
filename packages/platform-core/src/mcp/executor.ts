@@ -1122,7 +1122,39 @@ export async function executeMcpTool(input: ExecuteMcpToolInput): Promise<Execut
           : allRawRows;
         const sliceTargetKind = sliceDesc?.targetKind;
         const sliceLayer: 'layer1_summary' | 'layer2_row' = sliceDesc?.layer ?? 'layer2_row';
+        const isSliceAdminOrGuest =
+          built.principal.roles.includes('platform_admin') ||
+          built.principal.attr.custom?.isGuest === true;
+        const effectiveSliceDsPerms =
+          dsPerms ?? (!isSliceAdminOrGuest ? effectivePermissionsForColPerms?.dataSources ?? null : null);
         if (sliceTargetKind) {
+          // If this is a layer2_row slice with a declarative Cerbos policy (or external Cerbos),
+          // evaluate the Cerbos row plan on unpruned rows BEFORE projecting away columns.
+          const hasDeclarativeSlicePolicy =
+            !(cerbosService instanceof V3PermissionsPdp) ||
+            cerbosService.hasDeclarativePolicyForResource(sliceTargetKind);
+          if (sliceLayer === 'layer2_row' && hasDeclarativeSlicePolicy) {
+            const sliceCerbosAuthz = await authorizer.evaluateDrilldownAuthz(
+              built.principal,
+              sliceTargetKind,
+              domainExtension.columnWhitelists ?? {},
+              {
+                isPublicDashboard: false,
+                action: sliceDesc?.cerbosAction ?? tool.cerbosAction ?? 'view_detail',
+              },
+            );
+            if (!sliceCerbosAuthz.allowed) {
+              return [];
+            }
+            candidateRawRows = filterRowsByCerbosPlan(
+              sliceCerbosAuthz.plan,
+              sliceTargetKind,
+              domainExtension.columnWhitelists ?? {},
+              candidateRawRows,
+              { maxDepth: 32, maxNodes: 512 },
+            );
+          }
+
           const sliceMatched = findMatchingMcpDataSources(
             {
               ...(sliceName === tool.sliceName && toolDsKey.length > 0
@@ -1137,8 +1169,25 @@ export async function executeMcpTool(input: ExecuteMcpToolInput): Promise<Execut
             sliceMatched,
             sliceName === tool.sliceName && toolDsKey.length > 0 ? toolDsKey : undefined,
           );
+          const hasScopedMatchedSlicePerm =
+            !isSliceAdminOrGuest &&
+            Boolean(effectiveSliceDsPerms) &&
+            sliceMatched.length > 0 &&
+            sliceMatched.some((ds) => {
+              const perm = effectiveSliceDsPerms![ds.key];
+              return (
+                !perm ||
+                !perm.allowed ||
+                perm.enabled === false ||
+                perm.mode === 'denied' ||
+                perm.mode === 'expression' ||
+                ((perm.mode === 'org_bound' || perm.mode === 'manual') &&
+                  !perm.allowedValues.includes('*'))
+              );
+            });
           if (
-            hasActiveDataSourceExpressions(dsPerms, {
+            hasScopedMatchedSlicePerm ||
+            hasActiveDataSourceExpressions(effectiveSliceDsPerms, {
               activeDataSourceKey: sliceActiveDsKey,
               catalog: domainExtension.permissionsCatalog,
               dataSourceCatalog: domainExtension.dataSourceCatalog,
@@ -1146,7 +1195,7 @@ export async function executeMcpTool(input: ExecuteMcpToolInput): Promise<Execut
               targetKind: sliceTargetKind,
               layer: sliceLayer,
             }) ||
-            hasScopedDataSourcePolicy(dsPerms, {
+            hasScopedDataSourcePolicy(effectiveSliceDsPerms, {
               activeDataSourceKey: sliceActiveDsKey,
               catalog: domainExtension.permissionsCatalog,
               dataSourceCatalog: domainExtension.dataSourceCatalog,
@@ -1159,10 +1208,10 @@ export async function executeMcpTool(input: ExecuteMcpToolInput): Promise<Execut
               cerbosService,
               targetKind: sliceTargetKind,
               principal: built.principal,
-              dsPerms,
+              dsPerms: effectiveSliceDsPerms,
             })
           ) {
-            candidateRawRows = !dsPerms
+            candidateRawRows = !effectiveSliceDsPerms
               ? []
               : domainExtension.filterRowsByDataSourcePermissions
                 ? domainExtension.filterRowsByDataSourcePermissions({
@@ -1172,7 +1221,7 @@ export async function executeMcpTool(input: ExecuteMcpToolInput): Promise<Execut
                       ? { activeDataSourceKey: sliceActiveDsKey }
                       : {}),
                     principal: built.principal,
-                    dataSourcePermissions: dsPerms,
+                    dataSourcePermissions: effectiveSliceDsPerms,
                     rows: candidateRawRows,
                   })
                 : filterRowsWithGenericDataSourcePermissions({
@@ -1186,7 +1235,7 @@ export async function executeMcpTool(input: ExecuteMcpToolInput): Promise<Execut
                       ? { activeDataSourceKey: sliceActiveDsKey }
                       : {}),
                     principal: built.principal,
-                    dataSourcePermissions: dsPerms,
+                    dataSourcePermissions: effectiveSliceDsPerms,
                     rows: candidateRawRows,
                   });
           }

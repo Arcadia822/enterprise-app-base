@@ -1135,6 +1135,15 @@ describe('domains/_template SPI, policies, MCP tools, and analytics bridge', () 
           },
         },
       });
+      // Use declarativePolicies: templateApiExtension.cerbos?.policies (matching real runtime.ts!)
+      // to verify pre-projection V3 RLS runs even when declarative Cerbos exists for ledger_row!
+      const pdpWithDeclarative = new V3PermissionsPdp({
+        catalog: templateApiExtension.permissionsCatalog,
+        slices: templateApiExtension.slices,
+        columnWhitelists: templateApiExtension.columnWhitelists,
+        declarativePolicies: templateApiExtension.cerbos?.policies,
+      });
+      const authzWithDeclarative = new TwoLayerAuthorizer(pdpWithDeclarative);
       const summaryLakeRes = await executeMcpTool({
         toolName: 'query_template_summary',
         args: {},
@@ -1143,8 +1152,8 @@ describe('domains/_template SPI, policies, MCP tools, and analytics bridge', () 
         session,
         orgStore,
         cerbosRuntimeEnv: 'ops-staging',
-        authorizer,
-        cerbosService: pdp,
+        authorizer: authzWithDeclarative,
+        cerbosService: pdpWithDeclarative,
         principalOverride: scopedSummaryPrincipal,
         effectivePermissions: scopedSummaryPerms as never,
         lakeRoot: tmpLakeRoot,
@@ -1154,10 +1163,103 @@ describe('domains/_template SPI, policies, MCP tools, and analytics bridge', () 
       assert.equal(summaryLakeRes.allowed, true);
       if (summaryLakeRes.allowed) {
         const rows = (summaryLakeRes.result.data as { rows: Record<string, unknown>[] }).rows;
-        assert.equal(rows.length, 1, 'DEPT_NORTH summary row must survive V3 RLS when attribution_dept is stripped');
+        assert.equal(rows.length, 1, 'DEPT_NORTH summary row must survive V3 RLS while DEPT_SOUTH is excluded even with declarative Cerbos');
         assert.equal(rows[0]!.biz_month, '2026-11');
         assert.equal(rows[0]!.record_count, 11);
         assert.deepEqual(Object.keys(rows[0]!).sort(), ['biz_month', 'record_count']);
+      }
+
+      // 5. Partial projection keeping attribution_dept while stripping non-org V3 filter column (category == 'OPS')
+      // must NOT re-run filterTemplateRowsByV3Rls on stripped rows and drop authorized rows!
+      writeFileSync(
+        join(lakeDir, 'summary_cube.json'),
+        JSON.stringify({
+          rows: [
+            {
+              biz_month: '2026-11',
+              attribution_dept: 'DEPT_NORTH',
+              category: 'OPS',
+              record_count: 11,
+              metric_total: 1100,
+              is_synthetic: true,
+            },
+            {
+              biz_month: '2026-12',
+              attribution_dept: 'DEPT_NORTH',
+              category: 'SUPPORT',
+              record_count: 22,
+              metric_total: 2200,
+              is_synthetic: true,
+            },
+          ],
+        }),
+      );
+      const nonOrgExprPerms = {
+        isAdmin: false,
+        pages: { overview: {}, records: {} },
+        dataSources: {
+          work_items: {
+            allowed: true,
+            mode: 'expression' as const,
+            allowedValues: [],
+            allowedActions: ['read' as const],
+            expressions: [
+              {
+                combinator: 'all' as const,
+                conditions: [
+                  {
+                    field: 'category',
+                    operator: 'eq' as const,
+                    values: ['OPS'],
+                  },
+                ],
+              },
+            ],
+            fieldPermissions: {
+              mode: 'custom' as const,
+              readableFields: ['attribution_dept', 'record_count'],
+            },
+          },
+        },
+      };
+      const nonOrgExprPrincipal = buildPrincipal({
+        id: 'usr_tpl_ops_only',
+        roles: ['platform_user'],
+        attr: {
+          status: 'active',
+          is_synthetic: true,
+          dept_ids: ['DEPT_NORTH'],
+          allowed_dept_ids: ['DEPT_NORTH'],
+          allowed_agg_dept_ids: ['DEPT_NORTH'],
+          allow_detail_drilldown: true,
+          custom: {
+            __hasV3Rules: true,
+            dataSourcePermissions: nonOrgExprPerms.dataSources,
+          },
+        },
+      });
+      const partialProjRes = await executeMcpTool({
+        toolName: 'query_template_summary',
+        args: {},
+        registry,
+        domainExtension: templateApiExtension,
+        session,
+        orgStore,
+        cerbosRuntimeEnv: 'ops-staging',
+        authorizer: authzWithDeclarative,
+        cerbosService: pdpWithDeclarative,
+        principalOverride: nonOrgExprPrincipal,
+        effectivePermissions: nonOrgExprPerms as never,
+        lakeRoot: tmpLakeRoot,
+        dataVersion: 'v-summary-test',
+        maxRows: 100,
+      });
+      assert.equal(partialProjRes.allowed, true);
+      if (partialProjRes.allowed) {
+        const rows = (partialProjRes.result.data as { rows: Record<string, unknown>[] }).rows;
+        assert.equal(rows.length, 1, 'OPS row must survive when category is stripped and attribution_dept is kept');
+        assert.equal(rows[0]!.record_count, 11);
+        assert.deepEqual(Object.keys(rows[0]!).sort(), ['attribution_dept', 'record_count']);
       }
     } finally {
       rmSync(tmpLakeRoot, { recursive: true, force: true });

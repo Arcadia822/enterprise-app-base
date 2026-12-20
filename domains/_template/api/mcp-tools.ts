@@ -252,39 +252,45 @@ export function createTemplateMcpTools(store: TemplateRecordStore): readonly Dom
         const rawSliceRows = await readAllTemplateSliceRows(ctx, 'summary_cube');
 
         if (rawSliceRows.length > 0) {
-          const syntheticSafe = rawSliceRows.filter((row) =>
-            matchesTemplateSyntheticScope(row, ctx.principal, readableFieldsLower !== null),
-          );
-          const hasDeptColumn = syntheticSafe.some(
-            (row) =>
-              Object.hasOwn(row, 'org_unit') ||
-              Object.hasOwn(row, 'attribution_dept') ||
-              Object.hasOwn(row, 'dept') ||
-              Object.hasOwn(row, 'dept_id') ||
-              Object.hasOwn(row, 'dept_name'),
-          );
-          // When custom readableFields stripped org/dept columns in ctx.readSliceRows, executor.ts
-          // has already evaluated matchesSyntheticScope and V3 RLS on the unpruned raw rows before
-          // column projection; avoid re-filtering on stripped rows which would drop authorized rows.
-          const authorizedRows =
-            readableFieldsLower !== null && !hasDeptColumn
-              ? syntheticSafe
-              : ctx.effectivePermissions
-                ? filterTemplateRowsByV3Rls(syntheticSafe, {
-                    isAdmin,
-                    effectivePermissions: ctx.effectivePermissions,
-                    principal: ctx.principal,
-                  })
-                : (() => {
-                    const allowedAggDepts = Array.isArray(ctx.principal.attr.allowed_agg_dept_ids)
-                      ? ctx.principal.attr.allowed_agg_dept_ids
-                      : [];
-                    const wildcardAllowed = isAdmin || allowedAggDepts.includes('*');
-                    return syntheticSafe.filter((row) => {
-                      const dept = readStringField(row, ['attribution_dept', 'dept', 'dept_id', 'dept_name']);
-                      return wildcardAllowed || (dept !== '' && allowedAggDepts.includes(dept));
-                    });
-                  })();
+          const alreadyFilteredAndProjectedByExecutor =
+            readableFieldsLower !== null &&
+            typeof ctx.filterRowsForTargetKind === 'function' &&
+            rawSliceRows.every((row) =>
+              Object.keys(row).every((key) => readableFieldsLower.has(key.toLowerCase())),
+            );
+          let authorizedRows: readonly Record<string, unknown>[];
+          if (alreadyFilteredAndProjectedByExecutor) {
+            // executor.ts readSliceRows has already evaluated matchesSyntheticScope and V3 RLS on
+            // the unpruned raw rows before projecting away non-readable columns (including any
+            // non-org V3 condition columns like category/status); avoid re-filtering on stripped rows.
+            authorizedRows = rawSliceRows;
+          } else {
+            const syntheticSafe = rawSliceRows.filter((row) =>
+              matchesTemplateSyntheticScope(row, ctx.principal, false),
+            );
+            const rlsFiltered = ctx.effectivePermissions
+              ? filterTemplateRowsByV3Rls(syntheticSafe, {
+                  isAdmin,
+                  effectivePermissions: ctx.effectivePermissions,
+                  principal: ctx.principal,
+                })
+              : (() => {
+                  const allowedAggDepts = Array.isArray(ctx.principal.attr.allowed_agg_dept_ids)
+                    ? ctx.principal.attr.allowed_agg_dept_ids
+                    : [];
+                  const wildcardAllowed = isAdmin || allowedAggDepts.includes('*');
+                  return syntheticSafe.filter((row) => {
+                    const dept = readStringField(row, ['attribution_dept', 'dept', 'dept_id', 'dept_name']);
+                    return wildcardAllowed || (dept !== '' && allowedAggDepts.includes(dept));
+                  });
+                })();
+            authorizedRows =
+              readableFieldsLower !== null
+                ? rlsFiltered
+                    .map((row) => projectTemplateRowToReadableFields(row, readableFieldsLower))
+                    .filter((row): row is Record<string, unknown> => row !== null)
+                : rlsFiltered;
+          }
 
           const filtered = authorizedRows.filter((row) => {
             if (deptFilter === undefined) return true;
