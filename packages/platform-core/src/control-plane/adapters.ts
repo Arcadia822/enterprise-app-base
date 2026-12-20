@@ -599,8 +599,9 @@ export class ControlPlaneSessionStoreBridge implements SessionStore {
     const cloned = { ...record };
     this.upstreamVault.set(sessionId, cloned);
     this.enqueueSessionWrite(async () => {
+      const persistedBefore = await this.controlPlane.getSession(sessionId);
       await this.controlPlane.setUpstreamTokens(sessionId, cloned);
-      return true;
+      return Boolean(persistedBefore && persistedBefore.status === 'active');
     });
   }
 

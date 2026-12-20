@@ -25,6 +25,17 @@ function isEffectiveAdmin(ctx: McpToolExecutionContext): boolean {
   );
 }
 
+const TEMPLATE_READABLE_FIELD_ALIASES: Readonly<Record<string, readonly string[]>> = {
+  org_unit: ['org_unit', 'attribution_dept', 'owner_dept_id', 'dept', 'dept_id'],
+  attribution_dept: ['attribution_dept', 'org_unit', 'owner_dept_id', 'dept', 'dept_id'],
+  owner_dept_id: ['owner_dept_id', 'attribution_dept', 'org_unit', 'dept', 'dept_id'],
+  dept: ['dept', 'attribution_dept', 'org_unit', 'owner_dept_id', 'dept_id'],
+  record_id: ['record_id', 'source_id', 'id'],
+  source_id: ['source_id', 'record_id', 'id'],
+  assignee_id: ['assignee_id', 'owner_id'],
+  owner_id: ['owner_id', 'assignee_id'],
+};
+
 function getCustomWorkItemReadableFieldsLower(ctx: McpToolExecutionContext): ReadonlySet<string> | null {
   if (isEffectiveAdmin(ctx) || ctx.principal.attr.custom?.isGuest === true) {
     return null;
@@ -33,9 +44,21 @@ function getCustomWorkItemReadableFieldsLower(ctx: McpToolExecutionContext): Rea
   if (!fp || fp.mode !== 'custom') {
     return null;
   }
-  return new Set(
-    (fp.readableFields ?? []).map((field) => field.trim().toLowerCase()).filter(Boolean),
-  );
+  const expanded = new Set<string>();
+  for (const rawField of fp.readableFields ?? []) {
+    const normalized = rawField.trim().toLowerCase();
+    if (!normalized) {
+      continue;
+    }
+    expanded.add(normalized);
+    const aliases = TEMPLATE_READABLE_FIELD_ALIASES[normalized];
+    if (aliases) {
+      for (const alias of aliases) {
+        expanded.add(alias);
+      }
+    }
+  }
+  return expanded;
 }
 
 function projectTemplateRowToReadableFields(
@@ -232,22 +255,36 @@ export function createTemplateMcpTools(store: TemplateRecordStore): readonly Dom
           const syntheticSafe = rawSliceRows.filter((row) =>
             matchesTemplateSyntheticScope(row, ctx.principal, readableFieldsLower !== null),
           );
-          const authorizedRows = ctx.effectivePermissions
-            ? filterTemplateRowsByV3Rls(syntheticSafe, {
-                isAdmin,
-                effectivePermissions: ctx.effectivePermissions,
-                principal: ctx.principal,
-              })
-            : (() => {
-                const allowedAggDepts = Array.isArray(ctx.principal.attr.allowed_agg_dept_ids)
-                  ? ctx.principal.attr.allowed_agg_dept_ids
-                  : [];
-                const wildcardAllowed = isAdmin || allowedAggDepts.includes('*');
-                return syntheticSafe.filter((row) => {
-                  const dept = readStringField(row, ['attribution_dept', 'dept', 'dept_id', 'dept_name']);
-                  return wildcardAllowed || (dept !== '' && allowedAggDepts.includes(dept));
-                });
-              })();
+          const hasDeptColumn = syntheticSafe.some(
+            (row) =>
+              Object.hasOwn(row, 'org_unit') ||
+              Object.hasOwn(row, 'attribution_dept') ||
+              Object.hasOwn(row, 'dept') ||
+              Object.hasOwn(row, 'dept_id') ||
+              Object.hasOwn(row, 'dept_name'),
+          );
+          // When custom readableFields stripped org/dept columns in ctx.readSliceRows, executor.ts
+          // has already evaluated matchesSyntheticScope and V3 RLS on the unpruned raw rows before
+          // column projection; avoid re-filtering on stripped rows which would drop authorized rows.
+          const authorizedRows =
+            readableFieldsLower !== null && !hasDeptColumn
+              ? syntheticSafe
+              : ctx.effectivePermissions
+                ? filterTemplateRowsByV3Rls(syntheticSafe, {
+                    isAdmin,
+                    effectivePermissions: ctx.effectivePermissions,
+                    principal: ctx.principal,
+                  })
+                : (() => {
+                    const allowedAggDepts = Array.isArray(ctx.principal.attr.allowed_agg_dept_ids)
+                      ? ctx.principal.attr.allowed_agg_dept_ids
+                      : [];
+                    const wildcardAllowed = isAdmin || allowedAggDepts.includes('*');
+                    return syntheticSafe.filter((row) => {
+                      const dept = readStringField(row, ['attribution_dept', 'dept', 'dept_id', 'dept_name']);
+                      return wildcardAllowed || (dept !== '' && allowedAggDepts.includes(dept));
+                    });
+                  })();
 
           const filtered = authorizedRows.filter((row) => {
             if (deptFilter === undefined) return true;
@@ -263,7 +300,7 @@ export function createTemplateMcpTools(store: TemplateRecordStore): readonly Dom
           };
         }
 
-        // Zero-Parquet OLTP fallback driven by generic V3 RLS
+        // Zero-Parquet OLTP fallback driven by generic V3 RLS + V3 fieldPermissions projection
         const oltpRows = await store.list(ctx.domainDb);
         const visibleOltp = ctx.effectivePermissions
           ? filterTemplateRecordsByV3Rls(oltpRows, {
@@ -283,9 +320,13 @@ export function createTemplateMcpTools(store: TemplateRecordStore): readonly Dom
           return dept === deptFilter;
         });
 
+        const projected = summarized
+          .map((row) => projectTemplateRowToReadableFields(row, readableFieldsLower))
+          .filter((row): row is Record<string, unknown> => row !== null);
+
         return {
-          rows: summarized.slice(0, limit),
-          totalRows: summarized.length,
+          rows: projected.slice(0, limit),
+          totalRows: projected.length,
           appliedFilters,
           dataVersion: ctx.dataVersion,
           storageMode: resolveTripleStorageMode(ctx.domainDb),

@@ -13,6 +13,7 @@ import type {
   EffectivePermissionsResponse,
 } from '@local-bi/contracts';
 import {
+  authorizeMcpTool,
   buildCerbosPrincipal,
   ControlPlaneOAuthTransactionStore,
   ControlPlaneSessionStoreBridge,
@@ -24,6 +25,7 @@ import {
   DomainDbAccessDeniedError,
   executeMcpTool,
   FileControlPlaneStore,
+  findMatchingMcpDataSources,
   hashOAuthBindToken,
   InMemoryControlPlaneStore,
   InMemoryOrgDirectoryStore,
@@ -818,17 +820,16 @@ describe('BASE-WAVEC-P0-A: Upstream Starter fixes for CARBON-S2-001, 002, 004, a
           tokenScope: 'mcp:read',
         });
 
-      // 1. Custom readSliceRows strips internal_cost, secret_note, dept_id
+      // 1. Custom readSliceRows enforces DEPT_A V3 RLS on unpruned rows BEFORE stripping internal_cost, secret_note, dept_id
       const resRead = await runTool('custom_read_only_items');
       assert.equal(resRead.allowed, true);
       if (resRead.allowed) {
         const rows = (resRead.result.data as { rows: Record<string, unknown>[] }).rows;
-        assert.equal(rows.length, 2);
-        for (const row of rows) {
-          assert.deepEqual(Object.keys(row).sort(), ['item_id', 'title']);
-          assert.equal('internal_cost' in row, false);
-          assert.equal('secret_note' in row, false);
-        }
+        assert.equal(rows.length, 1);
+        assert.equal(rows[0]!.item_id, 'IT-1');
+        assert.deepEqual(Object.keys(rows[0]!).sort(), ['item_id', 'title']);
+        assert.equal('internal_cost' in rows[0]!, false);
+        assert.equal('secret_note' in rows[0]!, false);
       }
 
       // 2. Custom readSliceRows -> filterRowsForTargetKind enforces BOTH DEPT_A RLS AND column pruning
@@ -2833,6 +2834,595 @@ describe('BASE-WAVEC-P0-A: Upstream Starter fixes for CARBON-S2-001, 002, 004, a
         assert.equal(consumedFileTx?.state, 'file-st-1');
       } finally {
         rmSync(fileCapDir, { recursive: true, force: true });
+      }
+    } finally {
+      rmSync(lakeRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('Carbon CR Round 3 regressions: dataSourceCatalog propagation across runtime/manifest/slices/drilldown, lakeGlob logical SliceDescriptor.name resolution, slice-inferred targetKind MCP matching, unconditional pre-projection synthetic filtering & pagination, and authorizeMcpTool empty-readableFields deny', async () => {
+    const lakeRoot = mkdtempSync(join(tmpdir(), 'wavec-cr3-'));
+    try {
+      const domainId = 'cr3-regression-domain';
+      const version = '20261220_000007';
+      writeTestLakeVersion(lakeRoot, domainId, version, {
+        'dwd/active_rows.json': {
+          rows: [
+            {
+              row_id: 'OP-1',
+              record_type: 'operating',
+              dept_id: 'DEPT_A',
+              amount: 12000,
+              payroll_secret: null,
+              is_synthetic: true,
+            },
+            {
+              row_id: 'PAY-LOW',
+              record_type: 'payroll',
+              dept_id: 'DEPT_A',
+              amount: 3000,
+              payroll_secret: 'SECRET_LOW',
+              is_synthetic: true,
+            },
+            {
+              row_id: 'PAY-HIGH',
+              record_type: 'payroll',
+              dept_id: 'DEPT_B',
+              amount: 45000,
+              payroll_secret: 'SECRET_HIGH',
+              is_synthetic: true,
+            },
+            {
+              row_id: 'REAL-1',
+              record_type: 'operating',
+              dept_id: 'DEPT_A',
+              amount: 500,
+              payroll_secret: 'SECRET_REAL',
+              is_synthetic: false,
+            },
+            {
+              row_id: 'UNTAGGED-1',
+              record_type: 'operating',
+              dept_id: 'DEPT_A',
+              amount: 100,
+              payroll_secret: 'SECRET_UNTAGGED',
+            },
+            {
+              row_id: 'REAL-2',
+              record_type: 'operating',
+              dept_id: 'DEPT_A',
+              amount: 600,
+              payroll_secret: 'SECRET_REAL_2',
+              is_synthetic: false,
+            },
+          ],
+        },
+      });
+      // Override release-manifest.json so artifact name is physical stem 'active_rows' (like lake_writer.py!)
+      // while SliceDescriptor.name is logical 'row_detail'
+      const manifestPath = join(lakeRoot, domainId, 'lake', `v=${version}`, 'release-manifest.json');
+      writeFileSync(
+        manifestPath,
+        JSON.stringify({
+          schemaVersion: 1,
+          domainId,
+          version,
+          generatedAt: '2026-12-20T00:00:00.000Z',
+          isSynthetic: true,
+          sourceMode: 'synthetic',
+          artifacts: [
+            {
+              name: 'active_rows',
+              path: 'dwd/active_rows.json',
+              format: 'json',
+              rowCount: 6,
+              byteSize: 512,
+              sha256: '0'.repeat(64),
+            },
+          ],
+        }),
+      );
+
+      // Declarative Cerbos policy exists for ledger_row (so needsV3RlsWithoutDeclarativePolicy === false!),
+      // AND payroll_ops maps to 'row_detail' ONLY via dataSourceCatalog (NOT permissionsCatalog.sliceNames!).
+      const domainExtension: ApiDomainExtension = {
+        domainId,
+        drilldownConfig: {
+          lakeGlob: 'dwd/active_rows.json',
+          searchDocColumn: '_search_doc',
+          defaultOrderBy: 'row_id',
+        },
+        slices: [
+          {
+            name: 'row_detail',
+            lakeArtifact: 'dwd/active_rows.json',
+            wave: 2,
+            layer: 'layer2_row',
+            cerbosResource: 'ledger_row',
+            cerbosAction: 'view_detail',
+            targetKind: 'ledger_row',
+            orderBy: ['row_id'],
+          },
+        ],
+        columnWhitelists: {
+          ledger_row: {
+            row_id: { col: 'row_id', duckdbType: 'VARCHAR' },
+            record_type: { col: 'record_type', duckdbType: 'VARCHAR' },
+            dept_id: { col: 'dept_id', duckdbType: 'VARCHAR' },
+            amount: { col: 'amount', duckdbType: 'DOUBLE' },
+            payroll_secret: { col: 'payroll_secret', duckdbType: 'VARCHAR' },
+            is_synthetic: { col: 'is_synthetic', duckdbType: 'BOOLEAN' },
+          },
+        },
+        cerbos: {
+          domainId,
+          defaultMenus: ['ledger'],
+          policies: [
+            {
+              id: 'cr3.ledger_row',
+              kind: 'resource',
+              resource: 'ledger_row',
+              version: 'default',
+              layer: 'layer2_row',
+              description: 'Declarative synthetic-only policy for ledger_row',
+              rules: [
+                {
+                  actions: ['view_detail'],
+                  roles: ['platform_user', 'platform_admin'],
+                  effect: 'EFFECT_ALLOW',
+                  condition: {
+                    kind: 'resource_attr_eq_principal_attr',
+                    resourceAttr: 'is_synthetic',
+                    principalAttr: 'is_synthetic',
+                  },
+                },
+              ],
+            },
+          ],
+        },
+        permissionsCatalog: {
+          pages: [{ id: 'ledger', group: 'detail', label: bi('Ledger') }],
+          departmentOptions: [],
+          dataSources: [
+            {
+              key: 'general_ops',
+              label: bi('General Ops'),
+              sliceNames: ['row_detail'],
+              targetKinds: ['ledger_row'],
+              fields: [
+                { key: 'row_id', label: bi('Row ID'), type: 'string' },
+                { key: 'amount', label: bi('Amount'), type: 'number' },
+              ],
+            },
+            {
+              key: 'payroll_ops',
+              label: bi('Payroll Ops'),
+              // Deliberately OMIT sliceNames and targetKinds matching row_detail here; bind ONLY via dataSourceCatalog!
+              sliceNames: ['payroll_only_virtual'],
+              targetKinds: ['payroll_only_kind'],
+              fields: [
+                { key: 'row_id', label: bi('Row ID'), type: 'string' },
+                { key: 'amount', label: bi('Amount'), type: 'number' },
+                { key: 'payroll_secret', label: bi('Payroll Secret'), type: 'string' },
+              ],
+            },
+          ],
+        },
+        dataSourceCatalog: [
+          {
+            key: 'general_ops',
+            label: bi('General Ops'),
+            description: bi('Operating rows'),
+            primaryEntityType: 'ledger',
+            sliceName: 'general_only',
+            targetKind: 'ledger_row',
+            permissionDataSourceKey: 'general_ops',
+            sliceFieldExclusionMap: {
+              row_detail: { row_id: ['row_id'], amount: ['amount'] },
+            },
+            fields: [
+              { key: 'row_id', label: bi('Row ID'), type: 'string', filterable: true, sortable: true },
+              { key: 'amount', label: bi('Amount'), type: 'currency', filterable: true, sortable: true },
+            ],
+          },
+          {
+            key: 'payroll_ops',
+            label: bi('Payroll Ops'),
+            description: bi('Payroll rows mapped to row_detail ONLY via dataSourceCatalog'),
+            primaryEntityType: 'ledger',
+            sliceName: 'payroll_only_virtual',
+            targetKind: 'payroll_only_kind',
+            permissionDataSourceKey: 'payroll_ops',
+            sliceFieldExclusionMap: {
+              row_detail: { row_id: ['row_id'], payroll_secret: ['payroll_secret'] },
+            },
+            fields: [
+              { key: 'row_id', label: bi('Row ID'), type: 'string', filterable: true, sortable: true },
+              { key: 'payroll_secret', label: bi('Payroll Secret'), type: 'string', filterable: true, sortable: true },
+            ],
+          },
+        ],
+        filterRowsByDataSourcePermissions: ({ dataSourcePermissions, rows }) =>
+          rows.filter((row) => {
+            if (row.record_type === 'operating') {
+              return Boolean(dataSourcePermissions.general_ops?.allowed);
+            }
+            if (row.record_type === 'payroll') {
+              if (!dataSourcePermissions.payroll_ops?.allowed) {
+                return false;
+              }
+              if (dataSourcePermissions.payroll_ops.mode === 'expression') {
+                return Number(row.amount) <= 5000;
+              }
+              return true;
+            }
+            return false;
+          }),
+      };
+
+      const cpStore = new InMemoryControlPlaneStore();
+      const authConfig = makeAuthConfig({
+        PLATFORM_ADMIN_SUBJECT_IDS: 'usr_synth_admin',
+      });
+      const srv = await startTestServer({
+        domainExtension,
+        lakeRoot,
+        auth: { config: authConfig, provider: createMockIdentityProvider() },
+        controlPlane: { store: cpStore },
+        cerbos: { config: authConfig.cerbos },
+      });
+
+      try {
+        const baseConfig = createDefaultPermissionsConfig(domainExtension.permissionsCatalog!);
+        await cpStore.savePermissionsConfig(
+          domainId,
+          {
+            ...baseConfig,
+            schemaVersion: 3,
+            roles: [
+              ...(baseConfig.roles ?? []),
+              {
+                id: 'role_cr3',
+                name: 'CR3 Restricted',
+                isBuiltin: false,
+                createdAt: '2026-12-20T00:00:00.000Z',
+                updatedAt: '2026-12-20T00:00:00.000Z',
+              },
+            ],
+            rules: [
+              {
+                id: 'r-cr3',
+                name: 'General open, payroll expression + hide payroll_secret',
+                enabled: true,
+                scope: {
+                  combinator: 'and',
+                  conditions: [{ dimension: 'role', operator: 'in', values: ['role_cr3'] }],
+                },
+                pageConfigs: { ledger: {} },
+                dataSourcePolicies: {
+                  general_ops: { enabled: true, actions: ['read'], recordScope: { kind: 'all' } },
+                  payroll_ops: {
+                    enabled: true,
+                    actions: ['read'],
+                    recordScope: {
+                      kind: 'conditions',
+                      conditionGroup: {
+                        combinator: 'and',
+                        conditions: [
+                          { field: 'amount', operator: 'lte', valueSource: { kind: 'literal', values: ['5000'] } },
+                        ],
+                      },
+                    },
+                    fieldPermissions: { mode: 'custom', readableFields: ['row_id'] },
+                  },
+                },
+                createdAt: '2026-12-20T00:00:00.000Z',
+                updatedAt: '2026-12-20T00:00:00.000Z',
+              },
+            ],
+            loginAllowlist: {
+              mode: 'allowlist',
+              allowedUserIds: ['usr_synth_admin', 'usr_synth_analyst'],
+              allowedEmails: [],
+              allowedDeptIds: [],
+            },
+          },
+          'usr_synth_admin',
+          'seed-cr3',
+        );
+        await cpStore.upsertLoginAllowlistEntry({
+          domainId,
+          entryType: 'user_id',
+          entryValue: 'usr_synth_analyst',
+          actorUserId: 'usr_synth_admin',
+        });
+        await cpStore.setUserRoleAssignment({
+          domainId,
+          userId: 'usr_synth_analyst',
+          roleIds: ['role_cr3'],
+          actorUserId: 'usr_synth_admin',
+        });
+
+        const loginRes = await fetch(`${srv.baseUrl}/api/auth/mock/login`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', origin: srv.baseUrl },
+          body: JSON.stringify({ personaId: 'synth-analyst' }),
+        });
+        assert.equal(loginRes.status, 200);
+        const cookie = cookiePair(extractSetCookies(loginRes), 'bi_sid');
+
+        // 1. [HIGH #1 & MEDIUM-HIGH #3] targetKind-only drilldown with lakeGlob + physical stem 'active_rows'
+        // resolves logical SliceDescriptor.name 'row_detail', detects payroll_ops via dataSourceCatalog,
+        // enforces payroll_ops expression (no PAY-HIGH), AND strips payroll_secret!
+        const ddRes = await fetch(`${srv.baseUrl}/api/analytics/drilldown`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', origin: srv.baseUrl, cookie },
+          body: JSON.stringify({ targetKind: 'ledger_row', includeRows: true }),
+        });
+        assert.equal(ddRes.status, 200, await ddRes.clone().text());
+        const ddBody = (await ddRes.json()) as { scopeMode: string; rows: Record<string, unknown>[] };
+        assert.equal(ddBody.scopeMode, 'scoped');
+        assert.deepEqual(
+          ddBody.rows.map((r) => r.row_id).sort(),
+          ['OP-1', 'PAY-LOW'],
+          'PAY-HIGH must be filtered by dataSourceCatalog-mapped payroll_ops expression even when declarative Cerbos exists',
+        );
+        for (const row of ddBody.rows) {
+          assert.equal('payroll_secret' in row, false, 'Logical SliceDescriptor.name row_detail must strip payroll_secret despite lakeGlob/active_rows stem');
+        }
+
+        // 2. [HIGH #1] GET /api/datasets/manifest + GET /slices/* also prunes dataSourceCatalog-mapped payroll_ops
+        const manifestRes = await fetch(`${srv.baseUrl}/api/datasets/manifest`, {
+          headers: { cookie },
+        });
+        assert.equal(manifestRes.status, 200, await manifestRes.clone().text());
+        const manifestBody = (await manifestRes.json()) as {
+          slices: Array<{ name: string; url: string }>;
+        };
+        const sliceEntry = manifestBody.slices.find((s) => s.name === 'row_detail');
+        assert.ok(sliceEntry, 'Manifest must contain row_detail');
+        const sliceRes = await fetch(`${srv.baseUrl}${sliceEntry.url}`, {
+          headers: { cookie },
+        });
+        assert.equal(sliceRes.status, 200, await sliceRes.clone().text());
+        const sliceJson = (await sliceRes.json()) as { rows: Record<string, unknown>[] };
+        assert.deepEqual(
+          sliceJson.rows.map((r) => r.row_id).sort(),
+          ['OP-1', 'PAY-LOW'],
+          'GET /slices/* must prune PAY-HIGH via dataSourceCatalog-mapped payroll_ops',
+        );
+        for (const row of sliceJson.rows) {
+          assert.equal('payroll_secret' in row, false, 'GET /slices/* must exclude payroll_secret');
+        }
+      } finally {
+        await srv.close();
+      }
+
+      // 3. [MEDIUM #4 & HIGH #2 & LOW #3] Pure V3 MCP executor checks:
+      // - findMatchingMcpDataSources infers targetKind from domainExtension.slices
+      // - Declarative JSON slice tool enforces matchesSyntheticScope WITHOUT custom filterRowsByDataSourcePermissions
+      // - readSliceRows enforces matchesSyntheticScope unconditionally (untagged rows fail closed in production/real)
+      //   AND paginates post-filter without premature truncation across pages
+      // - authorizeMcpTool returns allowed:false when readableFields is empty
+      const pureV3Ext: ApiDomainExtension = {
+        domainId,
+        slices: [
+          {
+            name: 'row_detail',
+            lakeArtifact: 'dwd/active_rows.json',
+            wave: 2,
+            layer: 'layer2_row',
+            cerbosResource: 'ledger_row',
+            cerbosAction: 'view_detail',
+            targetKind: 'ledger_row',
+            orderBy: ['row_id'],
+          },
+        ],
+        columnWhitelists: domainExtension.columnWhitelists,
+        permissionsCatalog: {
+          pages: [{ id: 'ledger', group: 'detail', label: bi('Ledger') }],
+          departmentOptions: [],
+          dataSources: [
+            {
+              key: 'tk_only_ledger',
+              label: bi('TargetKind-Only Ledger'),
+              // Deliberately OMIT sliceNames -> only binds via targetKinds!
+              targetKinds: ['ledger_row'],
+              fields: [
+                { key: 'row_id', label: bi('Row ID'), type: 'string' },
+                { key: 'amount', label: bi('Amount'), type: 'number' },
+              ],
+            },
+          ],
+        },
+        mcpTools: [
+          {
+            name: 'decl_no_target_kind',
+            description: 'Declarative slice tool without explicit targetKind',
+            readOnly: true,
+            sliceName: 'row_detail',
+          },
+          {
+            name: 'paged_reader',
+            description: 'Paginates readSliceRows 1 row at a time',
+            readOnly: true,
+            dataSourceKey: 'tk_only_ledger',
+            sliceName: 'row_detail',
+            async execute(_args, ctx) {
+              const all: Record<string, unknown>[] = [];
+              let offset = 0;
+              while (true) {
+                const page = await ctx.readSliceRows('row_detail', { offset, limit: 1 });
+                if (page.length === 0) break;
+                all.push(...page);
+                if (page.length < 1) break;
+                offset += page.length;
+              }
+              return { rows: all };
+            },
+          },
+        ],
+      };
+
+      const matchedViaInferredTk = findMatchingMcpDataSources(
+        { sliceName: 'row_detail' },
+        pureV3Ext,
+      );
+      assert.deepEqual(
+        matchedViaInferredTk.map((d) => d.key),
+        ['tk_only_ledger'],
+        'findMatchingMcpDataSources must infer targetKind from domainExtension.slices',
+      );
+
+      const purePdp = new V3PermissionsPdp({
+        catalog: pureV3Ext.permissionsCatalog,
+        slices: pureV3Ext.slices,
+        columnWhitelists: pureV3Ext.columnWhitelists,
+      });
+      const pureAuthorizer = new TwoLayerAuthorizer(purePdp);
+      const pureRegistry = createMcpToolRegistry(pureV3Ext);
+
+      // 3a. Denied targetKinds-only dataSource blocks decl_no_target_kind via authorizeMcpTool
+      const deniedTkPrincipal = makePrincipal({
+        id: 'u_denied_tk',
+        roles: ['platform_user'],
+        dsPerms: { tk_only_ledger: { allowed: false, mode: 'denied', allowedValues: [] } },
+      });
+      const deniedTkAuthz = await authorizeMcpTool({
+        tool: pureV3Ext.mcpTools![0]!,
+        domainExtension: pureV3Ext,
+        principal: deniedTkPrincipal,
+        authorizer: pureAuthorizer,
+        cerbosService: purePdp,
+      });
+      assert.equal(deniedTkAuthz.allowed, false);
+
+      // 3b. [LOW #3] Empty readableFields fails closed in authorizeMcpTool (so tools/list matches tools/call)
+      const emptyFieldsPrincipal = makePrincipal({
+        id: 'u_empty_fields',
+        roles: ['platform_user'],
+        dsPerms: {
+          tk_only_ledger: {
+            allowed: true,
+            mode: 'all',
+            allowedValues: ['*'],
+            fieldPermissions: { mode: 'custom', readableFields: [] },
+          },
+        },
+      });
+      const emptyFieldsAuthz = await authorizeMcpTool({
+        tool: pureV3Ext.mcpTools![1]!,
+        domainExtension: pureV3Ext,
+        principal: emptyFieldsPrincipal,
+        authorizer: pureAuthorizer,
+        cerbosService: purePdp,
+      });
+      assert.equal(emptyFieldsAuthz.allowed, false, 'authorizeMcpTool must deny tools with zero readable fields');
+
+      // 3c. Pure V3 declarative JSON slice tool enforces matchesSyntheticScope (no custom hook!)
+      const synthUser = makePrincipal({
+        id: 'u_synth_v3',
+        roles: ['platform_user'],
+        isSynthetic: true,
+        env: 'production',
+        dsPerms: {
+          tk_only_ledger: {
+            allowed: true,
+            mode: 'all',
+            allowedValues: ['*'],
+            fieldPermissions: { mode: 'custom', readableFields: ['row_id'] },
+          },
+        },
+      });
+      const dummyV3Session: PlatformSession = {
+        sessionId: 'sess-cr3-v3',
+        providerId: 'oidc',
+        clientType: 'MCP',
+        deviceCodeId: 'dc-cr3',
+        user: {
+          userId: 'u_synth_v3',
+          displayName: 'V3 User',
+          departmentId: 'DEPT_A',
+          ancestorDeptIds: ['DEPT_A'],
+          roles: ['platform_user'],
+          activeSecurityEpoch: 1,
+          permVersion: 1,
+          isSynthetic: true,
+        },
+        status: 'active',
+        securityEpoch: 1,
+        permVersion: 1,
+        permHash: 'ph-cr3',
+        createdAtMs: Date.now(),
+        expiresAtMs: Date.now() + 60_000,
+      };
+      const declRes = await executeMcpTool({
+        toolName: 'decl_no_target_kind',
+        args: {},
+        registry: pureRegistry,
+        domainExtension: pureV3Ext,
+        session: dummyV3Session,
+        orgStore: new InMemoryOrgDirectoryStore(),
+        cerbosRuntimeEnv: 'production',
+        authorizer: pureAuthorizer,
+        cerbosService: purePdp,
+        principalOverride: synthUser,
+        lakeRoot,
+        dataVersion: version,
+        maxRows: 100,
+      });
+      assert.equal(declRes.allowed, true);
+      if (declRes.allowed) {
+        const rows = (declRes.result.data as { rows: Record<string, unknown>[] }).rows;
+        assert.deepEqual(
+          rows.map((r) => r.row_id).sort(),
+          ['OP-1', 'PAY-HIGH', 'PAY-LOW'],
+          'Pure V3 declarative tool must exclude REAL-1, REAL-2, and UNTAGGED-1 in production',
+        );
+      }
+
+      // 3d. Multi-page readSliceRows with real user in production excludes synthetic & untagged rows
+      // AND returns BOTH REAL-1 and REAL-2 across 1-row pages without premature truncation!
+      const realProdPrincipal = makePrincipal({
+        id: 'u_real_prod',
+        roles: ['platform_user'],
+        isSynthetic: false,
+        env: 'production',
+        dsPerms: {
+          tk_only_ledger: {
+            allowed: true,
+            mode: 'all',
+            allowedValues: ['*'],
+            fieldPermissions: { mode: 'custom', readableFields: ['row_id'] },
+          },
+        },
+      });
+      const pagedRes = await executeMcpTool({
+        toolName: 'paged_reader',
+        args: {},
+        registry: pureRegistry,
+        domainExtension: pureV3Ext,
+        session: {
+          ...dummyV3Session,
+          user: { ...dummyV3Session.user, userId: 'u_real_prod', isSynthetic: false },
+        },
+        orgStore: new InMemoryOrgDirectoryStore(),
+        cerbosRuntimeEnv: 'production',
+        authorizer: pureAuthorizer,
+        cerbosService: purePdp,
+        principalOverride: realProdPrincipal,
+        lakeRoot,
+        dataVersion: version,
+        maxRows: 100,
+      });
+      assert.equal(pagedRes.allowed, true);
+      if (pagedRes.allowed) {
+        const rows = (pagedRes.result.data as { rows: Record<string, unknown>[] }).rows;
+        assert.deepEqual(
+          rows.map((r) => r.row_id),
+          ['REAL-1', 'REAL-2'],
+          'readSliceRows must exclude synthetic & untagged rows and paginate surviving rows cleanly without truncation',
+        );
       }
     } finally {
       rmSync(lakeRoot, { recursive: true, force: true });

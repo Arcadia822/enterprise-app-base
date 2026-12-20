@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { describe, test } from 'node:test';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
@@ -1014,6 +1015,152 @@ describe('domains/_template SPI, policies, MCP tools, and analytics bridge', () 
     assert.equal(deniedRes.allowed, false);
     if (!deniedRes.allowed) {
       assert.equal(deniedRes.reason, 'policy_denied');
+    }
+
+    // 3. query_template_summary projects Zero-Parquet OLTP fallback rows to readableFields (no metric_total / attribution_dept leak)
+    const summaryCustomPerms = {
+      isAdmin: false,
+      pages: { overview: {}, records: {} },
+      dataSources: {
+        work_items: {
+          allowed: true,
+          mode: 'all' as const,
+          allowedValues: ['*'],
+          allowedActions: ['read' as const],
+          fieldPermissions: {
+            mode: 'custom' as const,
+            readableFields: ['biz_month', 'record_count'],
+          },
+        },
+      },
+    };
+    const summaryCustomPrincipal = buildPrincipal({
+      id: 'usr_tpl_summary_scoped',
+      roles: ['platform_user'],
+      attr: {
+        status: 'active',
+        is_synthetic: true,
+        dept_ids: ['DEPT_NORTH'],
+        allowed_dept_ids: ['DEPT_NORTH'],
+        allowed_agg_dept_ids: ['DEPT_NORTH'],
+        allow_detail_drilldown: true,
+        custom: {
+          dataSourcePermissions: summaryCustomPerms.dataSources,
+        },
+      },
+    });
+    const summaryOltpRes = await executeMcpTool({
+      toolName: 'query_template_summary',
+      args: {},
+      registry,
+      domainExtension: templateApiExtension,
+      session,
+      orgStore,
+      cerbosRuntimeEnv: 'ops-staging',
+      authorizer,
+      cerbosService: pdp,
+      principalOverride: summaryCustomPrincipal,
+      effectivePermissions: summaryCustomPerms as never,
+      lakeRoot: resolve(import.meta.dirname, '.nonexistent-lake'),
+      dataVersion: 'uninitialized',
+      maxRows: 100,
+    });
+    assert.equal(summaryOltpRes.allowed, true);
+    if (summaryOltpRes.allowed) {
+      const rows = (summaryOltpRes.result.data as { rows: Record<string, unknown>[] }).rows;
+      assert.ok(rows.length > 0, 'OLTP summary fallback should return projected rows');
+      for (const row of rows) {
+        assert.deepEqual(Object.keys(row).sort(), ['biz_month', 'record_count']);
+        assert.equal('metric_total' in row, false, 'metric_total must not leak on OLTP fallback');
+        assert.equal('attribution_dept' in row, false, 'attribution_dept must not leak on OLTP fallback');
+        assert.equal('is_synthetic' in row, false, 'is_synthetic must not leak on OLTP fallback');
+      }
+    }
+
+    // 4. query_template_summary on lake slice with manual DEPT_NORTH V3 RLS + readableFields:['biz_month','record_count']
+    // preserves DEPT_NORTH rows (excluding DEPT_SOUTH) even though attribution_dept is stripped from readableFields!
+    const tmpLakeRoot = mkdtempSync(join(tmpdir(), 'tpl-summary-rls-'));
+    try {
+      const lakeDir = join(tmpLakeRoot, 'template-demo', 'lake', 'v=v-summary-test', 'ads');
+      mkdirSync(lakeDir, { recursive: true });
+      writeFileSync(
+        join(lakeDir, 'summary_cube.json'),
+        JSON.stringify({
+          rows: [
+            {
+              biz_month: '2026-11',
+              attribution_dept: 'DEPT_NORTH',
+              record_count: 11,
+              metric_total: 1100,
+              is_synthetic: true,
+            },
+            {
+              biz_month: '2026-12',
+              attribution_dept: 'DEPT_SOUTH',
+              record_count: 22,
+              metric_total: 2200,
+              is_synthetic: true,
+            },
+          ],
+        }),
+      );
+      const scopedSummaryPerms = {
+        isAdmin: false,
+        pages: { overview: {}, records: {} },
+        dataSources: {
+          work_items: {
+            allowed: true,
+            mode: 'manual' as const,
+            allowedValues: ['DEPT_NORTH'],
+            allowedActions: ['read' as const],
+            fieldPermissions: {
+              mode: 'custom' as const,
+              readableFields: ['biz_month', 'record_count'],
+            },
+          },
+        },
+      };
+      const scopedSummaryPrincipal = buildPrincipal({
+        id: 'usr_tpl_summary_north',
+        roles: ['platform_user'],
+        attr: {
+          status: 'active',
+          is_synthetic: true,
+          dept_ids: ['DEPT_NORTH'],
+          allowed_dept_ids: ['DEPT_NORTH'],
+          allowed_agg_dept_ids: ['DEPT_NORTH'],
+          allow_detail_drilldown: true,
+          custom: {
+            dataSourcePermissions: scopedSummaryPerms.dataSources,
+          },
+        },
+      });
+      const summaryLakeRes = await executeMcpTool({
+        toolName: 'query_template_summary',
+        args: {},
+        registry,
+        domainExtension: templateApiExtension,
+        session,
+        orgStore,
+        cerbosRuntimeEnv: 'ops-staging',
+        authorizer,
+        cerbosService: pdp,
+        principalOverride: scopedSummaryPrincipal,
+        effectivePermissions: scopedSummaryPerms as never,
+        lakeRoot: tmpLakeRoot,
+        dataVersion: 'v-summary-test',
+        maxRows: 100,
+      });
+      assert.equal(summaryLakeRes.allowed, true);
+      if (summaryLakeRes.allowed) {
+        const rows = (summaryLakeRes.result.data as { rows: Record<string, unknown>[] }).rows;
+        assert.equal(rows.length, 1, 'DEPT_NORTH summary row must survive V3 RLS when attribution_dept is stripped');
+        assert.equal(rows[0]!.biz_month, '2026-11');
+        assert.equal(rows[0]!.record_count, 11);
+        assert.deepEqual(Object.keys(rows[0]!).sort(), ['biz_month', 'record_count']);
+      }
+    } finally {
+      rmSync(tmpLakeRoot, { recursive: true, force: true });
     }
   });
 });

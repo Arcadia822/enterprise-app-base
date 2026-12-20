@@ -833,6 +833,7 @@ async function resolveDataSourceAuthorization(
       hasActiveDataSourceExpressions(dsPerms, {
         activeDataSourceKey: permKey,
         catalog: runtime.domainExtension.permissionsCatalog,
+        dataSourceCatalog: runtime.domainExtension.dataSourceCatalog,
         sliceName: ds.sliceName,
         targetKind,
         layer: 'layer2_row',

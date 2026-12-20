@@ -1378,8 +1378,28 @@ export async function handleAuthSessionRoutes(input: PlatformRouteRequest): Prom
           return;
         }
 
-        if (persisted && persisted.status === 'active' && sessionBridge) {
-          session = await sessionBridge.hydrateSession(persisted);
+        if (persisted && persisted.status === 'active') {
+          if (persisted.expiresAtMs <= currentTimeMs) {
+            sendError(res, 401, 'AUTH_REQUIRED', 'Session expired');
+            return;
+          }
+          if (persisted.securityEpoch !== epochState.globalEpoch) {
+            sendError(
+              res,
+              403,
+              epochState.killSwitchActive ? 'KILL_SWITCH_ACTIVE' : 'SESSION_REVOKED',
+              'Security epoch mismatch',
+              'PURGE_LOCAL_CACHE',
+              clearCookieHeaders,
+            );
+            return;
+          }
+          if (sessionBridge) {
+            session = await sessionBridge.hydrateSession(persisted);
+          } else {
+            sendError(res, 401, 'AUTH_REQUIRED', 'Session not found');
+            return;
+          }
         } else {
           sendError(res, 401, 'AUTH_REQUIRED', 'Session not found');
           return;
@@ -1669,6 +1689,7 @@ export async function handleAuthSessionRoutes(input: PlatformRouteRequest): Prom
             !cerbosService.hasDeclarativePolicyForResource(targetKind);
           const hasExpr = hasActiveDataSourceExpressions(dsPerms, {
             catalog,
+            dataSourceCatalog: domainExtension.dataSourceCatalog,
             targetKind,
             layer: 'layer2_row',
           });
@@ -1701,12 +1722,14 @@ export async function handleAuthSessionRoutes(input: PlatformRouteRequest): Prom
         const nextSlices = authzResult.slices.map((slice) => {
           const hasExpr = hasActiveDataSourceExpressions(dsPerms, {
             catalog,
+            dataSourceCatalog: domainExtension.dataSourceCatalog,
             sliceName: slice.name,
             targetKind: slice.targetKind,
             layer: slice.layer,
           });
           const hasScoped = hasScopedDataSourcePolicy(dsPerms, {
             catalog,
+            dataSourceCatalog: domainExtension.dataSourceCatalog,
             sliceName: slice.name,
             targetKind: slice.targetKind,
             layer: slice.layer,
@@ -1754,7 +1777,14 @@ export async function handleAuthSessionRoutes(input: PlatformRouteRequest): Prom
         });
 
         let nextLayer1 = authzResult.layer1;
-        if (!anyLayer2ActiveExpr && hasActiveDataSourceExpressions(dsPerms, { catalog, layer: 'layer2_row' })) {
+        if (
+          !anyLayer2ActiveExpr &&
+          hasActiveDataSourceExpressions(dsPerms, {
+            catalog,
+            dataSourceCatalog: domainExtension.dataSourceCatalog,
+            layer: 'layer2_row',
+          })
+        ) {
           anyLayer2ActiveExpr = true;
         }
         if (anyLayer2ActiveExpr) {

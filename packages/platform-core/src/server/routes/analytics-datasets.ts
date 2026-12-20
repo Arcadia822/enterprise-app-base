@@ -320,12 +320,14 @@ export async function handleAnalyticsDatasetRoutes(input: PlatformRouteRequest):
             const hasActiveExpr =
               hasActiveDataSourceExpressions(dsPerms, {
                 catalog,
+                dataSourceCatalog: domainExtension.dataSourceCatalog,
                 sliceName: desc.name,
                 targetKind: desc.targetKind,
                 layer: sliceAuthz.layer,
               }) ||
               hasScopedDataSourcePolicy(dsPerms, {
                 catalog,
+                dataSourceCatalog: domainExtension.dataSourceCatalog,
                 sliceName: desc.name,
                 targetKind: desc.targetKind,
                 layer: sliceAuthz.layer,
@@ -1343,12 +1345,14 @@ export async function handleAnalyticsDatasetRoutes(input: PlatformRouteRequest):
               (d) =>
                 hasActiveDataSourceExpressions(dsPermsForSlice, {
                   catalog,
+                  dataSourceCatalog: domainExtension.dataSourceCatalog,
                   sliceName: d.name,
                   targetKind: d.targetKind,
                   layer: isLayer2SliceDescriptor(d) ? 'layer2_row' : 'layer1_summary',
                 }) ||
                 hasScopedDataSourcePolicy(dsPermsForSlice, {
                   catalog,
+                  dataSourceCatalog: domainExtension.dataSourceCatalog,
                   sliceName: d.name,
                   targetKind: d.targetKind,
                   layer: isLayer2SliceDescriptor(d) ? 'layer2_row' : 'layer1_summary',
@@ -1476,14 +1480,15 @@ export async function handleAnalyticsDatasetRoutes(input: PlatformRouteRequest):
               hasSavedExpressionRuleForLayer1Slice = true;
             }
             const targetedDsKeys = new Set<string>();
-            for (const ds of catalog.dataSources) {
-              if (
-                matchingDescriptors.some(
-                  (d) =>
-                    (ds.sliceNames && ds.sliceNames.includes(d.name)) ||
-                    (ds.targetKinds && ds.targetKinds.includes(d.targetKind)),
-                )
-              ) {
+            for (const d of matchingDescriptors) {
+              const matchedForDesc = resolveMatchingCatalogDataSources({
+                catalog,
+                dataSourceCatalog: domainExtension.dataSourceCatalog,
+                sliceName: d.name,
+                targetKind: d.targetKind,
+                layer: isLayer2SliceDescriptor(d) ? 'layer2_row' : 'layer1_summary',
+              });
+              for (const ds of matchedForDesc) {
                 targetedDsKeys.add(ds.key);
               }
             }
@@ -1663,12 +1668,14 @@ export async function handleAnalyticsDatasetRoutes(input: PlatformRouteRequest):
                 const descHasExpr =
                   hasActiveDataSourceExpressions(dsPermsForSlice, {
                     catalog,
+                    dataSourceCatalog: domainExtension.dataSourceCatalog,
                     sliceName: desc.name,
                     targetKind: desc.targetKind,
                     layer: descLayer,
                   }) ||
                   hasScopedDataSourcePolicy(dsPermsForSlice, {
                     catalog,
+                    dataSourceCatalog: domainExtension.dataSourceCatalog,
                     sliceName: desc.name,
                     targetKind: desc.targetKind,
                     layer: descLayer,
@@ -2554,7 +2561,7 @@ export async function handleAnalyticsDatasetRoutes(input: PlatformRouteRequest):
               isTargetDsWildcard ||
               result.plan.kind === 'KIND_ALWAYS_ALLOWED' ||
               result.plan.kind === 'ALWAYS_ALLOWED');
-          const scopeMode: DetailDrilldownScope = isAllScope ? 'all' : 'scoped';
+          let scopeMode: DetailDrilldownScope = isAllScope ? 'all' : 'scoped';
 
           let rows: readonly unknown[] = [];
           let totalCount = 0;
@@ -2572,12 +2579,37 @@ export async function handleAnalyticsDatasetRoutes(input: PlatformRouteRequest):
                 readonly sliceName?: string;
               }> = [];
               const candidatePathsSeen = new Set<string>();
+              const resolveLogicalSliceNameForPath = (
+                artifactPath: string,
+                fallbackName?: string,
+              ): string | undefined => {
+                const stem = stripArtifactExtension(artifactPath);
+                const exactTargetMatch = domainSlices.find(
+                  (s) =>
+                    s.targetKind === targetKind &&
+                    (s.lakeArtifact === artifactPath ||
+                      stripArtifactExtension(s.lakeArtifact) === stem),
+                );
+                if (exactTargetMatch) {
+                  return exactTargetMatch.name;
+                }
+                const anySliceMatch = domainSlices.find(
+                  (s) =>
+                    s.lakeArtifact === artifactPath ||
+                    stripArtifactExtension(s.lakeArtifact) === stem,
+                );
+                if (anySliceMatch) {
+                  return anySliceMatch.name;
+                }
+                return fallbackName;
+              };
               const addCandidate = (p: string | undefined, candidateSliceName?: string): void => {
                 if (p && !candidatePathsSeen.has(p)) {
                   candidatePathsSeen.add(p);
+                  const logicalSliceName = resolveLogicalSliceNameForPath(p, candidateSliceName);
                   candidates.push({
                     path: p,
-                    ...(candidateSliceName !== undefined ? { sliceName: candidateSliceName } : {}),
+                    ...(logicalSliceName !== undefined ? { sliceName: logicalSliceName } : {}),
                   });
                 }
               };
@@ -2588,7 +2620,8 @@ export async function handleAnalyticsDatasetRoutes(input: PlatformRouteRequest):
                 const stem = stripArtifactExtension(stemOrPath);
                 for (const item of artifacts) {
                   if (item.path === stemOrPath || stripArtifactExtension(item.path) === stem) {
-                    const resolvedName = candidateSliceName ?? item.name;
+                    const resolvedName =
+                      candidateSliceName ?? resolveLogicalSliceNameForPath(item.path, item.name);
                     if (options.slicePruner) {
                       addCandidate(item.alternates?.parquet?.path, resolvedName);
                       if (item.format === 'parquet') {
@@ -2616,12 +2649,14 @@ export async function handleAnalyticsDatasetRoutes(input: PlatformRouteRequest):
                 candidateSliceName?: string,
               ): void => {
                 const stem = stripArtifactExtension(artifactPath);
+                const resolvedName =
+                  candidateSliceName ?? resolveLogicalSliceNameForPath(artifactPath);
                 if (options.slicePruner) {
-                  addCandidate(`${stem}.parquet`, candidateSliceName);
-                  addCandidate(`${stem}.json`, candidateSliceName);
+                  addCandidate(`${stem}.parquet`, resolvedName);
+                  addCandidate(`${stem}.json`, resolvedName);
                 } else {
-                  addCandidate(`${stem}.json`, candidateSliceName);
-                  addCandidate(`${stem}.parquet`, candidateSliceName);
+                  addCandidate(`${stem}.json`, resolvedName);
+                  addCandidate(`${stem}.parquet`, resolvedName);
                 }
               };
 
@@ -2633,6 +2668,7 @@ export async function handleAnalyticsDatasetRoutes(input: PlatformRouteRequest):
                 addStemFromManifest(sliceDesc.lakeArtifact, sliceDesc.name);
                 addStemFallbacks(sliceDesc.lakeArtifact, sliceDesc.name);
               } else {
+                const mcpCatalogEntries = domainExtension.dataSourceCatalog ?? [];
                 for (const matchedDs of matchedDataSources) {
                   if (
                     !isGuestCaller &&
@@ -2642,20 +2678,44 @@ export async function handleAnalyticsDatasetRoutes(input: PlatformRouteRequest):
                   ) {
                     continue;
                   }
-                  if (matchedDs.sliceNames && matchedDs.sliceNames.length > 0) {
-                    for (const preferredSliceName of matchedDs.sliceNames) {
-                      const s = domainSlices.find(
-                        (desc) => desc.name === preferredSliceName && desc.targetKind === targetKind,
-                      );
-                      if (s) {
-                        const byName = artifacts.find((a) => a.name === s.name);
-                        if (byName) {
-                          addStemFromManifest(byName.path, s.name);
-                        }
-                        addStemFromManifest(s.lakeArtifact, s.name);
-                        addStemFallbacks(s.lakeArtifact, s.name);
+                  const preferredNames = new Set<string>(matchedDs.sliceNames ?? []);
+                  for (const mcpDs of mcpCatalogEntries) {
+                    if (
+                      mcpDs.key === matchedDs.key ||
+                      mcpDs.permissionDataSourceKey === matchedDs.key
+                    ) {
+                      if (mcpDs.sliceName) preferredNames.add(mcpDs.sliceName);
+                      if (mcpDs.fallbackSliceName) preferredNames.add(mcpDs.fallbackSliceName);
+                      for (const extra of mcpDs.additionalSliceNames ?? []) {
+                        if (extra) preferredNames.add(extra);
+                      }
+                      for (const mappedSlice of Object.keys(mcpDs.sliceFieldExclusionMap ?? {})) {
+                        if (mappedSlice) preferredNames.add(mappedSlice);
                       }
                     }
+                  }
+                  for (const preferredSliceName of preferredNames) {
+                    const s = domainSlices.find(
+                      (desc) => desc.name === preferredSliceName && desc.targetKind === targetKind,
+                    );
+                    if (s) {
+                      const byName = artifacts.find((a) => a.name === s.name);
+                      if (byName) {
+                        addStemFromManifest(byName.path, s.name);
+                      }
+                      addStemFromManifest(s.lakeArtifact, s.name);
+                      addStemFallbacks(s.lakeArtifact, s.name);
+                    }
+                  }
+                }
+                for (const s of domainSlices) {
+                  if (isLayer2SliceDescriptor(s) && s.targetKind === targetKind) {
+                    const byName = artifacts.find((a) => a.name === s.name);
+                    if (byName) {
+                      addStemFromManifest(byName.path, s.name);
+                    }
+                    addStemFromManifest(s.lakeArtifact, s.name);
+                    addStemFallbacks(s.lakeArtifact, s.name);
                   }
                 }
                 const lakeGlob = domainExtension.drilldownConfig?.lakeGlob;
@@ -2669,19 +2729,12 @@ export async function handleAnalyticsDatasetRoutes(input: PlatformRouteRequest):
                     );
                     for (const item of artifacts) {
                       if (globRegex.test(item.path)) {
-                        addStemFromManifest(item.path, item.name);
+                        addStemFromManifest(
+                          item.path,
+                          resolveLogicalSliceNameForPath(item.path, item.name),
+                        );
                       }
                     }
-                  }
-                }
-                for (const s of domainSlices) {
-                  if (isLayer2SliceDescriptor(s) && s.targetKind === targetKind) {
-                    const byName = artifacts.find((a) => a.name === s.name);
-                    if (byName) {
-                      addStemFromManifest(byName.path, s.name);
-                    }
-                    addStemFromManifest(s.lakeArtifact, s.name);
-                    addStemFallbacks(s.lakeArtifact, s.name);
                   }
                 }
               }
@@ -2706,10 +2759,40 @@ export async function handleAnalyticsDatasetRoutes(input: PlatformRouteRequest):
                   continue;
                 }
 
+                const candidateMatchedDataSources =
+                  candidateSliceName !== sliceDesc?.name
+                    ? resolveMatchingCatalogDataSources({
+                        catalog,
+                        dataSourceCatalog: domainExtension.dataSourceCatalog,
+                        sliceName: candidateSliceName,
+                        targetKind,
+                        layer: 'layer2_row',
+                      })
+                    : matchedDataSources;
+                if (
+                  candidateSliceName !== sliceDesc?.name &&
+                  !isGuestCaller &&
+                  !isAdminCaller &&
+                  dsPerms &&
+                  candidateMatchedDataSources.length > 0 &&
+                  candidateMatchedDataSources.every((ds) =>
+                    isEffectiveDataSourcePermDenied(dsPerms[ds.key]),
+                  )
+                ) {
+                  sawDeniedCandidate = true;
+                  continue;
+                }
+                const candidateActiveDataSourceKey =
+                  candidateSliceName !== sliceDesc?.name
+                    ? candidateMatchedDataSources.length === 1
+                      ? candidateMatchedDataSources[0]!.key
+                      : undefined
+                    : activeDataSourceKey;
+
                 const candidateColPerms =
                   candidateSliceName !== sliceDesc?.name
                     ? resolveAllowedColumnsForSlice(extractedDsPerms, {
-                        activeDataSourceKey,
+                        activeDataSourceKey: candidateActiveDataSourceKey,
                         catalog,
                         dataSourceCatalog: domainExtension.dataSourceCatalog,
                         sliceName: candidateSliceName,
@@ -2723,20 +2806,43 @@ export async function handleAnalyticsDatasetRoutes(input: PlatformRouteRequest):
                   continue;
                 }
 
+                const candidateHasActiveExpr =
+                  candidateSliceName !== sliceDesc?.name
+                    ? hasActiveDataSourceExpressions(extractedDsPerms, {
+                        catalog,
+                        dataSourceCatalog: domainExtension.dataSourceCatalog,
+                        activeDataSourceKey: candidateActiveDataSourceKey,
+                        sliceName: candidateSliceName,
+                        targetKind,
+                        layer: 'layer2_row',
+                      }) ||
+                      hasScopedDataSourcePolicy(extractedDsPerms, {
+                        catalog,
+                        dataSourceCatalog: domainExtension.dataSourceCatalog,
+                        activeDataSourceKey: candidateActiveDataSourceKey,
+                        sliceName: candidateSliceName,
+                        targetKind,
+                        layer: 'layer2_row',
+                        principal: built.principal,
+                      }) ||
+                      drilldownNeedsV3Rls
+                    : hasActiveExpr;
+
                 const candidateWhere =
-                  hasActiveExpr && candidateSliceName !== sliceDesc?.name
+                  candidateHasActiveExpr &&
+                  (candidateSliceName !== sliceDesc?.name || !hasActiveExpr)
                     ? compileEffectiveWhereWithDataSourceExpressions({
                         baseWhere: drilldownBaseWhere,
                         targetKind,
                         sliceName: candidateSliceName,
                         layer: 'layer2_row',
-                        activeDataSourceKey,
+                        activeDataSourceKey: candidateActiveDataSourceKey,
                         principal: built.principal,
                       })
                     : effectiveWhere;
 
                 if (
-                  hasActiveExpr &&
+                  candidateHasActiveExpr &&
                   (!candidateWhere.allowed || candidateWhere.sql.trim() === '1 = 0')
                 ) {
                   sawDeniedCandidate = true;
@@ -2750,7 +2856,7 @@ export async function handleAnalyticsDatasetRoutes(input: PlatformRouteRequest):
                   }
                   let parquetWhere = candidateWhere;
                   if (
-                    hasActiveExpr &&
+                    candidateHasActiveExpr &&
                     typeof options.slicePruner.inspectParquetColumns === 'function'
                   ) {
                     const availableColumns = await options.slicePruner.inspectParquetColumns(
@@ -2761,7 +2867,7 @@ export async function handleAnalyticsDatasetRoutes(input: PlatformRouteRequest):
                       targetKind,
                       sliceName: candidateSliceName,
                       layer: 'layer2_row',
-                      activeDataSourceKey,
+                      activeDataSourceKey: candidateActiveDataSourceKey,
                       principal: built.principal,
                       availableColumns,
                     });
@@ -2810,6 +2916,9 @@ export async function handleAnalyticsDatasetRoutes(input: PlatformRouteRequest):
                       excludeRowColumns(row, candidateColPerms.excludedColumns!),
                     );
                   }
+                  if (candidateHasActiveExpr) {
+                    scopeMode = 'scoped';
+                  }
                   effectiveWhere = parquetWhere;
                   rows = projectedParquetRows;
                   totalCount = queryRes.totalCount;
@@ -2838,13 +2947,13 @@ export async function handleAnalyticsDatasetRoutes(input: PlatformRouteRequest):
                   rawRows,
                   { maxDepth: 32, maxNodes: 512 },
                 );
-                const filtered = hasActiveExpr
+                const filtered = candidateHasActiveExpr
                   ? filterJsonRowsWithDataSourceExpressions({
                       rows: cerbosFiltered,
                       targetKind,
                       sliceName: candidateSliceName,
                       layer: 'layer2_row',
-                      activeDataSourceKey,
+                      activeDataSourceKey: candidateActiveDataSourceKey,
                       principal: built.principal,
                       dataSourcePermissions: extractedDsPerms ?? undefined,
                     })
@@ -2863,6 +2972,9 @@ export async function handleAnalyticsDatasetRoutes(input: PlatformRouteRequest):
                   projected = projected.map((row) =>
                     excludeRowColumns(row, candidateColPerms.excludedColumns!),
                   );
+                }
+                if (candidateHasActiveExpr) {
+                  scopeMode = 'scoped';
                 }
                 effectiveWhere = candidateWhere;
                 totalCount = projected.length;

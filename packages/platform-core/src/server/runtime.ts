@@ -2698,6 +2698,7 @@ export function createPlatformServerRuntime(options: PlatformServerOptions) {
       hasActiveDataSourceExpressions(dsPerms, {
         activeDataSourceKey: input.activeDataSourceKey,
         catalog: getPermissionsCatalog(),
+        dataSourceCatalog: domainExtension.dataSourceCatalog,
         sliceName: input.sliceName,
         targetKind: input.targetKind,
         layer: input.layer,
@@ -2705,6 +2706,7 @@ export function createPlatformServerRuntime(options: PlatformServerOptions) {
       hasScopedDataSourcePolicy(dsPerms, {
         activeDataSourceKey: input.activeDataSourceKey,
         catalog: getPermissionsCatalog(),
+        dataSourceCatalog: domainExtension.dataSourceCatalog,
         sliceName: input.sliceName,
         targetKind: input.targetKind,
         layer: input.layer,
@@ -2775,6 +2777,7 @@ export function createPlatformServerRuntime(options: PlatformServerOptions) {
       hasActiveDataSourceExpressions(dsPerms, {
         activeDataSourceKey: input.activeDataSourceKey,
         catalog: getPermissionsCatalog(),
+        dataSourceCatalog: domainExtension.dataSourceCatalog,
         sliceName: input.sliceName,
         targetKind: input.targetKind,
         layer: input.layer,
@@ -2782,6 +2785,7 @@ export function createPlatformServerRuntime(options: PlatformServerOptions) {
       hasScopedDataSourcePolicy(dsPerms, {
         activeDataSourceKey: input.activeDataSourceKey,
         catalog: getPermissionsCatalog(),
+        dataSourceCatalog: domainExtension.dataSourceCatalog,
         sliceName: input.sliceName,
         targetKind: input.targetKind,
         layer: input.layer,
@@ -2921,6 +2925,7 @@ export function createPlatformServerRuntime(options: PlatformServerOptions) {
             {
               activeDataSourceKey: input.activeDataSourceKey,
               catalog: getPermissionsCatalog(),
+              dataSourceCatalog: domainExtension.dataSourceCatalog,
               sliceName: effectiveSliceName,
               targetKind: input.targetKind,
               layer: input.layer,
@@ -2931,6 +2936,7 @@ export function createPlatformServerRuntime(options: PlatformServerOptions) {
               {
                 activeDataSourceKey: input.activeDataSourceKey,
                 catalog: getPermissionsCatalog(),
+                dataSourceCatalog: domainExtension.dataSourceCatalog,
                 sliceName: effectiveSliceName,
                 targetKind: input.targetKind,
                 layer: input.layer,
