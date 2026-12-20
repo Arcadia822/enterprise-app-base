@@ -2753,17 +2753,79 @@ export function createPlatformServerRuntime(options: PlatformServerOptions) {
     if (!sliceName || !domainExtension.dataSourceCatalog) {
       return undefined;
     }
-    return domainExtension.dataSourceCatalog.find(
+    const matched = domainExtension.dataSourceCatalog.filter(
       (ds) =>
         (ds.sliceName === sliceName ||
           ds.fallbackSliceName === sliceName ||
           Boolean(ds.additionalSliceNames?.includes(sliceName))) &&
-        !ds.permissionDataSourceKey &&
         (typeof ds.authorizeAccess === 'function' ||
           typeof ds.filterRowsByPrincipal === 'function' ||
           typeof ds.filterAllowedFields === 'function' ||
           typeof ds.getParquetValueRemaps === 'function'),
     );
+    if (matched.length === 0) {
+      return undefined;
+    }
+    if (matched.length === 1) {
+      return matched[0];
+    }
+    const base = matched[0]!;
+    const authorizeHooks = matched
+      .map((d) => d.authorizeAccess)
+      .filter((fn): fn is NonNullable<McpStarterDataSourceDescriptor['authorizeAccess']> => typeof fn === 'function');
+    const rowFilterHooks = matched
+      .map((d) => d.filterRowsByPrincipal)
+      .filter(
+        (fn): fn is NonNullable<McpStarterDataSourceDescriptor['filterRowsByPrincipal']> =>
+          typeof fn === 'function',
+      );
+    const fieldFilterHooks = matched
+      .map((d) => d.filterAllowedFields)
+      .filter(
+        (fn): fn is NonNullable<McpStarterDataSourceDescriptor['filterAllowedFields']> =>
+          typeof fn === 'function',
+      );
+    const remapHooks = matched
+      .map((d) => d.getParquetValueRemaps)
+      .filter(
+        (fn): fn is NonNullable<McpStarterDataSourceDescriptor['getParquetValueRemaps']> =>
+          typeof fn === 'function',
+      );
+    return {
+      ...base,
+      ...(authorizeHooks.length > 0
+        ? {
+            authorizeAccess: (ctx) => authorizeHooks.every((fn) => fn(ctx)),
+          }
+        : {}),
+      ...(rowFilterHooks.length > 0
+        ? {
+            filterRowsByPrincipal: (rows, ctx) => {
+              let current = rows;
+              for (const fn of rowFilterHooks) {
+                current = fn(current, ctx);
+              }
+              return current;
+            },
+          }
+        : {}),
+      ...(fieldFilterHooks.length > 0
+        ? {
+            filterAllowedFields: (fields, ctx) => {
+              let current = fields;
+              for (const fn of fieldFilterHooks) {
+                current = fn(current, ctx);
+              }
+              return current;
+            },
+          }
+        : {}),
+      ...(remapHooks.length > 0
+        ? {
+            getParquetValueRemaps: (ctx) => remapHooks.flatMap((fn) => [...fn(ctx)]),
+          }
+        : {}),
+    };
   }
 
   function needsV3RlsWithoutDeclarativePolicy(input: {

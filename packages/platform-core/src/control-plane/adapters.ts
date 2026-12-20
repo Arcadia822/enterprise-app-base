@@ -1225,6 +1225,15 @@ export class ControlPlaneReleasePointerAdapter {
             this.cache.delete(domainId);
           }
         } else {
+          await this.controlPlane.upsertReleasePointer({
+            ...updated,
+            activeVersion: 'uninitialized',
+            previousVersion: null,
+            manifestPath: '',
+            manifestSha256: null,
+            switchedBy: actorUserId,
+            switchedAt: new Date().toISOString(),
+          });
           this.cache.delete(domainId);
         }
       } catch (compensationError) {

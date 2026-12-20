@@ -274,6 +274,7 @@ describe('server-slice-pruner generalized optional missing-column NULL projectio
       'COALESCE(opt_region, $1) = $1',
       'IFNULL(opt_region, $1) = $1',
       'CASE WHEN opt_region IS NULL THEN TRUE ELSE FALSE END',
+      '(NOT (((CASE WHEN opt_region IS NULL THEN NULL ELSE (1 = 0) END)) OR (dept_id = $1)))',
       'opt_region NOT IN ($1)',
       'opt_region <> $1',
       'opt_region != $1',

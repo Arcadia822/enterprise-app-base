@@ -320,7 +320,11 @@ export function compileCerbosPlanToDuckDbWhere(
           throw new InvalidDrilldownFilterError('Right operand of "in" must be an array literal');
         }
         if (ops[1].value.length === 0) {
-          // Empty IN list matches zero rows; avoid passing untyped [] to DuckDB list_contains.
+          // Empty IN list matches zero rows; under compound negation preserve SQL NULL
+          // 3-valued semantics and keep the column referenced for ServerSlicePruner checks.
+          if (inNegation) {
+            return `(CASE WHEN ${colSpec.col} IS NULL THEN NULL ELSE (1 = 0) END)`;
+          }
           return '(1 = 0)';
         }
         for (let i = 0; i < ops[1].value.length; i += 1) {

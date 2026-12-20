@@ -38,7 +38,12 @@ import {
   verifySameOriginPost,
 } from '../src/index.ts';
 import * as guestSessionMod from '../src/auth/guest-session.ts';
+import {
+  splitSqlStatementsForDomainMigration,
+  type TransactionalDomainSqlExecutor,
+} from '../src/data/triple-migrations.ts';
 import { readJsonBody, UnsupportedMediaTypeError } from '../src/server/http-helpers.ts';
+import { createPlatformServerRuntime } from '../src/server/runtime.ts';
 import { matchesKeywordFilter, slimDirectoryUserItem } from '../src/server/sanitizers.ts';
 import { createVercelHandler, restoreVercelRequestUrl } from '../../../apps/api/src/vercel-handler.ts';
 import { discoverApiDomainManifests } from '../../../apps/api/src/domain-registry.ts';
@@ -1378,5 +1383,419 @@ describe('BASE-WAVEC-P2-AUTH regression suite (CARBON-S2-008/009/010/014/016/017
     assert.equal('createGuestSessionId' in guestSessionMod, false);
     assert.equal('parseStatelessGuestSessionId' in guestSessionMod, false);
     assert.equal('buildStatelessGuestSession' in guestSessionMod, false);
+  });
+
+  test('CR-R1 MAJOR-1: splitSqlStatementsForDomainMigration handles dollar-quoting, E-strings, nested comments, and applyDomainTripleMigrations runs atomically', async () => {
+    const complexSql = [
+      '/* outer /* nested ; comment */ still comment */',
+      `DO $$ BEGIN GRANT USAGE ON SCHEMA domain_oltp TO app_domain_rw; END $$;`,
+      `CREATE FUNCTION domain_oltp.fn_sample() RETURNS text LANGUAGE plpgsql AS $fn_body$`,
+      `BEGIN`,
+      `  RETURN E'semi\\';colon''end';`,
+      `END;`,
+      `$fn_body$;`,
+      `CREATE TABLE domain_oltp.sample_ok (id text PRIMARY KEY);`,
+    ].join('\n');
+
+    const stmts = splitSqlStatementsForDomainMigration(complexSql);
+    assert.equal(stmts.length, 3);
+    assert.match(stmts[0]!, /DO \$\$ BEGIN GRANT USAGE ON SCHEMA domain_oltp TO app_domain_rw; END \$\$/);
+    assert.match(stmts[1]!, /\$fn_body\$/);
+    assert.match(stmts[1]!, /E'semi\\';colon''end'/);
+    assert.match(stmts[2]!, /CREATE TABLE domain_oltp\.sample_ok/);
+
+    // Fail-closed on unterminated dollar-quoted block, string literal, or nested block comment
+    assert.throws(
+      () => splitSqlStatementsForDomainMigration('DO $$ BEGIN SELECT 1; END;'),
+      /Unterminated quoted string or dollar-quoted block/,
+    );
+    assert.throws(
+      () => splitSqlStatementsForDomainMigration("SELECT 'unterminated"),
+      /Unterminated quoted string or dollar-quoted block/,
+    );
+    assert.throws(
+      () => splitSqlStatementsForDomainMigration('/* outer /* inner */ SELECT 1;'),
+      /Unterminated block comment/,
+    );
+
+    // Path A: Executor with withTransaction wraps statements + migration record atomically
+    const txEvents: string[] = [];
+    let withTxCalls = 0;
+    const txExecutor: TransactionalDomainSqlExecutor = {
+      async query<Row = Record<string, unknown>>(sql: string) {
+        txEvents.push(`outer:${sql.trim().slice(0, 40)}`);
+        if (/SELECT filename, sha256 FROM domain_oltp\.domain_schema_migrations/i.test(sql)) {
+          return { rows: [] as readonly Row[], rowCount: 0 };
+        }
+        return { rows: [] as readonly Row[], rowCount: 0 };
+      },
+      async withTransaction<T>(fn: (tx: DomainSqlExecutor) => Promise<T>): Promise<T> {
+        withTxCalls += 1;
+        txEvents.push('tx:begin');
+        try {
+          const result = await fn({
+            async query<Row = Record<string, unknown>>(sql: string) {
+              txEvents.push(`tx:${sql.trim().slice(0, 40)}`);
+              return { rows: [] as readonly Row[], rowCount: 0 };
+            },
+          });
+          txEvents.push('tx:commit');
+          return result;
+        } catch (err) {
+          txEvents.push('tx:rollback');
+          throw err;
+        }
+      },
+    };
+    const appliedWithTx = await applyDomainTripleMigrations(txExecutor, {
+      migrations: [
+        {
+          filename: '001_init.sql',
+          sql: complexSql,
+          sha256: createHash('sha256').update(complexSql, 'utf8').digest('hex'),
+        },
+      ],
+    });
+    assert.deepEqual(appliedWithTx.applied, ['001_init.sql']);
+    assert.equal(withTxCalls, 1);
+    assert.ok(txEvents.includes('tx:begin'));
+    assert.ok(txEvents.includes('tx:commit'));
+    assert.ok(txEvents.some((e) => e.startsWith('tx:INSERT INTO domain_oltp.domain_schema_mi')));
+
+    // Path B: Fallback BEGIN / ROLLBACK when a statement fails mid-migration (no partial apply recorded)
+    const fallbackLog: string[] = [];
+    const failingFallbackExecutor: TransactionalDomainSqlExecutor = {
+      async query<Row = Record<string, unknown>>(sql: string) {
+        const trimmed = sql.trim();
+        fallbackLog.push(trimmed);
+        if (/SELECT filename, sha256 FROM domain_oltp\.domain_schema_migrations/i.test(trimmed)) {
+          return { rows: [] as readonly Row[], rowCount: 0 };
+        }
+        if (/FAIL_SECOND_STMT/i.test(trimmed)) {
+          throw new Error('simulated second statement failure');
+        }
+        return { rows: [] as readonly Row[], rowCount: 0 };
+      },
+    };
+    const twoStmtSql =
+      'CREATE TABLE domain_oltp.step1 (id int);\nCREATE TABLE domain_oltp.FAIL_SECOND_STMT (id int);';
+    await assert.rejects(
+      () =>
+        applyDomainTripleMigrations(failingFallbackExecutor, {
+          migrations: [
+            {
+              filename: '002_partial_fail.sql',
+              sql: twoStmtSql,
+              sha256: createHash('sha256').update(twoStmtSql, 'utf8').digest('hex'),
+            },
+          ],
+        }),
+      /simulated second statement failure/,
+    );
+    assert.ok(fallbackLog.includes('BEGIN;'));
+    assert.ok(fallbackLog.includes('ROLLBACK;'));
+    assert.equal(fallbackLog.includes('COMMIT;'), false);
+    assert.equal(
+      fallbackLog.some((s) => /INSERT INTO domain_oltp\.domain_schema_migrations/i.test(s)),
+      false,
+    );
+  });
+
+  test('CR-R1 MAJOR-2: findDataSourceCatalogHookForSlice discovers and composes hooks even when permissionDataSourceKey is set', async () => {
+    const lakeRoot = mkdtempSync(join(tmpdir(), 'wavec-cr1-major2-'));
+    try {
+      const baseExt = createSampleExtension();
+      const dualHookExt: ApiDomainExtension = {
+        ...baseExt,
+        dataSourceCatalog: [
+          {
+            key: 'ds_hook_a',
+            permissionDataSourceKey: 'records',
+            label: bi('Hook A'),
+            description: bi('Primary descriptor with permissionDataSourceKey and hooks'),
+            primaryEntityType: 'record',
+            sliceName: 'summary_cube',
+            targetKind: 'agg_cube',
+            fields: [
+              { key: 'biz_month', label: bi('Month'), type: 'string' },
+              { key: 'dept_id', label: bi('Dept'), type: 'string' },
+              { key: 'secret_col', label: bi('Secret'), type: 'string' },
+            ],
+            authorizeAccess: ({ principal }) => principal.id !== 'usr_blocked_by_a',
+            filterRowsByPrincipal: (rows) => rows.filter((r) => r.dept_id !== 'SECRET_DEPT'),
+            filterAllowedFields: (fields) => fields.filter((f) => f.key !== 'secret_col'),
+            getParquetValueRemaps: () => [
+              { column: 'dept_id', matchValues: ['RAW_A'], replacement: 'MASK_A' },
+            ],
+          },
+          {
+            key: 'ds_hook_b',
+            permissionDataSourceKey: 'records',
+            label: bi('Hook B'),
+            description: bi('Secondary sibling hook on same slice'),
+            primaryEntityType: 'record',
+            sliceName: 'summary_cube',
+            targetKind: 'agg_cube',
+            fields: [
+              { key: 'biz_month', label: bi('Month'), type: 'string' },
+              { key: 'dept_id', label: bi('Dept'), type: 'string' },
+            ],
+            authorizeAccess: ({ principal }) => principal.id !== 'usr_blocked_by_b',
+            filterRowsByPrincipal: (rows) => rows.filter((r) => r.biz_month !== '2099-99'),
+            filterAllowedFields: (fields) => fields.filter((f) => f.key !== 'dept_id'),
+            getParquetValueRemaps: () => [
+              { column: 'dept_id', matchValues: ['RAW_B'], replacement: 'MASK_B' },
+            ],
+          },
+        ],
+      };
+
+      const rt = createPlatformServerRuntime({
+        domainExtension: dualHookExt,
+        lakeRoot,
+        auth: {
+          config: resolveAuthConfigFromEnv({
+            AUTH_PROVIDER: 'mock',
+            AUTH_SESSION_SECRET: TEST_SECRET,
+            AUTH_ALLOWED_ORIGINS: ORIGIN,
+          }),
+        },
+        controlPlane: { statePath: null },
+      });
+
+      const composed = rt.findDataSourceCatalogHookForSlice('summary_cube');
+      assert.ok(composed, 'Descriptor carrying both permissionDataSourceKey and hooks MUST be discovered');
+
+      // authorizeAccess is logical AND across all matching hook descriptors
+      assert.equal(
+        composed.authorizeAccess?.({ principal: makePrincipal('usr_ok'), effectivePermissions: null }),
+        true,
+      );
+      assert.equal(
+        composed.authorizeAccess?.({ principal: makePrincipal('usr_blocked_by_a'), effectivePermissions: null }),
+        false,
+      );
+      assert.equal(
+        composed.authorizeAccess?.({ principal: makePrincipal('usr_blocked_by_b'), effectivePermissions: null }),
+        false,
+      );
+
+      // filterRowsByPrincipal pipes sequentially through both hooks
+      const filteredRows = composed.filterRowsByPrincipal?.(
+        [
+          { biz_month: '2026-01', dept_id: 'DEPT_A' },
+          { biz_month: '2026-01', dept_id: 'SECRET_DEPT' },
+          { biz_month: '2099-99', dept_id: 'DEPT_A' },
+        ],
+        { principal: makePrincipal('usr_ok'), effectivePermissions: null },
+      );
+      assert.deepEqual(filteredRows, [{ biz_month: '2026-01', dept_id: 'DEPT_A' }]);
+
+      // filterAllowedFields intersects sequentially across both hooks
+      const filteredFields = composed.filterAllowedFields?.(
+        [
+          { key: 'biz_month', label: bi('Month'), type: 'string' },
+          { key: 'dept_id', label: bi('Dept'), type: 'string' },
+          { key: 'secret_col', label: bi('Secret'), type: 'string' },
+        ],
+        { principal: makePrincipal('usr_ok'), effectivePermissions: null },
+      );
+      assert.deepEqual(
+        filteredFields?.map((f) => f.key),
+        ['biz_month'],
+      );
+
+      // getParquetValueRemaps concatenates remaps from all matching hooks
+      const remaps = composed.getParquetValueRemaps?.({
+        principal: makePrincipal('usr_ok'),
+        effectivePermissions: null,
+      });
+      assert.deepEqual(remaps, [
+        { column: 'dept_id', matchValues: ['RAW_A'], replacement: 'MASK_A' },
+        { column: 'dept_id', matchValues: ['RAW_B'], replacement: 'MASK_B' },
+      ]);
+    } finally {
+      rmSync(lakeRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('CR-R1 MINOR-1: compileCerbosPlanToDuckDbWhere preserves NULL semantics & column reference for empty IN under compound negation', () => {
+    const whitelist = {
+      ledger_row: {
+        user_id: { col: 'user_id', duckdbType: 'VARCHAR' as const },
+        dept_id: { col: 'dept_id', duckdbType: 'VARCHAR' as const },
+      },
+    };
+    const compiled = compileCerbosPlanToDuckDbWhere(
+      {
+        kind: 'KIND_CONDITIONAL',
+        condition: {
+          expression: {
+            operator: 'not',
+            operands: [
+              {
+                expression: {
+                  operator: 'or',
+                  operands: [
+                    {
+                      expression: {
+                        operator: 'in',
+                        operands: [{ variable: 'request.resource.attr.user_id' }, { value: [] }],
+                      },
+                    },
+                    {
+                      expression: {
+                        operator: 'eq',
+                        operands: [{ variable: 'request.resource.attr.dept_id' }, { value: 'FIN' }],
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          },
+        },
+      },
+      'ledger_row',
+      whitelist,
+    );
+    assert.equal(compiled.allowed, true);
+    assert.match(
+      compiled.sql,
+      /\(CASE WHEN user_id IS NULL THEN NULL ELSE \(1 = 0\) END\)/,
+      `Expected NULL-preserving empty-IN under compound NOT, got: ${compiled.sql}`,
+    );
+
+    // Positive (non-negated) empty IN remains compact (1 = 0)
+    const positiveEmpty = compileCerbosPlanToDuckDbWhere(
+      {
+        kind: 'KIND_CONDITIONAL',
+        condition: {
+          expression: {
+            operator: 'in',
+            operands: [{ variable: 'request.resource.attr.user_id' }, { value: [] }],
+          },
+        },
+      },
+      'ledger_row',
+      whitelist,
+    );
+    assert.equal(positiveEmpty.sql, '(1 = 0)');
+  });
+
+  test('CR-R1 MINOR-2: verifySameOriginPost handles string[] cookie and authorization headers consistently', () => {
+    const arrayCookieNoOrigin = verifySameOriginPost(
+      { headers: { host: 'app.example', cookie: ['bi_sid=signed', 'theme=dark'] } } as unknown as IncomingMessage,
+      ['https://app.example'],
+      { cookieSecure: true },
+    );
+    assert.equal(arrayCookieNoOrigin.ok, false);
+    assert.equal(arrayCookieNoOrigin.reason, 'missing_origin_and_referer');
+
+    const arrayBearerOverridesCookie = verifySameOriginPost(
+      {
+        headers: {
+          host: 'app.example',
+          cookie: ['bi_sid=signed'],
+          authorization: ['Bearer jwt-token'],
+        },
+      } as unknown as IncomingMessage,
+      ['https://app.example'],
+      { cookieSecure: true },
+    );
+    assert.equal(arrayBearerOverridesCookie.ok, true);
+  });
+
+  test('CR-R1 MINOR-3: ControlPlaneReleasePointerAdapter compensates initial v1 promotion when current-pointer.json mirror write fails', async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'wavec-cr1-minor3-'));
+    try {
+      const store = new InMemoryControlPlaneStore();
+      const memStorage = new InMemoryObjectStorageAdapter({ bucket: 'test-bucket' });
+      const fileStore = new FileReleasePointerStore(tmpDir);
+      const adapter = new ControlPlaneReleasePointerAdapter(fileStore, store, {
+        objectStorage: memStorage,
+      });
+
+      const parquetBytes = Buffer.from('PAR1-init-v1-PAR1');
+      const parquetSha = createHash('sha256').update(parquetBytes).digest('hex');
+      await memStorage.putObject('dom-init/lake/v=v1/ads/summary.parquet', parquetBytes);
+      const manifest = {
+        domainId: 'dom-init',
+        dataVersion: 'v1',
+        generatedAt: '2026-12-20T00:00:00.000Z',
+        isSynthetic: true,
+        sourceMode: 'local-synthetic',
+        artifacts: [
+          {
+            name: 'summary',
+            path: 'ads/summary.parquet',
+            format: 'parquet',
+            rowCount: 1,
+            byteSize: parquetBytes.byteLength,
+            sha256: parquetSha,
+          },
+        ],
+      };
+      const manifestStr = JSON.stringify(manifest);
+      const manifestSha = createHash('sha256').update(manifestStr, 'utf8').digest('hex');
+      await memStorage.putObject('dom-init/lake/v=v1/release-manifest.json', manifestStr);
+      await store.registerLakeReleaseVersion({
+        domainId: 'dom-init',
+        dataVersion: 'v1',
+        manifestPath: 'lake/v=v1/release-manifest.json',
+        manifestSha256: manifestSha,
+        storageBackend: 'memory',
+        storageBucket: 'test-bucket',
+        storagePrefix: '',
+        isSynthetic: true,
+        sourceMode: 'local-synthetic',
+        manifestJson: manifest,
+        artifactCount: 1,
+        totalByteSize: parquetBytes.byteLength,
+        publishedBy: 'ci',
+        publishedAt: '2026-12-20T00:00:00.000Z',
+        verifiedAt: '2026-12-20T00:00:00.000Z',
+      });
+
+      // Inject failure on initial v1 current-pointer.json write
+      let failPointerWrite = true;
+      const origPut = memStorage.putObject.bind(memStorage);
+      memStorage.putObject = async (key, body, opts) => {
+        if (failPointerWrite && key.endsWith('current-pointer.json')) {
+          throw new Error('initial mirror write outage');
+        }
+        return origPut(key, body, opts);
+      };
+
+      await assert.rejects(
+        () =>
+          adapter.promotePointer({
+            domainId: 'dom-init',
+            targetVersion: 'v1',
+            manifestPath: 'lake/v=v1/release-manifest.json',
+            switchedBy: 'cli',
+          }),
+        /initial mirror write outage/,
+      );
+
+      // Postgres pointer MUST be compensated to uninitialized (no unmirrored active v1 split-brain)
+      const persistedAfterFail = await store.getReleasePointer('dom-init');
+      assert.equal(persistedAfterFail?.activeVersion, 'uninitialized');
+      assert.equal(persistedAfterFail?.manifestPath, '');
+
+      // Retrying after outage clears succeeds cleanly
+      failPointerWrite = false;
+      const promoted = await adapter.promotePointer({
+        domainId: 'dom-init',
+        targetVersion: 'v1',
+        manifestPath: 'lake/v=v1/release-manifest.json',
+        switchedBy: 'cli',
+      });
+      assert.equal(promoted.activeVersion, 'v1');
+      const rawPtr = await memStorage.getObject('dom-init/current-pointer.json');
+      assert.equal((JSON.parse(rawPtr.toString('utf8')) as { activeVersion: string }).activeVersion, 'v1');
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

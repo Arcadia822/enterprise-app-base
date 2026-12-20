@@ -31,58 +31,163 @@ function isWithinCanonicalDir(targetPath: string, canonicalDir: string): boolean
   return targetPath.startsWith(canonicalDir + sep);
 }
 
-function splitSqlStatementsForDomainMigration(sql: string): readonly string[] {
+function readDollarQuoteTag(sql: string, start: number): string | null {
+  if (sql[start] !== '$') {
+    return null;
+  }
+  if (sql[start + 1] === '$') {
+    return '$$';
+  }
+  const firstTagChar = sql[start + 1];
+  if (firstTagChar === undefined || !/[A-Za-z_]/.test(firstTagChar)) {
+    return null;
+  }
+  let end = start + 2;
+  while (end < sql.length && /[A-Za-z0-9_]/.test(sql[end]!)) {
+    end += 1;
+  }
+  if (sql[end] === '$') {
+    return sql.slice(start, end + 1);
+  }
+  return null;
+}
+
+export function splitSqlStatementsForDomainMigration(sql: string): readonly string[] {
   const statements: string[] = [];
   let current = '';
   let inSingleQuote = false;
+  let inEscapeSingleQuote = false;
   let inDoubleQuote = false;
+  let dollarTag: string | null = null;
   let i = 0;
 
   while (i < sql.length) {
     const ch = sql[i]!;
     const next = sql[i + 1];
 
-    if (!inSingleQuote && !inDoubleQuote && ch === '-' && next === '-') {
+    // Inside PostgreSQL dollar-quoted body ($$ ... $$ or $tag$ ... $tag$)
+    if (dollarTag !== null) {
+      if (ch === '$' && sql.startsWith(dollarTag, i)) {
+        current += dollarTag;
+        i += dollarTag.length;
+        dollarTag = null;
+        continue;
+      }
+      current += ch;
+      i += 1;
+      continue;
+    }
+
+    // Inside single-quoted or C-style E'...' string literal
+    if (inSingleQuote) {
+      if (inEscapeSingleQuote && ch === '\\' && next !== undefined) {
+        current += ch + next;
+        i += 2;
+        continue;
+      }
+      current += ch;
+      if (ch === "'") {
+        if (next === "'") {
+          current += next;
+          i += 2;
+          continue;
+        }
+        inSingleQuote = false;
+        inEscapeSingleQuote = false;
+      }
+      i += 1;
+      continue;
+    }
+
+    // Inside double-quoted identifier
+    if (inDoubleQuote) {
+      current += ch;
+      if (ch === '"') {
+        if (next === '"') {
+          current += next;
+          i += 2;
+          continue;
+        }
+        inDoubleQuote = false;
+      }
+      i += 1;
+      continue;
+    }
+
+    // Single-line comment -- ...
+    if (ch === '-' && next === '-') {
+      i += 2;
       while (i < sql.length && sql[i] !== '\n') {
         i += 1;
       }
+      current += ' ';
       continue;
     }
 
-    if (!inSingleQuote && !inDoubleQuote && ch === '/' && next === '*') {
+    // Nested PostgreSQL block comment /* ... /* ... */ ... */
+    if (ch === '/' && next === '*') {
+      let depth = 1;
       i += 2;
-      while (i < sql.length && !(sql[i] === '*' && sql[i + 1] === '/')) {
-        i += 1;
+      while (i < sql.length && depth > 0) {
+        if (sql[i] === '/' && sql[i + 1] === '*') {
+          depth += 1;
+          i += 2;
+        } else if (sql[i] === '*' && sql[i + 1] === '/') {
+          depth -= 1;
+          i += 2;
+        } else {
+          i += 1;
+        }
       }
+      if (depth > 0) {
+        throw new Error('Unterminated block comment in domain migration SQL');
+      }
+      current += ' ';
+      continue;
+    }
+
+    // PostgreSQL C-style escape string E'...' / e'...'
+    if (
+      (ch === 'E' || ch === 'e') &&
+      next === "'" &&
+      (i === 0 || !/[A-Za-z0-9_$]/.test(sql[i - 1]!))
+    ) {
+      current += ch + next;
+      inSingleQuote = true;
+      inEscapeSingleQuote = true;
       i += 2;
       continue;
     }
 
-    if (!inDoubleQuote && ch === "'") {
+    // Standard single-quoted string
+    if (ch === "'") {
       current += ch;
-      if (inSingleQuote && next === "'") {
-        current += next;
-        i += 2;
-        continue;
-      }
-      inSingleQuote = !inSingleQuote;
+      inSingleQuote = true;
+      inEscapeSingleQuote = false;
       i += 1;
       continue;
     }
 
-    if (!inSingleQuote && ch === '"') {
+    // Double-quoted identifier
+    if (ch === '"') {
       current += ch;
-      if (inDoubleQuote && next === '"') {
-        current += next;
-        i += 2;
-        continue;
-      }
-      inDoubleQuote = !inDoubleQuote;
+      inDoubleQuote = true;
       i += 1;
       continue;
     }
 
-    if (!inSingleQuote && !inDoubleQuote && ch === ';') {
+    // Dollar-quoted literal / DO block ($$ ... $$ or $tag$ ... $tag$)
+    if (ch === '$') {
+      const candidateTag = readDollarQuoteTag(sql, i);
+      if (candidateTag !== null) {
+        current += candidateTag;
+        dollarTag = candidateTag;
+        i += candidateTag.length;
+        continue;
+      }
+    }
+
+    if (ch === ';') {
       const trimmed = current.trim();
       if (trimmed.length > 0) {
         statements.push(`${trimmed};`);
@@ -94,6 +199,10 @@ function splitSqlStatementsForDomainMigration(sql: string): readonly string[] {
 
     current += ch;
     i += 1;
+  }
+
+  if (inSingleQuote || inDoubleQuote || dollarTag !== null) {
+    throw new Error('Unterminated quoted string or dollar-quoted block in domain migration SQL');
   }
 
   const trailing = current.trim();
@@ -151,8 +260,34 @@ export function loadDomainTripleMigrations(
   return migrations;
 }
 
+export type TransactionalDomainSqlExecutor = DomainSqlExecutor & {
+  readonly withTransaction?: <T>(fn: (tx: DomainSqlExecutor) => Promise<T>) => Promise<T>;
+};
+
+async function runMigrationAtomically(
+  executor: TransactionalDomainSqlExecutor,
+  fn: (tx: DomainSqlExecutor) => Promise<void>,
+): Promise<void> {
+  if (typeof executor.withTransaction === 'function') {
+    await executor.withTransaction(fn);
+    return;
+  }
+  await executor.query('BEGIN;');
+  try {
+    await fn(executor);
+    await executor.query('COMMIT;');
+  } catch (err) {
+    try {
+      await executor.query('ROLLBACK;');
+    } catch {
+      // Preserve original migration failure.
+    }
+    throw err;
+  }
+}
+
 export async function applyDomainTripleMigrations(
-  executor: DomainSqlExecutor,
+  executor: TransactionalDomainSqlExecutor,
   options?: {
     readonly migrationsDir?: string;
     readonly migrations?: readonly DomainTripleMigration[];
@@ -198,15 +333,17 @@ export async function applyDomainTripleMigrations(
     if (statements.length === 0) {
       throw new Error(`Domain migration "${migration.filename}" contains no SQL statements`);
     }
-    for (const stmt of statements) {
-      await executor.query(stmt);
-    }
-    await executor.query(
-      `INSERT INTO domain_oltp.domain_schema_migrations (filename, sha256)
-       VALUES ($1, $2)
-       ON CONFLICT (filename) DO NOTHING;`,
-      [migration.filename, migration.sha256],
-    );
+    await runMigrationAtomically(executor, async (tx) => {
+      for (const stmt of statements) {
+        await tx.query(stmt);
+      }
+      await tx.query(
+        `INSERT INTO domain_oltp.domain_schema_migrations (filename, sha256)
+         VALUES ($1, $2)
+         ON CONFLICT (filename) DO NOTHING;`,
+        [migration.filename, migration.sha256],
+      );
+    });
     applied.push(migration.filename);
   }
 

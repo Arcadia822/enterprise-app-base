@@ -413,10 +413,9 @@ export function verifySameOriginPost(
     }
   }
 
-  const hasCookieHeader =
-    typeof req.headers.cookie === 'string' && req.headers.cookie.trim().length > 0;
-  const rawAuthHeader =
-    typeof req.headers.authorization === 'string' ? req.headers.authorization.trim() : '';
+  const cookieHeader = readSingleHeader(req, 'cookie')?.trim() ?? '';
+  const hasCookieHeader = cookieHeader.length > 0;
+  const rawAuthHeader = readSingleHeader(req, 'authorization')?.trim() ?? '';
   const hasBearerAuth = /^Bearer\s+\S+/i.test(rawAuthHeader);
   const requireOriginOrReferer =
     options?.requireOriginOrReferer !== undefined
