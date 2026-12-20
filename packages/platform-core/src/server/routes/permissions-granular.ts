@@ -121,7 +121,8 @@ export function isAllowlistEntryPinnedToProtectedAdmin(input: {
 export async function handleGranularPermissionsRoutes(
   input: PlatformRouteRequest,
 ): Promise<boolean> {
-  const { rt, req, res, method, path, parsedUrl } = input;
+  const { rt, req, res, method, path, rawUrlPath, parsedUrl } = input;
+  const routePathForParamMatch = rawUrlPath && rawUrlPath.length > 0 ? rawUrlPath : path;
   const {
     domainExtension,
     authConfig,
@@ -218,7 +219,7 @@ export async function handleGranularPermissionsRoutes(
   // 1. Single-member role assignment endpoints:
   //    GET / PUT / PATCH / DELETE /api/permissions/users/:userId/roles
   //    GET / PUT / PATCH / DELETE /api/admin/permissions/users/:userId/roles
-  const rawUserIdSegment = matchUserRolesPath(path);
+  const rawUserIdSegment = matchUserRolesPath(routePathForParamMatch);
   if (rawUserIdSegment !== null) {
     let targetUserId: string;
     try {
@@ -227,8 +228,8 @@ export async function handleGranularPermissionsRoutes(
       sendError(res, 400, 'INVALID_PERMISSIONS_CONFIG', 'Invalid userId encoding');
       return true;
     }
-    if (!targetUserId) {
-      sendError(res, 400, 'INVALID_PERMISSIONS_CONFIG', 'userId must be non-empty');
+    if (!targetUserId || /[\u0000-\u001f\u007f]/.test(targetUserId)) {
+      sendError(res, 400, 'INVALID_PERMISSIONS_CONFIG', 'userId must be non-empty and free of control characters');
       return true;
     }
 
@@ -929,7 +930,7 @@ export async function handleGranularPermissionsRoutes(
   // 3. Single-entry login allowlist item endpoints:
   //    PUT / DELETE /api/permissions/allowlist/:entryValue
   //    PUT / DELETE /api/admin/permissions/allowlist/:entryValue
-  const rawAllowlistSegment = matchAllowlistEntryPath(path);
+  const rawAllowlistSegment = matchAllowlistEntryPath(routePathForParamMatch);
   if (rawAllowlistSegment !== null && (method === 'PUT' || method === 'DELETE')) {
     const authed = await requireAdmin(req, res, 'permissions_policy');
     if (!authed) {
@@ -951,8 +952,13 @@ export async function handleGranularPermissionsRoutes(
       sendError(res, 400, 'INVALID_PERMISSIONS_CONFIG', 'Invalid allowlist entry encoding');
       return true;
     }
-    if (!entryValue) {
-      sendError(res, 400, 'INVALID_PERMISSIONS_CONFIG', 'Allowlist entry value must be non-empty');
+    if (!entryValue || /[\u0000-\u001f\u007f]/.test(entryValue)) {
+      sendError(
+        res,
+        400,
+        'INVALID_PERMISSIONS_CONFIG',
+        'Allowlist entry value must be non-empty and free of control characters',
+      );
       return true;
     }
 

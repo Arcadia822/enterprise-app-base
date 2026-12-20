@@ -2736,6 +2736,15 @@ function resolveUserDeptRuleKeys(
   return orderedKeys;
 }
 
+export function resolveUserAllowlistDeptTokens(
+  identity: AuthUserIdentity,
+  orgStore?: PermissionsOrgLookup,
+  catalog?: DomainPermissionsCatalog,
+): string[] {
+  const graph = buildUserOrgGraph(identity, orgStore);
+  return resolveUserDeptRuleKeys(identity, graph, catalog);
+}
+
 export interface IsUserAllowedToLoginInput {
   readonly identity: AuthUserIdentity;
   readonly allowlist: LoginAllowlistConfig;
@@ -2828,11 +2837,13 @@ export function isUserAllowedToLogin(input: IsUserAllowedToLoginInput): boolean 
     }
   }
 
-  const allowedDeptSet = new Set(dedupNonEmptyStrings(allowlist.allowedDeptIds));
+  const allowedDeptSet = new Set(
+    dedupNonEmptyStrings(allowlist.allowedDeptIds).map((d) => d.toLowerCase()),
+  );
   if (allowedDeptSet.size > 0) {
     const userDeptTokens = resolveUserDeptRuleKeys(identity, graph, catalog);
     for (const tok of userDeptTokens) {
-      if (allowedDeptSet.has(tok)) {
+      if (allowedDeptSet.has(tok.toLowerCase())) {
         return true;
       }
     }

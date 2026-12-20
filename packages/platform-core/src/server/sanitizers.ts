@@ -266,10 +266,27 @@ export function slimOrgDirectorySnapshotForHttp(
   };
 }
 
-export function slimDirectoryUserItem(item: DirectoryUserItem): DirectoryUserItem {
-  const externalIdentities = normalizeExternalIdentities(item.externalIdentities);
+export interface SlimDirectoryUserItemOptions {
+  /** Only platform_admin callers may receive cross-app union_id / feishu_union_id identifiers. */
+  readonly includeSensitiveIdentifiers?: boolean;
+}
+
+export function slimDirectoryUserItem(
+  item: DirectoryUserItem,
+  options?: SlimDirectoryUserItemOptions,
+): DirectoryUserItem {
+  const includeSensitiveIdentifiers = options?.includeSensitiveIdentifiers === true;
+  const rawExternalIdentities = normalizeExternalIdentities(item.externalIdentities);
+  let externalIdentities = rawExternalIdentities;
+  if (!includeSensitiveIdentifiers && rawExternalIdentities) {
+    const filteredEntries = Object.entries(rawExternalIdentities).filter(
+      ([key]) => key !== 'feishu_union_id' && key !== 'union_id' && key !== 'unionId',
+    );
+    externalIdentities =
+      filteredEntries.length > 0 ? Object.fromEntries(filteredEntries) : undefined;
+  }
   const openId = item.open_id?.trim() || undefined;
-  const unionId = item.union_id?.trim() || undefined;
+  const unionId = includeSensitiveIdentifiers ? item.union_id?.trim() || undefined : undefined;
   const email = item.email?.trim() || undefined;
   const jobTitle = item.jobTitle?.trim() || undefined;
   const avatarUrl = item.avatarUrl?.trim() || undefined;
@@ -807,7 +824,19 @@ export function matchesDepartmentFilter(
   return false;
 }
 
-export function matchesKeywordFilter(entry: DirectorySearchEntry, lowerQuery: string): boolean {
+export interface MatchesKeywordFilterOptions {
+  /**
+   * Only platform_admin callers may match redacted email/mobile PII fields.
+   * Defaults to false (fail-closed) to prevent character-by-character search-oracle leaks.
+   */
+  readonly allowPiiSearch?: boolean;
+}
+
+export function matchesKeywordFilter(
+  entry: DirectorySearchEntry,
+  lowerQuery: string,
+  options?: MatchesKeywordFilterOptions,
+): boolean {
   if (entry.item.name.toLowerCase().includes(lowerQuery)) {
     return true;
   }
@@ -818,11 +847,13 @@ export function matchesKeywordFilter(entry: DirectorySearchEntry, lowerQuery: st
   if (initials.length > 0 && initials.includes(lowerQuery)) {
     return true;
   }
-  if (entry.searchEmail && entry.searchEmail.toLowerCase().includes(lowerQuery)) {
-    return true;
-  }
-  if (entry.searchMobile && entry.searchMobile.toLowerCase().includes(lowerQuery)) {
-    return true;
+  if (options?.allowPiiSearch === true) {
+    if (entry.searchEmail && entry.searchEmail.toLowerCase().includes(lowerQuery)) {
+      return true;
+    }
+    if (entry.searchMobile && entry.searchMobile.toLowerCase().includes(lowerQuery)) {
+      return true;
+    }
   }
   if (entry.item.jobTitle && entry.item.jobTitle.toLowerCase().includes(lowerQuery)) {
     return true;

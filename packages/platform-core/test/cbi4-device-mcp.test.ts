@@ -349,7 +349,7 @@ async function completeDeviceGrant(
 
   const verifyRes = await fetch(`${baseUrl}/api/auth/device/verify`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json', cookie },
+    headers: { 'content-type': 'application/json', origin: baseUrl, cookie },
     body: JSON.stringify({ user_code: authz.user_code, decision: 'approve' }),
   });
   assert.equal(verifyRes.status, 200);
@@ -805,7 +805,7 @@ describe('@local-bi/platform-core CBI-4 Device Grant & Local MCP', () => {
 
       const approveRes = await fetch(`${baseUrl}/api/auth/device/verify`, {
         method: 'POST',
-        headers: { 'content-type': 'application/json', cookie },
+        headers: { 'content-type': 'application/json', origin: baseUrl, cookie },
         body: JSON.stringify({ user_code: authz.user_code, decision: 'approve' }),
       });
       assert.equal(approveRes.status, 200);
@@ -857,7 +857,7 @@ describe('@local-bi/platform-core CBI-4 Device Grant & Local MCP', () => {
         (
           await fetch(`${baseUrl}/api/auth/device/verify`, {
             method: 'POST',
-            headers: { 'content-type': 'application/json', cookie },
+            headers: { 'content-type': 'application/json', origin: baseUrl, cookie },
             body: JSON.stringify({ user_code: denyInit.user_code, decision: 'deny' }),
           })
         ).status,
@@ -922,7 +922,7 @@ describe('@local-bi/platform-core CBI-4 Device Grant & Local MCP', () => {
         (
           await fetch(`${baseUrl}/api/auth/device/verify`, {
             method: 'POST',
-            headers: { 'content-type': 'application/json', cookie: user.cookie },
+            headers: { 'content-type': 'application/json', origin: baseUrl, cookie: user.cookie },
             body: JSON.stringify({ user_code: authz.user_code, decision: 'approve' }),
           })
         ).status,
@@ -931,7 +931,7 @@ describe('@local-bi/platform-core CBI-4 Device Grant & Local MCP', () => {
 
       const offboardRes = await fetch(`${baseUrl}/api/org/sync/events`, {
         method: 'POST',
-        headers: { 'content-type': 'application/json', cookie: admin.cookie },
+        headers: { 'content-type': 'application/json', origin: baseUrl, cookie: admin.cookie },
         body: JSON.stringify({
           events: [
             {
@@ -1089,7 +1089,7 @@ describe('@local-bi/platform-core CBI-4 Device Grant & Local MCP', () => {
 
         await fetch(`${baseUrl}/api/org/sync/events`, {
           method: 'POST',
-          headers: { 'content-type': 'application/json', cookie: admin.cookie },
+          headers: { 'content-type': 'application/json', origin: baseUrl, cookie: admin.cookie },
           body: JSON.stringify({
             events: [
               {
@@ -1202,14 +1202,14 @@ describe('@local-bi/platform-core CBI-4 Device Grant & Local MCP', () => {
 
         const crossRevoke = await fetch(`${baseUrl}/api/auth/device/revoke`, {
           method: 'POST',
-          headers: { 'content-type': 'application/json', cookie: other.cookie },
+          headers: { 'content-type': 'application/json', origin: baseUrl, cookie: other.cookie },
           body: JSON.stringify({ session_id: grant2.tokens.session_id }),
         });
         assert.equal(crossRevoke.status, 403);
 
         const webRevoke = await fetch(`${baseUrl}/api/auth/device/revoke`, {
           method: 'POST',
-          headers: { 'content-type': 'application/json', cookie: user.cookie },
+          headers: { 'content-type': 'application/json', origin: baseUrl, cookie: user.cookie },
           body: JSON.stringify({ session_id: grant2.tokens.session_id }),
         });
         assert.equal(webRevoke.status, 200);
@@ -1240,10 +1240,11 @@ describe('@local-bi/platform-core CBI-4 Device Grant & Local MCP', () => {
         );
 
         const grant4 = await completeDeviceGrant(baseUrl, user.cookie);
-        clock.nowMs += 1000;
+        // Advance simulated clock by 5s per trial so 120-trial PBT stays within the 15/min RFC 8628 device-code rate limit.
+        clock.nowMs += 5000;
         await fetch(`${baseUrl}/api/org/sync/events`, {
           method: 'POST',
-          headers: { 'content-type': 'application/json', cookie: admin.cookie },
+          headers: { 'content-type': 'application/json', origin: baseUrl, cookie: admin.cookie },
           body: JSON.stringify({
             events: [
               {
@@ -1272,7 +1273,7 @@ describe('@local-bi/platform-core CBI-4 Device Grant & Local MCP', () => {
         const adminGrant = await completeDeviceGrant(baseUrl, admin.cookie);
         const ksTrigger = await fetch(`${baseUrl}/api/admin/kill-switch`, {
           method: 'POST',
-          headers: { 'content-type': 'application/json', cookie: admin.cookie },
+          headers: { 'content-type': 'application/json', origin: baseUrl, cookie: admin.cookie },
           body: JSON.stringify({
             action: 'trigger',
             reason: 'incident-drill',
@@ -1309,7 +1310,7 @@ describe('@local-bi/platform-core CBI-4 Device Grant & Local MCP', () => {
         const adminReLogin = await loginMockWebUser(baseUrl, 'synth-admin');
         const ksClearNoMcp = await fetch(`${baseUrl}/api/admin/kill-switch`, {
           method: 'POST',
-          headers: { 'content-type': 'application/json', cookie: adminReLogin.cookie },
+          headers: { 'content-type': 'application/json', origin: baseUrl, cookie: adminReLogin.cookie },
           body: JSON.stringify({
             action: 'clear',
             reason: 'web-only-recovery',
@@ -1334,7 +1335,7 @@ describe('@local-bi/platform-core CBI-4 Device Grant & Local MCP', () => {
 
         await fetch(`${baseUrl}/api/admin/kill-switch`, {
           method: 'POST',
-          headers: { 'content-type': 'application/json', cookie: adminReLogin.cookie },
+          headers: { 'content-type': 'application/json', origin: baseUrl, cookie: adminReLogin.cookie },
           body: JSON.stringify({
             action: 'clear',
             reason: 'full-recovery',
@@ -1423,12 +1424,13 @@ describe('@local-bi/platform-core CBI-4 Device Grant & Local MCP', () => {
         const persona = trial % 2 === 0 ? 'synth-analyst' : 'synth-viewer';
         const targetUserId = persona === 'synth-analyst' ? 'usr_synth_analyst' : 'usr_synth_viewer';
         const targetDeptId = persona === 'synth-analyst' ? 'dept_analytics' : 'dept_operations';
-        clock.nowMs += 1000;
+        // Advance simulated clock by 5s per trial so 120-trial PBT stays within the 15/min RFC 8628 device-code rate limit.
+        clock.nowMs += 5000;
 
         eventSeq += 1;
         const activateRes = await fetch(`${baseUrl}/api/org/sync/events`, {
           method: 'POST',
-          headers: { 'content-type': 'application/json', cookie: admin.cookie },
+          headers: { 'content-type': 'application/json', origin: baseUrl, cookie: admin.cookie },
           body: JSON.stringify({
             events: [
               {
@@ -1509,16 +1511,17 @@ describe('@local-bi/platform-core CBI-4 Device Grant & Local MCP', () => {
           } else if (op === 3) {
             await fetch(`${baseUrl}/api/auth/device/revoke`, {
               method: 'POST',
-              headers: { 'content-type': 'application/json', cookie: user.cookie },
+              headers: { 'content-type': 'application/json', origin: baseUrl, cookie: user.cookie },
               body: JSON.stringify({ session_id: initial.session_id }),
             });
             invalidated = true;
           } else if (op === 4) {
-            clock.nowMs += 1000;
+            // Advance simulated clock by 5s per trial so 120-trial PBT stays within the 15/min RFC 8628 device-code rate limit.
+        clock.nowMs += 5000;
             eventSeq += 1;
             await fetch(`${baseUrl}/api/org/sync/events`, {
               method: 'POST',
-              headers: { 'content-type': 'application/json', cookie: admin.cookie },
+              headers: { 'content-type': 'application/json', origin: baseUrl, cookie: admin.cookie },
               body: JSON.stringify({
                 events: [
                   {
@@ -1543,7 +1546,7 @@ describe('@local-bi/platform-core CBI-4 Device Grant & Local MCP', () => {
           } else if (op === 5) {
             await fetch(`${baseUrl}/api/admin/kill-switch`, {
               method: 'POST',
-              headers: { 'content-type': 'application/json', cookie: admin.cookie },
+              headers: { 'content-type': 'application/json', origin: baseUrl, cookie: admin.cookie },
               body: JSON.stringify({ action: 'trigger', reason: `pbt3-${trial}`, confirm: true }),
             });
             const duringKs = await fetch(`${baseUrl}/api/mcp/tools`, {
@@ -1553,7 +1556,7 @@ describe('@local-bi/platform-core CBI-4 Device Grant & Local MCP', () => {
             admin = await loginMockWebUser(baseUrl, 'synth-admin');
             await fetch(`${baseUrl}/api/admin/kill-switch`, {
               method: 'POST',
-              headers: { 'content-type': 'application/json', cookie: admin.cookie },
+              headers: { 'content-type': 'application/json', origin: baseUrl, cookie: admin.cookie },
               body: JSON.stringify({
                 action: 'clear',
                 reason: `pbt3-clear-${trial}`,
@@ -1568,7 +1571,7 @@ describe('@local-bi/platform-core CBI-4 Device Grant & Local MCP', () => {
         if (!invalidated) {
           await fetch(`${baseUrl}/api/auth/device/revoke`, {
             method: 'POST',
-            headers: { 'content-type': 'application/json', cookie: user.cookie },
+            headers: { 'content-type': 'application/json', origin: baseUrl, cookie: user.cookie },
             body: JSON.stringify({ session_id: initial.session_id }),
           });
         }
@@ -1590,7 +1593,7 @@ describe('@local-bi/platform-core CBI-4 Device Grant & Local MCP', () => {
 
         await fetch(`${baseUrl}/api/admin/kill-switch`, {
           method: 'POST',
-          headers: { 'content-type': 'application/json', cookie: admin.cookie },
+          headers: { 'content-type': 'application/json', origin: baseUrl, cookie: admin.cookie },
           body: JSON.stringify({
             action: 'clear',
             reason: 'pbt3-reset',
@@ -1631,14 +1634,14 @@ describe('@local-bi/platform-core CBI-4 Device Grant & Local MCP', () => {
 
       const approveRes = await fetch(`${baseUrl}/api/auth/device/verify`, {
         method: 'POST',
-        headers: { 'content-type': 'application/json', cookie: user.cookie },
+        headers: { 'content-type': 'application/json', origin: baseUrl, cookie: user.cookie },
         body: JSON.stringify({ user_code: approvedCode.user_code, decision: 'approve' }),
       });
       assert.equal(approveRes.status, 200);
 
       const triggerRes = await fetch(`${baseUrl}/api/admin/kill-switch`, {
         method: 'POST',
-        headers: { 'content-type': 'application/json', cookie: admin.cookie },
+        headers: { 'content-type': 'application/json', origin: baseUrl, cookie: admin.cookie },
         body: JSON.stringify({
           action: 'trigger',
           reason: 'invalidate-inflight-device-codes',
@@ -1650,7 +1653,7 @@ describe('@local-bi/platform-core CBI-4 Device Grant & Local MCP', () => {
       const adminAfter = await loginMockWebUser(baseUrl, 'synth-admin');
       const clearRes = await fetch(`${baseUrl}/api/admin/kill-switch`, {
         method: 'POST',
-        headers: { 'content-type': 'application/json', cookie: adminAfter.cookie },
+        headers: { 'content-type': 'application/json', origin: baseUrl, cookie: adminAfter.cookie },
         body: JSON.stringify({
           action: 'clear',
           reason: 'incident-resolved',
@@ -1809,14 +1812,14 @@ describe('@local-bi/platform-core CBI-4 Device Grant & Local MCP', () => {
       };
       const approveRes = await fetch(`${baseUrl}/api/auth/device/verify`, {
         method: 'POST',
-        headers: { 'content-type': 'application/json', cookie: analyst.cookie },
+        headers: { 'content-type': 'application/json', origin: baseUrl, cookie: analyst.cookie },
         body: JSON.stringify({ user_code: approvedCode.user_code, decision: 'approve' }),
       });
       assert.equal(approveRes.status, 200);
 
       const bumpRes = await fetch(`${baseUrl}/api/admin/security-epoch/bump`, {
         method: 'POST',
-        headers: { 'content-type': 'application/json', cookie: admin.cookie },
+        headers: { 'content-type': 'application/json', origin: baseUrl, cookie: admin.cookie },
         body: JSON.stringify({ reason: 'mcp-epoch-rotation', confirm: true }),
       });
       assert.equal(bumpRes.status, 200);
@@ -2028,7 +2031,7 @@ describe('@local-bi/platform-core CBI-4 Device Grant & Local MCP', () => {
 
       await fetch(`${baseUrl}/api/org/sync/events`, {
         method: 'POST',
-        headers: { 'content-type': 'application/json', cookie: admin.cookie },
+        headers: { 'content-type': 'application/json', origin: baseUrl, cookie: admin.cookie },
         body: JSON.stringify({
           events: [
             {
@@ -2435,7 +2438,7 @@ describe('@local-bi/platform-core CBI-4 Device Grant & Local MCP', () => {
 
         await fetch(`${baseUrl}/api/org/sync/events`, {
           method: 'POST',
-          headers: { 'content-type': 'application/json', cookie: admin.cookie },
+          headers: { 'content-type': 'application/json', origin: baseUrl, cookie: admin.cookie },
           body: JSON.stringify({
             events: [
               {

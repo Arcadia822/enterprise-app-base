@@ -1560,7 +1560,7 @@ describe('@local-bi/platform-core Feishu Real Profile Sync (CBI-18)', () => {
 
         const refreshRes = await fetch(`${baseUrl}/api/auth/refresh`, {
           method: 'POST',
-          headers: { cookie: sidCookie },
+          headers: { origin: baseUrl, cookie: sidCookie },
         });
         assert.equal(refreshRes.status, 200);
         const refreshBody = (await refreshRes.json()) as {
@@ -1658,7 +1658,7 @@ describe('@local-bi/platform-core Feishu Real Profile Sync (CBI-18)', () => {
 
       const refreshRes = await fetch(`${baseUrl}/api/auth/refresh`, {
         method: 'POST',
-        headers: { cookie: sidCookie },
+        headers: { origin: baseUrl, cookie: sidCookie },
       });
       assert.equal(refreshRes.status, 200);
       const refreshBody = (await refreshRes.json()) as { user: AuthUserIdentity };

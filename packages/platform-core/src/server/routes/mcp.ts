@@ -86,6 +86,106 @@ import {
 
 import type { PlatformRouteRequest } from './types.ts';
 
+const DEVICE_CODE_RATE_LIMIT_WINDOW_MS = 60_000;
+const DEVICE_CODE_RATE_LIMIT_MAX_PER_IP = 15;
+const DEVICE_CODE_MAX_PENDING_PER_IP = 10;
+const DEVICE_CODE_MAX_PENDING_GLOBAL = 256;
+const DEVICE_VERIFY_RATE_LIMIT_WINDOW_MS = 60_000;
+const DEVICE_VERIFY_RATE_LIMIT_MAX_PER_USER = 20;
+const MAX_THROTTLE_BUCKETS = 10_000;
+
+interface PendingDeviceSlot {
+  readonly ipKey: string;
+  readonly expiresAtMs: number;
+}
+
+interface DeviceEndpointThrottleState {
+  readonly codeRequestsByIp: Map<string, number[]>;
+  readonly verifyRequestsByUser: Map<string, number[]>;
+  readonly pendingByUserCode: Map<string, PendingDeviceSlot>;
+}
+
+const deviceThrottleStateByRuntime = new WeakMap<object, DeviceEndpointThrottleState>();
+
+function getDeviceThrottleState(rt: object): DeviceEndpointThrottleState {
+  let state = deviceThrottleStateByRuntime.get(rt);
+  if (!state) {
+    state = {
+      codeRequestsByIp: new Map(),
+      verifyRequestsByUser: new Map(),
+      pendingByUserCode: new Map(),
+    };
+    deviceThrottleStateByRuntime.set(rt, state);
+  }
+  return state;
+}
+
+function resolveClientIpKey(req: PlatformRouteRequest['req']): string {
+  const raw = req.socket?.remoteAddress?.trim();
+  if (!raw) {
+    return 'unknown';
+  }
+  return raw.startsWith('::ffff:') ? raw.slice(7) : raw;
+}
+
+function consumeSlidingWindowQuota(
+  buckets: Map<string, number[]>,
+  key: string,
+  now: number,
+  windowMs: number,
+  maxRequests: number,
+): { readonly allowed: true } | { readonly allowed: false; readonly retryAfterSec: number } {
+  const cutoff = now - windowMs;
+  const existing = buckets.get(key);
+  const recent = existing ? existing.filter((ts) => ts > cutoff) : [];
+  if (recent.length >= maxRequests) {
+    const oldestTs = recent[0] ?? now;
+    const retryAfterSec = Math.max(1, Math.ceil((oldestTs + windowMs - now) / 1000));
+    buckets.set(key, recent);
+    return { allowed: false, retryAfterSec };
+  }
+  if (!buckets.has(key) && buckets.size >= MAX_THROTTLE_BUCKETS) {
+    for (const [bucketKey, timestamps] of buckets.entries()) {
+      const pruned = timestamps.filter((ts) => ts > cutoff);
+      if (pruned.length === 0) {
+        buckets.delete(bucketKey);
+      } else {
+        buckets.set(bucketKey, pruned);
+      }
+      if (buckets.size < MAX_THROTTLE_BUCKETS) {
+        break;
+      }
+    }
+    if (buckets.size >= MAX_THROTTLE_BUCKETS) {
+      const oldestKey = buckets.keys().next().value;
+      if (oldestKey !== undefined) {
+        buckets.delete(oldestKey);
+      }
+    }
+  }
+  recent.push(now);
+  buckets.set(key, recent);
+  return { allowed: true };
+}
+
+function pruneExpiredPendingDeviceCodes(state: DeviceEndpointThrottleState, now: number): void {
+  for (const [code, slot] of state.pendingByUserCode.entries()) {
+    if (slot.expiresAtMs <= now) {
+      state.pendingByUserCode.delete(code);
+    }
+  }
+}
+
+function countPendingDeviceCodesForIp(state: DeviceEndpointThrottleState, ipKey: string): number {
+  let count = 0;
+  for (const slot of state.pendingByUserCode.values()) {
+    if (slot.ipKey === ipKey) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
 export async function handleMcpRoutes(input: PlatformRouteRequest): Promise<boolean> {
   const { rt, req, res, method, path, parsedUrl } = input;
   if (!rt.aiEnabled) {
@@ -127,11 +227,50 @@ export async function handleMcpRoutes(input: PlatformRouteRequest): Promise<bool
     parseMcpClientMetadata,
   } = rt;
 
+  const deviceThrottle = getDeviceThrottleState(rt);
   let fellThrough = false;
   const dispatch = async (): Promise<void> => {
     if (method === 'POST' && path === '/api/auth/device/code') {
       const epochState = await syncControlPlaneEpoch();
       if (!ensureMcpRuntimeAvailable(res, epochState)) {
+        return;
+      }
+
+      const throttleNowMs = nowMs();
+      const clientIpKey = resolveClientIpKey(req);
+      const rateQuota = consumeSlidingWindowQuota(
+        deviceThrottle.codeRequestsByIp,
+        clientIpKey,
+        throttleNowMs,
+        DEVICE_CODE_RATE_LIMIT_WINDOW_MS,
+        DEVICE_CODE_RATE_LIMIT_MAX_PER_IP,
+      );
+      if (!rateQuota.allowed) {
+        sendRfc8628Error(
+          res,
+          429,
+          'slow_down',
+          'Too many device authorization requests from this client; please retry later',
+          rateQuota.retryAfterSec,
+          { 'retry-after': String(rateQuota.retryAfterSec) },
+        );
+        return;
+      }
+
+      pruneExpiredPendingDeviceCodes(deviceThrottle, throttleNowMs);
+      if (
+        countPendingDeviceCodesForIp(deviceThrottle, clientIpKey) >= DEVICE_CODE_MAX_PENDING_PER_IP ||
+        deviceThrottle.pendingByUserCode.size >= DEVICE_CODE_MAX_PENDING_GLOBAL
+      ) {
+        const retryAfterSec = Math.max(1, authConfig.mcp.devicePollIntervalSeconds);
+        sendRfc8628Error(
+          res,
+          429,
+          'slow_down',
+          'Too many pending device authorization codes; please complete or wait for existing codes to expire',
+          retryAfterSec,
+          { 'retry-after': String(retryAfterSec) },
+        );
         return;
       }
 
@@ -208,6 +347,10 @@ export async function handleMcpRoutes(input: PlatformRouteRequest): Promise<bool
         expiresAtMs: currentMs + expiresIn * 1000,
         createdAtMs: currentMs,
       });
+      deviceThrottle.pendingByUserCode.set(userCode, {
+        ipKey: clientIpKey,
+        expiresAtMs: currentMs + expiresIn * 1000,
+      });
 
       const verificationUri = `${verificationOrigin.baseUrl}/device`;
       const verificationUriComplete = `${verificationUri}?user_code=${encodeURIComponent(userCode)}`;
@@ -235,6 +378,25 @@ export async function handleMcpRoutes(input: PlatformRouteRequest): Promise<bool
         return;
       }
       if (!ensureMcpRuntimeAvailable(res, authed.epochState)) {
+        return;
+      }
+
+      const verifyQuota = consumeSlidingWindowQuota(
+        deviceThrottle.verifyRequestsByUser,
+        authed.session.user.userId,
+        nowMs(),
+        DEVICE_VERIFY_RATE_LIMIT_WINDOW_MS,
+        DEVICE_VERIFY_RATE_LIMIT_MAX_PER_USER,
+      );
+      if (!verifyQuota.allowed) {
+        sendError(
+          res,
+          429,
+          'INVALID_DEVICE_REQUEST',
+          'Too many device verification requests; please retry later',
+          undefined,
+          { 'retry-after': String(verifyQuota.retryAfterSec) },
+        );
         return;
       }
 
@@ -293,6 +455,25 @@ export async function handleMcpRoutes(input: PlatformRouteRequest): Promise<bool
         return;
       }
 
+      const verifyPostQuota = consumeSlidingWindowQuota(
+        deviceThrottle.verifyRequestsByUser,
+        authed.session.user.userId,
+        nowMs(),
+        DEVICE_VERIFY_RATE_LIMIT_WINDOW_MS,
+        DEVICE_VERIFY_RATE_LIMIT_MAX_PER_USER,
+      );
+      if (!verifyPostQuota.allowed) {
+        sendError(
+          res,
+          429,
+          'INVALID_DEVICE_REQUEST',
+          'Too many device verification requests; please retry later',
+          undefined,
+          { 'retry-after': String(verifyPostQuota.retryAfterSec) },
+        );
+        return;
+      }
+
       const builtPrincipal = buildCerbosPrincipal({
         session: authed.session,
         orgStore,
@@ -337,16 +518,19 @@ export async function handleMcpRoutes(input: PlatformRouteRequest): Promise<bool
 
       if (!result.updated || !result.record) {
         if (result.reason === 'expired') {
+          deviceThrottle.pendingByUserCode.delete(normalizedCode);
           sendError(res, 410, 'DEVICE_CODE_EXPIRED', 'Device code has expired');
           return;
         }
         if (result.reason === 'already_decided') {
+          deviceThrottle.pendingByUserCode.delete(normalizedCode);
           sendError(res, 409, 'DEVICE_CODE_ALREADY_USED', 'Device code has already been decided');
           return;
         }
         sendError(res, 404, 'DEVICE_CODE_NOT_FOUND', 'Device code not found');
         return;
       }
+      deviceThrottle.pendingByUserCode.delete(result.record.userCode);
 
       if (decision === 'approve') {
         await sessionBridge?.flush();
@@ -458,6 +642,7 @@ export async function handleMcpRoutes(input: PlatformRouteRequest): Promise<bool
         }
 
         const record = pollOutcome.record;
+        deviceThrottle.pendingByUserCode.delete(record.userCode);
         const approvedUserId = record.approvedUserId;
         if (!approvedUserId) {
           sendRfc8628Error(res, 400, 'access_denied', 'Approved user missing for device code');

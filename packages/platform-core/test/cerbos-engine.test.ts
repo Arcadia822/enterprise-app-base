@@ -481,7 +481,7 @@ describe('@local-bi/platform-core Cerbos Engine, PrincipalBuilder & Two-Layer Au
     assert.equal(compiled.allowed, true);
     assert.equal(
       compiled.sql,
-      '((is_synthetic = $1 AND (list_contains($2::VARCHAR[], attribution_dept_id) OR list_contains($3::VARCHAR[], project_id) OR owner_user_id = $4) AND attribution_dept_id <> $5) AND (NOT is_masked = $6))',
+      '((is_synthetic = $1 AND (list_contains($2::VARCHAR[], attribution_dept_id) OR list_contains($3::VARCHAR[], project_id) OR owner_user_id = $4) AND attribution_dept_id <> $5) AND (NOT (is_masked = $6)))',
     );
     assert.deepEqual(compiled.params, [true, ['dept_a', 'dept_b'], ['PRJ_7'], 'usr_1', 'dept_blocked', true]);
 

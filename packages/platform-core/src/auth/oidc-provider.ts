@@ -68,6 +68,8 @@ export interface OidcProviderConfig {
   readonly avatarClaim?: string;
   readonly departmentClaim?: string;
   readonly requireIdToken?: boolean;
+  /** Require positive `email_verified === true` before trusting email claims (defaults to true, fail-closed). */
+  readonly requireEmailVerified?: boolean;
   readonly adminSubjectIds?: readonly string[];
   readonly adminEmails?: readonly string[];
   readonly clockSkewSec?: number;
@@ -370,6 +372,10 @@ function readClaimString(
   return nonEmptyString(claims[claimName]);
 }
 
+function isExplicitlyVerified(value: unknown): boolean {
+  return value === true;
+}
+
 function isExplicitlyUnverified(value: unknown): boolean {
   if (value === false || value === 0) {
     return true;
@@ -437,6 +443,7 @@ export function createOidcIdentityProvider(config: OidcProviderConfig): OidcIden
   const avatarClaim = nonEmptyString(config.avatarClaim) ?? 'picture';
   const departmentClaim = nonEmptyString(config.departmentClaim);
   const requireIdToken = config.requireIdToken !== false;
+  const requireEmailVerified = config.requireEmailVerified !== false;
   if (requireIdToken && !configuredIssuer) {
     throw new Error(
       'OIDC provider configuration error: issuer is required when requireIdToken is enabled',
@@ -1037,13 +1044,29 @@ export function createOidcIdentityProvider(config: OidcProviderConfig): OidcIden
     const userinfoEmail = userinfoClaims ? readClaimString(userinfoClaims, emailClaim) : undefined;
     const emailSource = idTokenEmail !== undefined ? idTokenClaims : userinfoClaims;
     const rawEmail = idTokenEmail ?? userinfoEmail;
-    const emailVerified = !(
+    const anyExplicitlyUnverified =
       isExplicitlyUnverified(emailSource?.email_verified) ||
       isExplicitlyUnverified(idTokenClaims?.email_verified) ||
-      isExplicitlyUnverified(userinfoClaims?.email_verified)
-    );
-    // Never propagate an explicitly unverified email claim (false, 0, "false", "0" in either source)
-    // into AuthUserIdentity.email, preventing email-based admin elevation, allowlist bypass, or RLS spoofing.
+      isExplicitlyUnverified(userinfoClaims?.email_verified);
+    const sameEmailAcrossSources =
+      idTokenEmail !== undefined &&
+      userinfoEmail !== undefined &&
+      idTokenEmail.toLowerCase() === userinfoEmail.toLowerCase();
+    const sourceExplicitlyVerified =
+      isExplicitlyVerified(emailSource?.email_verified) ||
+      (sameEmailAcrossSources &&
+        (isExplicitlyVerified(idTokenClaims?.email_verified) ||
+          isExplicitlyVerified(userinfoClaims?.email_verified))) ||
+      (idTokenEmail === undefined && isExplicitlyVerified(userinfoClaims?.email_verified)) ||
+      (userinfoEmail === undefined && isExplicitlyVerified(idTokenClaims?.email_verified));
+    const emailVerified = anyExplicitlyUnverified
+      ? false
+      : requireEmailVerified
+        ? sourceExplicitlyVerified
+        : true;
+    // Fail closed when email_verified is explicitly false/0/"false"/"0" OR missing (unless
+    // requireEmailVerified=false opt-out is configured for legacy IdPs), preventing unverified
+    // email claims from elevating to platform_admin, bypassing loginAllowlist, or spoofing RLS.
     const email = emailVerified ? rawEmail : undefined;
     const avatarUrl = readClaimString(mergedClaims, avatarClaim);
     const rawDept = departmentClaim ? readClaimString(mergedClaims, departmentClaim) : undefined;

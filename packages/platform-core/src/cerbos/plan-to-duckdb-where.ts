@@ -213,7 +213,7 @@ export function compileCerbosPlanToDuckDbWhere(
     return `$${params.length}`;
   };
 
-  const compileNode = (node: CerbosOperand, depth: number): string => {
+  const compileNode = (node: CerbosOperand, depth: number, inNegation = false): string => {
     if (depth > maxDepth) {
       throw new InvalidDrilldownFilterError(
         `Cerbos condition AST exceeds maximum depth (${maxDepth})`,
@@ -242,14 +242,55 @@ export function compileCerbosPlanToDuckDbWhere(
           );
         }
         const sqlOp = op === 'and' ? ' AND ' : ' OR ';
-        return `(${ops.map((child) => compileNode(child, depth + 1)).join(sqlOp)})`;
+        return `(${ops.map((child) => compileNode(child, depth + 1, inNegation)).join(sqlOp)})`;
       }
 
       if (op === 'not') {
         if (ops.length !== 1) {
           throw new InvalidDrilldownFilterError('Operator "not" requires exactly one operand');
         }
-        return `(NOT ${compileNode(ops[0], depth + 1)})`;
+        const child = ops[0];
+        // Direct NOT(IN(...)) must fail closed on NULL values because DuckDB's
+        // list_contains(list, NULL) returns FALSE (not NULL), which would make NOT list_contains TRUE.
+        if (
+          !inNegation &&
+          isPlainRecord(child) &&
+          isPlainRecord(child.expression) &&
+          child.expression.operator === 'in' &&
+          Array.isArray(child.expression.operands) &&
+          child.expression.operands.length === 2
+        ) {
+          if (depth + 1 > maxDepth) {
+            throw new InvalidDrilldownFilterError(
+              `Cerbos condition AST exceeds maximum depth (${maxDepth})`,
+            );
+          }
+          countNode(child);
+          if (activeAncestors.has(child)) {
+            throw new InvalidDrilldownFilterError('Circular reference detected in Cerbos condition AST');
+          }
+          const inOps = child.expression.operands;
+          countNode(inOps[0]);
+          countNode(inOps[1]);
+          if (!isVariableOperand(inOps[0])) {
+            throw new InvalidDrilldownFilterError(
+              'Left operand of "in" must be a resource attribute variable',
+            );
+          }
+          const colSpec = resolveWhitelistColumn(inOps[0].variable, targetWhitelist);
+          if (!isValueOperand(inOps[1]) || !Array.isArray(inOps[1].value)) {
+            throw new InvalidDrilldownFilterError('Right operand of "in" must be an array literal');
+          }
+          if (inOps[1].value.length === 0) {
+            return `(${colSpec.col} IS NOT NULL)`;
+          }
+          for (let i = 0; i < inOps[1].value.length; i += 1) {
+            assertScalarMatchesDuckDbType(inOps[1].value[i], colSpec.duckdbType, `"in"[${i}]`);
+          }
+          const placeholder = bindParam([...inOps[1].value]);
+          return `(${colSpec.col} IS NOT NULL AND NOT (list_contains(${placeholder}::${colSpec.duckdbType}[], ${colSpec.col})))`;
+        }
+        return `(NOT (${compileNode(child, depth + 1, !inNegation)}))`;
       }
 
       if (op === 'isSet') {
@@ -286,6 +327,9 @@ export function compileCerbosPlanToDuckDbWhere(
           assertScalarMatchesDuckDbType(ops[1].value[i], colSpec.duckdbType, `"in"[${i}]`);
         }
         const placeholder = bindParam([...ops[1].value]);
+        if (inNegation) {
+          return `(CASE WHEN ${colSpec.col} IS NULL THEN NULL ELSE list_contains(${placeholder}::${colSpec.duckdbType}[], ${colSpec.col}) END)`;
+        }
         return `list_contains(${placeholder}::${colSpec.duckdbType}[], ${colSpec.col})`;
       }
 

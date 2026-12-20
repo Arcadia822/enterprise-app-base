@@ -247,7 +247,7 @@ describe('V3 field permissions hardening: additionalSliceNames, sliceFieldExclus
     assert.equal(resAdditional.denied, false);
     assert.deepEqual(
       [...(resAdditional.allowedColumns ?? [])].sort(),
-      ['client_name', 'doc_no', 'record_id'],
+      ['client_name', 'customer', 'doc_no', 'record_id'],
     );
     assert.equal(resAdditional.excludedColumns, null);
 
@@ -320,7 +320,7 @@ describe('V3 field permissions hardening: additionalSliceNames, sliceFieldExclus
       assert.equal(res.allowedColumns, null);
       assert.deepEqual(
         [...(res.excludedColumns ?? [])].sort(),
-        ['amount_cny', 'cash_inflow_cny', 'contract_no'],
+        ['_search_doc', 'amount_cny', 'cash_inflow_cny', 'contract_no'],
       );
     }
 
@@ -347,7 +347,8 @@ describe('V3 field permissions hardening: additionalSliceNames, sliceFieldExclus
     // 1. Custom + Custom with case-insensitive shared physical column (`Amount_CNY` vs `amount_cny`):
     // `expenses` omits `amount` (`Amount_CNY`, `operating_cost_cny`) and `category`,
     // while `labor_cost` permits `amount` (`amount_cny`, `daily_labor_burn_cny`).
-    // Shared `amount_cny` stays permitted (case-insensitive); only non-permitted omitted columns are excluded.
+    // Shared-slice intersection (CARBON-S2-009): any column omitted by an enabled sibling MUST be
+    // excluded (alongside `_search_doc`) so enabled siblings cannot leak restricted rows' values.
     const customUnionRes = resolveAllowedColumnsForSlice(
       {
         expenses: makeCustomDsPerm(['record_id']),
@@ -364,11 +365,11 @@ describe('V3 field permissions hardening: additionalSliceNames, sliceFieldExclus
     assert.equal(customUnionRes.denied, false);
     assert.deepEqual(
       [...(customUnionRes.excludedColumns ?? [])].sort(),
-      ['expense_category_key', 'operating_cost_cny', 'outflow_bucket'],
+      ['Amount_CNY', '_search_doc', 'expense_category_key', 'operating_cost_cny', 'outflow_bucket'],
     );
 
-    // 2. Unrestricted (`mode: 'all'`) sibling must NOT leak another sibling's distinct restricted columns!
-    // `expenses` is `mode: 'all'`, `labor_cost` is `mode: 'custom'` omitting `amount` (`daily_labor_burn_cny`).
+    // 2. Unrestricted (`mode: 'all'`) sibling must NOT leak another enabled sibling's restricted columns!
+    // `expenses` is `mode: 'all'`, `labor_cost` is `mode: 'custom'` omitting `amount` (`amount_cny`, `daily_labor_burn_cny`).
     // Must match identically whether called from `/slices/*` (no activeKey) OR `/api/analytics/drilldown` (`activeDataSourceKey: 'expenses'`).
     const mixedPerms = {
       expenses: makeAllDsPerm(),
@@ -390,7 +391,10 @@ describe('V3 field permissions hardening: additionalSliceNames, sliceFieldExclus
     assert.deepEqual(drilldownRes, slicesRes);
     assert.equal(slicesRes.restricted, true);
     assert.equal(slicesRes.denied, false);
-    assert.deepEqual(slicesRes.excludedColumns, ['daily_labor_burn_cny']);
+    assert.deepEqual(
+      [...(slicesRes.excludedColumns ?? [])].sort(),
+      ['_search_doc', 'amount_cny', 'daily_labor_burn_cny'],
+    );
 
     // Reverse direction: `labor_cost` is `mode: 'all'`, `expenses` is `mode: 'custom'` omitting `category` & `amount`
     const reverseMixedRes = resolveAllowedColumnsForSlice(
@@ -409,10 +413,10 @@ describe('V3 field permissions hardening: additionalSliceNames, sliceFieldExclus
     assert.equal(reverseMixedRes.denied, false);
     assert.deepEqual(
       [...(reverseMixedRes.excludedColumns ?? [])].sort(),
-      ['expense_category_key', 'operating_cost_cny', 'outflow_bucket'],
+      ['Amount_CNY', '_search_doc', 'expense_category_key', 'operating_cost_cny', 'outflow_bucket'],
     );
 
-    // 3. Monotonicity: completely revoking `labor_cost` (`allowed: false`) MUST keep `daily_labor_burn_cny` excluded
+    // 3. Monotonicity: completely revoking `labor_cost` (`allowed: false`) MUST keep `daily_labor_burn_cny` & `_search_doc` excluded
     const deniedSiblingRes = resolveAllowedColumnsForSlice(
       {
         expenses: makeCustomDsPerm(['record_id', 'category', 'amount']),
@@ -427,7 +431,10 @@ describe('V3 field permissions hardening: additionalSliceNames, sliceFieldExclus
     );
     assert.equal(deniedSiblingRes.restricted, true);
     assert.equal(deniedSiblingRes.denied, false);
-    assert.deepEqual(deniedSiblingRes.excludedColumns, ['daily_labor_burn_cny']);
+    assert.deepEqual(
+      [...(deniedSiblingRes.excludedColumns ?? [])].sort(),
+      ['_search_doc', 'daily_labor_burn_cny'],
+    );
 
     // 4. All mapped descriptors explicitly denied -> fail closed
     const allDeniedRes = resolveAllowedColumnsForSlice(
@@ -504,7 +511,7 @@ describe('V3 field permissions hardening: additionalSliceNames, sliceFieldExclus
     assert.equal(catalogFieldRes.denied, false);
     assert.deepEqual(
       [...(catalogFieldRes.excludedColumns ?? [])].sort(),
-      ['amount_cny', 'cash_inflow_cny', 'client_name', 'client_short_name', 'contract_no'],
+      ['_search_doc', 'amount_cny', 'cash_inflow_cny', 'client_name', 'client_short_name', 'contract_no'],
     );
 
     // 8. Platform admin bypasses column pruning completely

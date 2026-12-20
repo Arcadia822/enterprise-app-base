@@ -413,7 +413,17 @@ export function verifySameOriginPost(
     }
   }
 
-  if (options?.requireOriginOrReferer) {
+  const hasCookieHeader =
+    typeof req.headers.cookie === 'string' && req.headers.cookie.trim().length > 0;
+  const rawAuthHeader =
+    typeof req.headers.authorization === 'string' ? req.headers.authorization.trim() : '';
+  const hasBearerAuth = /^Bearer\s+\S+/i.test(rawAuthHeader);
+  const requireOriginOrReferer =
+    options?.requireOriginOrReferer !== undefined
+      ? options.requireOriginOrReferer
+      : hasCookieHeader && !hasBearerAuth;
+
+  if (requireOriginOrReferer) {
     return { ok: false, reason: 'missing_origin_and_referer' };
   }
 

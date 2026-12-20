@@ -5,8 +5,6 @@ export * from './auth/auth-client.ts';
 export * from './auth/client-auth-hooks.ts';
 export * from './auth/feishu-h5-sso.ts';
 export * from './auth/remembered-account.ts';
-export * from './auth/DeviceApprovalGate.tsx';
-export * from './auth/SsoLoginGate.tsx';
 export * from './routing/route-state.ts';
 export * from './favorites/favorites-store.ts';
 export * from './preferences/appearance-manager.ts';

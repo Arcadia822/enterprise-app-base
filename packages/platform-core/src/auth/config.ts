@@ -88,6 +88,7 @@ export interface OidcAuthRuntimeConfig {
   readonly avatarClaim?: string;
   readonly departmentClaim?: string;
   readonly requireIdToken?: boolean;
+  readonly requireEmailVerified?: boolean;
   readonly adminSubjectIds: readonly string[];
   readonly adminEmails: readonly string[];
 }
@@ -663,6 +664,10 @@ export function resolveAuthConfigFromEnv(
       env.OIDC_REQUIRE_ID_TOKEN,
       'OIDC_REQUIRE_ID_TOKEN',
     );
+    const requireEmailVerified = parseOptionalBooleanFlag(
+      env.OIDC_REQUIRE_EMAIL_VERIFIED,
+      'OIDC_REQUIRE_EMAIL_VERIFIED',
+    );
     const effectiveRequireIdToken = requireIdToken !== false;
 
     if (!issuer && effectiveRequireIdToken) {
@@ -734,6 +739,7 @@ export function resolveAuthConfigFromEnv(
           ? { departmentClaim: env.OIDC_DEPARTMENT_CLAIM.trim() }
           : {}),
         ...(requireIdToken !== undefined ? { requireIdToken } : {}),
+        ...(requireEmailVerified !== undefined ? { requireEmailVerified } : {}),
         adminSubjectIds,
         adminEmails,
       },

@@ -16,17 +16,16 @@ import type {
 import { createDuckDbNodeSlicePruner } from '../../analytics-core/src/server-slice-pruner.ts';
 import {
   buildCerbosPrincipal,
-  buildStatelessGuestSession,
-  createGuestSessionId,
+  computeUserPermHash,
   createMockIdentityProvider,
   createPlatformRequestHandler,
   GUEST_USER_ID,
   InMemoryOrgDirectoryStore,
   isGuestSession,
   OrgSyncService,
-  parseStatelessGuestSessionId,
   resolveAuthConfigFromEnv,
   signSessionCookieValue,
+  type PlatformSession,
 } from '../src/index.ts';
 
 const TEST_SECRET = 'cbi26-stateless-guest-auth-secret-at-least-32-bytes!';
@@ -244,16 +243,32 @@ async function startPlatformHttpServer(options: {
 describe('CBI-26/CBI-93 Guest Auth Removal & Production Posture', () => {
   test('Guest session helpers and principal builder remain bounded while HTTP auth permanently disables guest access', () => {
     const expSec = 1_800_000_000;
-    const sid = createGuestSessionId(expSec);
-    assert.deepEqual(parseStatelessGuestSessionId(sid), { expiresAtSec: expSec, securityEpoch: 1 });
-
-    const session = buildStatelessGuestSession({
-      sessionId: sid,
-      expiresAtMs: expSec * 1000,
-      providerId: 'feishu',
-      securityEpoch: 2,
+    const sid = `guest_${expSec}_1_0123456789abcdef0123456789abcdef`;
+    const guestUser = {
+      userId: GUEST_USER_ID,
+      displayName: 'Guest',
+      departmentId: 'dept_guest',
+      departmentName: 'Guest',
+      ancestorDeptIds: [] as readonly string[],
+      roles: ['platform_user'] as const,
+      activeSecurityEpoch: 2,
+      permVersion: 1,
       isSynthetic: true,
-    });
+      isGuest: true,
+    };
+    const session: PlatformSession = {
+      sessionId: sid,
+      providerId: 'feishu',
+      clientType: 'WEB',
+      deviceCodeId: null,
+      user: guestUser,
+      status: 'active',
+      securityEpoch: 2,
+      permVersion: 1,
+      permHash: computeUserPermHash(guestUser, 1),
+      createdAtMs: Date.now(),
+      expiresAtMs: expSec * 1000,
+    };
     assert.equal(isGuestSession(session), true);
     assert.equal(session.user.userId, GUEST_USER_ID);
     assert.deepEqual(session.user.roles, ['platform_user']);
@@ -331,7 +346,7 @@ describe('CBI-26/CBI-93 Guest Auth Removal & Production Posture', () => {
         assert.equal(getSetCookies(getRes.headers).length, 0);
       }
 
-      const forgedGuestSid = createGuestSessionId(Math.floor(Date.now() / 1000) + 3600, 1);
+      const forgedGuestSid = `guest_${Math.floor(Date.now() / 1000) + 3600}_1_fedcba9876543210fedcba9876543210`;
       const forgedCookie = `bi_sid=${signSessionCookieValue(forgedGuestSid, TEST_SECRET)}`;
       const sessionRes = await fetch(`${prodServer.baseUrl}/api/auth/session`, {
         headers: { cookie: forgedCookie },

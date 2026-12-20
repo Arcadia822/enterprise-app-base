@@ -708,7 +708,7 @@ async function issueMcpTokens(baseUrl: string, cookie: string): Promise<DeviceTo
 
   const approveRes = await fetch(`${baseUrl}/api/auth/device/verify`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json', cookie },
+    headers: { 'content-type': 'application/json', origin: baseUrl, cookie },
     body: JSON.stringify({ user_code: authz.user_code, decision: 'approve' }),
   });
   assert.equal(approveRes.status, 200);

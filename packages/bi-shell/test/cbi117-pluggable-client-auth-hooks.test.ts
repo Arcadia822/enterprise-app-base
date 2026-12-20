@@ -12,7 +12,7 @@ import type {
   BiShellRuntimeContext,
 } from '@local-bi/contracts';
 import { BiShellApp } from '../src/BiShellApp.tsx';
-import { SsoLoginGate } from '../src/auth/SsoLoginGate.tsx';
+import { LoginPage } from '../src/pages/LoginPage.tsx';
 import {
   clearClientAuthHooks,
   getRegisteredClientAuthHooks,
@@ -268,11 +268,11 @@ describe('CBI-117: Pluggable Client Auth Provider Hooks (Decoupled Feishu H5 JSS
     clearClientAuthHooks();
   });
 
-  test('BiShellApp.tsx and SsoLoginGate.tsx carry ZERO direct imports of feishu-h5-sso', () => {
+  test('BiShellApp.tsx and LoginPage.tsx carry ZERO direct imports of feishu-h5-sso', () => {
     const biShellSrc = readFileSync(join(__dirname, '../src/BiShellApp.tsx'), 'utf8');
-    const loginGateSrc = readFileSync(join(__dirname, '../src/auth/SsoLoginGate.tsx'), 'utf8');
+    const loginPageSrc = readFileSync(join(__dirname, '../src/pages/LoginPage.tsx'), 'utf8');
     assert.equal(biShellSrc.includes('feishu-h5-sso'), false, 'BiShellApp must not import feishu-h5-sso');
-    assert.equal(loginGateSrc.includes('feishu-h5-sso'), false, 'SsoLoginGate must not import feishu-h5-sso');
+    assert.equal(loginPageSrc.includes('feishu-h5-sso'), false, 'LoginPage must not import feishu-h5-sso');
   });
 
   test('Non-Feishu app without registered hooks NEVER injects Feishu H5 JSSDK even in a Feishu WebView UA', async () => {
@@ -473,7 +473,7 @@ describe('CBI-117: Pluggable Client Auth Provider Hooks (Decoupled Feishu H5 JSS
     assert.equal(navigatedUrl, '/api/auth/oidc/login?returnTo=%2Freports');
   });
 
-  test('Explicit clientAuthHooks: [] isolates an app from globally registered Feishu hook, while SsoLoginGate renders OIDC CTA', async () => {
+  test('Explicit clientAuthHooks: [] isolates an app from globally registered Feishu hook, while LoginPage renders OIDC CTA', async () => {
     const unregisterFeishu = registerClientAuthHook(createFeishuH5ClientAuthHook());
     cleanups.push(unregisterFeishu);
     assert.ok(
@@ -522,11 +522,11 @@ describe('CBI-117: Pluggable Client Auth Provider Hooks (Decoupled Feishu H5 JSS
     });
     assert.equal(dom.injectedScripts.length, 0, 'clientAuthHooks: [] must prevent Feishu JSSDK injection');
 
-    // Verify SsoLoginGate renders OIDC providerDisplayName button cleanly
-    let oidcNavigated = '';
+    // Verify LoginPage renders OIDC providerDisplayName button cleanly
+    let oidcLoginCalled = false;
     await act(async () => {
       root.render(
-        React.createElement(SsoLoginGate, {
+        React.createElement(LoginPage, {
           plugin: createPlugin(),
           locale: 'en',
           onToggleLocale: () => {},
@@ -536,16 +536,17 @@ describe('CBI-117: Pluggable Client Auth Provider Hooks (Decoupled Feishu H5 JSS
             providerDisplayName: 'Okta OIDC',
             supportsMockLogin: false,
           },
-          returnTo: '/analytics',
-          onNavigate: (url) => {
-            oidcNavigated = url;
+          postLoginPath: '/analytics',
+          onLoginWithProvider: () => {
+            oidcLoginCalled = true;
           },
+          clientAuthHooks: [],
         }),
       );
       await flush();
     });
     const gateText = collectText(dom.container);
-    assert.ok(gateText.includes('Sign in with Okta OIDC'), `Unexpected SsoLoginGate text: ${gateText}`);
-    assert.equal(oidcNavigated, '');
+    assert.ok(gateText.includes('Okta OIDC'), `Unexpected LoginPage text: ${gateText}`);
+    assert.equal(oidcLoginCalled, false);
   });
 });

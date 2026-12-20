@@ -25,6 +25,7 @@ const FORBIDDEN_SECRET_TABLES: readonly string[] = [
   'control.saved_views',
   'control.report_routines',
   'control.report_runs',
+  'control.report_schedule_leases',
   'control.etl_field_binding',
   'control.etl_batch_audit',
   'control.daily_report_archive',

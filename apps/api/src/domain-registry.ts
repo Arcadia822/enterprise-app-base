@@ -129,24 +129,29 @@ export function discoverApiDomainManifests(
     if (!existsSync(manifestPath)) {
       continue;
     }
-    const apiEntryPath = findApiEntryPath(domainDir);
-    if (!apiEntryPath) {
-      continue;
-    }
-    let parsed: { readonly domainId?: unknown; readonly status?: unknown };
+    let parsedRaw: unknown;
     try {
-      parsed = JSON.parse(readFileSync(manifestPath, 'utf-8')) as {
-        readonly domainId?: unknown;
-        readonly status?: unknown;
-      };
-    } catch {
-      continue;
+      parsedRaw = JSON.parse(readFileSync(manifestPath, 'utf-8'));
+    } catch (error) {
+      throw new Error(
+        `Malformed domain manifest JSON at "${manifestPath}": ${error instanceof Error ? error.message : String(error)}`,
+      );
     }
+    if (!isObjectRecord(parsedRaw)) {
+      throw new Error(`Invalid domain manifest at "${manifestPath}": root value must be a JSON object`);
+    }
+    const parsed = parsedRaw as { readonly domainId?: unknown; readonly status?: unknown };
     if (typeof parsed.domainId !== 'string') {
-      continue;
+      throw new Error(`Invalid domain manifest at "${manifestPath}": missing string "domainId"`);
     }
     const domainId = parsed.domainId.trim();
     if (!DOMAIN_ID_RE.test(domainId)) {
+      throw new Error(
+        `Invalid domain manifest at "${manifestPath}": invalid domainId "${domainId}" (expected ${DOMAIN_ID_RE.source})`,
+      );
+    }
+    const apiEntryPath = findApiEntryPath(domainDir);
+    if (!apiEntryPath) {
       continue;
     }
     const existingDir = seenDomainIds.get(domainId);

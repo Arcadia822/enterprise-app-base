@@ -2236,6 +2236,7 @@ export function resolveAllowedColumnsForSlice(
     readonly targetKind?: string;
     readonly principal?: CerbosPrincipal;
     readonly effectivePermissions?: EffectivePermissionsResponse | null;
+    readonly structuralColumns?: readonly string[];
   },
 ): ResolvedSliceColumnPermissions {
   if (
@@ -2252,6 +2253,7 @@ export function resolveAllowedColumnsForSlice(
   const mcpCatalog = opts?.dataSourceCatalog ?? [];
 
   const SAFE_SQL_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+  const SEARCH_DOC_COLUMN = '_search_doc';
   const mcpMatchesSameSchemaSlice = (
     ds: McpStarterDataSourceDescriptor,
     targetSlice: string,
@@ -2260,46 +2262,136 @@ export function resolveAllowedColumnsForSlice(
     ds.fallbackSliceName === targetSlice ||
     Boolean(ds.additionalSliceNames?.includes(targetSlice));
 
-  // Check custom filterAllowedFields hooks on matching dataSourceCatalog descriptors (e.g. summary cubes).
-  // Strip ONLY the rejected field keys + aliases so non-MCP structural cube columns remain intact.
+  const appendSearchDocIfMissing = (cols: readonly string[]): string[] => {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const col of cols) {
+      const lower = col.toLowerCase();
+      if (!seen.has(lower)) {
+        seen.add(lower);
+        out.push(col);
+      }
+    }
+    if (!seen.has(SEARCH_DOC_COLUMN)) {
+      out.push(SEARCH_DOC_COLUMN);
+    }
+    return out;
+  };
+
+  // Collect custom filterAllowedFields hooks on matching dataSourceCatalog descriptors (e.g. summary cubes).
+  // Do NOT short-circuit before dsPerms evaluation so explicit dsPerms denials always take precedence.
+  const hookExcludedCols: string[] = [];
+  const hookExcludedLower = new Set<string>();
+  // Explicit denial precedence on custom hooks: if a hook descriptor is bound to a
+  // permissionDataSourceKey that is explicitly denied in dsPerms, treat all its fields as excluded.
   if (sliceName && opts?.principal && opts?.effectivePermissions) {
     const matchingHookDs = mcpCatalog.filter(
       (ds) =>
         mcpMatchesSameSchemaSlice(ds, sliceName) &&
-        !ds.permissionDataSourceKey &&
         typeof ds.filterAllowedFields === 'function',
     );
-    if (matchingHookDs.length === 1) {
-      const ds = matchingHookDs[0]!;
+    for (const ds of matchingHookDs) {
+      const boundKey = ds.permissionDataSourceKey;
+      const boundPerm = boundKey && dsPerms ? dsPerms[boundKey] : undefined;
+      if (boundPerm && (!boundPerm.allowed || boundPerm.mode === 'denied')) {
+        return { restricted: true, denied: true, allowedColumns: [], excludedColumns: null };
+      }
       const filtered = ds.filterAllowedFields!(ds.fields, {
         principal: opts.principal,
         effectivePermissions: opts.effectivePermissions,
       });
+      if (ds.fields.length > 0 && filtered.length === 0) {
+        return { restricted: true, denied: true, allowedColumns: [], excludedColumns: null };
+      }
       if (filtered.length < ds.fields.length) {
-        if (filtered.length === 0) {
-          return { restricted: true, denied: true, allowedColumns: [], excludedColumns: null };
-        }
         const keptKeys = new Set(filtered.map((f) => f.key.toLowerCase()));
-        const deniedCols = dedupNonEmptyStrings(
-          ds.fields
-            .filter((f) => !keptKeys.has(f.key.toLowerCase()))
-            .flatMap((f) => [f.key, ...(f.aliases ?? [])]),
-        );
-        if (deniedCols.length > 0) {
-          return {
-            restricted: true,
-            denied: false,
-            allowedColumns: null,
-            excludedColumns: deniedCols,
-          };
+        for (const f of ds.fields) {
+          if (keptKeys.has(f.key.toLowerCase())) {
+            continue;
+          }
+          const rawCols = [
+            f.key,
+            ...(f.aliases ?? []),
+            ...(f.orgSubNodeField ? [f.orgSubNodeField] : []),
+            ...(f.orgPathField ? [f.orgPathField] : []),
+          ];
+          for (const rawCol of rawCols) {
+            const trimmed = rawCol.trim();
+            if (!trimmed || !SAFE_SQL_IDENT_RE.test(trimmed)) {
+              return { restricted: true, denied: true, allowedColumns: [], excludedColumns: null };
+            }
+            const lower = trimmed.toLowerCase();
+            if (!hookExcludedLower.has(lower)) {
+              hookExcludedLower.add(lower);
+              hookExcludedCols.push(trimmed);
+            }
+          }
         }
       }
     }
   }
 
+  const applyHookExclusions = (
+    res: ResolvedSliceColumnPermissions,
+  ): ResolvedSliceColumnPermissions => {
+    if (res.denied) {
+      return res;
+    }
+    if (hookExcludedCols.length === 0) {
+      return res;
+    }
+    if (res.allowedColumns !== null) {
+      const filteredAllowed = res.allowedColumns.filter((col) => {
+        const lower = col.toLowerCase();
+        return lower !== SEARCH_DOC_COLUMN && !hookExcludedLower.has(lower);
+      });
+      if (filteredAllowed.length === 0) {
+        return { restricted: true, denied: true, allowedColumns: [], excludedColumns: null };
+      }
+      return {
+        restricted: true,
+        denied: false,
+        allowedColumns: filteredAllowed,
+        excludedColumns: null,
+      };
+    }
+    return {
+      restricted: true,
+      denied: false,
+      allowedColumns: null,
+      excludedColumns: appendSearchDocIfMissing([
+        ...(res.excludedColumns ?? []),
+        ...hookExcludedCols,
+      ]),
+    };
+  };
+
   if (!dsPerms || typeof dsPerms !== 'object') {
-    return { restricted: false, denied: false, allowedColumns: null, excludedColumns: null };
+    return applyHookExclusions({
+      restricted: false,
+      denied: false,
+      allowedColumns: null,
+      excludedColumns: null,
+    });
   }
+
+  const findMatchingCatalogField = (
+    catalogDs: DomainPermissionsCatalog['dataSources'][number] | undefined,
+    mcpField: McpStarterDataSourceDescriptor['fields'][number],
+  ): NonNullable<DomainPermissionsCatalog['dataSources'][number]['fields']>[number] | undefined => {
+    if (!catalogDs?.fields || catalogDs.fields.length === 0) {
+      return undefined;
+    }
+    const mcpTokens = new Set(
+      [mcpField.key, ...(mcpField.aliases ?? [])].map((t) => t.trim().toLowerCase()).filter(Boolean),
+    );
+    return catalogDs.fields.find((cf) => {
+      if (mcpTokens.has(cf.key.trim().toLowerCase())) {
+        return true;
+      }
+      return (cf.legacyKeys ?? []).some((lk) => mcpTokens.has(lk.trim().toLowerCase()));
+    });
+  };
 
   // Alternate-schema slices governed via explicit `sliceFieldExclusionMap` (consistent across
   // `/api/datasets/manifest`, `/slices/*`, and `POST /api/analytics/drilldown`, including multi-source slices).
@@ -2317,21 +2409,22 @@ export function resolveAllowedColumnsForSlice(
       let enabledDescriptorCount = 0;
       let anyExplicitlyDenied = false;
       let totalValidReadableFields = 0;
-      const permittedPhysicalColsLower = new Set<string>();
-      const omittedPhysicalCols = new Map<string, string>();
+      const permittedByEnabledLower = new Set<string>();
+      const omittedByEnabled = new Map<string, string>();
+      const omittedByDenied = new Map<string, string>();
 
       const recordPermittedCol = (rawCol: string): void => {
         const trimmed = rawCol.trim();
         if (trimmed) {
-          permittedPhysicalColsLower.add(trimmed.toLowerCase());
+          permittedByEnabledLower.add(trimmed.toLowerCase());
         }
       };
-      const recordOmittedCol = (rawCol: string): void => {
+      const recordOmittedCol = (targetMap: Map<string, string>, rawCol: string): void => {
         const trimmed = rawCol.trim();
         const lower = trimmed.toLowerCase();
         // Record even empty/unsafe entries so invalid denylist specs fail closed rather than silently exposing columns.
-        if (!omittedPhysicalCols.has(lower)) {
-          omittedPhysicalCols.set(lower, trimmed);
+        if (!targetMap.has(lower)) {
+          targetMap.set(lower, trimmed);
         }
       };
 
@@ -2346,7 +2439,7 @@ export function resolveAllowedColumnsForSlice(
           // Monotonicity: a denied/revoked sibling descriptor never permits its mapped physical columns.
           for (const cols of Object.values(sliceMap)) {
             for (const col of cols) {
-              recordOmittedCol(col);
+              recordOmittedCol(omittedByDenied, col);
             }
           }
           continue;
@@ -2354,8 +2447,8 @@ export function resolveAllowedColumnsForSlice(
 
         enabledDescriptorCount += 1;
         if (perm.fieldPermissions?.mode !== 'custom') {
-          // Unrestricted mode permits ALL physical columns mapped by THIS descriptor, without bypassing
-          // restrictions on distinct physical columns governed only by other sibling descriptors.
+          // Unrestricted mode permits ALL physical columns mapped by THIS descriptor, without overriding
+          // exclusions required by other enabled sibling descriptors on the same physical slice.
           totalValidReadableFields += Math.max(1, ds.fields.length);
           for (const cols of Object.values(sliceMap)) {
             for (const col of cols) {
@@ -2374,9 +2467,13 @@ export function resolveAllowedColumnsForSlice(
           (catalogDs?.fields ?? []).map((f) => f.key.toLowerCase()),
         );
         for (const field of ds.fields) {
+          const catalogField = findMatchingCatalogField(catalogDs, field);
           const isReadable =
             readableLower.has(field.key.toLowerCase()) ||
-            (field.aliases ?? []).some((a) => readableLower.has(a.toLowerCase()));
+            (field.aliases ?? []).some((a) => readableLower.has(a.toLowerCase())) ||
+            (catalogField !== undefined &&
+              (readableLower.has(catalogField.key.toLowerCase()) ||
+                (catalogField.legacyKeys ?? []).some((lk) => readableLower.has(lk.toLowerCase()))));
           if (isReadable) {
             totalValidReadableFields += 1;
             for (const col of sliceMap[field.key] ?? []) {
@@ -2384,7 +2481,7 @@ export function resolveAllowedColumnsForSlice(
             }
           } else {
             for (const col of sliceMap[field.key] ?? []) {
-              recordOmittedCol(col);
+              recordOmittedCol(omittedByEnabled, col);
             }
           }
         }
@@ -2399,33 +2496,62 @@ export function resolveAllowedColumnsForSlice(
         if (anyExplicitlyDenied) {
           return { restricted: true, denied: true, allowedColumns: [], excludedColumns: null };
         }
-        return { restricted: false, denied: false, allowedColumns: null, excludedColumns: null };
+        return applyHookExclusions({
+          restricted: false,
+          denied: false,
+          allowedColumns: null,
+          excludedColumns: null,
+        });
       }
       if (totalValidReadableFields === 0) {
         return { restricted: true, denied: true, allowedColumns: [], excludedColumns: null };
       }
 
       const excludedColumns: string[] = [];
-      for (const [colLower, col] of omittedPhysicalCols.entries()) {
-        if (permittedPhysicalColsLower.has(colLower)) {
-          continue;
-        }
-        // Fail closed on invalid/unsafe denylist column identifiers so sensitive columns are never leaked.
+      const excludedLower = new Set<string>();
+      const pushExcludedFailClosed = (colLower: string, col: string): boolean => {
         if (!col || !SAFE_SQL_IDENT_RE.test(col)) {
+          return false;
+        }
+        if (!excludedLower.has(colLower)) {
+          excludedLower.add(colLower);
+          excludedColumns.push(col);
+        }
+        return true;
+      };
+
+      // Shared-slice intersection: any physical column omitted by ANY enabled sibling descriptor MUST be
+      // excluded even if another enabled sibling permits that shared column (prevents cross-source leaks).
+      for (const [colLower, col] of omittedByEnabled.entries()) {
+        if (!pushExcludedFailClosed(colLower, col)) {
           return { restricted: true, denied: true, allowedColumns: [], excludedColumns: null };
         }
-        excludedColumns.push(col);
+      }
+      // Monotonicity for denied siblings: exclude columns owned exclusively by denied descriptors
+      // (whose rows are removed by RLS), while keeping columns still permitted by enabled siblings.
+      for (const [colLower, col] of omittedByDenied.entries()) {
+        if (permittedByEnabledLower.has(colLower)) {
+          continue;
+        }
+        if (!pushExcludedFailClosed(colLower, col)) {
+          return { restricted: true, denied: true, allowedColumns: [], excludedColumns: null };
+        }
       }
 
       if (excludedColumns.length === 0) {
-        return { restricted: false, denied: false, allowedColumns: null, excludedColumns: null };
+        return applyHookExclusions({
+          restricted: false,
+          denied: false,
+          allowedColumns: null,
+          excludedColumns: null,
+        });
       }
-      return {
+      return applyHookExclusions({
         restricted: true,
         denied: false,
         allowedColumns: null,
-        excludedColumns,
-      };
+        excludedColumns: appendSearchDocIfMissing(excludedColumns),
+      });
     }
   }
 
@@ -2485,71 +2611,173 @@ export function resolveAllowedColumnsForSlice(
   }
 
   if (matchedKeys.size === 0) {
-    return { restricted: false, denied: false, allowedColumns: null, excludedColumns: null };
+    return applyHookExclusions({
+      restricted: false,
+      denied: false,
+      allowedColumns: null,
+      excludedColumns: null,
+    });
   }
 
+  const enabledKeys: string[] = [];
   const enabledCustomKeys: string[] = [];
-  let anyEnabledUnrestricted = false;
   for (const key of matchedKeys) {
     const perm = dsPerms[key];
     if (!perm || !perm.allowed || perm.mode === 'denied') {
       continue;
     }
+    enabledKeys.push(key);
     if (perm.fieldPermissions?.mode === 'custom') {
       enabledCustomKeys.push(key);
-    } else {
-      anyEnabledUnrestricted = true;
     }
   }
 
-  if (enabledCustomKeys.length === 0 || anyEnabledUnrestricted) {
-    return { restricted: false, denied: false, allowedColumns: null, excludedColumns: null };
+  // Row-level denial (when all matched data sources are disabled/denied) is enforced by
+  // TwoLayerAuthorizer / V3 RLS so Layer 1 empty-slice conservation stays intact.
+  if (enabledKeys.length === 0 || enabledCustomKeys.length === 0) {
+    return applyHookExclusions({
+      restricted: false,
+      denied: false,
+      allowedColumns: null,
+      excludedColumns: null,
+    });
   }
 
-  const allowedCols = new Set<string>();
+  const resolveMcpDescriptorForKey = (key: string): McpStarterDataSourceDescriptor | undefined => {
+    const matchingMcp = mcpCatalog.filter((d) => (d.permissionDataSourceKey ?? d.key) === key);
+    return (
+      (sliceName ? matchingMcp.find((d) => mcpMatchesSameSchemaSlice(d, sliceName)) : undefined) ??
+      matchingMcp[0]
+    );
+  };
+
+  // Build custom whitelist per enabled custom descriptor and INTERSECT (never union) across
+  // shared-slice siblings, even when another enabled sibling is unrestricted (`mode: 'all'`).
+  // Preserve non-sensitive structural classification columns unless explicitly omitted in `mcpDs.fields`.
+  let intersectedCols: Map<string, string> | null = null;
+  const descriptorStructuralCols: string[] = [];
+  const omittedMcpColumnsLower = new Set<string>();
+
   for (const key of enabledCustomKeys) {
     const perm = dsPerms[key]!;
     const readable = perm.fieldPermissions?.readableFields ?? [];
     const readableLower = new Set(readable.map((f) => f.trim().toLowerCase()).filter(Boolean));
-    const matchingMcp = mcpCatalog.filter((d) => (d.permissionDataSourceKey ?? d.key) === key);
-    const mcpDs =
-      (sliceName ? matchingMcp.find((d) => mcpMatchesSameSchemaSlice(d, sliceName)) : undefined) ??
-      matchingMcp[0];
+    const mcpDs = resolveMcpDescriptorForKey(key);
+    const catalogDs = catalogDataSources.find((c) => c.key === key);
+    const keyAllowed = new Map<string, string>();
+    const addAllowedCol = (rawCol: string): void => {
+      const trimmed = rawCol.trim();
+      if (!trimmed || !SAFE_SQL_IDENT_RE.test(trimmed)) {
+        return;
+      }
+      const lower = trimmed.toLowerCase();
+      if (lower === SEARCH_DOC_COLUMN) {
+        return;
+      }
+      if (!keyAllowed.has(lower)) {
+        keyAllowed.set(lower, trimmed);
+      }
+    };
+
     if (mcpDs && mcpDs.fields.length > 0) {
-      for (const field of mcpDs.fields) {
-        if (
-          readableLower.has(field.key.toLowerCase()) ||
-          (field.aliases ?? []).some((a) => readableLower.has(a.toLowerCase()))
-        ) {
-          if (SAFE_SQL_IDENT_RE.test(field.key)) {
-            allowedCols.add(field.key);
+      const rawStructural = (mcpDs as { readonly structuralColumns?: readonly string[] })
+        .structuralColumns;
+      if (Array.isArray(rawStructural)) {
+        for (const sc of rawStructural) {
+          if (typeof sc === 'string') {
+            descriptorStructuralCols.push(sc);
           }
+        }
+      }
+      for (const field of mcpDs.fields) {
+        const catalogField = findMatchingCatalogField(catalogDs, field);
+        const isReadable =
+          readableLower.has(field.key.toLowerCase()) ||
+          (field.aliases ?? []).some((a) => readableLower.has(a.toLowerCase())) ||
+          (catalogField !== undefined &&
+            (readableLower.has(catalogField.key.toLowerCase()) ||
+              (catalogField.legacyKeys ?? []).some((lk) => readableLower.has(lk.toLowerCase()))));
+        if (isReadable) {
+          addAllowedCol(field.key);
           for (const alias of field.aliases ?? []) {
-            if (readableLower.has(alias.toLowerCase()) && SAFE_SQL_IDENT_RE.test(alias)) {
-              allowedCols.add(alias);
-            }
+            addAllowedCol(alias);
+          }
+          if (field.orgSubNodeField) {
+            addAllowedCol(field.orgSubNodeField);
+          }
+          if (field.orgPathField) {
+            addAllowedCol(field.orgPathField);
+          }
+          for (const lk of catalogField?.legacyKeys ?? []) {
+            addAllowedCol(lk);
+          }
+        } else {
+          omittedMcpColumnsLower.add(field.key.toLowerCase());
+          for (const alias of field.aliases ?? []) {
+            omittedMcpColumnsLower.add(alias.toLowerCase());
+          }
+          if (field.orgSubNodeField) {
+            omittedMcpColumnsLower.add(field.orgSubNodeField.toLowerCase());
+          }
+          if (field.orgPathField) {
+            omittedMcpColumnsLower.add(field.orgPathField.toLowerCase());
+          }
+          for (const lk of catalogField?.legacyKeys ?? []) {
+            omittedMcpColumnsLower.add(lk.toLowerCase());
           }
         }
       }
     } else {
       for (const rawCol of readable) {
-        const trimmed = rawCol.trim();
-        if (trimmed && SAFE_SQL_IDENT_RE.test(trimmed)) {
-          allowedCols.add(trimmed);
+        addAllowedCol(rawCol);
+      }
+    }
+
+    if (intersectedCols === null) {
+      intersectedCols = keyAllowed;
+    } else {
+      for (const existingLower of Array.from(intersectedCols.keys())) {
+        if (!keyAllowed.has(existingLower)) {
+          intersectedCols.delete(existingLower);
         }
       }
     }
   }
 
-  if (allowedCols.size === 0) {
+  if (!intersectedCols || intersectedCols.size === 0) {
     return { restricted: true, denied: true, allowedColumns: [], excludedColumns: null };
   }
-  return {
+
+  // Preserve non-sensitive structural classification columns declared via descriptor
+  // `structuralColumns` or caller `opts.structuralColumns` unless explicitly omitted in mcpDs.fields.
+  const structuralCandidates = [
+    ...descriptorStructuralCols,
+    ...(opts?.structuralColumns ?? []),
+  ];
+  for (const rawCol of structuralCandidates) {
+    const trimmed = rawCol.trim();
+    if (!trimmed || !SAFE_SQL_IDENT_RE.test(trimmed)) {
+      continue;
+    }
+    const lower = trimmed.toLowerCase();
+    if (
+      lower === SEARCH_DOC_COLUMN ||
+      omittedMcpColumnsLower.has(lower) ||
+      hookExcludedLower.has(lower)
+    ) {
+      continue;
+    }
+    if (!intersectedCols.has(lower)) {
+      intersectedCols.set(lower, trimmed);
+    }
+  }
+
+  return applyHookExclusions({
     restricted: true,
     denied: false,
-    allowedColumns: Array.from(allowedCols),
+    allowedColumns: Array.from(intersectedCols.values()),
     excludedColumns: null,
-  };
+  });
 }
 
 export function projectRowToAllowedColumns(

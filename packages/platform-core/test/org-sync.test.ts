@@ -984,7 +984,7 @@ describe('@local-bi/platform-core Org Directory Sync & Lifecycle', () => {
 
           const reconcileRes = await fetch(`${baseUrl}/api/org/sync/reconcile`, {
             method: 'POST',
-            headers: { 'content-type': 'application/json', cookie: admin.sidCookie },
+            headers: { 'content-type': 'application/json', origin: baseUrl, cookie: admin.sidCookie },
             body: JSON.stringify({}),
           });
           assert.equal(reconcileRes.status, 200);
@@ -1004,7 +1004,7 @@ describe('@local-bi/platform-core Org Directory Sync & Lifecycle', () => {
           nowMsVal += 1000;
           const reparentRes = await fetch(`${baseUrl}/api/org/sync/events`, {
             method: 'POST',
-            headers: { 'content-type': 'application/json', cookie: admin.sidCookie },
+            headers: { 'content-type': 'application/json', origin: baseUrl, cookie: admin.sidCookie },
             body: JSON.stringify({
               events: [
                 {
@@ -1095,7 +1095,7 @@ describe('@local-bi/platform-core Org Directory Sync & Lifecycle', () => {
           ]);
           const stableReconcile = await fetch(`${baseUrl}/api/org/sync/reconcile`, {
             method: 'POST',
-            headers: { 'content-type': 'application/json', cookie: admin.sidCookie },
+            headers: { 'content-type': 'application/json', origin: baseUrl, cookie: admin.sidCookie },
             body: JSON.stringify({}),
           });
           assert.equal(stableReconcile.status, 200);
@@ -1109,7 +1109,7 @@ describe('@local-bi/platform-core Org Directory Sync & Lifecycle', () => {
           nowMsVal += 1000;
           const offboardRes = await fetch(`${baseUrl}/api/org/sync/events`, {
             method: 'POST',
-            headers: { 'content-type': 'application/json', cookie: admin.sidCookie },
+            headers: { 'content-type': 'application/json', origin: baseUrl, cookie: admin.sidCookie },
             body: JSON.stringify({
               events: [
                 {
@@ -2031,7 +2031,7 @@ describe('@local-bi/platform-core Org Directory Sync & Lifecycle', () => {
             method: r.method,
             headers: {
               cookie: analyst.sidCookie,
-              ...(r.method === 'POST' ? { 'content-type': 'application/json' } : {}),
+              ...(r.method === 'POST' ? { 'content-type': 'application/json', origin: baseUrl } : {}),
             },
             body: r.method === 'POST' ? JSON.stringify({ events: [] }) : undefined,
           });
@@ -2056,7 +2056,7 @@ describe('@local-bi/platform-core Org Directory Sync & Lifecycle', () => {
         const snapPath = join(lakeRoot, '_platform', 'org-directory.json');
         const dryRes = await fetch(`${baseUrl}/api/org/sync/reconcile`, {
           method: 'POST',
-          headers: { 'content-type': 'application/json', cookie: admin.sidCookie },
+          headers: { 'content-type': 'application/json', origin: baseUrl, cookie: admin.sidCookie },
           body: JSON.stringify({ dryRun: true }),
         });
         assert.equal(dryRes.status, 200);
@@ -2079,7 +2079,7 @@ describe('@local-bi/platform-core Org Directory Sync & Lifecycle', () => {
         ]);
         const applyRes = await fetch(`${baseUrl}/api/org/sync/reconcile`, {
           method: 'POST',
-          headers: { 'content-type': 'application/json', cookie: admin.sidCookie },
+          headers: { 'content-type': 'application/json', origin: baseUrl, cookie: admin.sidCookie },
           body: JSON.stringify({}),
         });
         assert.equal(applyRes.status, 200);
@@ -2099,7 +2099,7 @@ describe('@local-bi/platform-core Org Directory Sync & Lifecycle', () => {
         mockProvider.setSyntheticUsers([]);
         const cbRes = await fetch(`${baseUrl}/api/org/sync/reconcile`, {
           method: 'POST',
-          headers: { 'content-type': 'application/json', cookie: admin.sidCookie },
+          headers: { 'content-type': 'application/json', origin: baseUrl, cookie: admin.sidCookie },
           body: JSON.stringify({}),
         });
         assert.equal(cbRes.status, 409);
@@ -2115,7 +2115,7 @@ describe('@local-bi/platform-core Org Directory Sync & Lifecycle', () => {
         serverNowMs += 5_000;
         const rawEventRes = await fetch(`${baseUrl}/api/org/sync/events`, {
           method: 'POST',
-          headers: { 'content-type': 'application/json', cookie: admin.sidCookie },
+          headers: { 'content-type': 'application/json', origin: baseUrl, cookie: admin.sidCookie },
           body: JSON.stringify({
             rawProviderEvents: true,
             events: [
@@ -2159,7 +2159,7 @@ describe('@local-bi/platform-core Org Directory Sync & Lifecycle', () => {
 
         const badRawRes = await fetch(`${baseUrl}/api/org/sync/events`, {
           method: 'POST',
-          headers: { 'content-type': 'application/json', cookie: admin.sidCookie },
+          headers: { 'content-type': 'application/json', origin: baseUrl, cookie: admin.sidCookie },
           body: JSON.stringify({ rawProviderEvents: true, events: [{ bogus: true }] }),
         });
         assert.equal(badRawRes.status, 400);

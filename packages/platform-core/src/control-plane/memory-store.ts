@@ -1378,7 +1378,9 @@ export class InMemoryControlPlaneStore implements ControlPlaneStore {
     const emailLower = new Set(
       (candidates.emails ?? []).map((v) => v.trim().toLowerCase()).filter(Boolean),
     );
-    const deptSet = new Set((candidates.deptIds ?? []).map((v) => v.trim()).filter(Boolean));
+    const deptLower = new Set(
+      (candidates.deptIds ?? []).map((v) => v.trim().toLowerCase()).filter(Boolean),
+    );
     for (const entry of all) {
       if (entry.entryType === 'user_id' && userIdLower.has(entry.entryValue.trim().toLowerCase())) {
         return true;
@@ -1386,7 +1388,7 @@ export class InMemoryControlPlaneStore implements ControlPlaneStore {
       if (entry.entryType === 'email' && emailLower.has(entry.entryValue.trim().toLowerCase())) {
         return true;
       }
-      if (entry.entryType === 'dept_id' && deptSet.has(entry.entryValue.trim())) {
+      if (entry.entryType === 'dept_id' && deptLower.has(entry.entryValue.trim().toLowerCase())) {
         return true;
       }
     }

@@ -266,10 +266,24 @@ describe('server-slice-pruner generalized optional missing-column NULL projectio
       'opt_region IS NULL',
       'NOT (opt_region = $1)',
       'NOT ((dept_id = $1) AND (opt_region IS NOT NULL))',
+      'NOT list_contains($1::VARCHAR[], opt_region)',
+      '(NOT list_contains($1::VARCHAR[], opt_region))',
+      '(NOT (list_contains($1::VARCHAR[], opt_region)))',
+      'opt_region IS DISTINCT FROM $1',
+      '$1 IS DISTINCT FROM opt_region',
+      'COALESCE(opt_region, $1) = $1',
+      'IFNULL(opt_region, $1) = $1',
+      'CASE WHEN opt_region IS NULL THEN TRUE ELSE FALSE END',
+      'opt_region NOT IN ($1)',
       'opt_region <> $1',
       'opt_region != $1',
       'opt_region IS NOT DISTINCT FROM NULL',
     ]) {
+      const params = unsafeSql.includes('list_contains')
+        ? [['north']]
+        : unsafeSql.includes('$1')
+          ? ['north']
+          : [];
       await assert.rejects(
         () =>
           pruner.pruneParquetBuffer({
@@ -277,7 +291,7 @@ describe('server-slice-pruner generalized optional missing-column NULL projectio
             compiledWhere: {
               allowed: true,
               sql: unsafeSql,
-              params: unsafeSql.includes('$1') ? ['north'] : [],
+              params,
             },
             optionalColumns: ['opt_region'],
           }),

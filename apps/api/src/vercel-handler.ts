@@ -77,10 +77,43 @@ export function restoreVercelRequestUrl(rawUrl: string | undefined): string {
     embeddedQueryIndex >= 0 ? rawPathParam.slice(embeddedQueryIndex + 1) : '';
 
   let decodedPath: string;
-  try {
-    decodedPath = decodeURIComponent(encodedPathOnly);
-  } catch {
-    decodedPath = encodedPathOnly;
+  if (encodedPathOnly.includes('/')) {
+    // Preserve %2F / %5C inside path segments so single-segment route params
+    // (e.g. allowlist dept_id/userId entries containing '/') are not split before routing.
+    decodedPath = encodedPathOnly
+      .split('/')
+      .map((seg) =>
+        seg
+          .split(/(%(?:2[fF]|5[cC]))/g)
+          .map((part, idx) => {
+            if (idx % 2 === 1) {
+              return part;
+            }
+            try {
+              return decodeURIComponent(part);
+            } catch {
+              return part;
+            }
+          })
+          .join(''),
+      )
+      .join('/');
+  } else {
+    // Fully query-encoded __path (e.g. api%2Fpermissions%2Fallowlist%2Fdept%252Fsub):
+    // decode once while preserving %5C so %252F becomes %2F (still encoded for segment routing).
+    decodedPath = encodedPathOnly
+      .split(/(%(?:5[cC]))/g)
+      .map((part, idx) => {
+        if (idx % 2 === 1) {
+          return part;
+        }
+        try {
+          return decodeURIComponent(part);
+        } catch {
+          return part;
+        }
+      })
+      .join('');
   }
   const safePath = decodedPath.replace(/\?/g, '%3F').replace(/#/g, '%23');
   const leadingSlashPath = safePath.startsWith('/') ? safePath : `/${safePath}`;
@@ -273,14 +306,19 @@ export function createVercelHandler(
     try {
       platformHandler = await ensureHandler();
     } catch (error) {
+      console.error(
+        `[vercel-handler] Failed to initialize domain handler for "${domainId}":`,
+        error instanceof Error ? error.message : String(error),
+      );
       if (!res.headersSent) {
         const payload = JSON.stringify({
           ok: false,
           code: 'DOMAIN_INIT_ERROR',
-          message: error instanceof Error ? error.message : 'Failed to initialize domain handler',
+          message: 'Failed to initialize domain handler',
         });
         res.statusCode = 500;
         res.setHeader('content-type', 'application/json; charset=utf-8');
+        res.setHeader('cache-control', 'no-store');
         res.end(payload);
       }
       return;

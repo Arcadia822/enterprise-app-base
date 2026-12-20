@@ -2380,10 +2380,10 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
     const emailsLower = Array.from(
       new Set((candidates.emails ?? []).map((v) => v.trim().toLowerCase()).filter(Boolean)),
     );
-    const deptIds = Array.from(
-      new Set((candidates.deptIds ?? []).map((v) => v.trim()).filter(Boolean)),
+    const deptIdsLower = Array.from(
+      new Set((candidates.deptIds ?? []).map((v) => v.trim().toLowerCase()).filter(Boolean)),
     );
-    if (userIdsLower.length === 0 && emailsLower.length === 0 && deptIds.length === 0) {
+    if (userIdsLower.length === 0 && emailsLower.length === 0 && deptIdsLower.length === 0) {
       return false;
     }
 
@@ -2394,10 +2394,10 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
          AND (
            (entry_type = 'user_id' AND lower(entry_value) = ANY($2::text[]))
            OR (entry_type = 'email' AND lower(entry_value) = ANY($3::text[]))
-           OR (entry_type = 'dept_id' AND entry_value = ANY($4::text[]))
+           OR (entry_type = 'dept_id' AND lower(entry_value) = ANY($4::text[]))
          )
        LIMIT 1;`,
-      [domainId.trim(), userIdsLower, emailsLower, deptIds],
+      [domainId.trim(), userIdsLower, emailsLower, deptIdsLower],
     );
     return res.rows.length > 0;
   }

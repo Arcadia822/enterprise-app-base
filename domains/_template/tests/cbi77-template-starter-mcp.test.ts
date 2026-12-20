@@ -95,7 +95,7 @@ async function issueToken(baseUrl: string, personaId: string): Promise<DeviceTok
 
   const verifyRes = await fetch(`${baseUrl}/api/auth/device/verify`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json', cookie },
+    headers: { 'content-type': 'application/json', origin: baseUrl, cookie },
     body: JSON.stringify({ user_code: authz.user_code, decision: 'approve' }),
   });
   assert.equal(verifyRes.status, 200);

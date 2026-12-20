@@ -106,6 +106,7 @@ import {
   hasAssignedPlatformAdminRole,
   isReservedSuperAdminRoleIdOrName,
   isUserAllowedToLogin,
+  resolveUserAllowlistDeptTokens,
   normalizePermissionsPolicyConfig,
   resolveEffectivePermissions,
   resolveEffectivePermissionsWithAttribution,
@@ -2227,7 +2228,13 @@ export function createPlatformServerRuntime(options: PlatformServerOptions) {
     }
     const catalog = getPermissionsCatalog();
     const isConfiguredAdmin = checkUserIsConfiguredAdmin(liveIdentity);
-    const isAdmin = liveIdentity.roles.includes('platform_admin') || isConfiguredAdmin;
+    const isAssignedAdmin = hasAssignedPlatformAdminRole({
+      identity: liveIdentity,
+      config,
+      orgStore,
+    });
+    const isAdmin =
+      liveIdentity.roles.includes('platform_admin') || isConfiguredAdmin || isAssignedAdmin;
     return resolveEffectivePermissions({
       identity: liveIdentity,
       config,
@@ -2496,14 +2503,13 @@ export function createPlatformServerRuntime(options: PlatformServerOptions) {
       if (!live.allowed) {
         return await recordRejectedRun('Owner account is inactive or unavailable', false);
       }
-      const liveIdentity = live.identity;
+      const rbacLive = await resolveIdentityWithRbacAdmin(live.identity);
+      const liveIdentity = rbacLive.isAdmin ? rbacLive.identity : live.identity;
       const liveSession: PlatformSession = {
         ...ownerSession,
         user: liveIdentity,
       };
-      const isLiveAdmin =
-        liveIdentity.roles.includes('platform_admin') || checkUserIsConfiguredAdmin(liveIdentity);
-      if (epochState.killSwitchActive && !isLiveAdmin) {
+      if (epochState.killSwitchActive && !rbacLive.isAdmin) {
         return await recordRejectedRun(
           'Emergency kill-switch is active; routine execution skipped',
           false,
@@ -3661,8 +3667,12 @@ export function createPlatformServerRuntime(options: PlatformServerOptions) {
         if (persistedRevoked || persistedStale || jwtStale) {
           const epochMismatch = persistedStale || jwtStale;
           const roles = persisted?.user.roles ?? creds.jwtClaims?.roles ?? [];
-          const killSwitchBlocks =
-            epochState.killSwitchActive && !roles.includes('platform_admin');
+          let isRbacOrConfiguredAdmin = roles.includes('platform_admin');
+          if (epochState.killSwitchActive && !isRbacOrConfiguredAdmin && persisted?.user) {
+            const resolvedAdmin = await resolveIdentityWithRbacAdmin(persisted.user);
+            isRbacOrConfiguredAdmin = resolvedAdmin.isAdmin;
+          }
+          const killSwitchBlocks = epochState.killSwitchActive && !isRbacOrConfiguredAdmin;
           return {
             epochState,
             auth: {
@@ -3784,6 +3794,13 @@ export function createPlatformServerRuntime(options: PlatformServerOptions) {
       if (matchedOrg.primaryDeptId) deptIds.add(matchedOrg.primaryDeptId);
       for (const d of matchedOrg.deptIds) deptIds.add(d);
       for (const d of matchedOrg.ancestorDeptIds) deptIds.add(d);
+    }
+    // Include full org-graph dept rule keys (primary + secondary department ancestors and catalog keys)
+    // to maintain 100% parity with login-time `isUserAllowedToLogin`.
+    for (const deptToken of resolveUserAllowlistDeptTokens(identity, orgStore, catalog)) {
+      if (deptToken.trim()) {
+        deptIds.add(deptToken.trim());
+      }
     }
     // Include department catalog aliases/externalIds matching the user's departments
     for (const deptId of Array.from(deptIds)) {

@@ -341,7 +341,7 @@ describe('@local-bi/platform-core CBI-5 Emergency Kill-Switch & Edge Security', 
 
         const badConfirm = await fetch(`${baseUrl}/api/admin/security-epoch/bump`, {
           method: 'POST',
-          headers: { 'content-type': 'application/json', cookie: admin.cookie },
+          headers: { 'content-type': 'application/json', origin: baseUrl, cookie: admin.cookie },
           body: JSON.stringify({ reason: 'ok', confirm: false }),
         });
         assert.equal(badConfirm.status, 400);
@@ -349,7 +349,7 @@ describe('@local-bi/platform-core CBI-5 Emergency Kill-Switch & Edge Security', 
 
         const badReason = await fetch(`${baseUrl}/api/admin/security-epoch/bump`, {
           method: 'POST',
-          headers: { 'content-type': 'application/json', cookie: admin.cookie },
+          headers: { 'content-type': 'application/json', origin: baseUrl, cookie: admin.cookie },
           body: JSON.stringify({ reason: '   ', confirm: true }),
         });
         assert.equal(badReason.status, 400);
@@ -367,7 +367,7 @@ describe('@local-bi/platform-core CBI-5 Emergency Kill-Switch & Edge Security', 
 
         const bumpRes = await fetch(`${baseUrl}/api/admin/security-epoch/bump`, {
           method: 'POST',
-          headers: { 'content-type': 'application/json', cookie: admin.cookie },
+          headers: { 'content-type': 'application/json', origin: baseUrl, cookie: admin.cookie },
           body: JSON.stringify({ reason: 'emergency-key-rotation', confirm: true }),
         });
         assert.equal(bumpRes.status, 200);
@@ -429,7 +429,7 @@ describe('@local-bi/platform-core CBI-5 Emergency Kill-Switch & Edge Security', 
 
         const refreshAfterRestart = await fetch(`${baseUrl}/api/auth/refresh`, {
           method: 'POST',
-          headers: { cookie: adminCookie },
+          headers: { origin: baseUrl, cookie: adminCookie },
         });
         assert.equal(refreshAfterRestart.status, 403);
         const refreshBody = (await refreshAfterRestart.json()) as { code: string; action?: string };
@@ -581,7 +581,7 @@ describe('@local-bi/platform-core CBI-5 Emergency Kill-Switch & Edge Security', 
 
       const bumpRes = await fetch(`${baseUrl}/api/admin/security-epoch/bump`, {
         method: 'POST',
-        headers: { 'content-type': 'application/json', cookie: admin.cookie },
+        headers: { 'content-type': 'application/json', origin: baseUrl, cookie: admin.cookie },
         body: JSON.stringify({ reason: 'edge-invalidation-test', confirm: true }),
       });
       assert.equal(bumpRes.status, 200);
@@ -595,7 +595,7 @@ describe('@local-bi/platform-core CBI-5 Emergency Kill-Switch & Edge Security', 
       const adminEpoch2 = await loginMock(baseUrl, 'synth-admin');
       const ksTrigger = await fetch(`${baseUrl}/api/admin/kill-switch`, {
         method: 'POST',
-        headers: { 'content-type': 'application/json', cookie: adminEpoch2.cookie },
+        headers: { 'content-type': 'application/json', origin: baseUrl, cookie: adminEpoch2.cookie },
         body: JSON.stringify({ action: 'trigger', reason: 'halt-edge', confirm: true }),
       });
       assert.equal(ksTrigger.status, 200);
@@ -712,7 +712,7 @@ describe('@local-bi/platform-core CBI-5 Emergency Kill-Switch & Edge Security', 
       });
       const inactiveRefresh = await fetch(`${baseUrl}/api/auth/refresh`, {
         method: 'POST',
-        headers: { cookie: viewer.cookie },
+        headers: { origin: baseUrl, cookie: viewer.cookie },
       });
       assert.equal(inactiveRefresh.status, 403);
       assert.equal(((await inactiveRefresh.json()) as { action?: string }).action, 'PURGE_LOCAL_CACHE');
@@ -809,7 +809,7 @@ describe('@local-bi/platform-core CBI-5 Emergency Kill-Switch & Edge Security', 
         const dc = (await dcRes.json()) as { device_code: string; user_code: string };
         await fetch(`${baseUrl}/api/auth/device/verify`, {
           method: 'POST',
-          headers: { 'content-type': 'application/json', cookie: analyst.cookie },
+          headers: { 'content-type': 'application/json', origin: baseUrl, cookie: analyst.cookie },
           body: JSON.stringify({ user_code: dc.user_code, decision: 'approve' }),
         });
         const tokRes = await fetch(`${baseUrl}/api/auth/device/token`, {
@@ -834,7 +834,7 @@ describe('@local-bi/platform-core CBI-5 Emergency Kill-Switch & Edge Security', 
 
         const bump = await fetch(`${baseUrl}/api/admin/security-epoch/bump`, {
           method: 'POST',
-          headers: { 'content-type': 'application/json', cookie: admin.cookie },
+          headers: { 'content-type': 'application/json', origin: baseUrl, cookie: admin.cookie },
           body: JSON.stringify({ reason: 'mcp-restart-test', confirm: true }),
         });
         assert.equal(bump.status, 200);
@@ -852,7 +852,7 @@ describe('@local-bi/platform-core CBI-5 Emergency Kill-Switch & Edge Security', 
         const admin2 = await loginMock(baseUrl, 'synth-admin');
         await fetch(`${baseUrl}/api/admin/kill-switch`, {
           method: 'POST',
-          headers: { 'content-type': 'application/json', cookie: admin2.cookie },
+          headers: { 'content-type': 'application/json', origin: baseUrl, cookie: admin2.cookie },
           body: JSON.stringify({ action: 'trigger', reason: 'mcp-ks-restart', confirm: true }),
         });
 
@@ -913,7 +913,7 @@ describe('@local-bi/platform-core CBI-5 Emergency Kill-Switch & Edge Security', 
             } else if (subRoll < 0.66) {
               const appRes = await fetch(`${baseUrl}/api/auth/device/verify`, {
                 method: 'POST',
-                headers: { 'content-type': 'application/json', cookie: userLogin.cookie },
+                headers: { 'content-type': 'application/json', origin: baseUrl, cookie: userLogin.cookie },
                 body: JSON.stringify({ user_code: dcBody.user_code, decision: 'approve' }),
               });
               assert.equal(appRes.status, 200);
@@ -921,7 +921,7 @@ describe('@local-bi/platform-core CBI-5 Emergency Kill-Switch & Edge Security', 
             } else {
               const appRes = await fetch(`${baseUrl}/api/auth/device/verify`, {
                 method: 'POST',
-                headers: { 'content-type': 'application/json', cookie: userLogin.cookie },
+                headers: { 'content-type': 'application/json', origin: baseUrl, cookie: userLogin.cookie },
                 body: JSON.stringify({ user_code: dcBody.user_code, decision: 'approve' }),
               });
               assert.equal(appRes.status, 200);
@@ -951,7 +951,7 @@ describe('@local-bi/platform-core CBI-5 Emergency Kill-Switch & Edge Security', 
         } else if (roll < 0.58) {
           const bumpRes = await fetch(`${baseUrl}/api/admin/security-epoch/bump`, {
             method: 'POST',
-            headers: { 'content-type': 'application/json', cookie: admin.cookie },
+            headers: { 'content-type': 'application/json', origin: baseUrl, cookie: admin.cookie },
             body: JSON.stringify({ reason: `pbt-bump-${step}`, confirm: true }),
           });
           assert.equal(bumpRes.status, 200);
@@ -967,7 +967,7 @@ describe('@local-bi/platform-core CBI-5 Emergency Kill-Switch & Edge Security', 
         } else if (roll < 0.82) {
           const ksRes = await fetch(`${baseUrl}/api/admin/kill-switch`, {
             method: 'POST',
-            headers: { 'content-type': 'application/json', cookie: admin.cookie },
+            headers: { 'content-type': 'application/json', origin: baseUrl, cookie: admin.cookie },
             body: JSON.stringify({ action: 'trigger', reason: `pbt-ks-${step}`, confirm: true }),
           });
           assert.equal(ksRes.status, 200);
@@ -981,7 +981,7 @@ describe('@local-bi/platform-core CBI-5 Emergency Kill-Switch & Edge Security', 
         } else {
           const clearRes = await fetch(`${baseUrl}/api/admin/kill-switch`, {
             method: 'POST',
-            headers: { 'content-type': 'application/json', cookie: admin.cookie },
+            headers: { 'content-type': 'application/json', origin: baseUrl, cookie: admin.cookie },
             body: JSON.stringify({
               action: 'clear',
               reason: `pbt-clear-${step}`,
@@ -1057,7 +1057,7 @@ describe('@local-bi/platform-core CBI-5 Emergency Kill-Switch & Edge Security', 
       const dc = (await dcRes.json()) as { device_code: string; user_code: string };
       await fetch(`${baseUrl}/api/auth/device/verify`, {
         method: 'POST',
-        headers: { 'content-type': 'application/json', cookie: admin.cookie },
+        headers: { 'content-type': 'application/json', origin: baseUrl, cookie: admin.cookie },
         body: JSON.stringify({ user_code: dc.user_code, decision: 'approve' }),
       });
       const tokRes = await fetch(`${baseUrl}/api/auth/device/token`, {
@@ -1130,6 +1130,7 @@ describe('@local-bi/platform-core CBI-5 Emergency Kill-Switch & Edge Security', 
           method: ep.method,
           headers: {
             ...(ep.body ? { 'content-type': 'application/json' } : {}),
+            ...(ep.method !== 'GET' ? { origin: baseUrl } : {}),
             ...cred.headers,
           },
           ...(ep.body ? { body: JSON.stringify(ep.body) } : {}),
@@ -1184,7 +1185,7 @@ describe('@local-bi/platform-core CBI-5 Emergency Kill-Switch & Edge Security', 
         if (activateKill) {
           await fetch(`${baseUrl}/api/admin/kill-switch`, {
             method: 'POST',
-            headers: { 'content-type': 'application/json', cookie: admin.cookie },
+            headers: { 'content-type': 'application/json', origin: baseUrl, cookie: admin.cookie },
             body: JSON.stringify({ action: 'trigger', reason: `pbt4-ks-${i}`, confirm: true }),
           });
           currentEpoch += 1;
@@ -1192,7 +1193,7 @@ describe('@local-bi/platform-core CBI-5 Emergency Kill-Switch & Edge Security', 
         } else {
           await fetch(`${baseUrl}/api/admin/kill-switch`, {
             method: 'POST',
-            headers: { 'content-type': 'application/json', cookie: admin.cookie },
+            headers: { 'content-type': 'application/json', origin: baseUrl, cookie: admin.cookie },
             body: JSON.stringify({
               action: 'clear',
               reason: `pbt4-clr-${i}`,
@@ -1382,7 +1383,7 @@ describe('@local-bi/platform-core CBI-5 Emergency Kill-Switch & Edge Security', 
         } else if (scenario === 1) {
           await fetch(`${baseUrl}/api/admin/security-epoch/bump`, {
             method: 'POST',
-            headers: { 'content-type': 'application/json', cookie: currentAdminCookie },
+            headers: { 'content-type': 'application/json', origin: baseUrl, cookie: currentAdminCookie },
             body: JSON.stringify({ reason: `hb-pbt-${i}`, confirm: true }),
           });
           currentAdminCookie = (await loginMock(baseUrl, 'synth-admin')).cookie;
@@ -1402,7 +1403,7 @@ describe('@local-bi/platform-core CBI-5 Emergency Kill-Switch & Edge Security', 
         } else if (scenario === 2) {
           await fetch(`${baseUrl}/api/auth/logout`, {
             method: 'POST',
-            headers: { cookie: user.cookie },
+            headers: { origin: baseUrl, cookie: user.cookie },
           });
           const res = await fetch(`${baseUrl}/api/auth/heartbeat`, {
             headers: { cookie: user.cookie },
@@ -1420,7 +1421,7 @@ describe('@local-bi/platform-core CBI-5 Emergency Kill-Switch & Edge Security', 
         } else if (scenario === 3) {
           await fetch(`${baseUrl}/api/admin/kill-switch`, {
             method: 'POST',
-            headers: { 'content-type': 'application/json', cookie: currentAdminCookie },
+            headers: { 'content-type': 'application/json', origin: baseUrl, cookie: currentAdminCookie },
             body: JSON.stringify({ action: 'trigger', reason: `hb-ks-${i}`, confirm: true }),
           });
           currentAdminCookie = (await loginMock(baseUrl, 'synth-admin')).cookie;
@@ -1440,7 +1441,7 @@ describe('@local-bi/platform-core CBI-5 Emergency Kill-Switch & Edge Security', 
 
           await fetch(`${baseUrl}/api/admin/kill-switch`, {
             method: 'POST',
-            headers: { 'content-type': 'application/json', cookie: currentAdminCookie },
+            headers: { 'content-type': 'application/json', origin: baseUrl, cookie: currentAdminCookie },
             body: JSON.stringify({
               action: 'clear',
               reason: `hb-clear-${i}`,
@@ -1485,7 +1486,7 @@ describe('@local-bi/platform-core CBI-5 Emergency Kill-Switch & Edge Security', 
         } else {
           await fetch(`${baseUrl}/api/admin/security-epoch/bump`, {
             method: 'POST',
-            headers: { 'content-type': 'application/json', cookie: currentAdminCookie },
+            headers: { 'content-type': 'application/json', origin: baseUrl, cookie: currentAdminCookie },
             body: JSON.stringify({ reason: `hb-jwt-pbt-${i}`, confirm: true }),
           });
           currentAdminCookie = (await loginMock(baseUrl, 'synth-admin')).cookie;

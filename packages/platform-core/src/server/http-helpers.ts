@@ -275,13 +275,14 @@ export function sendRfc8628Error(
   error: Rfc8628ErrorCode,
   errorDescription: string,
   interval?: number,
+  extraHeaders?: Record<string, string | string[]>,
 ): void {
   const payload: Rfc8628ErrorResponse = {
     error,
     error_description: errorDescription,
     ...(interval !== undefined ? { interval } : {}),
   };
-  sendJson(res, statusCode, payload);
+  sendJson(res, statusCode, payload, extraHeaders);
 }
 
 const MCP_CLIENT_LABEL_MAP: Readonly<Record<string, string>> = {
@@ -324,7 +325,45 @@ export class PayloadTooLargeError extends Error {
   }
 }
 
+export class UnsupportedMediaTypeError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'UnsupportedMediaTypeError';
+  }
+}
+
+function parseSingleContentTypeMediaType(
+  rawHeader: string | string[] | undefined,
+): { readonly present: boolean; readonly mediaType: string | null } {
+  if (rawHeader === undefined) {
+    return { present: false, mediaType: null };
+  }
+  if (Array.isArray(rawHeader)) {
+    return { present: true, mediaType: null };
+  }
+  const trimmed = rawHeader.trim();
+  if (!trimmed) {
+    return { present: false, mediaType: null };
+  }
+  const mediaType = trimmed.split(';', 1)[0]?.trim().toLowerCase() ?? '';
+  return { present: true, mediaType: mediaType || null };
+}
+
+function isJsonMediaType(mediaType: string | null): boolean {
+  return mediaType !== null && (mediaType === 'application/json' || mediaType.endsWith('+json'));
+}
+
 export async function readDeviceRequestBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+  const ct = parseSingleContentTypeMediaType(req.headers['content-type']);
+  if (
+    ct.present &&
+    ct.mediaType !== 'application/x-www-form-urlencoded' &&
+    !isJsonMediaType(ct.mediaType)
+  ) {
+    throw new UnsupportedMediaTypeError(
+      'Device request Content-Type must be application/x-www-form-urlencoded or application/json',
+    );
+  }
   const chunks: Buffer[] = [];
   let totalBytes = 0;
   let overflow = false;
@@ -344,10 +383,12 @@ export async function readDeviceRequestBody(req: IncomingMessage): Promise<Recor
   if (!text) {
     return {};
   }
-  const contentTypeHeader = req.headers['content-type'];
-  const contentType = (Array.isArray(contentTypeHeader) ? contentTypeHeader[0] : contentTypeHeader ?? '')
-    .toLowerCase();
-  if (contentType.includes('application/x-www-form-urlencoded')) {
+  if (!ct.present) {
+    throw new UnsupportedMediaTypeError(
+      'Content-Type header is required for non-empty device request bodies',
+    );
+  }
+  if (ct.mediaType === 'application/x-www-form-urlencoded') {
     const params = new URLSearchParams(text);
     const parsed: Record<string, unknown> = {};
     for (const [key, value] of params.entries()) {
@@ -441,6 +482,10 @@ export async function readJsonBody(
   req: IncomingMessage,
   maxBytes: number = MAX_ADMIN_BODY_BYTES,
 ): Promise<Record<string, unknown>> {
+  const ct = parseSingleContentTypeMediaType(req.headers['content-type']);
+  if (ct.present && !isJsonMediaType(ct.mediaType)) {
+    throw new UnsupportedMediaTypeError('Content-Type must be application/json');
+  }
   const effectiveLimit = Number.isFinite(maxBytes) && maxBytes > 0 ? Math.floor(maxBytes) : MAX_ADMIN_BODY_BYTES;
   const chunks: Buffer[] = [];
   let totalBytes = 0;
@@ -460,6 +505,11 @@ export async function readJsonBody(
   const text = Buffer.concat(chunks).toString('utf-8').trim();
   if (!text) {
     return {};
+  }
+  if (!ct.present) {
+    throw new UnsupportedMediaTypeError(
+      'Content-Type: application/json is required for JSON request bodies',
+    );
   }
   const parsed: unknown = JSON.parse(text);
   if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {

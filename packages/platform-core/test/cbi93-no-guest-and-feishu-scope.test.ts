@@ -10,12 +10,12 @@ import type {
   ColumnWhitelist,
 } from '@local-bi/contracts';
 import {
-  buildStatelessGuestSession,
+  computeUserPermHash,
   ControlPlaneSessionStoreBridge,
   createFeishuIdentityProvider,
-  createGuestSessionId,
   createPlatformServer,
   DEFAULT_FEISHU_OAUTH_SCOPES,
+  GUEST_USER_ID,
   InMemoryControlPlaneStore,
   normalizeFeishuOAuthScopes,
   resolveAuthConfigFromEnv,
@@ -227,7 +227,7 @@ describe('CBI-93: Remove Guest Login & Fix Feishu Default OAuth Scopes', () => {
         }
 
         const expSec = Math.floor(nowMs / 1000) + 3600;
-        const forgedGuestSid = createGuestSessionId(expSec, 1);
+        const forgedGuestSid = `guest_${expSec}_1_0123456789abcdef0123456789abcdef`;
         const forgedGuestCookie = `bi_sid=${signSessionCookieValue(forgedGuestSid, TEST_SECRET)}`;
 
         const statelessSessionRes = await fetch(`${baseUrl}/api/auth/session`, {
@@ -241,14 +241,24 @@ describe('CBI-93: Remove Guest Login & Fix Feishu Default OAuth Scopes', () => {
         });
         assert.equal(statelessRefreshRes.status, 401);
 
-        const legacyGuestSession = buildStatelessGuestSession({
-          sessionId: forgedGuestSid,
-          expiresAtMs: expSec * 1000,
-          providerId: env.AUTH_PROVIDER === 'feishu' ? 'feishu' : 'mock',
-          securityEpoch: 1,
+        const legacyGuestUser = {
+          userId: GUEST_USER_ID,
+          displayName: 'Guest',
+          departmentId: 'dept_guest',
+          departmentName: 'Guest',
+          ancestorDeptIds: [] as readonly string[],
+          roles: ['platform_user'] as const,
+          activeSecurityEpoch: 1,
+          permVersion: 1,
           isSynthetic: true,
-          createdAtMs: nowMs,
-        });
+          isGuest: true,
+        };
+        const legacyGuestSession = {
+          sessionId: forgedGuestSid,
+          providerId: (env.AUTH_PROVIDER === 'feishu' ? 'feishu' : 'mock') as 'feishu' | 'mock',
+          user: legacyGuestUser,
+          permHash: computeUserPermHash(legacyGuestUser, 1),
+        };
         await controlPlaneStore.createSession({
           sessionId: legacyGuestSession.sessionId,
           userId: legacyGuestSession.user.userId,

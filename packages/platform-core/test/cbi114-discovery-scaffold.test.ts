@@ -307,7 +307,7 @@ describe('CBI-114 Minimal Non-BI Domain SPI, Auto-Discovery & Self-Registering S
       writeFileSync(join(domainsDir, 'alpha', 'web', 'index.tsx'), 'export const p = {};\n');
       writeFileSync(join(domainsDir, 'alpha', 'api', 'index.ts'), 'export const a = {};\n');
 
-      // Malformed sibling JSON should be safely skipped without crashing valid discovery
+      // Malformed sibling JSON MUST fail loud in API domain discovery (CARBON-S2-022)
       writeFileSync(join(domainsDir, 'broken-json', 'domain.manifest.json'), '{not-json');
       writeFileSync(join(domainsDir, 'broken-json', 'web', 'index.tsx'), 'export const p = {};\n');
       writeFileSync(join(domainsDir, 'broken-json', 'api', 'index.ts'), 'export const a = {};\n');
@@ -327,6 +327,14 @@ describe('CBI-114 Minimal Non-BI Domain SPI, Auto-Discovery & Self-Registering S
 
       const { discoverWebDomains } = await import('../../../apps/web/vite.config.ts');
       const { discoverApiDomainManifests } = await import('../../../apps/api/src/domain-registry.ts');
+
+      assert.throws(
+        () => discoverApiDomainManifests(domainsDir),
+        /Malformed domain manifest JSON/i,
+      );
+
+      // Remove malformed sibling so remaining discovery + escaping symlink + duplicate checks run
+      rmSync(join(domainsDir, 'broken-json'), { recursive: true, force: true });
 
       assert.deepEqual(
         discoverWebDomains(domainsDir).map((d) => d.domainId),

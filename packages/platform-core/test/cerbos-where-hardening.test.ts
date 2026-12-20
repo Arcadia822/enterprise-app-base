@@ -567,6 +567,13 @@ describe('@local-bi/platform-core Cerbos AST->DuckDB WHERE hardening (I-SQL-AST-
           ident === 'AND' ||
           ident === 'OR' ||
           ident === 'NOT' ||
+          ident === 'IS' ||
+          ident === 'NULL' ||
+          ident === 'CASE' ||
+          ident === 'WHEN' ||
+          ident === 'THEN' ||
+          ident === 'ELSE' ||
+          ident === 'END' ||
           ident === 'list_contains' ||
           allowedTypes.has(ident);
         assert.equal(isAllowedKeyword || allowedCols.has(ident), true);

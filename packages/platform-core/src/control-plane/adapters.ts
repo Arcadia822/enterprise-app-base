@@ -1183,18 +1183,84 @@ export class ControlPlaneReleasePointerAdapter {
     );
   }
 
+  private async syncPointerMirrorToStorage(
+    domainId: string,
+    updated: ControlReleasePointerRecord,
+    previousPointer: ControlReleasePointerRecord | null,
+    actorUserId: string,
+    hasFilePointer: boolean,
+  ): Promise<void> {
+    const domainDirExists = existsSync(dirname(this.fileStore.getPointerPath(domainId)));
+    if (!this.objectStorage && !hasFilePointer && !domainDirExists) {
+      return;
+    }
+    const pointerKey = normalizeStorageKey(`${domainId}/current-pointer.json`);
+    const pointerPayload = `${JSON.stringify(updated, null, 2)}\n`;
+    try {
+      await this.getEffectiveStorage().putObject(pointerKey, pointerPayload, {
+        contentType: 'application/json; charset=utf-8',
+        ifNoneMatch: false,
+      });
+    } catch (storageError) {
+      // Compensate control-plane state if syncing current-pointer.json fails so
+      // control-plane Postgres and lakehouse object storage never diverge (split-brain).
+      try {
+        if (previousPointer) {
+          await this.controlPlane.rollbackReleasePointer({
+            domainId,
+            targetVersion: previousPointer.activeVersion,
+            ...(previousPointer.manifestSha256 !== undefined
+              ? { manifestSha256: previousPointer.manifestSha256 }
+              : {}),
+            switchedBy: actorUserId,
+            reason: `COMPENSATE_POINTER_STORAGE_SYNC_FAILURE: ${storageError instanceof Error ? storageError.message : String(storageError)}`,
+            ...(updated.pointerRevision !== undefined
+              ? { expectedRevision: updated.pointerRevision }
+              : {}),
+          });
+          const restored = await this.controlPlane.getReleasePointer(domainId);
+          if (restored) {
+            this.cache.set(domainId, { ...restored });
+          } else {
+            this.cache.delete(domainId);
+          }
+        } else {
+          this.cache.delete(domainId);
+        }
+      } catch (compensationError) {
+        this.cache.delete(domainId);
+        throw new Error(
+          `Failed to sync current-pointer.json after control-plane pointer update AND compensation failed: storage=${storageError instanceof Error ? storageError.message : String(storageError)}; compensation=${compensationError instanceof Error ? compensationError.message : String(compensationError)}`,
+        );
+      }
+      throw storageError;
+    }
+  }
+
   async switchPointer(
     pointer: ControlReleasePointerRecord,
   ): Promise<ControlReleasePointerRecord> {
+    const previousPointer = await this.controlPlane.getReleasePointer(pointer.domainId);
+    const hasFilePointer = this.fileStore.readPointer(pointer.domainId) !== null;
     await this.controlPlane.upsertReleasePointer(pointer);
     const cloned = { ...pointer };
     this.cache.set(pointer.domainId, cloned);
+    await this.syncPointerMirrorToStorage(
+      pointer.domainId,
+      cloned,
+      previousPointer,
+      pointer.switchedBy,
+      hasFilePointer,
+    );
     return { ...cloned };
   }
 
   async promotePointer(
     input: PromotePointerAdapterInput,
   ): Promise<ControlReleasePointerRecord> {
+    const previousPersisted = await this.controlPlane.getReleasePointer(input.domainId);
+    const hasFilePointer = this.fileStore.readPointer(input.domainId) !== null;
+
     let manifestSha256 = input.manifestSha256;
     let isSynthetic = input.isSynthetic;
     let sourceMode = input.sourceMode;
@@ -1223,6 +1289,13 @@ export class ControlPlaneReleasePointerAdapter {
       storagePrefix: input.storagePrefix ?? this.objectStorage?.keyPrefix ?? '',
     });
     this.cache.set(input.domainId, { ...updated });
+    await this.syncPointerMirrorToStorage(
+      input.domainId,
+      updated,
+      previousPersisted,
+      input.switchedBy,
+      hasFilePointer,
+    );
     return { ...updated };
   }
 
@@ -1297,14 +1370,13 @@ export class ControlPlaneReleasePointerAdapter {
     });
     this.cache.set(domainId, { ...updated });
 
-    if (this.objectStorage || filePointer) {
-      const pointerKey = normalizeStorageKey(`${domainId}/current-pointer.json`);
-      const pointerPayload = `${JSON.stringify(updated, null, 2)}\n`;
-      await this.getEffectiveStorage().putObject(pointerKey, pointerPayload, {
-        contentType: 'application/json; charset=utf-8',
-        ifNoneMatch: false,
-      });
-    }
+    await this.syncPointerMirrorToStorage(
+      domainId,
+      updated,
+      current,
+      actorUserId,
+      filePointer !== null,
+    );
     return { ...updated };
   }
 

@@ -364,7 +364,7 @@ describe('@local-bi/mcp-bridge', () => {
           onDeviceCode: (authz) => {
             void fetch(`${baseUrl}/api/auth/device/verify`, {
               method: 'POST',
-              headers: { 'content-type': 'application/json', cookie },
+              headers: { 'content-type': 'application/json', origin: baseUrl, cookie },
               body: JSON.stringify({ user_code: authz.user_code, decision: 'approve' }),
             });
           },
@@ -477,7 +477,7 @@ describe('@local-bi/mcp-bridge', () => {
                     approved = true;
                     const vRes = await fetch(`${baseUrl}/api/auth/device/verify`, {
                       method: 'POST',
-                      headers: { 'content-type': 'application/json', cookie },
+                      headers: { 'content-type': 'application/json', origin: baseUrl, cookie },
                       body: JSON.stringify({ user_code: match[1], decision: 'approve' }),
                     });
                     assert.equal(vRes.status, 200);
@@ -609,7 +609,7 @@ describe('@local-bi/mcp-bridge', () => {
                   approvedAuto = true;
                   await fetch(`${baseUrl}/api/auth/device/verify`, {
                     method: 'POST',
-                    headers: { 'content-type': 'application/json', cookie },
+                    headers: { 'content-type': 'application/json', origin: baseUrl, cookie },
                     body: JSON.stringify({ user_code: match[1], decision: 'approve' }),
                   });
                 }
@@ -714,7 +714,7 @@ describe('@local-bi/mcp-bridge', () => {
           onDeviceCode: (authz) => {
             void fetch(`${baseUrl}/api/auth/device/verify`, {
               method: 'POST',
-              headers: { 'content-type': 'application/json', cookie },
+              headers: { 'content-type': 'application/json', origin: baseUrl, cookie },
               body: JSON.stringify({ user_code: authz.user_code, decision: 'approve' }),
             });
           },

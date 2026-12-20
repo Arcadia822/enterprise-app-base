@@ -257,7 +257,7 @@ describe('@local-bi/platform-core SSO & Session Security', () => {
 
       const refreshRes = await fetch(`${baseUrl}/api/auth/refresh`, {
         method: 'POST',
-        headers: { cookie: sidCookie },
+        headers: { origin: baseUrl, cookie: sidCookie },
       });
       assert.equal(refreshRes.status, 200);
       const refreshBody = (await refreshRes.json()) as { accessToken: string; tokenType: string };
@@ -278,7 +278,7 @@ describe('@local-bi/platform-core SSO & Session Security', () => {
 
       const logoutRes = await fetch(`${baseUrl}/api/auth/logout`, {
         method: 'POST',
-        headers: { cookie: sidCookie },
+        headers: { origin: baseUrl, cookie: sidCookie },
       });
       assert.equal(logoutRes.status, 200);
       const logoutBody = (await logoutRes.json()) as { ok: boolean; action: string };
@@ -510,7 +510,7 @@ describe('@local-bi/platform-core SSO & Session Security', () => {
 
       const refreshRes = await fetch(`${baseUrl}/api/auth/refresh`, {
         method: 'POST',
-        headers: { cookie: sidCookie },
+        headers: { origin: baseUrl, cookie: sidCookie },
       });
       const refreshText = await refreshRes.text();
       assert.equal(refreshRes.status, 200);

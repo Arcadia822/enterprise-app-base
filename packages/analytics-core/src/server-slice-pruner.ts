@@ -482,23 +482,28 @@ function hasNegationOrNullMatchContext(sql: string, col: string): boolean {
   const colToken = `(?:"${col}"|\\b${col}\\b)`;
   const colRegex = new RegExp(colToken);
   // Shimming a missing column as NULL is only fail-closed for positive equality/IN predicates.
-  // Any IS NULL, NOT (...), inequality (!=, <>), or IS NOT DISTINCT FROM predicate could turn
-  // a shimmed NULL into TRUE (fail-open), so reject shimming in those contexts.
+  // Any IS NULL, NOT (...), NOT fn(...), inequality (!=, <>), IS [NOT] DISTINCT FROM,
+  // COALESCE/IFNULL/NVL/NULLIF, or CASE referencing the missing column could turn a shimmed
+  // NULL into TRUE (fail-open), so reject shimming in all of those contexts.
   const directUnsafePatterns = [
     new RegExp(`${colToken}\\s+IS\\s+NULL\\b`, 'i'),
-    new RegExp(`${colToken}\\s+IS\\s+NOT\\s+DISTINCT\\s+FROM\\b`, 'i'),
-    new RegExp(`\\bIS\\s+NOT\\s+DISTINCT\\s+FROM\\s+${colToken}`, 'i'),
+    new RegExp(`${colToken}\\s+IS\\s+(?:NOT\\s+)?DISTINCT\\s+FROM\\b`, 'i'),
+    new RegExp(`\\bIS\\s+(?:NOT\\s+)?DISTINCT\\s+FROM\\s+${colToken}`, 'i'),
     new RegExp(`${colToken}\\s*(?:!=|<>)`, 'i'),
     new RegExp(`(?:!=|<>)\\s*${colToken}`, 'i'),
+    new RegExp(`${colToken}\\s+NOT\\s+(?:IN|LIKE|ILIKE|SIMILAR|BETWEEN)\\b`, 'i'),
     new RegExp(`\\bNOT\\s+${colToken}`, 'i'),
   ];
   if (directUnsafePatterns.some((pat) => pat.test(stripped))) {
     return true;
   }
 
-  const notParenRegex = /\bNOT\s*\(/gi;
+  // Scan any balanced parenthesized expression preceded by NOT (including NOT fn(...)),
+  // or by NULL-coalescing functions (COALESCE, IFNULL, NVL, NULLIF).
+  const scopedParenRegex =
+    /\b(?:NOT\s+(?:[A-Za-z_][A-Za-z0-9_]*\s*)*|(?:COALESCE|IFNULL|NVL|NULLIF)\s*)\(/gi;
   let match: RegExpExecArray | null;
-  while ((match = notParenRegex.exec(stripped)) !== null) {
+  while ((match = scopedParenRegex.exec(stripped)) !== null) {
     let depth = 1;
     let i = match.index + match[0].length;
     const start = i;
@@ -516,6 +521,37 @@ function hasNegationOrNullMatchContext(sql: string, col: string): boolean {
       return true;
     }
   }
+
+  // Scan balanced CASE ... END blocks so CASE expressions referencing the missing column cannot
+  // evaluate to TRUE on NULL.
+  const caseTokenRegex = /\b(?:CASE|END)\b/gi;
+  let caseDepth = 0;
+  let caseStart = -1;
+  while ((match = caseTokenRegex.exec(stripped)) !== null) {
+    const kw = match[0].toUpperCase();
+    if (kw === 'CASE') {
+      if (caseDepth === 0) {
+        caseStart = match.index;
+      }
+      caseDepth += 1;
+    } else if (caseDepth > 0) {
+      caseDepth -= 1;
+      if (caseDepth === 0 && caseStart >= 0) {
+        const block = stripped.slice(caseStart, match.index + match[0].length);
+        if (colRegex.test(block)) {
+          return true;
+        }
+        caseStart = -1;
+      }
+    }
+  }
+  if (caseDepth > 0 && caseStart >= 0) {
+    const trailingBlock = stripped.slice(caseStart);
+    if (colRegex.test(trailingBlock)) {
+      return true;
+    }
+  }
+
   return false;
 }
 

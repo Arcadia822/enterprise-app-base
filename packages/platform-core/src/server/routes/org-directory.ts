@@ -45,6 +45,8 @@ import {
 } from '../sanitizers.ts';
 import type { PlatformRouteRequest } from './types.ts';
 
+const NON_ADMIN_DIRECTORY_MAX_LIMIT = 50;
+
 export async function handleOrgDirectoryRoutes(input: PlatformRouteRequest): Promise<boolean> {
   const { rt, req, res, method, path, parsedUrl } = input;
   const {
@@ -60,6 +62,7 @@ export async function handleOrgDirectoryRoutes(input: PlatformRouteRequest): Pro
     clearPrunedSliceCache,
     requireAuth,
     requireAdmin,
+    resolveIdentityWithRbacAdmin,
   } = rt;
 
   let fellThrough = false;
@@ -87,6 +90,9 @@ export async function handleOrgDirectoryRoutes(input: PlatformRouteRequest): Pro
         return;
       }
 
+      const rbacCaller = await resolveIdentityWithRbacAdmin(effectiveIdentity.identity);
+      const isDirectoryAdmin = rbacCaller.isAdmin;
+
       const rawQuery = parsedUrl.searchParams.get('q');
       const queryKeyword = nonEmptyDirectoryString(rawQuery)?.toLowerCase();
       const rawDepartmentId = parsedUrl.searchParams.get('departmentId');
@@ -100,7 +106,13 @@ export async function handleOrgDirectoryRoutes(input: PlatformRouteRequest): Pro
           sendError(res, 400, 'INVALID_ADMIN_REQUEST', 'limit must be a positive integer');
           return;
         }
-        parsedLimit = Math.min(MAX_DIRECTORY_SEARCH_LIMIT, numericLimit);
+        const maxAllowedLimit = isDirectoryAdmin
+          ? MAX_DIRECTORY_SEARCH_LIMIT
+          : NON_ADMIN_DIRECTORY_MAX_LIMIT;
+        parsedLimit = Math.min(maxAllowedLimit, numericLimit);
+      } else if (!isDirectoryAdmin) {
+        // Prevent unbounded full-company roster dumps by non-admin callers.
+        parsedLimit = NON_ADMIN_DIRECTORY_MAX_LIMIT;
       }
 
       const searchEntries: DirectorySearchEntry[] = [];
@@ -385,19 +397,25 @@ export async function handleOrgDirectoryRoutes(input: PlatformRouteRequest): Pro
         );
       }
       if (queryKeyword) {
-        filtered = filtered.filter((entry) => matchesKeywordFilter(entry, queryKeyword));
+        filtered = filtered.filter((entry) =>
+          matchesKeywordFilter(entry, queryKeyword, { allowPiiSearch: isDirectoryAdmin }),
+        );
       }
 
       const hasQueryParams =
-        queryKeyword !== undefined || filterDepartmentId !== undefined || parsedLimit !== undefined;
+        queryKeyword !== undefined || filterDepartmentId !== undefined || (rawLimit !== null && rawLimit.trim() !== '');
       const total = filtered.length;
       const slicedEntries = parsedLimit !== undefined ? filtered.slice(0, parsedLimit) : filtered;
-      const users = slicedEntries.map((entry) => slimDirectoryUserItem(entry.item));
+      const users = slicedEntries.map((entry) =>
+        slimDirectoryUserItem(entry.item, { includeSensitiveIdentifiers: isDirectoryAdmin }),
+      );
+      const isTruncatedForNonAdmin = !isDirectoryAdmin && total > users.length;
 
       const etag = computeWeakEtag(
         JSON.stringify({
           endpoint: 'directory_users',
           userId: authed.session.user.userId,
+          isDirectoryAdmin,
           policyRevision: authed.epochState.policyRevision,
           securityEpoch: authed.session.securityEpoch,
           providerId: activeProviderId,
@@ -406,7 +424,8 @@ export async function handleOrgDirectoryRoutes(input: PlatformRouteRequest): Pro
           q: queryKeyword ?? '',
           departmentId: filterDepartmentId ?? '',
           limit: parsedLimit ?? null,
-          total,
+          total: isDirectoryAdmin ? total : users.length,
+          hasMore: total > users.length,
           users,
         }),
       );
@@ -415,7 +434,11 @@ export async function handleOrgDirectoryRoutes(input: PlatformRouteRequest): Pro
         providerId: activeProviderId,
         generatedAt: new Date(nowMs()).toISOString(),
         users,
-        ...(hasQueryParams ? { total, hasMore: total > users.length } : {}),
+        ...(hasQueryParams
+          ? { total: isDirectoryAdmin ? total : users.length, hasMore: total > users.length }
+          : isTruncatedForNonAdmin
+            ? { hasMore: true }
+            : {}),
       };
       sendJsonWithEtag(req, res, 200, payload, etag, { 'cache-control': 'private, no-store' });
       return;
