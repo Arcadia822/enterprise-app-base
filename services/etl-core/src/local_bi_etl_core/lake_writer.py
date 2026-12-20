@@ -6,6 +6,7 @@ import json
 import os
 import tempfile
 from dataclasses import dataclass
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Collection, Literal, Mapping, Sequence
 
@@ -46,6 +47,28 @@ class LakeStatus:
     active_version: str | None
     previous_version: str | None
     available_versions: list[str]
+
+
+def _json_default(obj: Any) -> Any:
+    if isinstance(obj, Decimal):
+        if not obj.is_finite():
+            raise ValueError(f"Non-finite Decimal cannot be serialized to JSON: {obj!r}")
+        return float(obj)
+    raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
+
+
+def _strict_json_dumps(value: Any) -> str:
+    return json.dumps(
+        value,
+        ensure_ascii=False,
+        indent=2,
+        allow_nan=False,
+        default=_json_default,
+    )
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-standard JSON numeric token rejected: {token!r}")
 
 
 def _atomic_write_bytes(target: Path, data: bytes) -> None:
@@ -136,7 +159,7 @@ def build_version_artifact_payloads(
                 content_type = "application/vnd.apache.parquet"
             else:
                 rel_path = f"{stem}.json"
-                raw_bytes = (json.dumps(rows, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+                raw_bytes = (_strict_json_dumps(rows) + "\n").encode("utf-8")
                 content_type = "application/json; charset=utf-8"
             digest = hashlib.sha256(raw_bytes).hexdigest()
             per_fmt[fmt] = (rel_path, raw_bytes, content_type, digest)
@@ -210,7 +233,7 @@ def build_version_artifact_payloads(
         if dataset_taxonomy.get("metadata") is not None:
             taxonomy_payload["metadata"] = dict(dataset_taxonomy["metadata"])
 
-        tax_bytes = (json.dumps(taxonomy_payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        tax_bytes = (_strict_json_dumps(taxonomy_payload) + "\n").encode("utf-8")
         tax_sha = hashlib.sha256(tax_bytes).hexdigest()
         manifest["taxonomyManifest"] = {
             "path": "dataset-taxonomy.json",
@@ -237,7 +260,7 @@ def build_version_artifact_payloads(
             manifest["partitions"] = partition_result.manifest_section
             encoded_objects.extend(partition_result.encoded_objects)
 
-    manifest_bytes = (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    manifest_bytes = (_strict_json_dumps(manifest) + "\n").encode("utf-8")
     return manifest, manifest_bytes, encoded_objects
 
 
@@ -274,6 +297,8 @@ def verify_disk_version_dir(vdir: Path, domain_id: str, data_version: str) -> di
                 expected_rows=int(entry["rowCount"]),
                 require_non_empty_schema=True,
             )
+        elif entry.get("format") == "json" or rel_path.endswith(".json"):
+            json.loads(raw.decode("utf-8"), parse_constant=_reject_json_constant)
 
         for alt_fmt, alt_meta in (entry.get("alternates") or {}).items():
             alt_rel = normalize_storage_key(str(alt_meta["path"]))
@@ -292,6 +317,8 @@ def verify_disk_version_dir(vdir: Path, domain_id: str, data_version: str) -> di
                     expected_rows=int(entry["rowCount"]),
                     require_non_empty_schema=True,
                 )
+            elif alt_fmt == "json" or alt_rel.endswith(".json"):
+                json.loads(alt_raw.decode("utf-8"), parse_constant=_reject_json_constant)
 
     tax_meta = manifest.get("taxonomyManifest")
     if tax_meta is not None:

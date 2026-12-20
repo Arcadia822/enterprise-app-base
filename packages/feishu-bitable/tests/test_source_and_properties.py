@@ -103,35 +103,35 @@ class PropertyAndSourceAdapterTests(unittest.TestCase):
                 mode = rec_idx % 4
                 if mode == 0:
                     rec = {
-                        "record_id": f"rec_fallback_{rec_idx}",
+                        "record_id": f"rec_{key_num:02d}",
                         "source_id": f"IGNORED-{rec_idx}",
                         "last_modified_time": mtime,
                         "fields": {"SourceID": [{"text": "KEY-"}, {"text": f"{key_num:02d}"}]},
                     }
                 elif mode == 1:
                     rec = {
-                        "record_id": f"rec_fallback_{rec_idx}",
+                        "record_id": f"rec_{key_num:02d}",
                         "last_modified_time": mtime,
                         "fields": {"SourceID": key_str},
                     }
                 elif mode == 2:
                     rec = {
-                        "record_id": f"rec_fallback_{rec_idx}",
+                        "record_id": f"rec_{key_num:02d}",
                         "source_id": key_str,
                         "last_modified_time": mtime,
                         "fields": {"SourceID": "   "},
                     }
                 else:
                     rec = {
-                        "record_id": key_str,
+                        "record_id": f"rec_{key_num:02d}",
                         "last_modified_time": mtime,
                         "fields": {},
                     }
                 records.append(rec)
 
-                prev = max_mtime_by_key.get(key_str)
+                prev = max_mtime_by_key.get(f"rec_{key_num:02d}")
                 if prev is None or mtime > prev[0]:
-                    max_mtime_by_key[key_str] = (mtime, rec_idx)
+                    max_mtime_by_key[f"rec_{key_num:02d}"] = (mtime, rec_idx)
 
             deduped = deduplicate_records("tbl_prop", records)
             self.assertEqual(deduplicate_records("tbl_prop", deduped), deduped, msg=f"trial={trial}")
@@ -141,9 +141,7 @@ class PropertyAndSourceAdapterTests(unittest.TestCase):
             rng.shuffle(shuffled)
             deduped_shuffled = deduplicate_records("tbl_prop", shuffled)
             def _test_key(rec: dict[str, Any]) -> str:
-                raw_sid = rec.get("fields", {}).get("SourceID")
-                sid = (FieldUnpacker.unpack(1, raw_sid) or "").strip() if raw_sid is not None else ""
-                return sid or str(rec.get("source_id") or rec.get("record_id") or "")
+                return str(rec["record_id"])
 
             by_key_orig = {_test_key(r): r["last_modified_time"] for r in deduped}
             by_key_shuf = {_test_key(r): r["last_modified_time"] for r in deduped_shuffled}
@@ -164,9 +162,16 @@ class PropertyAndSourceAdapterTests(unittest.TestCase):
 
         recs_with_bool = [
             {"record_id": "r1", "last_modified_time": True, "fields": {"SourceID": "S1"}, "v": "first"},
-            {"record_id": "r2", "last_modified_time": 500, "fields": {"SourceID": "S1"}, "v": "numeric"},
+            {"record_id": "r1", "last_modified_time": 500, "fields": {"SourceID": "S1"}, "v": "numeric"},
         ]
         self.assertEqual(deduplicate_records("tbl_x", recs_with_bool)[0]["v"], "numeric")
+
+        # CARBON-S2-020: distinct record_ids sharing a duplicate SourceID must NOT be collapsed before Gate 2.
+        distinct_dup_sid = [
+            {"record_id": "r1", "last_modified_time": 100, "fields": {"SourceID": "S_DUP"}, "v": "tx1"},
+            {"record_id": "r2", "last_modified_time": 200, "fields": {"SourceID": "S_DUP"}, "v": "tx2"},
+        ]
+        self.assertEqual(len(deduplicate_records("tbl_x", distinct_dup_sid)), 2)
 
         with self.assertRaises(UpstreamPayloadError):
             deduplicate_records("tbl_x", [{"fields": {"SourceID": "  "}}])
@@ -874,7 +879,7 @@ class PropertyAndSourceAdapterTests(unittest.TestCase):
                         },
                     },
                     {
-                        "record_id": "rec_2",
+                        "record_id": "rec_1",
                         "last_modified_time": 200,
                         "fields": {
                             "fld_sid": "ORD-100",
@@ -896,7 +901,8 @@ class PropertyAndSourceAdapterTests(unittest.TestCase):
         snaps = adapter.extract_tables(["orders"])
         snap = snaps["orders"]
         self.assertEqual(len(snap.records), 1)
-        self.assertEqual(snap.records[0]["record_id"], "rec_2")
+        self.assertEqual(snap.records[0]["record_id"], "rec_1")
+        self.assertEqual(snap.records[0]["last_modified_time"], 200)
 
         summary = reg.validate_all_tables({snap.table_id: snap.fields}, require_live_type=True)
         self.assertTrue(summary.passed)

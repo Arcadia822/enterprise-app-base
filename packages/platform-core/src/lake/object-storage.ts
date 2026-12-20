@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { createHash, createHmac, randomUUID } from 'node:crypto';
 import {
   existsSync,
@@ -81,6 +82,7 @@ export interface ObjectStorageHttpHeaders {
 export interface ObjectStorageHttpResponse {
   readonly status: number;
   readonly headers: ObjectStorageHttpHeaders | Readonly<Record<string, string | undefined>>;
+  readonly body?: { cancel?: () => Promise<unknown> | unknown } | null;
   arrayBuffer(): Promise<ArrayBuffer>;
 }
 
@@ -90,6 +92,8 @@ export type ObjectStorageHttpFetch = (
     readonly method: string;
     readonly headers: Record<string, string>;
     readonly body?: Uint8Array;
+    readonly signal?: AbortSignal;
+    readonly redirect?: 'manual';
   },
 ) => Promise<ObjectStorageHttpResponse>;
 
@@ -132,13 +136,70 @@ export class UnsafeStorageKeyError extends Error {
 }
 
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
-const ENCODED_TRAVERSAL_RE = /%(?:2e|2f|5c|00)/i;
+const ENCODED_TRAVERSAL_RE = /%(?:[01][0-9a-f]|7f|2e|2f|5c)/i;
+const S3_BUCKET_NAME_RE = /^[a-z0-9](?:[a-z0-9.-]{1,61})[a-z0-9]$/;
+const IPV4_LITERAL_RE = /^\d+(?:\.\d+){3}$/;
+const METADATA_KEY_RE = /^[a-z0-9][a-z0-9._-]*$/;
 const DEFAULT_MAX_KEYS = 1000;
+const DEFAULT_REQUEST_TIMEOUT_MS = 20_000;
+const BASE_RETRY_BACKOFF_MS = 250;
+const MAX_RETRY_AFTER_MS = 10_000;
 const RETRYABLE_HTTP_STATUSES = new Set([429, 500, 502, 503, 504]);
+
+function compareCodePoints(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function validateS3BucketName(rawBucket: string): string {
+  if (typeof rawBucket !== 'string') {
+    throw new ObjectStorageConfigError('Invalid OBJECT_STORAGE_BUCKET: expected a string');
+  }
+  const bucket = rawBucket.trim();
+  if (
+    bucket.length < 3 ||
+    bucket.length > 63 ||
+    !S3_BUCKET_NAME_RE.test(bucket) ||
+    bucket.includes('..') ||
+    bucket.includes('.-') ||
+    bucket.includes('-.') ||
+    IPV4_LITERAL_RE.test(bucket)
+  ) {
+    throw new ObjectStorageConfigError(
+      `Invalid OBJECT_STORAGE_BUCKET ${JSON.stringify(rawBucket)}: must be a valid DNS-compliant bucket name (3-63 lowercase letters, digits, hyphens, or non-adjacent dots, not an IPv4 address)`,
+    );
+  }
+  return bucket;
+}
+
+function normalizeAndValidateMetadata(
+  metadata: Readonly<Record<string, string>> | undefined,
+): Record<string, string> {
+  if (!metadata) {
+    return {};
+  }
+  const validated: Record<string, string> = {};
+  for (const [rawKey, rawVal] of Object.entries(metadata)) {
+    const key = String(rawKey).trim().toLowerCase();
+    if (!key || !METADATA_KEY_RE.test(key)) {
+      throw new ObjectStorageConfigError(`Invalid object metadata key: ${JSON.stringify(rawKey)}`);
+    }
+    const val = String(rawVal);
+    if (CONTROL_CHAR_RE.test(val)) {
+      throw new ObjectStorageConfigError(
+        `Invalid object metadata value for key ${JSON.stringify(key)}: control characters are forbidden`,
+      );
+    }
+    validated[key] = val.trim();
+  }
+  return validated;
+}
 
 function assertSafeKeyChars(raw: string, allowTrailingSlash: boolean): void {
   if (typeof raw !== 'string') {
     throw new UnsafeStorageKeyError(String(raw), 'key must be a string');
+  }
+  if (raw !== raw.trim()) {
+    throw new UnsafeStorageKeyError(raw, 'leading or trailing whitespace is forbidden');
   }
   if (CONTROL_CHAR_RE.test(raw)) {
     throw new UnsafeStorageKeyError(raw, 'control characters are forbidden');
@@ -147,7 +208,7 @@ function assertSafeKeyChars(raw: string, allowTrailingSlash: boolean): void {
     throw new UnsafeStorageKeyError(raw, 'backslashes are forbidden');
   }
   if (ENCODED_TRAVERSAL_RE.test(raw)) {
-    throw new UnsafeStorageKeyError(raw, 'encoded path traversal sequences are forbidden');
+    throw new UnsafeStorageKeyError(raw, 'encoded traversal or control sequences are forbidden');
   }
   if (raw.startsWith('/')) {
     throw new UnsafeStorageKeyError(raw, 'leading slash is forbidden');
@@ -326,6 +387,8 @@ export class InMemoryObjectStorageAdapter implements ObjectStorageAdapter {
     const etag = `"${digest}"`;
     const contentType = options.contentType ?? 'application/octet-stream';
     const lastModified = new Date(this.nowMs()).toISOString();
+    const validatedMeta = normalizeAndValidateMetadata(options.metadata);
+    validatedMeta.sha256 = digest;
 
     this.objects.set(fullKey, {
       data: buf,
@@ -333,7 +396,7 @@ export class InMemoryObjectStorageAdapter implements ObjectStorageAdapter {
       etag,
       contentType,
       lastModified,
-      metadata: { ...(options.metadata ?? {}) },
+      metadata: validatedMeta,
     });
 
     return {
@@ -363,7 +426,7 @@ export class InMemoryObjectStorageAdapter implements ObjectStorageAdapter {
         : '';
 
     const items: ObjectListItem[] = [];
-    const sortedKeys = Array.from(this.objects.keys()).sort((a, b) => a.localeCompare(b));
+    const sortedKeys = Array.from(this.objects.keys()).sort(compareCodePoints);
     for (const fullKey of sortedKeys) {
       if (fullPrefix && !fullKey.startsWith(fullPrefix)) {
         continue;
@@ -504,6 +567,7 @@ export class LocalFilesystemObjectStorageAdapter implements ObjectStorageAdapter
     options: PutObjectOptions = {},
   ): Promise<ObjectHead> {
     const normalized = normalizeStorageKey(key);
+    normalizeAndValidateMetadata(options.metadata);
     const { targetPath } = this.resolveContainment(normalized, true);
     const buf = toBuffer(data);
 
@@ -560,10 +624,19 @@ export class LocalFilesystemObjectStorageAdapter implements ObjectStorageAdapter
 
     const collected: ObjectListItem[] = [];
     const walk = (dirPath: string, relPrefix: string): void => {
+      if (collected.length >= maxKeys) {
+        return;
+      }
       const entries = readdirSync(dirPath, { withFileTypes: true }).sort((a, b) =>
-        a.name.localeCompare(b.name),
+        compareCodePoints(
+          a.isDirectory() ? `${a.name}/` : a.name,
+          b.isDirectory() ? `${b.name}/` : b.name,
+        ),
       );
       for (const entry of entries) {
+        if (collected.length >= maxKeys) {
+          return;
+        }
         if (entry.name.startsWith('.tmp-')) {
           continue;
         }
@@ -577,6 +650,12 @@ export class LocalFilesystemObjectStorageAdapter implements ObjectStorageAdapter
         }
         const relKey = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
         if (lstat.isDirectory()) {
+          if (fullPrefix) {
+            const dirKeyPrefix = `${relKey}/`;
+            if (!fullPrefix.startsWith(dirKeyPrefix) && !dirKeyPrefix.startsWith(fullPrefix)) {
+              continue;
+            }
+          }
           walk(entryPath, relKey);
         } else if (lstat.isFile()) {
           if (fullPrefix && !relKey.startsWith(fullPrefix)) {
@@ -586,11 +665,10 @@ export class LocalFilesystemObjectStorageAdapter implements ObjectStorageAdapter
           if (exposedKey === null) {
             continue;
           }
-          const digest = sha256Hex(readFileSync(entryPath));
           collected.push({
             key: exposedKey,
             byteSize: lstat.size,
-            etag: `"${digest}"`,
+            etag: null,
             lastModified: lstat.mtime.toISOString(),
           });
         }
@@ -616,7 +694,7 @@ export class LocalFilesystemObjectStorageAdapter implements ObjectStorageAdapter
     }
 
     walk(effectiveBase, this.keyPrefix);
-    collected.sort((a, b) => a.key.localeCompare(b.key));
+    collected.sort((a, b) => compareCodePoints(a.key, b.key));
     return collected.slice(0, maxKeys);
   }
 }
@@ -709,7 +787,7 @@ export function signSigV4Request(input: SigV4SignInput): SigV4SignedResult {
     normalizedHeaders[tokenHeaderName] = input.sessionToken;
   }
 
-  const sortedHeaderNames = Object.keys(normalizedHeaders).sort((a, b) => a.localeCompare(b));
+  const sortedHeaderNames = Object.keys(normalizedHeaders).sort(compareCodePoints);
   const canonicalHeaders = sortedHeaderNames
     .map((name) => `${name}:${normalizedHeaders[name]}\n`)
     .join('');
@@ -720,7 +798,7 @@ export function signSigV4Request(input: SigV4SignInput): SigV4SignedResult {
 
   const encodedParams = (input.queryParams ?? [])
     .map(([k, v]) => [encodeRfc3986(k), encodeRfc3986(v)] as const)
-    .sort(([ka, va], [kb, vb]) => ka.localeCompare(kb) || va.localeCompare(vb));
+    .sort(([ka, va], [kb, vb]) => compareCodePoints(ka, kb) || compareCodePoints(va, vb));
   const canonicalQuery = encodedParams.map(([k, v]) => `${k}=${v}`).join('&');
 
   const canonicalRequest = [
@@ -841,13 +919,58 @@ function resolveDefaultSigningService(
   return 's3';
 }
 
+function inferRegionFromHostname(
+  driver: ObjectStorageDriver,
+  hostname: string,
+): string | null {
+  const normalized = hostname.trim().toLowerCase().replace(/\.$/, '');
+  if (!normalized) {
+    return null;
+  }
+  const firstLabel = normalized.split('.')[0] ?? '';
+  if (driver === 'oss') {
+    const match = /^oss-([a-z]{2}-[a-z0-9-]+?)(?:-internal)?$/.exec(firstLabel);
+    return match ? match[1]! : null;
+  }
+  if (driver === 'tos') {
+    const match = /^tos-s3-([a-z]{2}-[a-z0-9-]+)$/.exec(firstLabel);
+    return match ? match[1]! : null;
+  }
+  return null;
+}
+
+function resolveRequiredRegion(
+  driver: ObjectStorageDriver,
+  configuredRegion: string | undefined,
+  hostname?: string,
+): string {
+  const explicit = configuredRegion?.trim();
+  if (explicit) {
+    return explicit;
+  }
+  if (driver === 'tos' || driver === 'oss') {
+    const inferred = hostname ? inferRegionFromHostname(driver, hostname) : null;
+    if (inferred) {
+      return inferred;
+    }
+    throw new ObjectStorageConfigError(
+      `OBJECT_STORAGE_DRIVER=${driver} requires explicit OBJECT_STORAGE_REGION when region cannot be inferred from endpoint hostname`,
+    );
+  }
+  return 'us-east-1';
+}
+
 function resolveAddressingStyle(
   endpointUrl: URL,
   configured: ObjectStorageAddressingStyle,
   driver?: ObjectStorageDriver,
+  bucketName?: string,
 ): 'virtual-hosted' | 'path' {
   if (configured !== 'auto') {
     return configured;
+  }
+  if (endpointUrl.protocol === 'https:' && bucketName && bucketName.includes('.')) {
+    return 'path';
   }
   const host = endpointUrl.hostname.toLowerCase();
   if (
@@ -885,6 +1008,11 @@ function parseAndValidateEndpointUrl(rawEndpoint: string, allowInsecureHttp: boo
       'Invalid OBJECT_STORAGE_ENDPOINT: userinfo credentials are forbidden',
     );
   }
+  if (ENCODED_TRAVERSAL_RE.test(trimmed)) {
+    throw new ObjectStorageConfigError(
+      'Invalid OBJECT_STORAGE_ENDPOINT: encoded traversal or control sequences are forbidden',
+    );
+  }
   let parsedUrl: URL;
   try {
     parsedUrl = new URL(trimmed);
@@ -915,6 +1043,23 @@ function parseAndValidateEndpointUrl(rawEndpoint: string, allowInsecureHttp: boo
     throw new ObjectStorageConfigError(
       'Insecure http:// OBJECT_STORAGE_ENDPOINT rejected; set OBJECT_STORAGE_ALLOW_INSECURE_HTTP=true to override',
     );
+  }
+  const rawPathAfterHost = trimmed.slice(trimmed.indexOf('://') + 3);
+  const pathStartIdx = rawPathAfterHost.indexOf('/');
+  if (pathStartIdx !== -1) {
+    const rawPath = rawPathAfterHost.slice(pathStartIdx);
+    if (rawPath.includes('//')) {
+      throw new ObjectStorageConfigError(
+        'Invalid OBJECT_STORAGE_ENDPOINT: empty path segments are forbidden',
+      );
+    }
+    for (const seg of rawPath.split('/')) {
+      if (seg === '.' || seg === '..') {
+        throw new ObjectStorageConfigError(
+          'Invalid OBJECT_STORAGE_ENDPOINT: path traversal segments are forbidden',
+        );
+      }
+    }
   }
   return parsedUrl;
 }
@@ -986,6 +1131,12 @@ function parseListObjectsV2Xml(xml: string): {
   readonly isTruncated: boolean;
   readonly nextContinuationToken: string | null;
 } {
+  if (!/<(?:[A-Za-z0-9_.-]+:)?ListBucketResult\b/.test(xml)) {
+    throw new ObjectStorageError(
+      'Invalid XML response from S3 ListObjectsV2: missing ListBucketResult element',
+    );
+  }
+
   const items: {
     readonly key: string;
     readonly byteSize: number;
@@ -1018,11 +1169,44 @@ function parseListObjectsV2Xml(xml: string): {
   return { items, isTruncated, nextContinuationToken };
 }
 
+async function cancelResponseBody(response: ObjectStorageHttpResponse): Promise<void> {
+  try {
+    if (response.body && typeof response.body.cancel === 'function') {
+      await response.body.cancel();
+    }
+  } catch {
+    // Ignore body cancellation errors on cleanup paths.
+  }
+}
+
+function resolveRetryDelayMs(
+  response: ObjectStorageHttpResponse,
+  attempt: number,
+  nowMs: number,
+): number {
+  const retryAfter = getHeader(response.headers, 'retry-after')?.trim();
+  if (retryAfter) {
+    if (/^\d+$/.test(retryAfter)) {
+      const secs = Number.parseInt(retryAfter, 10);
+      if (Number.isFinite(secs) && secs >= 0) {
+        return Math.min(MAX_RETRY_AFTER_MS, secs * 1000);
+      }
+    } else {
+      const parsedDate = Date.parse(retryAfter);
+      if (Number.isFinite(parsedDate)) {
+        return Math.min(MAX_RETRY_AFTER_MS, Math.max(0, parsedDate - nowMs));
+      }
+    }
+  }
+  return BASE_RETRY_BACKOFF_MS * 2 ** attempt;
+}
+
 export interface S3CompatibleObjectStorageOptions {
   readonly fetchImpl?: ObjectStorageHttpFetch;
   readonly nowMs?: () => number;
   readonly sleepMs?: (ms: number) => Promise<void>;
   readonly maxRetries?: number;
+  readonly requestTimeoutMs?: number;
 }
 
 export class S3CompatibleObjectStorageAdapter implements ObjectStorageAdapter {
@@ -1033,16 +1217,18 @@ export class S3CompatibleObjectStorageAdapter implements ObjectStorageAdapter {
   readonly signingProtocol: ObjectStorageSigningProtocol;
   readonly signingService: string;
 
+  readonly #accessKeyId: string;
+  readonly #secretAccessKey: string;
+  readonly #sessionToken?: string;
+
   private readonly endpointUrl: URL;
   private readonly basePath: string;
   private readonly region: string;
-  private readonly accessKeyId: string;
-  private readonly secretAccessKey: string;
-  private readonly sessionToken?: string;
   private readonly fetchImpl: ObjectStorageHttpFetch;
   private readonly nowMs: () => number;
   private readonly sleepMs: (ms: number) => Promise<void>;
   private readonly maxRetries: number;
+  private readonly requestTimeoutMs: number;
 
   constructor(
     config: ObjectStorageRuntimeConfig,
@@ -1059,6 +1245,7 @@ export class S3CompatibleObjectStorageAdapter implements ObjectStorageAdapter {
     if (!config.bucket || config.bucket.trim() === '') {
       throw new ObjectStorageConfigError(`Driver ${config.driver} requires OBJECT_STORAGE_BUCKET`);
     }
+    const validatedBucket = validateS3BucketName(config.bucket);
     if (!config.accessKeyId || !config.secretAccessKey) {
       throw new ObjectStorageConfigError(
         `Driver ${config.driver} requires OBJECT_STORAGE_ACCESS_KEY_ID and OBJECT_STORAGE_SECRET_ACCESS_KEY`,
@@ -1068,20 +1255,30 @@ export class S3CompatibleObjectStorageAdapter implements ObjectStorageAdapter {
     const parsedUrl = parseAndValidateEndpointUrl(config.endpoint, config.allowInsecureHttp);
 
     this.backendName = config.driver;
-    this.bucketName = config.bucket.trim();
+    this.bucketName = validatedBucket;
     this.keyPrefix = normalizeConfiguredPrefix(config.prefix);
     this.endpointUrl = parsedUrl;
     this.basePath = parsedUrl.pathname.replace(/\/+$/, '');
-    this.region = config.region.trim() || 'us-east-1';
-    this.accessKeyId = config.accessKeyId;
-    this.secretAccessKey = config.secretAccessKey;
-    this.sessionToken = config.sessionToken;
-    this.addressingStyle = resolveAddressingStyle(parsedUrl, config.addressingStyle, config.driver);
+    this.region = resolveRequiredRegion(config.driver, config.region, parsedUrl.hostname);
+    this.#accessKeyId = config.accessKeyId;
+    this.#secretAccessKey = config.secretAccessKey;
+    this.#sessionToken = config.sessionToken;
+    this.addressingStyle = resolveAddressingStyle(
+      parsedUrl,
+      config.addressingStyle,
+      config.driver,
+      this.bucketName,
+    );
     this.signingProtocol = config.signingProtocol;
     this.signingService =
       config.signingService?.trim() ||
       resolveDefaultSigningService(config.driver, config.signingProtocol);
     validateTosS3Compatibility(parsedUrl.hostname, this.signingProtocol, this.signingService);
+
+    this.requestTimeoutMs =
+      options.requestTimeoutMs !== undefined && options.requestTimeoutMs > 0
+        ? options.requestTimeoutMs
+        : DEFAULT_REQUEST_TIMEOUT_MS;
 
     this.fetchImpl =
       options.fetchImpl ??
@@ -1089,6 +1286,8 @@ export class S3CompatibleObjectStorageAdapter implements ObjectStorageAdapter {
         fetch(url, {
           method: init.method,
           headers: init.headers,
+          redirect: init.redirect ?? 'manual',
+          signal: init.signal ?? AbortSignal.timeout(this.requestTimeoutMs),
           ...(init.body !== undefined ? { body: new Uint8Array(init.body) } : {}),
         }));
     this.nowMs = options.nowMs ?? (() => Date.now());
@@ -1096,6 +1295,23 @@ export class S3CompatibleObjectStorageAdapter implements ObjectStorageAdapter {
       options.sleepMs ??
       ((ms) => new Promise((resolveSleep) => setTimeout(resolveSleep, ms)));
     this.maxRetries = options.maxRetries ?? 3;
+  }
+
+  toJSON(): Record<string, unknown> {
+    return {
+      backendName: this.backendName,
+      bucketName: this.bucketName,
+      keyPrefix: this.keyPrefix,
+      addressingStyle: this.addressingStyle,
+      signingProtocol: this.signingProtocol,
+      signingService: this.signingService,
+      region: this.region,
+      endpoint: this.endpointUrl.origin + this.basePath,
+    };
+  }
+
+  [Symbol.for('nodejs.util.inspect.custom')](): Record<string, unknown> {
+    return this.toJSON();
   }
 
   private buildTarget(
@@ -1164,9 +1380,9 @@ export class S3CompatibleObjectStorageAdapter implements ObjectStorageAdapter {
         queryParams: input.queryParams,
         headers: baseHeaders,
         payloadSha256: payloadSha,
-        accessKeyId: this.accessKeyId,
-        secretAccessKey: this.secretAccessKey,
-        sessionToken: this.sessionToken,
+        accessKeyId: this.#accessKeyId,
+        secretAccessKey: this.#secretAccessKey,
+        sessionToken: this.#sessionToken,
         region: this.region,
         service: this.signingService,
         protocol: this.signingProtocol,
@@ -1181,17 +1397,21 @@ export class S3CompatibleObjectStorageAdapter implements ObjectStorageAdapter {
         const response = await this.fetchImpl(url, {
           method: input.method,
           headers: signed.headers,
+          redirect: 'manual',
+          signal: AbortSignal.timeout(this.requestTimeoutMs),
           ...(input.body !== undefined ? { body: new Uint8Array(input.body) } : {}),
         });
         if (RETRYABLE_HTTP_STATUSES.has(response.status) && attempt < this.maxRetries) {
-          await this.sleepMs(25 * 2 ** attempt);
+          const delayMs = resolveRetryDelayMs(response, attempt, this.nowMs());
+          await cancelResponseBody(response);
+          await this.sleepMs(delayMs);
           continue;
         }
         return response;
       } catch (err) {
         lastError = err;
         if (attempt < this.maxRetries) {
-          await this.sleepMs(25 * 2 ** attempt);
+          await this.sleepMs(BASE_RETRY_BACKOFF_MS * 2 ** attempt);
           continue;
         }
       }
@@ -1211,31 +1431,35 @@ export class S3CompatibleObjectStorageAdapter implements ObjectStorageAdapter {
       method: 'HEAD',
       fullObjectKey: fullKey,
     });
-    if (res.status === 404) {
-      return null;
-    }
-    if (res.status < 200 || res.status >= 300) {
-      throw new ObjectStorageError(
-        `HEAD ${normalized} failed with status ${res.status}`,
-      );
-    }
+    try {
+      if (res.status === 404) {
+        return null;
+      }
+      if (res.status < 200 || res.status >= 300) {
+        throw new ObjectStorageError(
+          `HEAD ${normalized} failed with status ${res.status}`,
+        );
+      }
 
-    const contentLenRaw = getHeader(res.headers, 'content-length');
-    const byteSize = contentLenRaw ? Number.parseInt(contentLenRaw, 10) : 0;
-    const metaPrefix = this.signingProtocol === 'oss4' ? 'x-oss-meta-' : 'x-amz-meta-';
-    const sha =
-      getHeader(res.headers, `${metaPrefix}sha256`) ??
-      getHeader(res.headers, 'x-amz-meta-sha256') ??
-      getHeader(res.headers, 'x-oss-meta-sha256');
+      const contentLenRaw = getHeader(res.headers, 'content-length');
+      const byteSize = contentLenRaw ? Number.parseInt(contentLenRaw, 10) : 0;
+      const metaPrefix = this.signingProtocol === 'oss4' ? 'x-oss-meta-' : 'x-amz-meta-';
+      const sha =
+        getHeader(res.headers, `${metaPrefix}sha256`) ??
+        getHeader(res.headers, 'x-amz-meta-sha256') ??
+        getHeader(res.headers, 'x-oss-meta-sha256');
 
-    return {
-      key: normalized,
-      byteSize: Number.isFinite(byteSize) ? byteSize : 0,
-      sha256: sha,
-      etag: getHeader(res.headers, 'etag'),
-      contentType: getHeader(res.headers, 'content-type'),
-      lastModified: getHeader(res.headers, 'last-modified'),
-    };
+      return {
+        key: normalized,
+        byteSize: Number.isFinite(byteSize) ? byteSize : 0,
+        sha256: sha,
+        etag: getHeader(res.headers, 'etag'),
+        contentType: getHeader(res.headers, 'content-type'),
+        lastModified: getHeader(res.headers, 'last-modified'),
+      };
+    } finally {
+      await cancelResponseBody(res);
+    }
   }
 
   async getObject(key: string): Promise<Buffer> {
@@ -1246,9 +1470,11 @@ export class S3CompatibleObjectStorageAdapter implements ObjectStorageAdapter {
       fullObjectKey: fullKey,
     });
     if (res.status === 404) {
+      await cancelResponseBody(res);
       throw new ObjectNotFoundError(normalized);
     }
     if (res.status < 200 || res.status >= 300) {
+      await cancelResponseBody(res);
       throw new ObjectStorageError(
         `GET ${normalized} failed with status ${res.status}`,
       );
@@ -1268,19 +1494,19 @@ export class S3CompatibleObjectStorageAdapter implements ObjectStorageAdapter {
     const digest = sha256Hex(buf);
     const contentType = options.contentType ?? inferContentType(normalized);
     const metaPrefix = this.signingProtocol === 'oss4' ? 'x-oss-meta-' : 'x-amz-meta-';
+    const validatedMeta = normalizeAndValidateMetadata(options.metadata);
 
     const extraHeaders: Record<string, string> = {
       'content-type': contentType,
-      [`${metaPrefix}sha256`]: digest,
     };
     if (options.ifNoneMatch) {
       extraHeaders['if-none-match'] = '*';
     }
-    if (options.metadata) {
-      for (const [mk, mv] of Object.entries(options.metadata)) {
-        extraHeaders[`${metaPrefix}${mk.toLowerCase()}`] = mv;
-      }
+    for (const [mk, mv] of Object.entries(validatedMeta)) {
+      extraHeaders[`${metaPrefix}${mk}`] = mv;
     }
+    // Always enforce adapter-computed SHA-256 after user metadata so callers cannot clobber it.
+    extraHeaders[`${metaPrefix}sha256`] = digest;
 
     const res = await this.executeSignedRequest({
       method: 'PUT',
@@ -1288,24 +1514,27 @@ export class S3CompatibleObjectStorageAdapter implements ObjectStorageAdapter {
       extraHeaders,
       body: buf,
     });
+    try {
+      if (options.ifNoneMatch && (res.status === 412 || res.status === 409)) {
+        throw new ObjectAlreadyExistsError(normalized);
+      }
+      if (res.status < 200 || res.status >= 300) {
+        throw new ObjectStorageError(
+          `PUT ${normalized} failed with status ${res.status}`,
+        );
+      }
 
-    if (options.ifNoneMatch && (res.status === 412 || res.status === 409)) {
-      throw new ObjectAlreadyExistsError(normalized);
+      return {
+        key: normalized,
+        byteSize: buf.length,
+        sha256: digest,
+        etag: getHeader(res.headers, 'etag') ?? `"${digest}"`,
+        contentType,
+        lastModified: getHeader(res.headers, 'last-modified') ?? new Date(this.nowMs()).toISOString(),
+      };
+    } finally {
+      await cancelResponseBody(res);
     }
-    if (res.status < 200 || res.status >= 300) {
-      throw new ObjectStorageError(
-        `PUT ${normalized} failed with status ${res.status}`,
-      );
-    }
-
-    return {
-      key: normalized,
-      byteSize: buf.length,
-      sha256: digest,
-      etag: getHeader(res.headers, 'etag') ?? `"${digest}"`,
-      contentType,
-      lastModified: getHeader(res.headers, 'last-modified') ?? new Date(this.nowMs()).toISOString(),
-    };
   }
 
   async listObjects(
@@ -1347,6 +1576,7 @@ export class S3CompatibleObjectStorageAdapter implements ObjectStorageAdapter {
         queryParams,
       });
       if (res.status < 200 || res.status >= 300) {
+        await cancelResponseBody(res);
         throw new ObjectStorageError(`LIST failed with status ${res.status}`);
       }
 
@@ -1389,8 +1619,105 @@ function parseBooleanFlag(raw: string | undefined): boolean {
   return normalized === '1' || normalized === 'true' || normalized === 'yes';
 }
 
+const OP_SAFE_ENV_KEYS = new Set([
+  'PATH',
+  'HOME',
+  'USER',
+  'LOGNAME',
+  'TMPDIR',
+  'TEMP',
+  'TMP',
+  'LANG',
+  'LC_ALL',
+  'XDG_CONFIG_HOME',
+  'XDG_CACHE_HOME',
+  'XDG_RUNTIME_DIR',
+  'SSL_CERT_FILE',
+  'SSL_CERT_DIR',
+  'HTTP_PROXY',
+  'HTTPS_PROXY',
+  'NO_PROXY',
+  'http_proxy',
+  'https_proxy',
+  'no_proxy',
+  'OP_SERVICE_ACCOUNT_TOKEN',
+  'OP_CONNECT_HOST',
+  'OP_CONNECT_TOKEN',
+  'OP_ACCOUNT',
+  'OP_BIOMETRIC_UNLOCK_ENABLED',
+  'OP_CONFIG_DIR',
+  'OP_FORMAT',
+]);
+
+function buildCleanOpEnv(sourceEnv: Record<string, string | undefined>): Record<string, string> {
+  const clean: Record<string, string> = {};
+  for (const [key, value] of Object.entries(sourceEnv)) {
+    if (value !== undefined && (OP_SAFE_ENV_KEYS.has(key) || key.startsWith('OP_SESSION_'))) {
+      clean[key] = value;
+    }
+  }
+  return clean;
+}
+
+function validateOpRef(rawRef: string, envKey: string): string {
+  const cleaned = rawRef.trim();
+  if (
+    !cleaned.startsWith('op://') ||
+    cleaned.length <= 'op://'.length ||
+    /\s/.test(cleaned) ||
+    CONTROL_CHAR_RE.test(cleaned)
+  ) {
+    throw new ObjectStorageConfigError(
+      `Invalid ${envKey}: reference must start with "op://" and contain no whitespace or control characters`,
+    );
+  }
+  return cleaned;
+}
+
+function readSecretFromOpCli(
+  opRef: string,
+  envKey: string,
+  sourceEnv: Record<string, string | undefined>,
+  timeoutMs = 10_000,
+): string {
+  const validated = validateOpRef(opRef, envKey);
+  try {
+    const out = execFileSync('op', ['read', '--', validated], {
+      encoding: 'utf8',
+      timeout: timeoutMs,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: buildCleanOpEnv(sourceEnv),
+    });
+    const resolved = out.trim();
+    if (!resolved) {
+      throw new ObjectStorageConfigError(`Empty secret resolved via ${envKey}`);
+    }
+    return resolved;
+  } catch (err) {
+    if (err instanceof ObjectStorageConfigError) {
+      throw err;
+    }
+    const errObj = err as NodeJS.ErrnoException & { status?: number | null; signal?: string | null };
+    if (errObj.code === 'ETIMEDOUT' || errObj.signal === 'SIGTERM') {
+      throw new ObjectStorageConfigError(`Timed out resolving secret via ${envKey}`);
+    }
+    if (errObj.code === 'ENOENT') {
+      throw new ObjectStorageConfigError(`Failed to execute 1Password CLI ("op") for ${envKey}`);
+    }
+    const statusLabel = typeof errObj.status === 'number' ? ` (exit_code=${errObj.status})` : '';
+    throw new ObjectStorageConfigError(
+      `Failed to resolve secret via ${envKey} using 1Password CLI${statusLabel}`,
+    );
+  }
+}
+
+export interface ResolveObjectStorageEnvOptions {
+  readonly readOpSecret?: (opRef: string, envKey: string) => string;
+}
+
 export function resolveObjectStorageConfigFromEnv(
   env: Record<string, string | undefined> = process.env,
+  options: ResolveObjectStorageEnvOptions = {},
 ): ObjectStorageRuntimeConfig {
   const rawDriver = (env.OBJECT_STORAGE_DRIVER ?? 'local').trim().toLowerCase() || 'local';
   if (
@@ -1434,11 +1761,13 @@ export function resolveObjectStorageConfigFromEnv(
   }
 
   const prefix = normalizeConfiguredPrefix(env.OBJECT_STORAGE_PREFIX);
-  const region = env.OBJECT_STORAGE_REGION?.trim() || 'us-east-1';
+  const configuredRegion = env.OBJECT_STORAGE_REGION?.trim() || undefined;
   const endpoint = env.OBJECT_STORAGE_ENDPOINT?.trim() || undefined;
-  const bucket = env.OBJECT_STORAGE_BUCKET?.trim() || undefined;
+  const rawBucket = env.OBJECT_STORAGE_BUCKET?.trim() || undefined;
+  let bucket = rawBucket;
   const accessKeyId = env.OBJECT_STORAGE_ACCESS_KEY_ID?.trim() || undefined;
-  const secretAccessKey = env.OBJECT_STORAGE_SECRET_ACCESS_KEY?.trim() || undefined;
+  let secretAccessKey = env.OBJECT_STORAGE_SECRET_ACCESS_KEY?.trim() || undefined;
+  const secretAccessKeyOpRef = env.OBJECT_STORAGE_SECRET_ACCESS_KEY_OP_REF?.trim() || undefined;
   const sessionToken = env.OBJECT_STORAGE_SESSION_TOKEN?.trim() || undefined;
   const allowInsecureHttp = parseBooleanFlag(env.OBJECT_STORAGE_ALLOW_INSECURE_HTTP);
   const rootDir = env.OBJECT_STORAGE_ROOT_DIR?.trim() || env.LAKE_ROOT?.trim() || undefined;
@@ -1450,17 +1779,44 @@ export function resolveObjectStorageConfigFromEnv(
       );
     }
     parsedEndpointUrl = parseAndValidateEndpointUrl(endpoint, allowInsecureHttp);
-    if (!bucket) {
+    if (!rawBucket) {
       throw new ObjectStorageConfigError(
         `OBJECT_STORAGE_DRIVER=${driver} requires OBJECT_STORAGE_BUCKET`,
       );
     }
+    bucket = validateS3BucketName(rawBucket);
+    if (!secretAccessKey && secretAccessKeyOpRef) {
+      const validatedRef = validateOpRef(
+        secretAccessKeyOpRef,
+        'OBJECT_STORAGE_SECRET_ACCESS_KEY_OP_REF',
+      );
+      if (options.readOpSecret) {
+        const resolved = options.readOpSecret(
+          validatedRef,
+          'OBJECT_STORAGE_SECRET_ACCESS_KEY_OP_REF',
+        ).trim();
+        if (!resolved) {
+          throw new ObjectStorageConfigError(
+            'Empty secret resolved via OBJECT_STORAGE_SECRET_ACCESS_KEY_OP_REF',
+          );
+        }
+        secretAccessKey = resolved;
+      } else {
+        secretAccessKey = readSecretFromOpCli(
+          validatedRef,
+          'OBJECT_STORAGE_SECRET_ACCESS_KEY_OP_REF',
+          env,
+        );
+      }
+    }
     if (!accessKeyId || !secretAccessKey) {
       throw new ObjectStorageConfigError(
-        `OBJECT_STORAGE_DRIVER=${driver} requires OBJECT_STORAGE_ACCESS_KEY_ID and OBJECT_STORAGE_SECRET_ACCESS_KEY`,
+        `OBJECT_STORAGE_DRIVER=${driver} requires OBJECT_STORAGE_ACCESS_KEY_ID and OBJECT_STORAGE_SECRET_ACCESS_KEY (or OBJECT_STORAGE_SECRET_ACCESS_KEY_OP_REF)`,
       );
     }
   }
+
+  const region = resolveRequiredRegion(driver, configuredRegion, parsedEndpointUrl?.hostname);
 
   const signingService =
     env.OBJECT_STORAGE_SIGNING_SERVICE?.trim() ||

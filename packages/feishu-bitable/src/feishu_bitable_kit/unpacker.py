@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import math
 from dataclasses import dataclass
 from typing import Any
 
@@ -21,9 +22,18 @@ class MixedDateParser:
         if raw is None or raw == "":
             return ParsedDateResult(iso_date=None)
 
+        if isinstance(raw, bool):
+            return ParsedDateResult(iso_date=None, warning=f"unparseable_date:{raw!r}")
+
         if isinstance(raw, (int, float)):
-            seconds = float(raw) / 1000.0 if abs(float(raw)) > 1e11 else float(raw)
-            parsed = dt.datetime.fromtimestamp(seconds, tz=TZ_UTC8).date()
+            val = float(raw)
+            if not math.isfinite(val):
+                return ParsedDateResult(iso_date=None, warning=f"unparseable_date:{raw!r}")
+            seconds = val / 1000.0 if abs(val) > 1e11 else val
+            try:
+                parsed = dt.datetime.fromtimestamp(seconds, tz=TZ_UTC8).date()
+            except (OverflowError, OSError, ValueError):
+                return ParsedDateResult(iso_date=None, warning=f"unparseable_date:{raw!r}")
             return ParsedDateResult(iso_date=parsed.isoformat())
 
         text = str(raw).strip()
@@ -37,8 +47,10 @@ class MixedDateParser:
                 continue
 
         try:
-            iso_candidate = text.replace("Z", "+00:00")
+            iso_candidate = f"{text[:-1]}+00:00" if text.endswith(("Z", "z")) else text
             parsed_dt = dt.datetime.fromisoformat(iso_candidate)
+            if parsed_dt.tzinfo is not None:
+                parsed_dt = parsed_dt.astimezone(TZ_UTC8)
             return ParsedDateResult(iso_date=parsed_dt.date().isoformat())
         except ValueError:
             return ParsedDateResult(iso_date=None, warning=f"unparseable_date:{text}")

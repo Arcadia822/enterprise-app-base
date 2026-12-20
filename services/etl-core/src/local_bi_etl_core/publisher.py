@@ -21,6 +21,7 @@ from .lake_writer import (
     verify_disk_version_dir,
 )
 from .object_storage import (
+    ObjectAlreadyExistsError,
     ObjectNotFoundError,
     ObjectStorageAdapter,
     ObjectStorageError,
@@ -233,6 +234,47 @@ class LakePublisher:
                 published_at=str(manifest.get("generatedAt") or now_iso),
                 verified_at=now_iso,
             )
+        )
+
+    def _put_immutable_artifact(
+        self,
+        obj_key: str,
+        raw_bytes: bytes,
+        *,
+        content_type: str,
+        sha256: str,
+        allow_overwrite: bool,
+    ) -> None:
+        """Upload an artifact with if_none_match; allow byte-identical unpublished retries."""
+        try:
+            self._storage.put_object(
+                obj_key,
+                raw_bytes,
+                content_type=content_type,
+                metadata={"sha256": sha256},
+                if_none_match=not allow_overwrite,
+            )
+        except ObjectAlreadyExistsError:
+            if allow_overwrite:
+                raise
+            existing = self._storage.get_object(obj_key)
+            if len(existing) == len(raw_bytes) and hashlib.sha256(existing).hexdigest() == sha256:
+                return
+            raise
+
+    def _sync_incremental_checkpoint_for_version(
+        self,
+        domain_id: str,
+        data_version: str,
+        *,
+        is_synthetic: bool,
+    ) -> None:
+        from .incremental import IncrementalStateStore
+
+        IncrementalStateStore(self._storage).activate_version_checkpoint(
+            domain_id,
+            data_version,
+            is_synthetic=is_synthetic,
         )
 
     def _commit_pointer_promote(
@@ -531,12 +573,12 @@ class LakePublisher:
 
         for rel_path, raw_bytes, content_type, sha256, row_count in encoded_objects:
             obj_key = f"{vprefix}/{rel_path}"
-            self._storage.put_object(
+            self._put_immutable_artifact(
                 obj_key,
                 raw_bytes,
                 content_type=content_type,
-                metadata={"sha256": sha256},
-                if_none_match=not allow_overwrite,
+                sha256=sha256,
+                allow_overwrite=allow_overwrite,
             )
             self._verify_uploaded_object(
                 obj_key,
@@ -708,12 +750,12 @@ class LakePublisher:
 
         for rel_path, raw_bytes, ctype, sha256, row_count in upload_queue:
             obj_key = f"{vprefix}/{rel_path}"
-            self._storage.put_object(
+            self._put_immutable_artifact(
                 obj_key,
                 raw_bytes,
                 content_type=ctype,
-                metadata={"sha256": sha256},
-                if_none_match=not allow_overwrite,
+                sha256=sha256,
+                allow_overwrite=allow_overwrite,
             )
             self._verify_uploaded_object(
                 obj_key,
@@ -820,7 +862,7 @@ class LakePublisher:
             total_byte_size=verification.total_byte_size,
             published_by=switched_by,
         )
-        return self._commit_pointer_promote(
+        ptr_dict = self._commit_pointer_promote(
             domain_id=domain_id,
             data_version=target_version,
             manifest=manifest,
@@ -829,6 +871,12 @@ class LakePublisher:
             batch_id=batch_id,
             reason=reason,
         )
+        self._sync_incremental_checkpoint_for_version(
+            domain_id,
+            target_version,
+            is_synthetic=bool(manifest.get("isSynthetic", True)),
+        )
+        return ptr_dict
 
     def rollback_version(
         self,
@@ -916,5 +964,10 @@ class LakePublisher:
             (json.dumps(ptr_dict, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
             content_type="application/json; charset=utf-8",
             if_none_match=False,
+        )
+        self._sync_incremental_checkpoint_for_version(
+            domain_id,
+            str(resolved_target),
+            is_synthetic=bool(manifest.get("isSynthetic", True)),
         )
         return ptr_dict

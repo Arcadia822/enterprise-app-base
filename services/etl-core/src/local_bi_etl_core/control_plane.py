@@ -1452,18 +1452,60 @@ _REQUIRED_PG_CONTROL_PLANE_TABLES: tuple[str, ...] = (
 )
 
 
+_SENSITIVE_PG_QUERY_KEYS = frozenset({"password", "pass", "pwd", "sslpassword", "token", "secret"})
+
+
+def _redact_pg_query_params(raw_query: str) -> str:
+    if not raw_query:
+        return ""
+    redacted_parts: list[str] = []
+    for part in raw_query.split("&"):
+        if "=" in part:
+            k, v = part.split("=", 1)
+            if k.strip().lower() in _SENSITIVE_PG_QUERY_KEYS:
+                redacted_parts.append(f"{k}=***")
+            else:
+                redacted_parts.append(f"{k}={v}")
+        else:
+            redacted_parts.append(part)
+    return "&".join(redacted_parts)
+
+
+def _extract_pg_secrets(raw_url: str) -> list[str]:
+    secrets: list[str] = []
+    try:
+        parsed = urlparse(raw_url)
+        if parsed.password:
+            secrets.append(parsed.password)
+        for part in (parsed.query or "").split("&"):
+            if "=" in part:
+                k, v = part.split("=", 1)
+                if k.strip().lower() in _SENSITIVE_PG_QUERY_KEYS and v:
+                    secrets.append(v)
+    except Exception:
+        pass
+    return secrets
+
+
 def redact_postgres_url(raw_url: str) -> str:
-    """Mask username/password credentials in a PostgreSQL DSN for safe logs/errors."""
+    """Mask username/password credentials (including query secrets and '@' passwords) in a PostgreSQL DSN."""
     try:
         parsed = urlparse(raw_url)
         if not parsed.hostname:
             return "[REDACTED_PG_URL]"
-        host_port = f"{parsed.hostname}:{parsed.port}" if parsed.port else parsed.hostname
-        if parsed.username or parsed.password:
+        host = parsed.hostname
+        formatted_host = f"[{host}]" if ":" in host else host
+        try:
+            port = parsed.port
+        except ValueError:
+            return "[REDACTED_PG_URL]"
+        host_port = f"{formatted_host}:{port}" if port else formatted_host
+        if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
             netloc = f"***:***@{host_port}"
         else:
             netloc = host_port
-        return urlunparse((parsed.scheme, netloc, parsed.path, parsed.params, parsed.query, ""))
+        redacted_query = _redact_pg_query_params(parsed.query)
+        return urlunparse((parsed.scheme, netloc, parsed.path, parsed.params, redacted_query, ""))
     except Exception:
         return "[REDACTED_PG_URL]"
 
@@ -1478,7 +1520,7 @@ def _validate_postgres_url(raw_url: str) -> str:
     return url
 
 
-def _default_pg_connect(dsn: str) -> Any:
+def _default_pg_connect(dsn: str, *, connect_timeout: int = 10) -> Any:
     for mod_name in ("psycopg", "psycopg2"):
         try:
             mod = importlib.import_module(mod_name)
@@ -1486,10 +1528,15 @@ def _default_pg_connect(dsn: str) -> Any:
             continue
         connect_fn = getattr(mod, "connect", None)
         if callable(connect_fn):
-            return connect_fn(dsn)
+            if "connect_timeout=" in dsn:
+                return connect_fn(dsn)
+            try:
+                return connect_fn(dsn, connect_timeout=connect_timeout)
+            except TypeError:
+                return connect_fn(dsn)
     raise ControlPlanePointerError(
-        "CONTROL_PLANE_DRIVER=postgres requires Python driver 'psycopg' (v3) or 'psycopg2' "
-        "to be installed (or an injected PostgresControlPlanePointerStore)"
+        "CONTROL_PLANE_DRIVER=postgres requires Python driver 'psycopg' (v3, e.g. psycopg[binary]) "
+        "or 'psycopg2' to be installed (or an injected PostgresControlPlanePointerStore)"
     )
 
 
@@ -1508,6 +1555,16 @@ class PsycopgSqlExecutor:
         self._conn: Any | None = None
         self._in_tx = False
 
+    def __repr__(self) -> str:
+        return f"PsycopgSqlExecutor(dsn={redact_postgres_url(self._dsn)!r})"
+
+    def _sanitize_error_text(self, message: str) -> str:
+        redacted = message.replace(self._dsn, redact_postgres_url(self._dsn))
+        for secret in _extract_pg_secrets(self._dsn):
+            if secret:
+                redacted = redacted.replace(secret, "***")
+        return redacted
+
     def _ensure_conn(self) -> Any:
         if self._conn is None or getattr(self._conn, "closed", False):
             try:
@@ -1515,9 +1572,10 @@ class PsycopgSqlExecutor:
             except ControlPlanePointerError:
                 raise
             except Exception as exc:
+                safe_err = self._sanitize_error_text(str(exc))
                 raise ControlPlanePointerError(
-                    f"Failed to connect to PostgreSQL control plane ({redact_postgres_url(self._dsn)}): {exc}"
-                ) from exc
+                    f"Failed to connect to PostgreSQL control plane ({redact_postgres_url(self._dsn)}): {safe_err}"
+                ) from None
             try:
                 conn.autocommit = False
             except Exception:

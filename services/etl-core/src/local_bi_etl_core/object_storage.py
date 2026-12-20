@@ -3,19 +3,18 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import hmac
-import html
 import ipaddress
 import os
 import re
-import subprocess
 import tempfile
 import time
 import urllib.parse
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Literal, Mapping, Protocol, runtime_checkable
+from typing import Callable, Literal, Mapping, Protocol, Sequence, runtime_checkable
 
 from feishu_bitable_kit import (
+    AuthConfigurationError,
     HttpResponse,
     HttpTransport,
     UpstreamTransportError,
@@ -103,12 +102,12 @@ class ObjectListItem:
 class ObjectStorageConfig:
     driver: StorageDriver = "local"
     endpoint: str | None = None
-    region: str = "us-east-1"
+    region: str | None = None
     bucket: str | None = None
     prefix: str = ""
     access_key_id: str | None = None
-    secret_access_key: str | None = None
-    session_token: str | None = None
+    secret_access_key: str | None = field(default=None, repr=False)
+    session_token: str | None = field(default=None, repr=False)
     addressing_style: AddressingStyle = "auto"
     signing_protocol: SigningProtocol = "aws4"
     signing_service: str | None = None
@@ -144,10 +143,51 @@ class ObjectStorageAdapter(Protocol):
     def list_objects(self, prefix: str = "", *, max_keys: int = 1000) -> list[ObjectListItem]: ...
 
 
+_ENCODED_UNSAFE_RE = re.compile(r"%(?:[01][0-9a-f]|7f|2e|2f|5c)", re.IGNORECASE)
+_S3_BUCKET_NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9.-]{1,61})[a-z0-9]$")
+_IPV4_LITERAL_RE = re.compile(r"^\d+(?:\.\d+){3}$")
+_METADATA_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
+
+
 def _has_control_or_unsafe_chars(value: str) -> bool:
     if "\\" in value or "\0" in value:
         return True
     return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+
+
+def _validate_s3_bucket_name(raw_bucket: str | None) -> str:
+    if not isinstance(raw_bucket, str):
+        raise ObjectStorageConfigError("Object storage bucket must be a non-empty valid bucket name")
+    bucket = raw_bucket.strip()
+    if (
+        len(bucket) < 3
+        or len(bucket) > 63
+        or not _S3_BUCKET_NAME_RE.fullmatch(bucket)
+        or ".." in bucket
+        or ".-" in bucket
+        or "-." in bucket
+        or _IPV4_LITERAL_RE.fullmatch(bucket)
+    ):
+        raise ObjectStorageConfigError(
+            f"Invalid object storage bucket {raw_bucket!r}: must be a valid DNS-compliant bucket name "
+            "(3-63 lowercase letters, digits, hyphens, or non-adjacent dots, not an IPv4 address)"
+        )
+    return bucket
+
+
+def _normalize_and_validate_metadata(metadata: Mapping[str, str] | None) -> dict[str, str]:
+    if not metadata:
+        return {}
+    validated: dict[str, str] = {}
+    for mk, mv in metadata.items():
+        clean_mk = str(mk).strip().lower()
+        if not clean_mk or not _METADATA_KEY_RE.fullmatch(clean_mk):
+            raise ObjectStorageConfigError(f"Invalid metadata header key: {mk!r}")
+        raw_mv = str(mv)
+        if _has_control_or_unsafe_chars(raw_mv):
+            raise ObjectStorageConfigError(f"Invalid metadata header value for {clean_mk!r}")
+        validated[clean_mk] = raw_mv.strip()
+    return validated
 
 
 def normalize_storage_key(key: str) -> str:
@@ -162,15 +202,29 @@ def normalize_storage_key(key: str) -> str:
         raise UnsafeStorageKeyError(f"Storage key must not contain '//': {key!r}")
     if _has_control_or_unsafe_chars(key):
         raise UnsafeStorageKeyError(f"Storage key contains forbidden control or backslash characters: {key!r}")
+    if _ENCODED_UNSAFE_RE.search(key):
+        raise UnsafeStorageKeyError(f"Storage key contains forbidden encoded traversal or control sequences: {key!r}")
 
     segments = key.split("/")
     for seg in segments:
-        if not seg or seg in (".", "..") or ".." in seg:
+        if not seg or seg in (".", ".."):
             raise UnsafeStorageKeyError(f"Unsafe path segment {seg!r} in storage key {key!r}")
         decoded = urllib.parse.unquote(seg)
-        if _has_control_or_unsafe_chars(decoded) or "/" in decoded or decoded in (".", "..") or ".." in decoded:
+        if _has_control_or_unsafe_chars(decoded) or "/" in decoded or decoded in (".", ".."):
             raise UnsafeStorageKeyError(f"Unsafe encoded segment {seg!r} in storage key {key!r}")
     return "/".join(segments)
+
+
+def normalize_configured_prefix(prefix: str | None) -> str:
+    """Normalize a configured OBJECT_STORAGE_PREFIX, stripping optional leading/trailing slashes."""
+    if prefix is None:
+        return ""
+    if not isinstance(prefix, str):
+        raise UnsafeStorageKeyError("Storage prefix must be a string")
+    trimmed = prefix.strip().strip("/")
+    if not trimmed:
+        return ""
+    return normalize_storage_key(trimmed)
 
 
 def normalize_storage_prefix(prefix: str, *, allow_trailing_slash: bool = False) -> str:
@@ -238,7 +292,7 @@ class InMemoryObjectStorageAdapter:
         if not bucket or _has_control_or_unsafe_chars(bucket) or "/" in bucket:
             raise ObjectStorageConfigError(f"Invalid bucket name: {bucket!r}")
         self._bucket = bucket
-        self._prefix = normalize_storage_prefix(prefix)
+        self._prefix = normalize_configured_prefix(prefix)
         self._fail_on_put = fail_on_put
         self._objects: dict[str, _MemoryObjectEntry] = {}
         self._put_count = 0
@@ -301,6 +355,8 @@ class InMemoryObjectStorageAdapter:
 
         payload = bytes(data)
         digest = hashlib.sha256(payload).hexdigest()
+        validated_meta = _normalize_and_validate_metadata(metadata)
+        validated_meta["sha256"] = digest
         head = ObjectHead(
             key=rel_key,
             byte_size=len(payload),
@@ -312,7 +368,7 @@ class InMemoryObjectStorageAdapter:
         self._objects[full_key] = _MemoryObjectEntry(
             data=payload,
             head=head,
-            metadata={str(k): str(v) for k, v in (metadata or {}).items()},
+            metadata=validated_meta,
         )
         return head
 
@@ -344,7 +400,7 @@ class LocalFilesystemObjectStorageAdapter:
 
     def __init__(self, root_dir: Path, *, prefix: str = "") -> None:
         self._root_dir = Path(root_dir)
-        self._prefix = normalize_storage_prefix(prefix)
+        self._prefix = normalize_configured_prefix(prefix)
 
     @property
     def backend_name(self) -> str:
@@ -439,7 +495,7 @@ class LocalFilesystemObjectStorageAdapter:
         metadata: Mapping[str, str] | None = None,
         if_none_match: bool = False,
     ) -> ObjectHead:
-        del metadata
+        _normalize_and_validate_metadata(metadata)
         rel_key, base, target = self._resolve_target(key)
         payload = bytes(data)
 
@@ -540,6 +596,10 @@ def _validate_endpoint_url(endpoint: str, *, allow_insecure_http: bool) -> urlli
     cleaned = endpoint.strip()
     if _has_control_or_unsafe_chars(cleaned) or any(ch.isspace() for ch in cleaned):
         raise ObjectStorageConfigError("Object storage endpoint must not contain whitespace, backslash, or control chars")
+    if _ENCODED_UNSAFE_RE.search(cleaned):
+        raise ObjectStorageConfigError(
+            "Object storage endpoint must not contain encoded traversal or control sequences"
+        )
     parsed = urllib.parse.urlsplit(cleaned)
     allowed_schemes = ("https", "http") if allow_insecure_http else ("https",)
     if (
@@ -558,8 +618,52 @@ def _validate_endpoint_url(endpoint: str, *, allow_insecure_http: bool) -> urlli
             f"Invalid object storage endpoint {endpoint!r}: expected {'https/http' if allow_insecure_http else 'https'} without userinfo/query/fragment"
         )
     if parsed.path not in ("", "/"):
-        raise ObjectStorageConfigError("Object storage endpoint URL must not include a base path")
+        if "//" in parsed.path:
+            raise ObjectStorageConfigError("Object storage endpoint base path must not contain '//'")
+        for seg in parsed.path.split("/"):
+            if seg in (".", ".."):
+                raise ObjectStorageConfigError("Object storage endpoint base path must not contain traversal segments")
     return parsed
+
+
+def _format_endpoint_host(hostname: str) -> str:
+    clean = hostname.strip().lower().strip("[]")
+    if ":" in clean:
+        return f"[{clean}]"
+    return clean
+
+
+def _infer_region_from_hostname(driver: StorageDriver, hostname: str) -> str | None:
+    normalized = hostname.strip().lower().rstrip(".")
+    if not normalized:
+        return None
+    first_label = normalized.split(".")[0]
+    if driver == "oss":
+        m = re.fullmatch(r"oss-([a-z]{2}-[a-z0-9-]+?)(?:-internal)?", first_label)
+        return m.group(1) if m else None
+    if driver == "tos":
+        m = re.fullmatch(r"tos-s3-([a-z]{2}-[a-z0-9-]+)", first_label)
+        return m.group(1) if m else None
+    return None
+
+
+def _resolve_required_region(
+    driver: StorageDriver,
+    configured_region: str | None,
+    hostname: str = "",
+) -> str:
+    explicit = (configured_region or "").strip()
+    if explicit:
+        return explicit
+    if driver in ("tos", "oss"):
+        inferred = _infer_region_from_hostname(driver, hostname)
+        if inferred:
+            return inferred
+        raise ObjectStorageConfigError(
+            f"OBJECT_STORAGE_DRIVER={driver} requires explicit OBJECT_STORAGE_REGION "
+            "when region cannot be inferred from endpoint hostname"
+        )
+    return "us-east-1"
 
 
 def _is_ip_or_localhost(hostname: str) -> bool:
@@ -628,9 +732,12 @@ def _resolve_addressing_style(
     parsed_endpoint: urllib.parse.SplitResult,
     requested: AddressingStyle,
     driver: StorageDriver | None = None,
+    bucket_name: str | None = None,
 ) -> Literal["virtual-hosted", "path"]:
     if requested in ("virtual-hosted", "path"):
         return requested
+    if parsed_endpoint.scheme == "https" and bucket_name and "." in bucket_name:
+        return "path"
     hostname = (parsed_endpoint.hostname or "").lower()
     port = parsed_endpoint.port
     default_port = 443 if parsed_endpoint.scheme == "https" else 80
@@ -685,6 +792,12 @@ class SigV4Signer:
     @property
     def metadata_prefix(self) -> str:
         return "x-oss-meta-" if self.protocol == "oss4" else "x-amz-meta-"
+
+    def __repr__(self) -> str:
+        return (
+            f"SigV4Signer(protocol={self.protocol!r}, region={self.region!r}, "
+            f"service={self.service!r}, access_key_id='***', secret_access_key='***')"
+        )
 
     def sign(
         self,
@@ -811,18 +924,52 @@ def _header_ci(headers: Mapping[str, str], target: str) -> str | None:
     return None
 
 
-_CONTENTS_BLOCK_RE = re.compile(r"<(?:[A-Za-z0-9_]+:)?Contents\b[^>]*>(.*?)</(?:[A-Za-z0-9_]+:)?Contents>", re.DOTALL)
+_CONTENTS_BLOCK_RE = re.compile(
+    r"<(?:[A-Za-z0-9_.-]+:)?Contents\b[^>]*>(.*?)</(?:[A-Za-z0-9_.-]+:)?Contents>",
+    re.DOTALL,
+)
+_XML_ENTITY_RE = re.compile(r"&#(\d+);|&#x([0-9a-fA-F]+);|&(lt|gt|quot|apos|amp);")
+_NAMED_XML_ENTITIES: dict[str, str] = {
+    "lt": "<",
+    "gt": ">",
+    "quot": '"',
+    "apos": "'",
+    "amp": "&",
+}
 
 
-def _extract_xml_tag(block: str, tag_name: str) -> str | None:
+def _decode_xml_entities(raw: str) -> str:
+    def _replace(m: re.Match[str]) -> str:
+        dec_str, hex_str, named = m.group(1), m.group(2), m.group(3)
+        if dec_str is not None:
+            cp = int(dec_str, 10)
+            if 0 <= cp <= 0x10FFFF and not (0xD800 <= cp <= 0xDFFF):
+                return chr(cp)
+            return m.group(0)
+        if hex_str is not None:
+            cp = int(hex_str, 16)
+            if 0 <= cp <= 0x10FFFF and not (0xD800 <= cp <= 0xDFFF):
+                return chr(cp)
+            return m.group(0)
+        if named is not None:
+            return _NAMED_XML_ENTITIES.get(named, m.group(0))
+        return m.group(0)
+
+    return _XML_ENTITY_RE.sub(_replace, raw)
+
+
+def _extract_xml_tag(block: str, tag_name: str, *, strip_whitespace: bool = True) -> str | None:
     match = re.search(
-        rf"<(?:[A-Za-z0-9_]+:)?{tag_name}\b[^>]*>(.*?)</(?:[A-Za-z0-9_]+:)?{tag_name}>",
+        rf"<(?:[A-Za-z0-9_.-]+:)?{tag_name}\b[^>]*>(.*?)</(?:[A-Za-z0-9_.-]+:)?{tag_name}>",
         block,
         re.DOTALL,
     )
     if match is None:
         return None
-    return html.unescape(match.group(1).strip())
+    raw_val = match.group(1)
+    if strip_whitespace:
+        raw_val = raw_val.strip()
+    return _decode_xml_entities(raw_val)
 
 
 def _parse_list_objects_xml(
@@ -835,17 +982,17 @@ def _parse_list_objects_xml(
     except UnicodeDecodeError as exc:
         raise ObjectStorageError(f"Invalid UTF-8 XML response from list_objects: {exc}") from exc
 
-    if "<ListBucketResult" not in xml_text and ":ListBucketResult" not in xml_text:
+    if not re.search(r"<(?:[A-Za-z0-9_.-]+:)?ListBucketResult\b", xml_text):
         raise ObjectStorageError("Invalid XML response from list_objects: missing ListBucketResult")
 
     required_prefix = f"{key_prefix}/" if key_prefix else ""
     items: list[ObjectListItem] = []
     for block in _CONTENTS_BLOCK_RE.findall(xml_text):
-        key_val = _extract_xml_tag(block, "Key")
+        key_val = _extract_xml_tag(block, "Key", strip_whitespace=False)
         size_text = _extract_xml_tag(block, "Size")
         etag_val = _extract_xml_tag(block, "ETag")
         last_mod_val = _extract_xml_tag(block, "LastModified")
-        if key_val is None:
+        if key_val is None or key_val == "":
             continue
         if required_prefix and not key_val.startswith(required_prefix):
             continue
@@ -882,21 +1029,26 @@ class S3CompatibleObjectStorageAdapter:
     ) -> None:
         if config.driver not in ("s3", "oss", "tos"):
             raise ObjectStorageConfigError(f"S3CompatibleObjectStorageAdapter does not support driver {config.driver!r}")
-        if not config.bucket or _has_control_or_unsafe_chars(config.bucket) or "/" in config.bucket:
-            raise ObjectStorageConfigError("Object storage bucket must be a non-empty valid bucket name")
+        validated_bucket = _validate_s3_bucket_name(config.bucket)
         if config.addressing_style not in _VALID_ADDRESSING:
             raise ObjectStorageConfigError(f"Invalid addressing_style: {config.addressing_style!r}")
-        if not config.region or not config.region.strip():
-            raise ObjectStorageConfigError("Object storage region must be non-empty")
 
         parsed = _validate_endpoint_url(config.endpoint or "", allow_insecure_http=config.allow_insecure_http)
+        raw_hostname = (parsed.hostname or "").strip().lower().strip("[]")
+        resolved_region = _resolve_required_region(config.driver, config.region, raw_hostname)
         self._config = config
-        self._bucket = config.bucket.strip()
-        self._prefix = normalize_storage_prefix(config.prefix)
+        self._bucket = validated_bucket
+        self._prefix = normalize_configured_prefix(config.prefix)
         self._scheme = parsed.scheme
-        self._endpoint_host = (parsed.hostname or "").lower()
+        self._endpoint_host = _format_endpoint_host(raw_hostname)
         self._endpoint_port = parsed.port
-        self._addressing = _resolve_addressing_style(parsed, config.addressing_style, config.driver)
+        self._base_path = parsed.path.rstrip("/")
+        self._addressing = _resolve_addressing_style(
+            parsed,
+            config.addressing_style,
+            config.driver,
+            self._bucket,
+        )
 
         default_service = (
             "oss"
@@ -904,12 +1056,12 @@ class S3CompatibleObjectStorageAdapter:
             else "s3"
         )
         service = (config.signing_service or default_service).strip()
-        _validate_tos_s3_compatibility(self._endpoint_host, config.signing_protocol, service)
+        _validate_tos_s3_compatibility(raw_hostname, config.signing_protocol, service)
         self._signer = SigV4Signer(
             protocol=config.signing_protocol,
             access_key_id=config.access_key_id or "",
             secret_access_key=config.secret_access_key or "",
-            region=config.region.strip(),
+            region=resolved_region,
             service=service,
             session_token=config.session_token,
         )
@@ -917,6 +1069,13 @@ class S3CompatibleObjectStorageAdapter:
         self._wall_clock = wall_clock
         self._sleeper = sleeper
         self._max_retries = max(0, int(max_retries))
+
+    def __repr__(self) -> str:
+        return (
+            f"S3CompatibleObjectStorageAdapter(driver={self._config.driver!r}, "
+            f"bucket={self._bucket!r}, prefix={self._prefix!r}, "
+            f"addressing_style={self._addressing!r}, region={self._signer.region!r})"
+        )
 
     @property
     def backend_name(self) -> str:
@@ -946,25 +1105,26 @@ class S3CompatibleObjectStorageAdapter:
         return f"{self._endpoint_host}{port_suffix}"
 
     def _paths_for_key(self, full_key: str | None) -> tuple[str, str]:
+        enc_base = _uri_encode(self._base_path, encode_slash=False) if self._base_path else ""
         enc_bucket = _uri_encode(self._bucket, encode_slash=True)
         if full_key is None:
             if self._addressing == "virtual-hosted":
-                req_path = "/"
-                canonical_uri = f"/{enc_bucket}/" if self._signer.protocol == "oss4" else "/"
+                req_path = f"{enc_base}/"
+                canonical_uri = f"{enc_base}/{enc_bucket}/" if self._signer.protocol == "oss4" else f"{enc_base}/"
                 return req_path, canonical_uri
-            req_path = f"/{enc_bucket}/"
+            req_path = f"{enc_base}/{enc_bucket}/"
             return req_path, req_path
 
         enc_key = _uri_encode(full_key, encode_slash=False)
         if self._addressing == "virtual-hosted":
-            req_path = f"/{enc_key}"
+            req_path = f"{enc_base}/{enc_key}"
         else:
-            req_path = f"/{enc_bucket}/{enc_key}"
+            req_path = f"{enc_base}/{enc_bucket}/{enc_key}"
 
         if self._signer.protocol == "oss4" or self._addressing == "path":
-            canonical_uri = f"/{enc_bucket}/{enc_key}"
+            canonical_uri = f"{enc_base}/{enc_bucket}/{enc_key}"
         else:
-            canonical_uri = f"/{enc_key}"
+            canonical_uri = f"{enc_base}/{enc_key}"
         return req_path, canonical_uri
 
     def build_signed_request(
@@ -1080,13 +1240,11 @@ class S3CompatibleObjectStorageAdapter:
         req_headers: dict[str, str] = {"content-type": content_type}
         if if_none_match:
             req_headers["if-none-match"] = "*"
-        for mk, mv in (metadata or {}).items():
-            clean_mk = str(mk).strip().lower()
-            clean_mv = str(mv).strip()
-            if not clean_mk or _has_control_or_unsafe_chars(clean_mk) or _has_control_or_unsafe_chars(clean_mv):
-                raise ObjectStorageConfigError(f"Invalid metadata header: {mk!r}")
+        validated_meta = _normalize_and_validate_metadata(metadata)
+        for clean_mk, clean_mv in validated_meta.items():
             req_headers[f"{self._signer.metadata_prefix}{clean_mk}"] = clean_mv
-        req_headers.setdefault(f"{self._signer.metadata_prefix}sha256", digest)
+        # Always enforce adapter-computed SHA-256 after user metadata so callers cannot clobber it.
+        req_headers[f"{self._signer.metadata_prefix}sha256"] = digest
 
         resp = self._execute_with_retry(
             method="PUT",
@@ -1161,29 +1319,12 @@ def _resolve_secret(
     if direct:
         return direct
     op_ref = (env.get(op_ref_key) or "").strip()
-    if op_ref:
-        if env is os.environ:
-            return resolve_secret_from_env_or_op(direct_key, op_ref_key)
-        try:
-            res = subprocess.run(
-                ["op", "read", op_ref],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-        except OSError as exc:
-            raise ObjectStorageConfigError(
-                f"Failed to invoke 1Password CLI for {op_ref_key}: {exc}"
-            ) from exc
-        if res.returncode != 0:
-            raise ObjectStorageConfigError(
-                f"Failed to resolve secret via {op_ref_key}: {(res.stderr or '').strip() or 'op read failed'}"
-            )
-        resolved = res.stdout.strip()
-        if not resolved:
-            raise ObjectStorageConfigError(f"Empty secret resolved via {op_ref_key}")
-        return resolved
-    return None
+    if not op_ref:
+        return None
+    try:
+        return resolve_secret_from_env_or_op(direct_key, op_ref_key, env=env)
+    except (AuthConfigurationError, RuntimeError) as exc:
+        raise ObjectStorageConfigError(str(exc)) from exc
 
 
 def build_object_storage_from_env(
@@ -1198,7 +1339,7 @@ def build_object_storage_from_env(
     driver = _DRIVER_MAP.get(driver_raw)
     if driver is None:
         raise ObjectStorageConfigError(f"Unsupported OBJECT_STORAGE_DRIVER: {driver_raw!r}")
-    prefix = (source_env.get("OBJECT_STORAGE_PREFIX") or "").strip()
+    prefix = normalize_configured_prefix(source_env.get("OBJECT_STORAGE_PREFIX") or "")
     bucket = (source_env.get("OBJECT_STORAGE_BUCKET") or "").strip() or None
 
     if driver == "memory":
@@ -1212,7 +1353,7 @@ def build_object_storage_from_env(
         return LocalFilesystemObjectStorageAdapter(resolved_root, prefix=prefix)
 
     endpoint = (source_env.get("OBJECT_STORAGE_ENDPOINT") or "").strip() or None
-    region = (source_env.get("OBJECT_STORAGE_REGION") or "us-east-1").strip()
+    region = (source_env.get("OBJECT_STORAGE_REGION") or "").strip() or None
     addr_raw = (source_env.get("OBJECT_STORAGE_ADDRESSING_STYLE") or "auto").strip().lower()
     addressing_style = _ADDRESSING_MAP.get(addr_raw)
     if addressing_style is None:

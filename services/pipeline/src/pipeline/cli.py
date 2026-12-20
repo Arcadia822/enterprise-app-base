@@ -92,6 +92,7 @@ from local_bi_etl_core import (
 
 from .domain_registry import (
     materialize_default_source_dir,
+    resolve_default_domain_id,
     resolve_domain_pack,
     synthetic_source_dir,
 )
@@ -1098,8 +1099,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--domain",
-        default=os.environ.get("BI_ACTIVE_DOMAIN", "template-demo"),
-        help="目标业务域 ID（默认取环境变量 BI_ACTIVE_DOMAIN 或 template-demo）",
+        default=None,
+        help="目标业务域 ID（默认取环境变量 BI_ACTIVE_DOMAIN 或按 domains/*/domain.manifest.json 自动发现）",
     )
     parser.add_argument(
         "--lake-root",
@@ -1657,7 +1658,12 @@ def _main_impl(
 ) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    domain_id = getattr(args, "sub_domain", None) or args.domain
+    raw_domain = getattr(args, "sub_domain", None) or args.domain
+    domain_id = (
+        raw_domain.strip()
+        if isinstance(raw_domain, str) and raw_domain.strip()
+        else resolve_default_domain_id()
+    )
     lake_root = Path(getattr(args, "sub_lake_root", None) or args.lake_root).resolve()
 
     if args.command == "status":

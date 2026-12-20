@@ -77,7 +77,7 @@ function independentVerifySigV4(input: {
     input.protocol === 'oss4'
       ? Object.keys(input.headers)
           .filter((k) => k !== 'authorization')
-          .sort((a, b) => a.localeCompare(b))
+          .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
       : headerList;
   const canonicalHeaders = canonicalHeaderNames
     .map((h) => `${h}:${input.headers[h]!.trim().replace(/\s+/g, ' ')}\n`)
@@ -85,7 +85,7 @@ function independentVerifySigV4(input: {
 
   const queryPairs = Array.from(parsed.searchParams.entries())
     .map(([k, v]) => [encodeURIComponent(k), encodeURIComponent(v)] as const)
-    .sort(([ka, va], [kb, vb]) => ka.localeCompare(kb) || va.localeCompare(vb))
+    .sort(([ka, va], [kb, vb]) => (ka < kb ? -1 : ka > kb ? 1 : va < vb ? -1 : va > vb ? 1 : 0))
     .map(([k, v]) => `${k}=${v}`)
     .join('&');
 
@@ -616,7 +616,7 @@ describe('@local-bi/platform-core ObjectStorageAdapter', () => {
         resolveObjectStorageConfigFromEnv({
           OBJECT_STORAGE_DRIVER: 's3',
           OBJECT_STORAGE_ENDPOINT: 'http://127.0.0.1:9000',
-          OBJECT_STORAGE_BUCKET: 'b',
+          OBJECT_STORAGE_BUCKET: 'test-bkt',
           OBJECT_STORAGE_ACCESS_KEY_ID: 'ak',
           OBJECT_STORAGE_SECRET_ACCESS_KEY: 'sk',
         }),
@@ -627,7 +627,7 @@ describe('@local-bi/platform-core ObjectStorageAdapter', () => {
         resolveObjectStorageConfigFromEnv({
           OBJECT_STORAGE_DRIVER: 'tos',
           OBJECT_STORAGE_ENDPOINT: 'https://tos-s3-cn-beijing.volces.com',
-          OBJECT_STORAGE_BUCKET: 'b',
+          OBJECT_STORAGE_BUCKET: 'test-bkt',
         }),
       ObjectStorageConfigError,
     );
@@ -916,7 +916,7 @@ describe('@local-bi/platform-core ObjectStorageAdapter', () => {
           resolveObjectStorageConfigFromEnv({
             OBJECT_STORAGE_DRIVER: 's3',
             OBJECT_STORAGE_ENDPOINT: badEndpoint,
-            OBJECT_STORAGE_BUCKET: 'b',
+            OBJECT_STORAGE_BUCKET: 'test-bkt',
             OBJECT_STORAGE_ACCESS_KEY_ID: 'ak',
             OBJECT_STORAGE_SECRET_ACCESS_KEY: 'sk',
             OBJECT_STORAGE_ALLOW_INSECURE_HTTP: 'true',
@@ -930,7 +930,7 @@ describe('@local-bi/platform-core ObjectStorageAdapter', () => {
             driver: 's3',
             endpoint: badEndpoint,
             region: 'us-east-1',
-            bucket: 'b',
+            bucket: 'test-bkt',
             prefix: '',
             accessKeyId: 'ak',
             secretAccessKey: 'sk',
@@ -949,7 +949,7 @@ describe('@local-bi/platform-core ObjectStorageAdapter', () => {
           driver: 's3',
           endpoint: 'http://127.0.0.1:9000',
           region: 'us-east-1',
-          bucket: 'b',
+          bucket: 'test-bkt',
           prefix: '',
           accessKeyId: 'ak',
           secretAccessKey: 'sk',
@@ -965,7 +965,7 @@ describe('@local-bi/platform-core ObjectStorageAdapter', () => {
         driver: 's3',
         endpoint: 'http://127.0.0.1:9000',
         region: 'us-east-1',
-        bucket: 'b',
+        bucket: 'test-bkt',
         prefix: '',
         accessKeyId: 'ak',
         secretAccessKey: 'sk',

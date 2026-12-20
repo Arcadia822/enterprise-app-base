@@ -5,6 +5,7 @@ import json
 import math
 import struct
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Any, Literal, Mapping, Sequence
 
 PARQUET_MAGIC = b"PAR1"
@@ -30,6 +31,7 @@ _ID_TO_TYPE: dict[int, PhysicalType] = {
 }
 
 _CONVERTED_UTF8 = 0
+_CONVERTED_DECIMAL = 5
 _REP_REQUIRED = 0
 _REP_OPTIONAL = 1
 _ENC_PLAIN = 0
@@ -64,6 +66,32 @@ class ParquetColumnSpec:
     physical_type: PhysicalType
     nullable: bool = True
     logical_utf8: bool = False
+    decimal_precision: int | None = None
+    decimal_scale: int | None = None
+
+    def __post_init__(self) -> None:
+        if (self.decimal_precision is None) != (self.decimal_scale is None):
+            raise ParquetError(
+                f"Column {self.name!r}: decimal_precision and decimal_scale must be set together"
+            )
+        if self.decimal_precision is not None and self.decimal_scale is not None:
+            if isinstance(self.decimal_precision, bool) or isinstance(self.decimal_scale, bool):
+                raise ParquetError(f"Column {self.name!r}: decimal precision/scale must be integers")
+            if self.logical_utf8:
+                raise ParquetError(f"Column {self.name!r}: DECIMAL column cannot set logical_utf8=True")
+            max_prec = 9 if self.physical_type == "INT32" else (18 if self.physical_type == "INT64" else 0)
+            if max_prec == 0:
+                raise ParquetError(
+                    f"Column {self.name!r}: DECIMAL logical type requires INT32 or INT64 physical_type, got {self.physical_type!r}"
+                )
+            if not (1 <= self.decimal_precision <= max_prec):
+                raise ParquetError(
+                    f"Column {self.name!r}: decimal_precision={self.decimal_precision} out of range 1..{max_prec} for {self.physical_type}"
+                )
+            if not (0 <= self.decimal_scale <= self.decimal_precision):
+                raise ParquetError(
+                    f"Column {self.name!r}: decimal_scale={self.decimal_scale} must be between 0 and precision={self.decimal_precision}"
+                )
 
 
 @dataclass(frozen=True)
@@ -264,6 +292,8 @@ def _encode_schema_element(
     repetition_type: int | None = None,
     num_children: int | None = None,
     converted_type: int | None = None,
+    scale: int | None = None,
+    precision: int | None = None,
 ) -> bytes:
     w = _CompactWriter()
     if physical_type is not None:
@@ -275,6 +305,10 @@ def _encode_schema_element(
         w.write_i32(5, num_children)
     if converted_type is not None:
         w.write_i32(6, converted_type)
+    if scale is not None:
+        w.write_i32(7, scale)
+    if precision is not None:
+        w.write_i32(8, precision)
     w.write_stop()
     return w.to_bytes()
 
@@ -454,6 +488,40 @@ def _decode_rle_hybrid(stream: bytes, num_values: int, bit_width: int) -> list[i
     return out
 
 
+def _decimal_to_unscaled_int(col: ParquetColumnSpec, value: Any) -> int:
+    assert col.decimal_precision is not None and col.decimal_scale is not None
+    if isinstance(value, bool):
+        raise ParquetError(f"Boolean value cannot be encoded as DECIMAL in column {col.name!r}")
+    if isinstance(value, Decimal):
+        dec = value
+    elif isinstance(value, int):
+        dec = Decimal(value)
+    elif isinstance(value, float):
+        if not math.isfinite(value):
+            raise ParquetError(f"Non-finite float value ({value!r}) cannot be encoded as DECIMAL in column {col.name!r}")
+        dec = Decimal(str(value))
+    elif isinstance(value, str):
+        try:
+            dec = Decimal(value.strip())
+        except InvalidOperation as exc:
+            raise ParquetError(f"Invalid DECIMAL string {value!r} in column {col.name!r}") from exc
+    else:
+        raise ParquetError(f"Unsupported DECIMAL value {value!r} in column {col.name!r}")
+
+    if not dec.is_finite():
+        raise ParquetError(f"Non-finite DECIMAL value ({value!r}) cannot be encoded in column {col.name!r}")
+
+    quant = Decimal(1).scaleb(-col.decimal_scale)
+    quantized = dec.quantize(quant, rounding=ROUND_HALF_UP)
+    unscaled = int((quantized * (Decimal(10) ** col.decimal_scale)).to_integral_exact())
+    limit = 10 ** col.decimal_precision
+    if abs(unscaled) >= limit:
+        raise ParquetError(
+            f"DECIMAL value {value!r} exceeds precision={col.decimal_precision}, scale={col.decimal_scale} in column {col.name!r}"
+        )
+    return unscaled
+
+
 def _encode_plain_values(col: ParquetColumnSpec, values: Sequence[Any]) -> bytes:
     ptype = col.physical_type
     if ptype == "BOOLEAN":
@@ -467,9 +535,12 @@ def _encode_plain_values(col: ParquetColumnSpec, values: Sequence[Any]) -> bytes
     if ptype == "INT32":
         buf = bytearray()
         for v in values:
-            if isinstance(v, bool):
-                raise ParquetError(f"Boolean value cannot be encoded as INT32 in column {col.name!r}")
-            iv = int(v)
+            if col.decimal_precision is not None:
+                iv = _decimal_to_unscaled_int(col, v)
+            else:
+                if isinstance(v, bool):
+                    raise ParquetError(f"Boolean value cannot be encoded as INT32 in column {col.name!r}")
+                iv = int(v)
             if iv < -(1 << 31) or iv > (1 << 31) - 1:
                 raise ParquetError(f"INT32 out of range in column {col.name!r}: {iv}")
             buf.extend(struct.pack("<i", iv))
@@ -478,9 +549,12 @@ def _encode_plain_values(col: ParquetColumnSpec, values: Sequence[Any]) -> bytes
     if ptype == "INT64":
         buf = bytearray()
         for v in values:
-            if isinstance(v, bool):
-                raise ParquetError(f"Boolean value cannot be encoded as INT64 in column {col.name!r}")
-            iv = int(v)
+            if col.decimal_precision is not None:
+                iv = _decimal_to_unscaled_int(col, v)
+            else:
+                if isinstance(v, bool):
+                    raise ParquetError(f"Boolean value cannot be encoded as INT64 in column {col.name!r}")
+                iv = int(v)
             if iv < -(1 << 63) or iv > (1 << 63) - 1:
                 raise ParquetError(f"INT64 out of range in column {col.name!r}: {iv}")
             buf.extend(struct.pack("<q", iv))
@@ -491,7 +565,12 @@ def _encode_plain_values(col: ParquetColumnSpec, values: Sequence[Any]) -> bytes
         for v in values:
             if isinstance(v, bool):
                 raise ParquetError(f"Boolean value cannot be encoded as FLOAT in column {col.name!r}")
-            buf.extend(struct.pack("<f", float(v)))
+            if isinstance(v, Decimal) and not v.is_finite():
+                raise ParquetError(f"Non-finite Decimal ({v!r}) cannot be encoded as FLOAT in column {col.name!r}")
+            fv = float(v)
+            if not math.isfinite(fv):
+                raise ParquetError(f"Non-finite float ({v!r}) cannot be encoded as FLOAT in column {col.name!r}")
+            buf.extend(struct.pack("<f", fv))
         return bytes(buf)
 
     if ptype == "DOUBLE":
@@ -499,7 +578,12 @@ def _encode_plain_values(col: ParquetColumnSpec, values: Sequence[Any]) -> bytes
         for v in values:
             if isinstance(v, bool):
                 raise ParquetError(f"Boolean value cannot be encoded as DOUBLE in column {col.name!r}")
-            buf.extend(struct.pack("<d", float(v)))
+            if isinstance(v, Decimal) and not v.is_finite():
+                raise ParquetError(f"Non-finite Decimal ({v!r}) cannot be encoded as DOUBLE in column {col.name!r}")
+            fv = float(v)
+            if not math.isfinite(fv):
+                raise ParquetError(f"Non-finite float ({v!r}) cannot be encoded as DOUBLE in column {col.name!r}")
+            buf.extend(struct.pack("<d", fv))
         return bytes(buf)
 
     if ptype == "BYTE_ARRAY":
@@ -545,15 +629,21 @@ def _decode_plain_values(
         need = count * 4
         if pos + need > len(payload):
             raise ParquetError(f"Truncated INT32 payload in column {col.name!r}")
-        out = [struct.unpack_from("<i", payload, pos + i * 4)[0] for i in range(count)]
-        return out, pos + need
+        raw_vals = [struct.unpack_from("<i", payload, pos + i * 4)[0] for i in range(count)]
+        if col.decimal_precision is not None and col.decimal_scale is not None:
+            out = [Decimal(iv).scaleb(-col.decimal_scale) for iv in raw_vals]
+            return out, pos + need
+        return raw_vals, pos + need
 
     if ptype == "INT64":
         need = count * 8
         if pos + need > len(payload):
             raise ParquetError(f"Truncated INT64 payload in column {col.name!r}")
-        out = [struct.unpack_from("<q", payload, pos + i * 8)[0] for i in range(count)]
-        return out, pos + need
+        raw_vals = [struct.unpack_from("<q", payload, pos + i * 8)[0] for i in range(count)]
+        if col.decimal_precision is not None and col.decimal_scale is not None:
+            out = [Decimal(iv).scaleb(-col.decimal_scale) for iv in raw_vals]
+            return out, pos + need
+        return raw_vals, pos + need
 
     if ptype == "FLOAT":
         need = count * 4
@@ -593,12 +683,44 @@ def _decode_plain_values(
     raise ParquetError(f"Unsupported physical type: {ptype}")
 
 
+def _infer_decimal_column_spec(name: str, non_null: Sequence[Any]) -> ParquetColumnSpec | None:
+    max_scale = 0
+    decimals: list[Decimal] = []
+    for v in non_null:
+        dec = v if isinstance(v, Decimal) else Decimal(v)
+        if not dec.is_finite():
+            raise ParquetError(f"Non-finite Decimal value ({v!r}) in column {name!r}")
+        decimals.append(dec)
+        exp = dec.as_tuple().exponent
+        if isinstance(exp, int) and exp < 0:
+            max_scale = max(max_scale, -exp)
+    if max_scale > 18:
+        return None
+    scale = max_scale
+    scale_factor = Decimal(10) ** scale
+    limit = 10 ** 18
+    for dec in decimals:
+        unscaled = int((dec * scale_factor).to_integral_exact())
+        if abs(unscaled) >= limit:
+            return None
+    return ParquetColumnSpec(
+        name=name,
+        physical_type="INT64",
+        nullable=True,
+        logical_utf8=False,
+        decimal_precision=18,
+        decimal_scale=scale,
+    )
+
+
 def infer_parquet_schema(
     rows: Sequence[Mapping[str, Any]],
     *,
     columns: Sequence[str] | None = None,
+    reference_schema: Sequence[ParquetColumnSpec] | None = None,
 ) -> tuple[ParquetColumnSpec, ...]:
     """Infer deterministic Apache Parquet column specs from row mappings."""
+    ref_by_name = {col.name: col for col in (reference_schema or ())}
     if columns is not None:
         col_names = [str(c) for c in columns]
     else:
@@ -612,7 +734,11 @@ def infer_parquet_schema(
     for name in col_names:
         non_null = [row[name] for row in rows if name in row and row[name] is not None]
         if not non_null:
-            specs.append(ParquetColumnSpec(name=name, physical_type="BYTE_ARRAY", nullable=True, logical_utf8=True))
+            ref_col = ref_by_name.get(name)
+            if ref_col is not None:
+                specs.append(ref_col)
+            else:
+                specs.append(ParquetColumnSpec(name=name, physical_type="BYTE_ARRAY", nullable=True, logical_utf8=True))
             continue
 
         # Check bool BEFORE int because isinstance(True, int) is True in Python.
@@ -623,7 +749,20 @@ def infer_parquet_schema(
                 specs.append(ParquetColumnSpec(name=name, physical_type="INT64", nullable=True, logical_utf8=False))
             else:
                 specs.append(ParquetColumnSpec(name=name, physical_type="BYTE_ARRAY", nullable=True, logical_utf8=True))
-        elif all((isinstance(v, (int, float)) and not isinstance(v, bool)) for v in non_null):
+        elif any(isinstance(v, Decimal) for v in non_null) and all(
+            (isinstance(v, (Decimal, int)) and not isinstance(v, bool)) for v in non_null
+        ):
+            dec_spec = _infer_decimal_column_spec(name, non_null)
+            if dec_spec is not None:
+                specs.append(dec_spec)
+            else:
+                specs.append(ParquetColumnSpec(name=name, physical_type="DOUBLE", nullable=True, logical_utf8=False))
+        elif all((isinstance(v, (int, float, Decimal)) and not isinstance(v, bool)) for v in non_null):
+            for v in non_null:
+                if isinstance(v, Decimal) and not v.is_finite():
+                    raise ParquetError(f"Non-finite Decimal value ({v!r}) in column {name!r}")
+                if not math.isfinite(float(v)):
+                    raise ParquetError(f"Non-finite float value ({v!r}) in column {name!r}")
             specs.append(ParquetColumnSpec(name=name, physical_type="DOUBLE", nullable=True, logical_utf8=False))
         elif all(isinstance(v, (bytes, bytearray)) for v in non_null):
             specs.append(ParquetColumnSpec(name=name, physical_type="BYTE_ARRAY", nullable=True, logical_utf8=False))
@@ -636,6 +775,8 @@ def infer_parquet_schema(
 def merge_parquet_schema_with_rows(
     schema: Sequence[ParquetColumnSpec],
     rows: Sequence[Mapping[str, Any]],
+    *,
+    reference_schema: Sequence[ParquetColumnSpec] | None = None,
 ) -> tuple[ParquetColumnSpec, ...]:
     """Preserve explicit ParquetColumnSpec types while appending inferred specs for any extra row keys."""
     declared = tuple(schema)
@@ -650,7 +791,7 @@ def merge_parquet_schema_with_rows(
                 extra_names.append(key)
     if not extra_names:
         return declared
-    return declared + infer_parquet_schema(rows, columns=extra_names)
+    return declared + infer_parquet_schema(rows, columns=extra_names, reference_schema=reference_schema)
 
 
 def encode_parquet_table(
@@ -681,12 +822,19 @@ def encode_parquet_table(
         _encode_schema_element(name="schema", num_children=len(resolved_schema))
     ]
     for col in resolved_schema:
+        converted_type: int | None = None
+        if col.decimal_precision is not None:
+            converted_type = _CONVERTED_DECIMAL
+        elif col.physical_type == "BYTE_ARRAY" and col.logical_utf8:
+            converted_type = _CONVERTED_UTF8
         schema_elements.append(
             _encode_schema_element(
                 name=col.name,
                 physical_type=col.physical_type,
                 repetition_type=_REP_OPTIONAL if col.nullable else _REP_REQUIRED,
-                converted_type=_CONVERTED_UTF8 if col.physical_type == "BYTE_ARRAY" and col.logical_utf8 else None,
+                converted_type=converted_type,
+                scale=col.decimal_scale,
+                precision=col.decimal_precision,
             )
         )
 
@@ -773,6 +921,8 @@ class _ParsedSchemaElement:
     repetition_type: int | None
     num_children: int | None
     converted_type: int | None
+    scale: int | None = None
+    precision: int | None = None
 
 
 @dataclass(frozen=True)
@@ -808,6 +958,8 @@ def _parse_schema_element(reader: _CompactReader) -> _ParsedSchemaElement:
     repetition_type: int | None = None
     num_children: int | None = None
     converted_type: int | None = None
+    scale: int | None = None
+    precision: int | None = None
     last_id = 0
     while True:
         hdr = reader.read_field_header(last_id)
@@ -828,6 +980,10 @@ def _parse_schema_element(reader: _CompactReader) -> _ParsedSchemaElement:
             num_children = reader.read_zigzag()
         elif fid == 6 and ftype == _CT_I32:
             converted_type = reader.read_zigzag()
+        elif fid == 7 and ftype == _CT_I32:
+            scale = reader.read_zigzag()
+        elif fid == 8 and ftype == _CT_I32:
+            precision = reader.read_zigzag()
         else:
             reader.skip_value(ftype)
     return _ParsedSchemaElement(
@@ -836,6 +992,8 @@ def _parse_schema_element(reader: _CompactReader) -> _ParsedSchemaElement:
         repetition_type=repetition_type,
         num_children=num_children,
         converted_type=converted_type,
+        scale=scale,
+        precision=precision,
     )
 
 
@@ -1003,12 +1161,15 @@ def _parse_footer(data: bytes) -> tuple[_ParsedFileMeta, int]:
     for elem in raw_schema[1:]:
         if elem.physical_type is None:
             raise ParquetError(f"Nested schema groups are not supported: {elem.name!r}")
+        is_decimal = elem.converted_type == _CONVERTED_DECIMAL
         cols.append(
             ParquetColumnSpec(
                 name=elem.name,
                 physical_type=elem.physical_type,
                 nullable=(elem.repetition_type != _REP_REQUIRED),
                 logical_utf8=(elem.converted_type == _CONVERTED_UTF8),
+                decimal_precision=elem.precision if is_decimal else None,
+                decimal_scale=(elem.scale if elem.scale is not None else 0) if is_decimal else None,
             )
         )
 

@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import datetime as dt
 import hashlib
 import json
 import re
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import Any, Collection, Literal, Mapping, Sequence
 
 from .control_plane import validate_lake_identifier
@@ -13,10 +15,12 @@ from .parquet import (
     ParquetError,
     decode_parquet_table,
     encode_parquet_table,
+    infer_parquet_schema,
     merge_parquet_schema_with_rows,
     verify_parquet_bytes,
 )
 
+TZ_UTC8 = dt.timezone(dt.timedelta(hours=8))
 NULL_PARTITION_MONTH = "__null__"
 _MONTH_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
 _DATE_PREFIX_RE = re.compile(
@@ -65,15 +69,34 @@ def resolve_artifact_schema(
     return resolved
 
 
+def _json_default(obj: Any) -> Any:
+    if isinstance(obj, Decimal):
+        if not obj.is_finite():
+            raise ValueError(f"Non-finite Decimal cannot be serialized to JSON: {obj!r}")
+        return float(obj)
+    raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
+
+
 def normalize_partition_month(raw: Any) -> str:
-    """Normalize a month or date string to `YYYY-MM`, or `NULL_PARTITION_MONTH`."""
+    """Normalize a month or date string to `YYYY-MM` (Asia/Shanghai UTC+8 for tz-aware ISO strings), or `NULL_PARTITION_MONTH`."""
     if not isinstance(raw, str):
         return NULL_PARTITION_MONTH
     text = raw.strip()
     if not text:
         return NULL_PARTITION_MONTH
-    if _MONTH_RE.match(text):
+    if _MONTH_RE.fullmatch(text):
         return text
+    if "T" in text or " " in text or text.endswith(("Z", "z")):
+        try:
+            iso_candidate = f"{text[:-1]}+00:00" if text.endswith(("Z", "z")) else text
+            parsed_dt = dt.datetime.fromisoformat(iso_candidate)
+            if parsed_dt.tzinfo is not None:
+                parsed_dt = parsed_dt.astimezone(TZ_UTC8)
+            return parsed_dt.date().isoformat()[:7]
+        except ValueError:
+            pass
+    if _MONTH_RE.match(text):
+        return text[:7]
     date_match = _DATE_PREFIX_RE.match(text)
     if date_match:
         return f"{date_match.group(1)}-{date_match.group(2)}"
@@ -129,6 +152,8 @@ def compute_rows_content_hash(rows: Sequence[Mapping[str, Any]]) -> str:
         sort_keys=True,
         ensure_ascii=False,
         separators=(",", ":"),
+        allow_nan=False,
+        default=_json_default,
     )
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
@@ -192,6 +217,7 @@ def _try_carry_forward_partition(
     previous_storage: ObjectStorageAdapter,
     domain_id: str,
     prev_index: Mapping[tuple[str, str], Mapping[str, Any]],
+    expected_schema: tuple[ParquetColumnSpec, ...] | None = None,
 ) -> tuple[bytes, str] | None:
     prev_item = prev_index.get((stem, month))
     if prev_item is None:
@@ -221,9 +247,35 @@ def _try_carry_forward_partition(
         )
         if meta.codec != compression:
             return None
+        if expected_schema is not None and meta.columns != expected_schema:
+            return None
         return prev_bytes, actual_sha
     except (ObjectStorageError, ParquetError, ValueError, TypeError, KeyError):
         return None
+
+
+def _resolve_previous_artifact_schema(
+    *,
+    stem: str,
+    prev_index: Mapping[tuple[str, str], Mapping[str, Any]],
+    previous_version: str | None,
+    previous_storage: ObjectStorageAdapter | None,
+    domain_id: str | None,
+) -> tuple[ParquetColumnSpec, ...] | None:
+    if not previous_version or previous_storage is None or not domain_id:
+        return None
+    for (item_stem, _), item in prev_index.items():
+        if item_stem != stem:
+            continue
+        try:
+            prev_rel_path = normalize_storage_key(str(item["path"]))
+            prev_key = f"{domain_id}/lake/v={previous_version}/{prev_rel_path}"
+            prev_bytes = previous_storage.get_object(prev_key)
+            meta = verify_parquet_bytes(prev_bytes, require_non_empty_schema=True)
+            return meta.columns
+        except (ObjectStorageError, ParquetError, ValueError, KeyError):
+            continue
+    return None
 
 
 @dataclass(frozen=True)
@@ -291,6 +343,23 @@ def build_monthly_partition_payloads(
             continue
         stem = strip_artifact_extension(rel_name)
         explicit_schema = resolve_artifact_schema(rel_name, stem, artifact_schemas)
+        prev_ref_schema = _resolve_previous_artifact_schema(
+            stem=stem,
+            prev_index=prev_index,
+            previous_version=previous_version,
+            previous_storage=previous_storage,
+            domain_id=domain_id,
+        )
+        # Compute a single unified schema across ALL months of the artifact (preserving declared
+        # and prior-version column types) so all-null monthly partitions never drift to VARCHAR.
+        if explicit_schema is not None:
+            unified_schema = merge_parquet_schema_with_rows(
+                explicit_schema,
+                rows,
+                reference_schema=prev_ref_schema,
+            )
+        else:
+            unified_schema = infer_parquet_schema(rows, reference_schema=prev_ref_schema)
         by_month = group_rows_by_month(rows, month_fields=month_fields)
 
         for month, month_rows in by_month.items():
@@ -323,6 +392,7 @@ def build_monthly_partition_payloads(
                     previous_storage=previous_storage,
                     domain_id=domain_id,
                     prev_index=prev_index,
+                    expected_schema=unified_schema,
                 )
                 if reused is not None:
                     raw_bytes, sha256 = reused
@@ -330,20 +400,12 @@ def build_monthly_partition_payloads(
                     carried_forward_count += 1
 
             if raw_bytes is None or sha256 is None:
-                if explicit_schema is not None:
-                    merged_schema = merge_parquet_schema_with_rows(explicit_schema, month_rows)
-                    raw_bytes = encode_parquet_table(
-                        month_rows,
-                        schema=merged_schema,
-                        compression=compression,
-                        allow_empty_schema=False,
-                    )
-                else:
-                    raw_bytes = encode_parquet_table(
-                        month_rows,
-                        compression=compression,
-                        allow_empty_schema=False,
-                    )
+                raw_bytes = encode_parquet_table(
+                    month_rows,
+                    schema=unified_schema,
+                    compression=compression,
+                    allow_empty_schema=False,
+                )
                 sha256 = hashlib.sha256(raw_bytes).hexdigest()
                 carried_from = None
                 rebuilt_count += 1

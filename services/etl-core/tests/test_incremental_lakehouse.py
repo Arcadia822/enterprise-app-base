@@ -1377,7 +1377,9 @@ class TestIncrementalLakehouseEndToEnd(unittest.TestCase):
             store = IncrementalStateStore(storage)
             cp_before = store.load_checkpoint("ledger-demo", is_synthetic=False)
             assert cp_before is not None
-            oct_key = store.source_partition_key("ledger-demo", "transactions", "2026-10", is_synthetic=False)
+            oct_key = cp_before.tables["transactions"].partition_object_keys.get(
+                "2026-10"
+            ) or store.source_partition_key("ledger-demo", "transactions", "2026-10", is_synthetic=False)
 
             empty_parquet = encode_parquet_table([], schema=SOURCE_PARTITION_SCHEMA, allow_empty_schema=False)
             storage.put_object(oct_key, empty_parquet, if_none_match=False)
@@ -1611,35 +1613,48 @@ class TestIncrementalPropertyEquivalence(unittest.TestCase):
 
             current_plan = p0
             for step in range(2):
+                step_window = DateWindow(start_date="2026-10-01", end_date="2026-12-31")
                 batch: list[dict[str, Any]] = []
                 existing_keys = list(truth.keys())
                 rng.shuffle(existing_keys)
+                stale_candidates: list[dict[str, Any]] = []
                 for key in existing_keys[: max(1, len(existing_keys) // 2)]:
                     old_d, old_mt, old_amt = truth[key]
-                    op = rng.choice(("same", "newer_move", "stale_move"))
+                    op = rng.choice(("same", "newer_move", "stale_move", "hard_delete"))
                     if op == "same":
-                        batch.append(make_rec(key, old_d, old_amt, old_mt))
+                        pass
                     elif op == "newer_move":
                         new_m = rng.choice(months)
                         new_d = f"{new_m}-{rng.randint(1, 28):02d}"
                         new_mt = old_mt + rng.randint(10, 100)
                         new_amt = round(rng.uniform(10.0, 500.0), 2)
-                        truth[key] = (new_d, new_mt, new_amt)
-                        batch.append(make_rec(key, new_d, new_amt, new_mt))
+                        if new_d >= step_window.start_date:
+                            truth[key] = (new_d, new_mt, new_amt)
+                        elif old_d >= step_window.start_date:
+                            # Back-dated move out of active window: evicted from active window partitions.
+                            truth.pop(key, None)
+                    elif op == "hard_delete":
+                        if old_d >= step_window.start_date:
+                            truth.pop(key, None)
                     else:
-                        stale_m = rng.choice(months)
+                        stale_m = rng.choice(months[1:])
                         stale_d = f"{stale_m}-{rng.randint(1, 28):02d}"
                         stale_mt = old_mt - rng.randint(1, 50)
-                        batch.append(make_rec(key, stale_d, 9999.99, stale_mt))
+                        stale_candidates.append(make_rec(key, stale_d, 9999.99, stale_mt))
 
                 for extra in range(rng.randint(2, 6)):
                     key = f"K{100 + step * 20 + extra:03d}"
-                    new_m = rng.choice(months)
+                    new_m = rng.choice(months[1:])
                     new_d = f"{new_m}-{rng.randint(1, 28):02d}"
                     new_amt = round(rng.uniform(10.0, 500.0), 2)
                     new_mt = rng.randint(300, 500)
                     truth[key] = (new_d, new_mt, new_amt)
-                    batch.append(make_rec(key, new_d, new_amt, new_mt))
+
+                # Simulate a complete upstream date-window fetch for [step_window.start_date, step_window.end_date].
+                for k, (d, mt, amt) in truth.items():
+                    if step_window.start_date <= d <= step_window.end_date:
+                        batch.append(make_rec(k, d, amt, mt))
+                batch.extend(stale_candidates)
 
                 rng.shuffle(batch)
                 current_plan = merge_table_partitions(
@@ -1649,7 +1664,7 @@ class TestIncrementalPropertyEquivalence(unittest.TestCase):
                     baseline_key_index=current_plan.next_key_index,
                     incoming_records=batch,
                     effective_mode="incremental",
-                    window=DateWindow(start_date="2026-09-01", end_date="2026-12-31"),
+                    window=step_window,
                 )
 
             final_truth_records = [

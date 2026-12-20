@@ -230,12 +230,18 @@ def deduplicate_records(
     source_key_field: str = "SourceID",
     source_key_aliases: Sequence[str] = (),
 ) -> list[dict[str, Any]]:
-    """Deterministically deduplicate records by (table_id, source_key), keeping latest last_modified_time."""
+    """Deterministically deduplicate pagination overlaps by identical record_id.
+
+    Distinct Bitable record_ids sharing an accidental duplicate SourceID are preserved
+    so downstream Gate 2 uniqueness checks can surface and block the conflict instead
+    of silently dropping transactions. When record_id is absent/empty, falls back to
+    (table_id, source_key).
+    """
     if not isinstance(records, list):
         raise UpstreamPayloadError(f"Expected list of records for {table_id}")
 
     winners: list[dict[str, Any]] = []
-    index_by_key: dict[tuple[str, str], int] = {}
+    index_by_key: dict[tuple[str, str, str], int] = {}
 
     for rec in records:
         if not isinstance(rec, dict):
@@ -246,7 +252,17 @@ def deduplicate_records(
             source_key_field=source_key_field,
             source_key_aliases=source_key_aliases,
         )
-        dedup_key = (table_id, source_key)
+        raw_record_id = rec.get("record_id")
+        clean_record_id = (
+            str(FieldUnpacker.unpack(1, raw_record_id) or "").strip()
+            if raw_record_id is not None and not isinstance(raw_record_id, bool)
+            else ""
+        )
+        if clean_record_id:
+            dedup_key = (table_id, "record_id", clean_record_id)
+        else:
+            dedup_key = (table_id, "source_key", source_key)
+
         existing_idx = index_by_key.get(dedup_key)
         if existing_idx is None:
             index_by_key[dedup_key] = len(winners)

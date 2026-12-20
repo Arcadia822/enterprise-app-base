@@ -916,6 +916,28 @@ class PipelineRunner:
                     self.pack.domain_id,
                     is_synthetic=effective_is_synthetic,
                 )
+                if (
+                    prior_checkpoint is not None
+                    and existing_active_version is not None
+                    and prior_checkpoint.last_successful_version
+                    and prior_checkpoint.last_successful_version != existing_active_version
+                ):
+                    active_manifest = self._read_release_manifest_readonly(
+                        read_storage,
+                        self.pack.domain_id,
+                        existing_active_version,
+                    )
+                    if (
+                        active_manifest is not None
+                        and bool(active_manifest.get("isSynthetic", True))
+                        == bool(effective_is_synthetic)
+                    ):
+                        aligned_cp = read_state_store.load_version_checkpoint(
+                            self.pack.domain_id,
+                            existing_active_version,
+                            is_synthetic=effective_is_synthetic,
+                        )
+                        prior_checkpoint = aligned_cp
             sync_plan = resolve_sync_plan(
                 incremental_specs,
                 checkpoint=prior_checkpoint,
@@ -1010,11 +1032,13 @@ class PipelineRunner:
                             active_months,
                             is_synthetic=effective_is_synthetic,
                             expected_row_counts=prior_wm.partition_row_counts,
+                            partition_object_keys=prior_wm.partition_object_keys or None,
                         )
                         base_idx = read_state_store.load_key_index(
                             self.pack.domain_id,
                             slug,
                             is_synthetic=effective_is_synthetic,
+                            key_override=prior_wm.key_index_object_key,
                         )
                     else:
                         base_parts = {}
@@ -1553,14 +1577,17 @@ class PipelineRunner:
                 updated_at=completed_state_at,
             )
             checkpoint_updated = False
+            committed_cp = next_checkpoint
             if not dry_run:
-                IncrementalStateStore(effective_storage).commit_state(
+                committed_cp = IncrementalStateStore(effective_storage).commit_state(
                     domain_id=self.pack.domain_id,
                     is_synthetic=effective_is_synthetic,
                     checkpoint=next_checkpoint,
                     table_plans=table_plans,
+                    prior_checkpoint=prior_checkpoint,
+                    activate=bool(promote),
                 )
-                checkpoint_updated = True
+                checkpoint_updated = bool(promote)
             incremental_summary = self._build_incremental_summary(
                 sync_plan=sync_plan,
                 delta_row_counts=delta_row_counts,
@@ -1568,7 +1595,7 @@ class PipelineRunner:
                 dirty_months=union_dirty_months,
                 carried_forward_partitions=carried_forward_partitions,
                 rebuilt_partitions=rebuilt_partitions,
-                checkpoint=next_checkpoint if checkpoint_updated else prior_checkpoint,
+                checkpoint=committed_cp if checkpoint_updated else prior_checkpoint,
                 checkpoint_updated=checkpoint_updated,
                 extract_stats_by_table=extract_stats_by_table,
             )

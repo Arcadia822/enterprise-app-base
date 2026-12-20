@@ -93,34 +93,102 @@ class UrllibHttpTransport:
             raise UpstreamTransportError(f"Upstream HTTP transport failure: {type(exc).__name__}") from exc
 
 
+_OP_SAFE_ENV_KEYS = frozenset(
+    {
+        "PATH",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "TMPDIR",
+        "TEMP",
+        "TMP",
+        "LANG",
+        "LC_ALL",
+        "XDG_CONFIG_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_RUNTIME_DIR",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "no_proxy",
+        "OP_SERVICE_ACCOUNT_TOKEN",
+        "OP_CONNECT_HOST",
+        "OP_CONNECT_TOKEN",
+        "OP_ACCOUNT",
+        "OP_BIOMETRIC_UNLOCK_ENABLED",
+        "OP_CONFIG_DIR",
+        "OP_FORMAT",
+    }
+)
+
+
+def _build_clean_op_env(source_env: Mapping[str, str]) -> dict[str, str]:
+    clean: dict[str, str] = {}
+    for key, val in source_env.items():
+        if key in _OP_SAFE_ENV_KEYS or key.startswith("OP_SESSION_"):
+            clean[key] = val
+    return clean
+
+
+def _validate_op_ref(op_ref: str, label: str) -> str:
+    if not isinstance(op_ref, str):
+        raise AuthConfigurationError(f"Invalid {label}: reference must be a string")
+    cleaned = op_ref.strip()
+    if not cleaned.startswith("op://") or len(cleaned) <= len("op://"):
+        raise AuthConfigurationError(f"Invalid {label}: reference must start with 'op://'")
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
+        raise AuthConfigurationError(
+            f"Invalid {label}: reference must not contain whitespace or control characters"
+        )
+    return cleaned
+
+
 def resolve_secret_from_env_or_op(
     env_name: str,
     op_ref_env_name: str | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+    timeout: float = 10.0,
 ) -> str:
     """Resolve an API secret from an environment variable or 1Password op:// reference."""
-    direct = os.environ.get(env_name, "").strip()
+    source_env = os.environ if env is None else env
+    direct = (source_env.get(env_name) or "").strip()
     if direct:
         return direct
 
     if op_ref_env_name:
-        op_ref = os.environ.get(op_ref_env_name, "").strip()
-        if op_ref:
-            if not op_ref.startswith("op://"):
-                raise AuthConfigurationError(f"Invalid {op_ref_env_name}: reference must start with 'op://'")
+        raw_op_ref = (source_env.get(op_ref_env_name) or "").strip()
+        if raw_op_ref:
+            op_ref = _validate_op_ref(raw_op_ref, op_ref_env_name)
             try:
                 proc = subprocess.run(
-                    ["op", "read", op_ref],
+                    ["op", "read", "--", op_ref],
                     capture_output=True,
                     text=True,
                     check=False,
+                    timeout=timeout,
+                    env=_build_clean_op_env(source_env),
                 )
+            except subprocess.TimeoutExpired as exc:
+                raise RuntimeError(
+                    f"Timed out reading secret from {op_ref_env_name} via op CLI"
+                ) from exc
             except OSError as exc:
                 raise AuthConfigurationError(
                     f"Failed to execute op CLI for {op_ref_env_name}: {type(exc).__name__}"
                 ) from exc
-            if proc.returncode == 0 and proc.stdout.strip():
-                return proc.stdout.strip()
-            raise RuntimeError(f"Failed to read secret from {op_ref_env_name} via op CLI")
+            if proc.returncode == 0:
+                resolved = proc.stdout.strip()
+                if resolved:
+                    return resolved
+                raise RuntimeError(f"Empty secret resolved from {op_ref_env_name} via op CLI")
+            raise RuntimeError(
+                f"Failed to read secret from {op_ref_env_name} via op CLI (exit_code={proc.returncode})"
+            )
 
     raise RuntimeError(f"Missing required credential env var {env_name}")
 

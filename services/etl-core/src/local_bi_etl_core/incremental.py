@@ -7,7 +7,9 @@ import datetime as dt
 import json
 import math
 import re
-from dataclasses import dataclass, replace
+import uuid
+from dataclasses import dataclass, field, replace
+from decimal import Decimal
 from typing import Any, Collection, Literal, Mapping, Sequence
 
 from feishu_bitable_kit import (
@@ -84,8 +86,23 @@ def _sort_months(months: Collection[str]) -> list[str]:
     return sorted(set(months), key=lambda m: (m == NULL_PARTITION_MONTH, m))
 
 
+def _json_default(obj: Any) -> Any:
+    if isinstance(obj, Decimal):
+        if not obj.is_finite():
+            raise ValueError(f"Non-finite Decimal cannot be serialized to JSON: {obj!r}")
+        return float(obj)
+    raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
+
+
 def _canonical_json(value: Any) -> str:
-    return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return json.dumps(
+        value,
+        sort_keys=True,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        allow_nan=False,
+        default=_json_default,
+    )
 
 
 def _finite_mtime(record: Mapping[str, Any]) -> float | None:
@@ -200,6 +217,9 @@ class TableWatermark:
     partition_row_counts: dict[str, int]
     total_rows: int
     updated_at: str
+    partition_object_keys: dict[str, str] = field(default_factory=dict)
+    key_index_object_key: str | None = None
+    last_full_refresh_date: str | None = None
 
     def __post_init__(self) -> None:
         validate_lake_identifier(self.table_slug, "table_slug")
@@ -210,12 +230,30 @@ class TableWatermark:
             for m, cnt in sorted(self.partition_row_counts.items())
             if not isinstance(cnt, bool) and int(cnt) > 0
         }
+        cleaned_obj_keys = {
+            str(m): normalize_storage_key(str(k))
+            for m, k in sorted(self.partition_object_keys.items())
+            if str(m) in cleaned_counts and isinstance(k, str) and k.strip()
+        }
+        cleaned_idx_key = (
+            normalize_storage_key(self.key_index_object_key)
+            if isinstance(self.key_index_object_key, str) and self.key_index_object_key.strip()
+            else None
+        )
+        cleaned_full_date = (
+            _parse_strict_date(self.last_full_refresh_date, "last_full_refresh_date")
+            if self.last_full_refresh_date is not None
+            else None
+        )
         object.__setattr__(self, "partition_row_counts", cleaned_counts)
+        object.__setattr__(self, "partition_object_keys", cleaned_obj_keys)
+        object.__setattr__(self, "key_index_object_key", cleaned_idx_key)
+        object.__setattr__(self, "last_full_refresh_date", cleaned_full_date)
         object.__setattr__(self, "refreshed_months", tuple(str(m) for m in self.refreshed_months))
         object.__setattr__(self, "total_rows", int(self.total_rows))
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "table_slug": self.table_slug,
             "strategy": self.strategy,
             "watermark_date": self.watermark_date,
@@ -231,6 +269,13 @@ class TableWatermark:
             "total_rows": int(self.total_rows),
             "updated_at": self.updated_at,
         }
+        if self.partition_object_keys:
+            out["partition_object_keys"] = dict(sorted(self.partition_object_keys.items()))
+        if self.key_index_object_key is not None:
+            out["key_index_object_key"] = self.key_index_object_key
+        if self.last_full_refresh_date is not None:
+            out["last_full_refresh_date"] = self.last_full_refresh_date
+        return out
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> TableWatermark:
@@ -244,6 +289,18 @@ class TableWatermark:
             ival = int(cnt)
             if ival > 0:
                 parsed_counts[str(month)] = ival
+        raw_obj_keys = raw.get("partition_object_keys") or {}
+        if not isinstance(raw_obj_keys, Mapping):
+            raise ValueError("partition_object_keys must be a mapping")
+        parsed_obj_keys = {
+            str(m): str(k)
+            for m, k in raw_obj_keys.items()
+            if isinstance(k, str) and k.strip()
+        }
+        raw_idx_key = raw.get("key_index_object_key")
+        idx_key = str(raw_idx_key) if isinstance(raw_idx_key, str) and raw_idx_key.strip() else None
+        raw_full_date = raw.get("last_full_refresh_date")
+        full_date = str(raw_full_date) if isinstance(raw_full_date, str) and raw_full_date.strip() else None
         return cls(
             table_slug=str(raw["table_slug"]),
             strategy=raw["strategy"],
@@ -255,6 +312,9 @@ class TableWatermark:
             partition_row_counts=parsed_counts,
             total_rows=int(raw.get("total_rows", 0)),
             updated_at=str(raw.get("updated_at") or ""),
+            partition_object_keys=parsed_obj_keys,
+            key_index_object_key=idx_key,
+            last_full_refresh_date=full_date,
         )
 
 
@@ -269,6 +329,7 @@ class IncrementalCheckpoint:
     last_successful_version: str
     last_successful_batch_id: str
     tables: dict[str, TableWatermark]
+    state_snapshot_id: str | None = None
 
     def __post_init__(self) -> None:
         if isinstance(self.schema_version, bool) or int(self.schema_version) != 1:
@@ -276,11 +337,17 @@ class IncrementalCheckpoint:
         validate_lake_identifier(self.domain_id, "domain_id")
         if self.scope not in _VALID_SCOPES:
             raise ValueError(f"Unsupported checkpoint scope: {self.scope!r}")
+        cleaned_snap = (
+            validate_lake_identifier(self.state_snapshot_id, "state_snapshot_id")
+            if isinstance(self.state_snapshot_id, str) and self.state_snapshot_id.strip()
+            else None
+        )
         object.__setattr__(self, "schema_version", 1)
         object.__setattr__(self, "tables", dict(sorted(self.tables.items())))
+        object.__setattr__(self, "state_snapshot_id", cleaned_snap)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "schema_version": self.schema_version,
             "domain_id": self.domain_id,
             "scope": self.scope,
@@ -289,6 +356,9 @@ class IncrementalCheckpoint:
             "last_successful_batch_id": self.last_successful_batch_id,
             "tables": {slug: wm.to_dict() for slug, wm in sorted(self.tables.items())},
         }
+        if self.state_snapshot_id is not None:
+            out["state_snapshot_id"] = self.state_snapshot_id
+        return out
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> IncrementalCheckpoint:
@@ -299,6 +369,8 @@ class IncrementalCheckpoint:
             str(slug): TableWatermark.from_dict(wm_raw)
             for slug, wm_raw in raw_tables.items()
         }
+        raw_snap = raw.get("state_snapshot_id")
+        snap_id = str(raw_snap) if isinstance(raw_snap, str) and raw_snap.strip() else None
         return cls(
             schema_version=int(raw["schema_version"]),
             domain_id=str(raw["domain_id"]),
@@ -307,6 +379,7 @@ class IncrementalCheckpoint:
             last_successful_version=str(raw.get("last_successful_version") or ""),
             last_successful_batch_id=str(raw.get("last_successful_batch_id") or ""),
             tables=tables,
+            state_snapshot_id=snap_id,
         )
 
 
@@ -396,21 +469,54 @@ def extract_record_source_key(record: Mapping[str, Any]) -> str:
 def _parse_month_candidate(value: Any) -> str:
     if value is None or isinstance(value, bool):
         return NULL_PARTITION_MONTH
-    if isinstance(value, str):
-        direct = normalize_partition_month(value)
-        if direct != NULL_PARTITION_MONTH:
-            return direct
-        if not value.strip():
-            return NULL_PARTITION_MONTH
     if isinstance(value, list):
         unpacked = FieldUnpacker.unpack(1, value)
         if not unpacked:
             return NULL_PARTITION_MONTH
         value = unpacked
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return NULL_PARTITION_MONTH
+        if _MONTH_RE.fullmatch(text):
+            return text
+        parsed = MixedDateParser.parse(text)
+        if parsed.iso_date is not None:
+            return parsed.iso_date[:7]
+        return normalize_partition_month(text)
     parsed = MixedDateParser.parse(value)
     if parsed.iso_date is not None:
-        return normalize_partition_month(parsed.iso_date)
+        return parsed.iso_date[:7]
     return NULL_PARTITION_MONTH
+
+
+def _extract_record_cursor_date(record: Mapping[str, Any], spec: TableSyncSpec) -> str | None:
+    """Extract canonical Asia/Shanghai YYYY-MM-DD cursor date for a record, or None if empty/unparseable."""
+    canonical = record.get("canonical_fields")
+    fields = record.get("fields")
+    found_val: Any = None
+    has_val = False
+    if isinstance(canonical, Mapping) and spec.cursor_canonical_column:
+        if spec.cursor_canonical_column in canonical:
+            found_val = canonical.get(spec.cursor_canonical_column)
+            has_val = True
+    if not has_val and isinstance(fields, Mapping) and spec.cursor_field_name:
+        if spec.cursor_field_name in fields:
+            found_val = fields.get(spec.cursor_field_name)
+            has_val = True
+    if not has_val and spec.cursor_canonical_column:
+        if isinstance(fields, Mapping) and spec.cursor_canonical_column in fields:
+            found_val = fields.get(spec.cursor_canonical_column)
+            has_val = True
+        elif spec.cursor_canonical_column in record:
+            found_val = record.get(spec.cursor_canonical_column)
+            has_val = True
+    if not has_val or found_val is None or isinstance(found_val, bool):
+        return None
+    if isinstance(found_val, list):
+        found_val = FieldUnpacker.unpack(1, found_val)
+    parsed = MixedDateParser.parse(found_val)
+    return parsed.iso_date
 
 
 def _is_cursor_empty(record: Mapping[str, Any], spec: TableSyncSpec) -> bool:
@@ -426,6 +532,13 @@ def _is_cursor_empty(record: Mapping[str, Any], spec: TableSyncSpec) -> bool:
     if not has_val and isinstance(fields, Mapping) and spec.cursor_field_name:
         if spec.cursor_field_name in fields:
             found_val = fields.get(spec.cursor_field_name)
+            has_val = True
+    if not has_val and spec.cursor_canonical_column:
+        if isinstance(fields, Mapping) and spec.cursor_canonical_column in fields:
+            found_val = fields.get(spec.cursor_canonical_column)
+            has_val = True
+        elif spec.cursor_canonical_column in record:
+            found_val = record.get(spec.cursor_canonical_column)
             has_val = True
     if not has_val or found_val is None:
         return True
@@ -512,7 +625,7 @@ def merge_table_partitions(
     }
     prior_months = set(baseline_sorted.keys()) | {str(m) for m in baseline_key_index.values()}
 
-    if effective_mode in _FULL_REBUILD_MODES or spec.strategy == "FULL":
+    if effective_mode in _FULL_REBUILD_MODES or spec.strategy == "FULL" or window is None:
         deduped = _dedupe_records_by_mtime(incoming_records, spec)
         month_maps: dict[str, dict[str, dict[str, Any]]] = {}
         next_key_index: dict[str, str] = {}
@@ -564,18 +677,29 @@ def merge_table_partitions(
             next_key_index.setdefault(skey, m)
 
     if spec.strategy == "INCREMENTAL_DATE_WINDOW":
-        # When include_empty_cursor=True, the extraction fetches the complete upstream set
-        # of empty-cursor records; evict prior empty-cursor drafts deleted upstream.
-        if window is not None and spec.include_empty_cursor and NULL_PARTITION_MONTH in month_maps:
-            incoming_keys = {extract_record_source_key(r) for r in incoming_records}
-            null_bucket = month_maps[NULL_PARTITION_MONTH]
-            for skey in list(null_bucket.keys()):
-                if skey not in incoming_keys and _is_cursor_empty(null_bucket[skey], spec):
-                    null_bucket.pop(skey, None)
-                    if next_key_index.get(skey) == NULL_PARTITION_MONTH:
-                        next_key_index.pop(skey, None)
-            if not null_bucket:
-                month_maps.pop(NULL_PARTITION_MONTH, None)
+        incoming_keys = {extract_record_source_key(r) for r in incoming_records}
+        if window is not None:
+            # Because the upstream date-window fetch is complete over [start_date, end_date],
+            # evict baseline keys whose stored cursor date lies in the window (hard deletes
+            # or back-dated moves out of the active window) when absent from incoming_records.
+            for m in list(month_maps.keys()):
+                bucket = month_maps[m]
+                for skey in list(bucket.keys()):
+                    if skey in incoming_keys:
+                        continue
+                    stored_rec = bucket[skey]
+                    if m == NULL_PARTITION_MONTH and spec.include_empty_cursor and _is_cursor_empty(stored_rec, spec):
+                        bucket.pop(skey, None)
+                        if next_key_index.get(skey) == m:
+                            next_key_index.pop(skey, None)
+                        continue
+                    cursor_iso = _extract_record_cursor_date(stored_rec, spec)
+                    if cursor_iso is not None and window.start_date <= cursor_iso <= window.end_date:
+                        bucket.pop(skey, None)
+                        if next_key_index.get(skey) == m:
+                            next_key_index.pop(skey, None)
+                if not bucket:
+                    month_maps.pop(m, None)
 
         for raw_rec in incoming_records:
             rec = dict(raw_rec)
@@ -590,10 +714,11 @@ def merge_table_partitions(
             if not _incoming_wins(old_rec, rec):
                 continue
 
-            if old_month is not None and old_month != new_month and old_month in month_maps:
-                month_maps[old_month].pop(skey, None)
-                if not month_maps[old_month]:
-                    month_maps.pop(old_month, None)
+            for other_month in list(month_maps.keys()):
+                if other_month != new_month and skey in month_maps[other_month]:
+                    month_maps[other_month].pop(skey, None)
+                    if not month_maps[other_month]:
+                        month_maps.pop(other_month, None)
             month_maps.setdefault(new_month, {})[skey] = rec
             next_key_index[skey] = new_month
 
@@ -725,6 +850,27 @@ def resolve_sync_plan(
                 else None
             )
             if spec.strategy == "INCREMENTAL_DATE_WINDOW":
+                prior_table_wm = (
+                    checkpoint.tables.get(slug)
+                    if checkpoint is not None
+                    else None
+                )
+                if (
+                    sync_options.window_start is None
+                    and effective_mode == "incremental"
+                    and spec.full_refresh_interval_days is not None
+                ):
+                    last_full = (
+                        prior_table_wm.last_full_refresh_date
+                        if prior_table_wm is not None
+                        else None
+                    )
+                    if last_full is None or (
+                        dt.date.fromisoformat(effective_end) - dt.date.fromisoformat(last_full)
+                    ).days >= spec.full_refresh_interval_days:
+                        windows_by_slug[slug] = None
+                        continue
+
                 if sync_options.window_start is not None:
                     start = sync_options.window_start
                 else:
@@ -837,6 +983,12 @@ def build_next_checkpoint(
             for month, rows in sorted(plan.merged_by_month.items())
             if len(rows) > 0
         }
+        did_full_table_refresh = is_full_rebuild or spec.strategy == "FULL" or eff_win is None
+        next_full_refresh_date = (
+            effective_end
+            if did_full_table_refresh
+            else (prior_wm.last_full_refresh_date if prior_wm is not None else None)
+        )
         next_tables[slug] = TableWatermark(
             table_slug=slug,
             strategy=spec.strategy,
@@ -848,6 +1000,17 @@ def build_next_checkpoint(
             partition_row_counts=partition_row_counts,
             total_rows=len(plan.merged_records),
             updated_at=now_iso,
+            partition_object_keys=(
+                {
+                    m: k
+                    for m, k in prior_wm.partition_object_keys.items()
+                    if m in partition_row_counts
+                }
+                if (prior_wm is not None and not is_full_rebuild)
+                else {}
+            ),
+            key_index_object_key=prior_wm.key_index_object_key if prior_wm is not None else None,
+            last_full_refresh_date=next_full_refresh_date,
         )
 
     return IncrementalCheckpoint(
@@ -883,10 +1046,38 @@ class IncrementalStateStore:
         )
 
     @classmethod
+    def version_checkpoint_key(
+        cls,
+        domain_id: str,
+        version: str,
+        *,
+        is_synthetic: bool,
+    ) -> str:
+        clean_version = validate_lake_identifier(version, "version")
+        return normalize_storage_key(
+            f"{cls.state_prefix(domain_id, is_synthetic=is_synthetic)}/versions/v={clean_version}/incremental-checkpoints.json"
+        )
+
+    @classmethod
     def key_index_key(cls, domain_id: str, table_slug: str, *, is_synthetic: bool) -> str:
         clean_slug = validate_lake_identifier(table_slug, "table_slug")
         return normalize_storage_key(
             f"{cls.state_prefix(domain_id, is_synthetic=is_synthetic)}/key-index/{clean_slug}.json"
+        )
+
+    @classmethod
+    def snapshot_key_index_key(
+        cls,
+        domain_id: str,
+        snapshot_id: str,
+        table_slug: str,
+        *,
+        is_synthetic: bool,
+    ) -> str:
+        clean_snap = validate_lake_identifier(snapshot_id, "snapshot_id")
+        clean_slug = validate_lake_identifier(table_slug, "table_slug")
+        return normalize_storage_key(
+            f"{cls.state_prefix(domain_id, is_synthetic=is_synthetic)}/snapshots/{clean_snap}/key-index/{clean_slug}.json"
         )
 
     @classmethod
@@ -906,13 +1097,26 @@ class IncrementalStateStore:
             f"{cls.state_prefix(domain_id, is_synthetic=is_synthetic)}/source-partitions/{clean_slug}/month={clean_month}.parquet"
         )
 
-    def load_checkpoint(
-        self,
+    @classmethod
+    def snapshot_source_partition_key(
+        cls,
         domain_id: str,
+        snapshot_id: str,
+        table_slug: str,
+        month: str,
         *,
         is_synthetic: bool,
-    ) -> IncrementalCheckpoint | None:
-        key = self.checkpoint_key(domain_id, is_synthetic=is_synthetic)
+    ) -> str:
+        clean_snap = validate_lake_identifier(snapshot_id, "snapshot_id")
+        clean_slug = validate_lake_identifier(table_slug, "table_slug")
+        clean_month = validate_lake_identifier(month, "month")
+        if clean_month != NULL_PARTITION_MONTH and not _MONTH_RE.fullmatch(clean_month):
+            raise ValueError(f"Invalid partition month: {month!r}")
+        return normalize_storage_key(
+            f"{cls.state_prefix(domain_id, is_synthetic=is_synthetic)}/snapshots/{clean_snap}/source-partitions/{clean_slug}/month={clean_month}.parquet"
+        )
+
+    def _load_checkpoint_at_key(self, key: str) -> IncrementalCheckpoint | None:
         if self._storage.head_object(key) is None:
             return None
         try:
@@ -924,14 +1128,61 @@ class IncrementalStateStore:
             raise ValueError(f"Corrupted incremental checkpoint at {key}: expected JSON object")
         return IncrementalCheckpoint.from_dict(parsed)
 
+    def load_checkpoint(
+        self,
+        domain_id: str,
+        *,
+        is_synthetic: bool,
+    ) -> IncrementalCheckpoint | None:
+        key = self.checkpoint_key(domain_id, is_synthetic=is_synthetic)
+        return self._load_checkpoint_at_key(key)
+
+    def load_version_checkpoint(
+        self,
+        domain_id: str,
+        version: str,
+        *,
+        is_synthetic: bool,
+    ) -> IncrementalCheckpoint | None:
+        key = self.version_checkpoint_key(domain_id, version, is_synthetic=is_synthetic)
+        return self._load_checkpoint_at_key(key)
+
+    def activate_version_checkpoint(
+        self,
+        domain_id: str,
+        version: str,
+        *,
+        is_synthetic: bool,
+    ) -> IncrementalCheckpoint | None:
+        """Atomically point active incremental-checkpoints.json to a previously staged/committed version snapshot."""
+        version_cp = self.load_version_checkpoint(domain_id, version, is_synthetic=is_synthetic)
+        if version_cp is None:
+            return None
+        cp_key = self.checkpoint_key(domain_id, is_synthetic=is_synthetic)
+        cp_bytes = (
+            json.dumps(version_cp.to_dict(), ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+        ).encode("utf-8")
+        self._storage.put_object(
+            cp_key,
+            cp_bytes,
+            content_type="application/json; charset=utf-8",
+            if_none_match=False,
+        )
+        return version_cp
+
     def load_key_index(
         self,
         domain_id: str,
         table_slug: str,
         *,
         is_synthetic: bool,
+        key_override: str | None = None,
     ) -> dict[str, str]:
-        key = self.key_index_key(domain_id, table_slug, is_synthetic=is_synthetic)
+        key = (
+            normalize_storage_key(key_override)
+            if key_override is not None
+            else self.key_index_key(domain_id, table_slug, is_synthetic=is_synthetic)
+        )
         if self._storage.head_object(key) is None:
             return {}
         try:
@@ -952,8 +1203,13 @@ class IncrementalStateStore:
         is_synthetic: bool,
         require_exists: bool = False,
         expected_rows: int | None = None,
+        key_override: str | None = None,
     ) -> list[dict[str, Any]]:
-        key = self.source_partition_key(domain_id, table_slug, month, is_synthetic=is_synthetic)
+        key = (
+            normalize_storage_key(key_override)
+            if key_override is not None
+            else self.source_partition_key(domain_id, table_slug, month, is_synthetic=is_synthetic)
+        )
         if self._storage.head_object(key) is None:
             if require_exists:
                 raise ObjectStorageError(
@@ -993,6 +1249,7 @@ class IncrementalStateStore:
         *,
         is_synthetic: bool,
         expected_row_counts: Mapping[str, int] | None = None,
+        partition_object_keys: Mapping[str, str] | None = None,
     ) -> dict[str, list[dict[str, Any]]]:
         """Read ONLY active non-zero months listed in checkpoint partition_row_counts."""
         loaded: dict[str, list[dict[str, Any]]] = {}
@@ -1002,6 +1259,11 @@ class IncrementalStateStore:
             if expected_row_counts is not None and month in expected_row_counts:
                 expected_cnt = int(expected_row_counts[month])
                 require_exists = expected_cnt > 0
+            override_key = (
+                partition_object_keys.get(month)
+                if partition_object_keys is not None
+                else None
+            )
             rows = self.load_source_partition(
                 domain_id,
                 table_slug,
@@ -1009,6 +1271,7 @@ class IncrementalStateStore:
                 is_synthetic=is_synthetic,
                 require_exists=require_exists,
                 expected_rows=expected_cnt,
+                key_override=override_key,
             )
             if rows:
                 loaded[month] = rows
@@ -1021,12 +1284,54 @@ class IncrementalStateStore:
         is_synthetic: bool,
         checkpoint: IncrementalCheckpoint,
         table_plans: Mapping[str, TableMergePlan],
-    ) -> None:
-        """Persist dirty/cleared source partitions, key indices, and checkpoint (last)."""
+        prior_checkpoint: IncrementalCheckpoint | None = None,
+        activate: bool = True,
+    ) -> IncrementalCheckpoint:
+        """Atomically persist immutable snapshot partitions & key indices, then flip checkpoint pointer last."""
         clean_domain = validate_lake_identifier(domain_id, "domain_id")
+        ver_slug = re.sub(r"[^A-Za-z0-9._-]", "_", checkpoint.last_successful_version or "snap")[:40] or "snap"
+        snapshot_id = validate_lake_identifier(f"{ver_slug}-{uuid.uuid4().hex[:8]}", "snapshot_id")
+
+        next_tables: dict[str, TableWatermark] = {}
         for table_slug, plan in sorted(table_plans.items()):
-            months_to_write = _sort_months(set(plan.dirty_months) | set(plan.cleared_months))
-            for month in months_to_write:
+            dirty_set = set(plan.dirty_months) | set(plan.cleared_months)
+            prior_wm = (
+                prior_checkpoint.tables.get(table_slug)
+                if prior_checkpoint is not None
+                else None
+            )
+            cp_wm = checkpoint.tables.get(table_slug)
+            prior_part_keys: dict[str, str] = {}
+            if prior_wm is not None:
+                prior_part_keys.update(prior_wm.partition_object_keys)
+            if cp_wm is not None:
+                for m, k in cp_wm.partition_object_keys.items():
+                    prior_part_keys.setdefault(m, k)
+
+            active_months = [m for m, rows in plan.merged_by_month.items() if len(rows) > 0]
+            resolved_part_keys: dict[str, str] = {}
+            months_to_write: set[str] = set()
+
+            for month in active_months:
+                if month in dirty_set:
+                    months_to_write.add(month)
+                    continue
+                reusable_key = prior_part_keys.get(month)
+                if reusable_key is None:
+                    legacy_key = self.source_partition_key(
+                        clean_domain,
+                        table_slug,
+                        month,
+                        is_synthetic=is_synthetic,
+                    )
+                    if self._storage.head_object(legacy_key) is not None:
+                        reusable_key = legacy_key
+                if reusable_key is not None:
+                    resolved_part_keys[month] = reusable_key
+                else:
+                    months_to_write.add(month)
+
+            for month in _sort_months(months_to_write):
                 records = plan.merged_by_month.get(month, [])
                 parquet_rows = [
                     {
@@ -1048,8 +1353,9 @@ class IncrementalStateStore:
                     compression="uncompressed",
                     allow_empty_schema=False,
                 )
-                part_key = self.source_partition_key(
+                part_key = self.snapshot_source_partition_key(
                     clean_domain,
+                    snapshot_id,
                     table_slug,
                     month,
                     is_synthetic=is_synthetic,
@@ -1058,11 +1364,14 @@ class IncrementalStateStore:
                     part_key,
                     payload,
                     content_type="application/vnd.apache.parquet",
-                    if_none_match=False,
+                    if_none_match=True,
                 )
+                if len(records) > 0:
+                    resolved_part_keys[month] = part_key
 
-            idx_key = self.key_index_key(
+            idx_key = self.snapshot_key_index_key(
                 clean_domain,
+                snapshot_id,
                 table_slug,
                 is_synthetic=is_synthetic,
             )
@@ -1071,6 +1380,7 @@ class IncrementalStateStore:
                     dict(sorted(plan.next_key_index.items())),
                     ensure_ascii=False,
                     indent=2,
+                    allow_nan=False,
                 )
                 + "\n"
             ).encode("utf-8")
@@ -1078,19 +1388,52 @@ class IncrementalStateStore:
                 idx_key,
                 idx_bytes,
                 content_type="application/json; charset=utf-8",
+                if_none_match=True,
+            )
+
+            if cp_wm is not None:
+                next_tables[table_slug] = replace(
+                    cp_wm,
+                    partition_object_keys=resolved_part_keys,
+                    key_index_object_key=idx_key,
+                )
+
+        for slug, wm in checkpoint.tables.items():
+            if slug not in next_tables:
+                next_tables[slug] = wm
+
+        committed_cp = replace(
+            checkpoint,
+            tables=next_tables,
+            state_snapshot_id=snapshot_id,
+        )
+        cp_bytes = (
+            json.dumps(committed_cp.to_dict(), ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+        ).encode("utf-8")
+
+        if committed_cp.last_successful_version:
+            ver_cp_key = self.version_checkpoint_key(
+                clean_domain,
+                committed_cp.last_successful_version,
+                is_synthetic=is_synthetic,
+            )
+            self._storage.put_object(
+                ver_cp_key,
+                cp_bytes,
+                content_type="application/json; charset=utf-8",
                 if_none_match=False,
             )
 
-        cp_key = self.checkpoint_key(clean_domain, is_synthetic=is_synthetic)
-        cp_bytes = (
-            json.dumps(checkpoint.to_dict(), ensure_ascii=False, indent=2) + "\n"
-        ).encode("utf-8")
-        self._storage.put_object(
-            cp_key,
-            cp_bytes,
-            content_type="application/json; charset=utf-8",
-            if_none_match=False,
-        )
+        if activate:
+            cp_key = self.checkpoint_key(clean_domain, is_synthetic=is_synthetic)
+            self._storage.put_object(
+                cp_key,
+                cp_bytes,
+                content_type="application/json; charset=utf-8",
+                if_none_match=False,
+            )
+
+        return committed_cp
 
 
 def load_both_checkpoints_readonly(

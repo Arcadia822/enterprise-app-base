@@ -109,6 +109,7 @@ class TableSyncSpec:
     max_records_per_window: int = 100_000
     max_pages_per_window: int | None = None
     allow_unfiltered_fallback: bool = False
+    full_refresh_interval_days: int | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.table_slug, str) or not self.table_slug.strip():
@@ -137,6 +138,8 @@ class TableSyncSpec:
         _require_positive_int(self.max_records_per_window, "max_records_per_window")
         if self.max_pages_per_window is not None:
             _require_positive_int(self.max_pages_per_window, "max_pages_per_window")
+        if self.full_refresh_interval_days is not None:
+            _require_positive_int(self.full_refresh_interval_days, "full_refresh_interval_days")
 
 
 @dataclass(frozen=True)

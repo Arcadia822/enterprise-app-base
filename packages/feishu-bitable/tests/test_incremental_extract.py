@@ -421,8 +421,8 @@ class IncrementalExtractTests(unittest.TestCase):
         records = [
             {"record_id": "r_before", "last_modified_time": 100, "fields": {"SourceID": "ORD-0", "Amount": 5.0, "LiveOrderDate": _ms_utc8("2026-10-09")}},
             {"record_id": "r_in_1", "last_modified_time": 100, "fields": {"SourceID": "ORD-1", "Amount": 10.0, "LiveOrderDate": _ms_utc8("2026-10-10")}},
-            {"record_id": "r_in_2_old", "last_modified_time": 100, "fields": {"SourceID": "ORD-2", "Amount": 20.0, "LiveOrderDate": _ms_utc8("2026-10-12")}},
-            {"record_id": "r_in_2_new", "last_modified_time": 250, "fields": {"SourceID": "ORD-2", "Amount": 25.0, "LiveOrderDate": _ms_utc8("2026-10-15")}},
+            {"record_id": "r_in_2", "last_modified_time": 100, "fields": {"SourceID": "ORD-2", "Amount": 20.0, "LiveOrderDate": _ms_utc8("2026-10-12")}},
+            {"record_id": "r_in_2", "last_modified_time": 250, "fields": {"SourceID": "ORD-2", "Amount": 25.0, "LiveOrderDate": _ms_utc8("2026-10-15")}},
             {"record_id": "r_after", "last_modified_time": 100, "fields": {"SourceID": "ORD-3", "Amount": 30.0, "LiveOrderDate": _ms_utc8("2026-10-16")}},
             {"record_id": "r_empty", "last_modified_time": 100, "fields": {"SourceID": "ORD-4", "Amount": 40.0, "LiveOrderDate": None}},
         ]
@@ -878,7 +878,8 @@ class IncrementalExtractTests(unittest.TestCase):
                 num_keys = rng.randint(5, 20)
                 records: list[dict[str, Any]] = []
                 for idx in range(num_records):
-                    key = f"KEY-{rng.randint(1, num_keys):02d}"
+                    key_num = rng.randint(1, num_keys)
+                    key = f"KEY-{key_num:02d}"
                     mtime = float(rng.randint(1, 5000) * 100 + idx)
                     is_empty = rng.random() < 0.15
                     if is_empty:
@@ -888,7 +889,7 @@ class IncrementalExtractTests(unittest.TestCase):
                         iso = (base_date + dt.timedelta(days=offset)).isoformat()
                         dt_val = _ms_utc8(iso, hour=rng.choice([0, 12, 23]))
                     records.append({
-                        "record_id": f"rec_{trial}_{idx}",
+                        "record_id": f"rec_{trial}_{key_num:02d}",
                         "last_modified_time": mtime,
                         "fields": {
                             "SourceID": key,
