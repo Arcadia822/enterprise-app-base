@@ -1672,6 +1672,14 @@ describe('CBI-119: @local-bi/app-shell extraction, arc unification, and legacy u
       '/device?user_code=ABCD-2345',
     );
     assert.equal(
+      resolveShellPostLoginPath('/device', '?user_code=ABCD-2345&error=LOGIN_NOT_ALLOWED&auth_error=1', '/'),
+      '/device?user_code=ABCD-2345',
+    );
+    assert.equal(
+      resolveShellPostLoginPath('/device', '?user_code=ABCD-2345&error=NOT_IN_ALLOWLIST', '/'),
+      '/device?user_code=ABCD-2345',
+    );
+    assert.equal(
       resolveShellPostLoginPath(
         '/login',
         `?returnTo=${encodeURIComponent('/device?user_code=ABCD-2345')}`,
@@ -1753,6 +1761,75 @@ describe('CBI-119: @local-bi/app-shell extraction, arc unification, and legacy u
     assert.ok(
       verifyUrls.some((u) => u.includes('/api/auth/device/verify?user_code=ABCD-2345')),
       'AppShell must auto-load /api/auth/device/verify?user_code=ABCD-2345 after redirecting from /login?returnTo=...',
+    );
+
+    // Mounted AppShell (unauthenticated, auth enabled): landing on /login?returnTo=/device?user_code=ABCD-2345
+    // passes resolved postLoginPath into <AppLoginPage> so clicking primary SSO forwards returnTo cleanly
+    await act(async () => {
+      activeRoot!.unmount();
+    });
+    activeDom.cleanup();
+    activeDom = installDomHarness({
+      href: `https://bi.example.org/login?returnTo=${encodeURIComponent('/device?user_code=ABCD-2345')}`,
+    });
+    const unauthFetchStub = (async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes('/api/auth/session')) {
+        return new Response(JSON.stringify({ ok: false, authenticated: false }), {
+          status: 401,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.includes('/api/auth/providers')) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            activeProvider: 'oidc',
+            providers: [
+              {
+                id: 'oidc',
+                displayName: 'Okta Enterprise',
+                kind: 'oidc',
+                enabled: true,
+                configured: true,
+                supportsDirectLogin: false,
+                supportsRedirectLogin: true,
+              },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }) as typeof fetch;
+
+    activeRoot = createRoot(activeDom.rootContainer as unknown as Element);
+    await act(async () => {
+      activeRoot!.render(
+        React.createElement(AppShell, {
+          plugin,
+          auth: { enabled: true, fetchImpl: unauthFetchStub, clientAuthHooks: [] },
+        }),
+      );
+      await flushMicrotasks(12);
+    });
+
+    const primarySsoBtn = findByAttr(activeDom.body, 'data-testid', 'login-primary-sso-btn')[0];
+    assert.ok(primarySsoBtn, 'Unauthenticated AppShell must render AppLoginPage primary SSO button');
+    await act(async () => {
+      primarySsoBtn.dispatchEvent({ type: 'click', bubbles: true });
+      await flushMicrotasks(8);
+    });
+
+    const unauthLoc = activeDom.window.location as { pathname: string; search: string };
+    assert.equal(unauthLoc.pathname, '/api/auth/oidc/login');
+    assert.equal(
+      new URLSearchParams(unauthLoc.search).get('returnTo'),
+      '/device?user_code=ABCD-2345',
+      'AppLoginPage must preserve resolved returnTo=/device?user_code=ABCD-2345 on SSO login redirect',
     );
   });
 });

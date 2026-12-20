@@ -699,10 +699,33 @@ describe('@local-bi/platform-core ObjectStorageAdapter', () => {
     });
     assert.equal(localTosAdapter.addressingStyle, 'path');
 
-    // Generic S3 driver auto-detects BytePlus public endpoints as virtual-hosted, but keeps custom internal hosts path-style
-    const byteplusS3Adapter = new S3CompatibleObjectStorageAdapter({
+    // Generic S3 driver auto-detects BytePlus public endpoints and VPC tos-s3-* endpoints as virtual-hosted,
+    // while keeping custom-port mocks and generic internal S3 hosts path-style
+    for (const s3TosHost of [
+      'tos-s3-ap-southeast-1.bytepluses.com',
+      'tos-s3-ap-southeast-1.vpc.example.internal',
+      'tos-s3.vpc.example.internal',
+    ]) {
+      const s3TosCfg = resolveObjectStorageConfigFromEnv({
+        OBJECT_STORAGE_DRIVER: 's3',
+        OBJECT_STORAGE_ENDPOINT: `https://${s3TosHost}`,
+        OBJECT_STORAGE_REGION: 'ap-southeast-1',
+        OBJECT_STORAGE_BUCKET: 's3-lake',
+        OBJECT_STORAGE_ACCESS_KEY_ID: 'ak-s3',
+        OBJECT_STORAGE_SECRET_ACCESS_KEY: 'sk-s3',
+      });
+      const s3TosAdapter = createObjectStorageFromConfig(s3TosCfg) as S3CompatibleObjectStorageAdapter;
+      assert.equal(
+        s3TosAdapter.addressingStyle,
+        'virtual-hosted',
+        `Expected driver=s3 auto addressingStyle=virtual-hosted for ${s3TosHost}`,
+      );
+      assert.equal(s3TosAdapter.signingService, 's3');
+    }
+
+    const customPortTosS3Adapter = new S3CompatibleObjectStorageAdapter({
       driver: 's3',
-      endpoint: 'https://tos-s3-ap-southeast-1.bytepluses.com',
+      endpoint: 'https://tos-s3-ap-southeast-1.vpc.example.internal:9443',
       region: 'ap-southeast-1',
       bucket: 's3-lake',
       prefix: '',
@@ -712,7 +735,7 @@ describe('@local-bi/platform-core ObjectStorageAdapter', () => {
       signingProtocol: 'aws4',
       allowInsecureHttp: false,
     });
-    assert.equal(byteplusS3Adapter.addressingStyle, 'virtual-hosted');
+    assert.equal(customPortTosS3Adapter.addressingStyle, 'path');
 
     const customInternalS3Adapter = new S3CompatibleObjectStorageAdapter({
       driver: 's3',

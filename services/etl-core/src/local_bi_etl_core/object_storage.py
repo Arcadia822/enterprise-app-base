@@ -583,7 +583,11 @@ def _resolve_addressing_style(
         return "path"
     if _is_ip_or_localhost(hostname):
         return "path"
-    if driver == "tos" or any(hostname.endswith(suffix) for suffix in _VIRTUAL_HOSTED_SUFFIXES):
+    if (
+        driver == "tos"
+        or hostname.startswith(("tos-s3-", "tos-s3."))
+        or any(hostname.endswith(suffix) for suffix in _VIRTUAL_HOSTED_SUFFIXES)
+    ):
         return "virtual-hosted"
     return "path"
 

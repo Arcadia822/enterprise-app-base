@@ -173,7 +173,7 @@ export function resolveShellPostLoginPath(
   }
   const params = new URLSearchParams(search);
   params.delete('auth_error');
-  const errParam = params.get('error');
+  const errParam = params.get('error')?.trim().toLowerCase();
   if (errParam === 'not_in_allowlist' || errParam === 'login_not_allowed') {
     params.delete('error');
   }

@@ -804,7 +804,11 @@ function resolveAddressingStyle(
   ) {
     return 'path';
   }
-  if (driver === 'tos' || VIRTUAL_HOSTED_SUFFIXES.some((suffix) => host.endsWith(suffix))) {
+  if (
+    driver === 'tos' ||
+    /^tos-s3[-.]/.test(host) ||
+    VIRTUAL_HOSTED_SUFFIXES.some((suffix) => host.endsWith(suffix))
+  ) {
     return 'virtual-hosted';
   }
   return 'path';

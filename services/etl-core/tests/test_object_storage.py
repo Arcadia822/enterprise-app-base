@@ -261,6 +261,63 @@ class ObjectStorageTests(unittest.TestCase):
         )
         self.assertEqual(local_tos.addressing_style, "path")
 
+        for s3_tos_host in (
+            "tos-s3-ap-southeast-1.bytepluses.com",
+            "tos-s3-ap-southeast-1.vpc.example.internal",
+            "tos-s3.vpc.example.internal",
+        ):
+            s3_tos_env = build_object_storage_from_env(
+                {
+                    "OBJECT_STORAGE_DRIVER": "s3",
+                    "OBJECT_STORAGE_ENDPOINT": f"https://{s3_tos_host}",
+                    "OBJECT_STORAGE_REGION": "ap-southeast-1",
+                    "OBJECT_STORAGE_BUCKET": "bi-lake",
+                    "OBJECT_STORAGE_ACCESS_KEY_ID": "S3AK",
+                    "OBJECT_STORAGE_SECRET_ACCESS_KEY": "S3SK",
+                }
+            )
+            self.assertIsInstance(s3_tos_env, S3CompatibleObjectStorageAdapter)
+            assert isinstance(s3_tos_env, S3CompatibleObjectStorageAdapter)
+            self.assertEqual(
+                s3_tos_env.addressing_style,
+                "virtual-hosted",
+                f"Expected driver=s3 virtual-hosted addressing for {s3_tos_host}",
+            )
+            s3_tos_req = s3_tos_env.build_signed_request(method="HEAD", key="d/m.json")
+            self.assertEqual(s3_tos_req.headers["host"], f"bi-lake.{s3_tos_host}")
+            self.assertIn("/ap-southeast-1/s3/aws4_request", s3_tos_req.headers["authorization"])
+
+        tos_env = build_object_storage_from_env(
+            {
+                "OBJECT_STORAGE_DRIVER": "tos",
+                "OBJECT_STORAGE_ENDPOINT": "https://tos-s3-cn-beijing.bytepluses.com.cn",
+                "OBJECT_STORAGE_REGION": "cn-beijing",
+                "OBJECT_STORAGE_BUCKET": "bi-lake",
+                "OBJECT_STORAGE_ACCESS_KEY_ID": "TOSAK",
+                "OBJECT_STORAGE_SECRET_ACCESS_KEY": "TOSSK",
+            }
+        )
+        self.assertIsInstance(tos_env, S3CompatibleObjectStorageAdapter)
+        assert isinstance(tos_env, S3CompatibleObjectStorageAdapter)
+        self.assertEqual(tos_env.addressing_style, "virtual-hosted")
+        tos_env_req = tos_env.build_signed_request(method="HEAD", key="d/m.json")
+        self.assertEqual(tos_env_req.headers["host"], "bi-lake.tos-s3-cn-beijing.bytepluses.com.cn")
+        self.assertIn("/cn-beijing/s3/aws4_request", tos_env_req.headers["authorization"])
+
+        custom_port_s3_tos = S3CompatibleObjectStorageAdapter(
+            ObjectStorageConfig(
+                driver="s3",
+                endpoint="https://tos-s3-ap-southeast-1.vpc.example.internal:9443",
+                region="ap-southeast-1",
+                bucket="bi-lake",
+                access_key_id="S3AK",
+                secret_access_key="S3SK",
+                addressing_style="auto",
+            ),
+            wall_clock=lambda: 1700000000.0,
+        )
+        self.assertEqual(custom_port_s3_tos.addressing_style, "path")
+
         custom_s3 = S3CompatibleObjectStorageAdapter(
             ObjectStorageConfig(
                 driver="s3",
