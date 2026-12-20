@@ -393,6 +393,7 @@ def _split_registry_url(registry: str) -> tuple[str, str, str]:
     scheme = ""
     if "://" in raw:
         scheme, raw = raw.split("://", 1)
+        scheme = scheme.strip().lower()
     host_port, _, prefix = raw.partition("/")
     if not scheme:
         # Local/IP registries default to http when port is non-443 or loopback; domain registries default to https.

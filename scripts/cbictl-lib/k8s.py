@@ -38,6 +38,16 @@ BASE_IMAGE_NAMES = {
 }
 DIGEST_IN_IMAGE_RE = re.compile(r"(sha256:[0-9a-f]{64})")
 ALLOWED_SCOPES = ("app", "status", "etl")
+DB_ADMIN_SECRET_NAME = "app-base-db-admin"
+DB_ADMIN_SECRET_KEYS = frozenset(
+    {
+        "CONTROL_PLANE_ADMIN_PG_URL",
+        "MIGRATION_DATABASE_URL",
+        "PG_ADMIN_URL",
+        "DATABASE_ADMIN_URL",
+        "CBI_DB_ADMIN_URL",
+    }
+)
 
 
 class SafetyGuardError(ValueError):
@@ -168,19 +178,33 @@ def prepare_namespace_and_secrets(
     namespace = str(profile["namespace"])
     secret_name = "app-base-secrets"
 
-    secret_keys = sorted(k for k, v in env_vars.items() if is_sensitive_key(k) and str(v) != "")
+    secret_keys = sorted(
+        k for k, v in env_vars.items()
+        if is_sensitive_key(k) and k not in DB_ADMIN_SECRET_KEYS and str(v) != ""
+    )
+    admin_secret_keys = sorted(
+        k for k, v in env_vars.items()
+        if k in DB_ADMIN_SECRET_KEYS and str(v) != ""
+    )
     plan = {
         "namespace": namespace,
         "secret_name": secret_name,
         "secret_key_names": secret_keys,
+        "admin_secret_name": DB_ADMIN_SECRET_NAME,
+        "admin_secret_key_names": admin_secret_keys,
         "dry_run": is_dry,
         "executed": False,
     }
     if is_dry:
-        plan["planned_actions"] = [
+        planned = [
             f"ensure Namespace/{namespace}",
-            f"apply Secret/{secret_name} in {namespace} ({len(secret_keys)} redacted keys via stdin)",
+            f"apply Secret/{secret_name} in {namespace} ({len(secret_keys)} redacted runtime keys via stdin)",
         ]
+        if admin_secret_keys:
+            planned.append(
+                f"apply Secret/{DB_ADMIN_SECRET_NAME} in {namespace} ({len(admin_secret_keys)} redacted DB admin keys via stdin)"
+            )
+        plan["planned_actions"] = planned
         return plan
 
     ns_manifest = {
@@ -221,6 +245,30 @@ def prepare_namespace_and_secrets(
             ["apply", "-f", "-"],
             namespace=namespace,
             stdin_text=json.dumps(secret_manifest),
+            known_secrets=known_secrets,
+        )
+
+    if admin_secret_keys:
+        admin_secret_manifest = {
+            "apiVersion": "v1",
+            "kind": "Secret",
+            "metadata": {
+                "name": DB_ADMIN_SECRET_NAME,
+                "namespace": namespace,
+                "labels": {
+                    "app.kubernetes.io/part-of": "app-base",
+                    "app.kubernetes.io/component": "db-migrate",
+                    "app-base.example.internal/env": str(profile["env"]),
+                },
+            },
+            "type": "Opaque",
+            "stringData": {k: str(env_vars[k]) for k in admin_secret_keys},
+        }
+        run_kubectl(
+            profile,
+            ["apply", "-f", "-"],
+            namespace=namespace,
+            stdin_text=json.dumps(admin_secret_manifest),
             known_secrets=known_secrets,
         )
 
@@ -303,18 +351,22 @@ def _load_latest_build_images(
         if build_manifest is not None
         else (resolve_home(home) / "builds" / f"latest-{env_name}.json")
     )
+    all_components = ("api", "web", "pipeline", "status-page")
+    fallback_tag = explicit_tag or f"{env_name}-latest"
     if manifest_path.is_file() and not manifest_path.is_symlink():
         try:
             data = json.loads(manifest_path.read_text(encoding="utf-8"))
             comps = data.get("components")
             if isinstance(comps, list) and comps:
                 out: list[dict[str, Any]] = []
+                seen_comps: set[str] = set()
                 for item in comps:
                     if not isinstance(item, dict):
                         continue
                     comp = str(item.get("component", ""))
                     if not comp:
                         continue
+                    seen_comps.add(comp)
                     manifest_tag = str(item.get("tag", ""))
                     if explicit_tag and explicit_tag != manifest_tag:
                         # Explicit --image-tag overrides stale latest-<env>.json image & digest!
@@ -338,32 +390,49 @@ def _load_latest_build_images(
                             }
                         )
                 if out:
+                    # Backfill any unbuilt components so single-component builds never leave other scopes unpinned (:latest).
+                    for comp in all_components:
+                        if comp not in seen_comps:
+                            out.append(
+                                {
+                                    "component": comp,
+                                    "image": f"{registry}/{prefix}/{comp}:{fallback_tag}",
+                                    "tag": fallback_tag,
+                                    "digest": None,
+                                }
+                            )
                     return out
         except (OSError, json.JSONDecodeError):
             pass
 
-    tag_val = explicit_tag or f"{env_name}-latest"
     return [
         {
             "component": comp,
-            "image": f"{registry}/{prefix}/{comp}:{tag_val}",
-            "tag": tag_val,
+            "image": f"{registry}/{prefix}/{comp}:{fallback_tag}",
+            "tag": fallback_tag,
             "digest": None,
         }
-        for comp in ("api", "web", "pipeline", "status-page")
+        for comp in all_components
     ]
 
 
-def _load_latest_deployment_receipt(home: Path, env_name: str) -> dict[str, Any] | None:
-    """Load latest-<env>-deployment-receipt-v1.json if present and valid."""
-    latest_path = resolve_home(home) / "receipts" / f"latest-{env_name}-deployment-receipt-v1.json"
-    if not latest_path.is_file() or latest_path.is_symlink():
-        return None
-    try:
-        data = json.loads(latest_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    return data if isinstance(data, dict) else None
+def _load_latest_deployment_receipt(home: Path, env_name: str, scope: str = "app") -> dict[str, Any] | None:
+    """Load per-scope latest-<env>-<scope>-deployment-receipt-v1.json (falling back to global latest-<env>)."""
+    receipts_dir = resolve_home(home) / "receipts"
+    candidates = [
+        receipts_dir / f"latest-{env_name}-{scope}-deployment-receipt-v1.json",
+        receipts_dir / f"latest-{env_name}-deployment-receipt-v1.json",
+    ]
+    for latest_path in candidates:
+        if not latest_path.is_file() or latest_path.is_symlink():
+            continue
+        try:
+            data = json.loads(latest_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if isinstance(data, dict):
+            return data
+    return None
 
 
 def _probe_http_simple(url: str, timeout: float = 5.0) -> dict[str, Any]:
@@ -760,7 +829,7 @@ def execute_rollout_action(
     # Live execution path (--yes AND non-empty --reason verified above)
     rollback_mode: str | None = None
     scaled_down_slot: str | None = None
-    latest_receipt = _load_latest_deployment_receipt(home, env_name) if action == "rollback" else None
+    latest_receipt = _load_latest_deployment_receipt(home, env_name, scope=scope) if action == "rollback" else None
     latest_details = (latest_receipt.get("details") or {}) if isinstance(latest_receipt, dict) else {}
     latest_failed_same_scope = (
         isinstance(latest_receipt, dict)
@@ -796,17 +865,21 @@ def execute_rollout_action(
                 latest_failed_same_scope
                 and prev_apply_executed is True
                 and prev_cutover_completed is False
-                and previous_slot in ("blue", "green")
+                and previous_slot in ("blue", "green", "rolling")
                 and failed_target_slot in ("blue", "green")
                 and failed_target_slot != previous_slot
                 and (to_slot is None or to_slot == previous_slot)
             ):
-                # Blue/Green standby rollout failed BEFORE Service cutover: live Services still point to
-                # healthy `previous_slot`. Scale down the failed standby slot instead of flipping Services onto it!
+                # Blue/Green (or Live Rolling -> Blue/Green) standby rollout failed BEFORE Service cutover:
+                # live Services still point to healthy `previous_slot`. Scale down the failed standby slot
+                # instead of flipping Services onto it or running `rollout undo` on untouched Rolling pods!
                 rollback_mode = "standby_cleanup_pre_cutover"
                 scaled_down_slot = str(failed_target_slot)
                 target_slot = previous_slot
-                target_deployments = [f"{dep}-{previous_slot}" for dep in WORKLOAD_DEPLOYMENTS]
+                if previous_slot in ("blue", "green"):
+                    target_deployments = [f"{dep}-{previous_slot}" for dep in WORKLOAD_DEPLOYMENTS]
+                else:
+                    target_deployments = list(WORKLOAD_DEPLOYMENTS)
             elif resolved_to_slot is None and previous_slot in ("blue", "green"):
                 target_slot = "green" if previous_slot == "blue" else "blue"
                 target_deployments = [f"{dep}-{target_slot}" for dep in WORKLOAD_DEPLOYMENTS]

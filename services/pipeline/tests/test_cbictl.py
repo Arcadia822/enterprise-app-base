@@ -953,16 +953,25 @@ class TestCbictlAndOpsDeliverables(unittest.TestCase):
             self.assertEqual(live_res.returncode, 0, live_res.stderr)
             self.assertNotIn("very-sensitive-session-secret-999999", live_res.stdout)
             calls = [json.loads(line) for line in klog.read_text(encoding="utf-8").splitlines()]
-            self.assertEqual(len(calls), 2)
+            self.assertEqual(len(calls), 3)
             # Verify --kubeconfig= and --context= hardening
             self.assertTrue(any(tok.startswith("--kubeconfig=") for tok in calls[0]["argv"]))
             self.assertTrue(any(tok.startswith("--context=") for tok in calls[0]["argv"]))
             for call in calls:
                 self.assertNotIn("very-sensitive-session-secret-999999", " ".join(call["argv"]))
+                self.assertNotIn("adminpass999", " ".join(call["argv"]))
             secret_doc = json.loads(calls[1]["stdin"])
             self.assertEqual(secret_doc["kind"], "Secret")
+            self.assertEqual(secret_doc["metadata"]["name"], "app-base-secrets")
             self.assertIn("CERBOS_ADMIN_PASS", secret_doc["stringData"])
             self.assertIn("REPORT_WEBHOOK_URL", secret_doc["stringData"])
+            # Privilege isolation: DB admin/migrator URLs must NEVER enter runtime app-base-secrets!
+            self.assertNotIn("CONTROL_PLANE_ADMIN_PG_URL", secret_doc["stringData"])
+            self.assertNotIn("MIGRATION_DATABASE_URL", secret_doc["stringData"])
+            admin_secret_doc = json.loads(calls[2]["stdin"])
+            self.assertEqual(admin_secret_doc["kind"], "Secret")
+            self.assertEqual(admin_secret_doc["metadata"]["name"], "app-base-db-admin")
+            self.assertIn("CONTROL_PLANE_ADMIN_PG_URL", admin_secret_doc["stringData"])
 
     def test_04_build_private_registry_allowlist_and_manifest_out(self) -> None:
         with tempfile.TemporaryDirectory() as raw_td:
@@ -1403,6 +1412,14 @@ class TestCbictlAndOpsDeliverables(unittest.TestCase):
         self.assertIn("MIGRATION_DATABASE_URL", main_cmd)
         self.assertEqual(init_c["env"][0]["valueFrom"]["secretKeyRef"]["name"], "app-base-db-admin")
         self.assertEqual(main_c["env"][0]["valueFrom"]["secretKeyRef"]["name"], "app-base-db-admin")
+        for c_env in (init_c["env"], main_c["env"]):
+            by_name = {e["name"]: e["valueFrom"]["secretKeyRef"] for e in c_env}
+            self.assertIn("CONTROL_PLANE_ADMIN_PG_URL", by_name)
+            self.assertIn("MIGRATION_DATABASE_URL", by_name)
+            self.assertEqual(by_name["CONTROL_PLANE_ADMIN_PG_URL"]["name"], "app-base-db-admin")
+            self.assertIs(by_name["CONTROL_PLANE_ADMIN_PG_URL"].get("optional"), True)
+            self.assertEqual(by_name["MIGRATION_DATABASE_URL"]["name"], "app-base-db-admin")
+            self.assertIs(by_name["MIGRATION_DATABASE_URL"].get("optional"), True)
         self.assertEqual(pod_spec["volumes"][0]["persistentVolumeClaim"]["claimName"], "app-base-pg-backups")
         grants_sql = (REPO_ROOT / "db" / "domain-migrations" / "0002_domain_triples_grants.sql").read_text(encoding="utf-8")
         self.assertIn("GRANT USAGE ON SCHEMA domain_oltp TO app_domain_rw", grants_sql)
@@ -1747,14 +1764,51 @@ class TestCbictlAndOpsDeliverables(unittest.TestCase):
                 )
                 self.assertEqual(etl_rb.returncode, 2, f"Expected exit 2 for etl rollback: {etl_rb.stdout} {etl_rb.stderr}")
 
-            # 2) _load_latest_build_images without build manifest includes all 4 components
+            # 2) _load_latest_build_images includes all 4 components both without manifest AND after single-component build
             sys.path.insert(0, str(REPO_ROOT / "scripts" / "cbictl-lib"))
             from k8s import _load_latest_build_images
 
             fallback_imgs = _load_latest_build_images(home, "preview", "registry.example.internal", "app-base", None)
             self.assertEqual([i["component"] for i in fallback_imgs], ["api", "web", "pipeline", "status-page"])
 
-            # 3) Blue/Green pre-cutover failure: upgrade to green fails during rollout status before Service patch
+            # Single-component build manifest (api only) must still backfill pipeline/web/status-page with explicit --image-tag!
+            (home / "builds").mkdir(parents=True, exist_ok=True)
+            (home / "builds" / "latest-preview.json").write_text(
+                json.dumps(
+                    {
+                        "components": [
+                            {
+                                "component": "api",
+                                "image": "registry.example.internal/app-base/api:preview-api1",
+                                "tag": "preview-api1",
+                                "digest": SAMPLE_DIGEST_API,
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            backfilled = _load_latest_build_images(home, "preview", "registry.example.internal", "app-base", "v1.2.3")
+            self.assertEqual([i["component"] for i in backfilled], ["api", "web", "pipeline", "status-page"])
+            pipe_entry = next(i for i in backfilled if i["component"] == "pipeline")
+            self.assertEqual(pipe_entry["tag"], "v1.2.3")
+            etl_pin_td = td / "etl_pin"
+            etl_pin_td.mkdir()
+            etl_pin_kubectl, etl_pin_log = _make_stub_kubectl(etl_pin_td)
+            etl_pin_res = self._run_cli(
+                ["--env", "preview", "deploy", "--scope", "etl", "--image-tag", "v1.2.3", "--yes", "--reason", "pin etl", "--json"],
+                home=home,
+                extra_env={"CBICTL_KUBECTL_BIN": str(etl_pin_kubectl)},
+            )
+            self.assertEqual(etl_pin_res.returncode, 0, etl_pin_res.stderr)
+            etl_apply = next(
+                e for e in (json.loads(l) for l in etl_pin_log.read_text(encoding="utf-8").splitlines())
+                if "apply" in e["argv"] and "-k" in e["argv"]
+            )
+            self.assertIn("name: registry.example.internal/app-base/pipeline", etl_apply["staged_kustomization"])
+            self.assertIn('newTag: "v1.2.3"', etl_apply["staged_kustomization"])
+
+            # 3) Blue/Green pre-cutover failure + cross-scope receipt isolation
             bg_td = td / "bg_pre_cutover"
             bg_td.mkdir()
             bg_kubectl, bg_log = _make_stub_kubectl(
@@ -1768,12 +1822,20 @@ class TestCbictlAndOpsDeliverables(unittest.TestCase):
                 extra_env={"CBICTL_KUBECTL_BIN": str(bg_kubectl), **pg_env},
             )
             self.assertEqual(failed_up.returncode, 1)
-            latest_rec = json.loads((home / "receipts" / "latest-preview-deployment-receipt-v1.json").read_text(encoding="utf-8"))
+            latest_rec = json.loads((home / "receipts" / "latest-preview-app-deployment-receipt-v1.json").read_text(encoding="utf-8"))
             self.assertEqual(latest_rec["outcome"], "failed")
             self.assertTrue(latest_rec["details"]["apply_executed"])
             self.assertFalse(latest_rec["details"]["cutover_completed"])
 
-            # Subsequent rollback MUST scale down broken standby green instead of flipping Services onto green!
+            # Run an intervening --scope status deploy; per-scope receipts must prevent clobbering failed --scope app!
+            st_inter = self._run_cli(
+                ["--env", "preview", "deploy", "--scope", "status", "--yes", "--reason", "intervening status", "--json"],
+                home=home,
+                extra_env={"CBICTL_KUBECTL_BIN": str(bg_kubectl)},
+            )
+            self.assertEqual(st_inter.returncode, 0, st_inter.stderr)
+
+            # Subsequent rollback --scope app MUST still scale down broken standby green instead of flipping Services onto green!
             bg_log.unlink(missing_ok=True)
             safe_rb = self._run_cli(
                 ["--env", "preview", "rollback", "--yes", "--reason", "auto rollback pre-cutover", "--json"],
@@ -1789,6 +1851,40 @@ class TestCbictlAndOpsDeliverables(unittest.TestCase):
             self.assertFalse(any("patch" in argv and "service" in argv for argv in rb_calls), "Must NOT flip Services onto broken standby!")
             self.assertTrue(any("scale" in argv and "deployment/app-base-api-green" in argv and "--replicas=0" in argv for argv in rb_calls))
             self.assertTrue(any("scale" in argv and "deployment/app-base-web-green" in argv and "--replicas=0" in argv for argv in rb_calls))
+
+            # 3b) Live Rolling -> Blue/Green pre-cutover failure: rollback scales down broken green & skips rollout undo!
+            r2bg_home = td / "r2bg-home"
+            r2bg_env_file = self._write_env_file(td, base_url=srv.base_url, extra_lines=["CBI_STRATEGY=rolling"])
+            self.assertEqual(self._run_cli(["env", "create", "--env", "preview", "--file", str(r2bg_env_file)], home=r2bg_home).returncode, 0)
+            r2bg_td = td / "r2bg_pre_cutover"
+            r2bg_td.mkdir()
+            r2bg_kubectl, r2bg_log = _make_stub_kubectl(
+                r2bg_td,
+                active_slot=None,
+                fail_rollout_status_target="deployment/app-base-api-green",
+            )
+            r2bg_fail = self._run_cli(
+                ["--env", "preview", "upgrade", "--to-slot", "green", "--yes", "--reason", "rolling to green fail", "--json"],
+                home=r2bg_home,
+                extra_env={"CBICTL_KUBECTL_BIN": str(r2bg_kubectl), **pg_env},
+            )
+            self.assertEqual(r2bg_fail.returncode, 1)
+            r2bg_log.unlink(missing_ok=True)
+            r2bg_rb = self._run_cli(
+                ["--env", "preview", "rollback", "--yes", "--reason", "cleanup failed green from rolling", "--json"],
+                home=r2bg_home,
+                extra_env={"CBICTL_KUBECTL_BIN": str(r2bg_kubectl), **pg_env},
+            )
+            self.assertEqual(r2bg_rb.returncode, 0, r2bg_rb.stderr)
+            r2bg_obj = json.loads(r2bg_rb.stdout)
+            self.assertEqual(r2bg_obj["slot"], "rolling")
+            self.assertEqual(r2bg_obj["details"]["rollback_mode"], "standby_cleanup_pre_cutover")
+            self.assertEqual(r2bg_obj["details"]["scaled_down_slot"], "green")
+            r2bg_calls = [json.loads(l)["argv"] for l in r2bg_log.read_text(encoding="utf-8").splitlines()]
+            self.assertFalse(any("undo" in argv for argv in r2bg_calls), "Must NOT rollout undo healthy rolling pods!")
+            self.assertFalse(any("patch" in argv and "service" in argv for argv in r2bg_calls))
+            self.assertTrue(any("scale" in argv and "deployment/app-base-api-green" in argv and "--replicas=0" in argv for argv in r2bg_calls))
+            self.assertTrue(any("scale" in argv and "deployment/app-base-web-green" in argv and "--replicas=0" in argv for argv in r2bg_calls))
 
             # 4) Rolling pre-apply failure: upgrade fails during DB migration BEFORE kubectl apply -k
             roll_home = td / "roll-home"
@@ -1838,7 +1934,8 @@ class TestCbictlAndOpsDeliverables(unittest.TestCase):
         self.assertIn("ops@example.com", scrubbed_url)
 
         # 2) CARBON-S2-023: RegistryV2Client refuses https -> http auth downgrade (Location, realm, and 3xx redirect)
-        https_client = RegistryV2Client("https://registry.example.internal/app-base", username="robot", password="secret")
+        https_client = RegistryV2Client("HTTPS://registry.example.internal/app-base", username="robot", password="secret")
+        self.assertEqual(https_client.scheme, "https")
         with self.assertRaises(OperationalError):
             https_client.request("PUT", "http://registry.example.internal/v2/app-base/api/blobs/uploads/1")
         with self.assertRaises(OperationalError):

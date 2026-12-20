@@ -119,6 +119,10 @@ def write_deployment_receipt(
     atomic_write_json(target, persisted, mode=0o600, chmod_parent=True)
     latest_path = receipts_dir / f"latest-{env_name}-deployment-receipt-v1.json"
     atomic_write_json(latest_path, persisted, mode=0o600, chmod_parent=True)
+    scope = str((receipt.get("details") or {}).get("scope") or "app")
+    if scope in ("app", "status", "etl"):
+        scoped_latest = receipts_dir / f"latest-{env_name}-{scope}-deployment-receipt-v1.json"
+        atomic_write_json(scoped_latest, persisted, mode=0o600, chmod_parent=True)
 
     if receipt_out is not None:
         # Reject symlinks BEFORE resolving and never clobber existing parent dir mode (e.g. /tmp).

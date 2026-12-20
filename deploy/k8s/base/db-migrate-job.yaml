@@ -71,6 +71,13 @@ spec:
                 secretKeyRef:
                   name: app-base-db-admin
                   key: CONTROL_PLANE_ADMIN_PG_URL
+                  optional: true
+            - name: MIGRATION_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: app-base-db-admin
+                  key: MIGRATION_DATABASE_URL
+                  optional: true
           resources:
             requests:
               cpu: 100m
@@ -133,6 +140,13 @@ spec:
                 secretKeyRef:
                   name: app-base-db-admin
                   key: CONTROL_PLANE_ADMIN_PG_URL
+                  optional: true
+            - name: MIGRATION_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: app-base-db-admin
+                  key: MIGRATION_DATABASE_URL
+                  optional: true
           resources:
             requests:
               cpu: 100m
