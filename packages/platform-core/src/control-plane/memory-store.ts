@@ -564,6 +564,7 @@ export class InMemoryControlPlaneStore implements ControlPlaneStore {
       ...this.securityEpoch,
       mcpEnabled: nextMcpEnabled,
       killSwitchActive: false,
+      sessionRevision: (this.securityEpoch.sessionRevision ?? 1) + 1,
       triggeredBy: input.actorUserId,
       reason,
       updatedAt: nowIso,
@@ -820,7 +821,11 @@ export class InMemoryControlPlaneStore implements ControlPlaneStore {
   ): Promise<number> {
     let count = 0;
     for (const [sessionId, session] of this.sessions.entries()) {
-      if (session.userId === userId && session.status === 'active') {
+      if (
+        session.userId === userId &&
+        session.status === 'active' &&
+        session.permVersion <= patch.permVersion
+      ) {
         const updatedUser = applySessionUserPatch(session.user, patch);
         this.sessions.set(sessionId, {
           ...session,

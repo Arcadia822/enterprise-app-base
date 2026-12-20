@@ -36,6 +36,7 @@ import {
 import {
   compileGenericDataSourcePermissionsWhere,
   filterRowsWithGenericDataSourcePermissions,
+  resolveMatchingCatalogDataSources,
 } from '../permissions/index.ts';
 import {
   adaptCerbosServiceToPdp,
@@ -129,7 +130,8 @@ function needsMcpV3FallbackRls(input: {
 
 export function findMatchingMcpDataSources(
   tool: Pick<DomainMcpToolDef, 'dataSourceKey' | 'sliceName' | 'targetKind'>,
-  domainExtension: Pick<ApiDomainExtension, 'permissionsCatalog'>,
+  domainExtension: Pick<ApiDomainExtension, 'permissionsCatalog'> &
+    Partial<Pick<ApiDomainExtension, 'dataSourceCatalog'>>,
 ): readonly DomainPermissionDataSourceMeta[] {
   const dataSources = domainExtension.permissionsCatalog?.dataSources;
   if (!dataSources || dataSources.length === 0) {
@@ -142,21 +144,22 @@ export function findMatchingMcpDataSources(
       return [byKey];
     }
   }
-  if (tool.sliceName) {
-    const bySlice = dataSources.filter((ds) => ds.sliceNames?.includes(tool.sliceName!));
-    if (bySlice.length > 0) {
-      return bySlice;
-    }
+  if (!tool.sliceName && !tool.targetKind) {
+    return [];
   }
-  if (tool.targetKind) {
-    return dataSources.filter((ds) => ds.targetKinds?.includes(tool.targetKind!));
-  }
-  return [];
+  return resolveMatchingCatalogDataSources({
+    catalog: domainExtension.permissionsCatalog,
+    dataSourceCatalog: domainExtension.dataSourceCatalog,
+    ...(tool.sliceName !== undefined ? { sliceName: tool.sliceName } : {}),
+    ...(tool.targetKind !== undefined ? { targetKind: tool.targetKind } : {}),
+    layer: 'layer2_row',
+  });
 }
 
 export function findMatchingMcpDataSource(
   tool: Pick<DomainMcpToolDef, 'dataSourceKey' | 'sliceName' | 'targetKind'>,
-  domainExtension: Pick<ApiDomainExtension, 'permissionsCatalog'>,
+  domainExtension: Pick<ApiDomainExtension, 'permissionsCatalog'> &
+    Partial<Pick<ApiDomainExtension, 'dataSourceCatalog'>>,
 ): DomainPermissionDataSourceMeta | undefined {
   return findMatchingMcpDataSources(tool, domainExtension)[0];
 }
@@ -200,9 +203,16 @@ function applySliceColumnPermissions(
   return projected;
 }
 
+function isEffectiveDataSourcePermDenied(
+  perm: EffectiveDataSourcePermission | undefined,
+): boolean {
+  return !perm || perm.allowed !== true || perm.enabled === false || perm.mode === 'denied';
+}
+
 export function isMcpToolDataSourceDenied(
   tool: Pick<DomainMcpToolDef, 'dataSourceKey' | 'sliceName' | 'targetKind'>,
-  domainExtension: Pick<ApiDomainExtension, 'permissionsCatalog'>,
+  domainExtension: Pick<ApiDomainExtension, 'permissionsCatalog'> &
+    Partial<Pick<ApiDomainExtension, 'dataSourceCatalog'>>,
   principal: CerbosPrincipal,
 ): boolean {
   const isAdmin = principal.roles.includes('platform_admin');
@@ -214,13 +224,13 @@ export function isMcpToolDataSourceDenied(
     return false;
   }
   const trimmedKey = typeof tool.dataSourceKey === 'string' ? tool.dataSourceKey.trim() : '';
-  if (trimmedKey && dsPerms[trimmedKey]?.allowed === false) {
+  if (trimmedKey && isEffectiveDataSourcePermDenied(dsPerms[trimmedKey])) {
     return true;
   }
   const matchedSources = findMatchingMcpDataSources(tool, domainExtension);
   return (
     matchedSources.length > 0 &&
-    matchedSources.every((ds) => dsPerms[ds.key]?.allowed === false)
+    matchedSources.every((ds) => isEffectiveDataSourcePermDenied(dsPerms[ds.key]))
   );
 }
 

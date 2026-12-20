@@ -3161,10 +3161,12 @@ export function createPlatformServerRuntime(options: PlatformServerOptions) {
         }
         await pointerAdapter.hydrate(domainExtension.domainId);
         await readActivePointer();
+        const startupEpoch = await controlPlaneStore.getSecurityEpoch();
         const storedPolicies = await controlPlaneStore.listPolicies();
         if (storedPolicies.length > 0 && isInProcessDeclarativePolicyEngine(cerbosService)) {
           await cerbosService.upsertPolicies(storedPolicies.map((p) => p.policy));
         }
+        hydratedPolicyRevision = startupEpoch.policyRevision;
       })().catch((err) => {
         hydratePromise = null;
         throw err;
@@ -3182,7 +3184,7 @@ export function createPlatformServerRuntime(options: PlatformServerOptions) {
         sessionBridge.applyKillSwitchState(epochState);
       }
       if (epochState.policyRevision !== sessionBridge.policyRevision) {
-        sessionBridge.setPolicyRevision(epochState.policyRevision);
+        sessionBridge.applyRemotePolicyRevision(epochState.policyRevision);
       }
       return;
     }
@@ -3198,29 +3200,44 @@ export function createPlatformServerRuntime(options: PlatformServerOptions) {
     }
   }
 
+  let hydratedPolicyRevision = 0;
   let sessionRehydratePromise: Promise<void> | null = null;
   let orgRehydratePromise: Promise<void> | null = null;
+  let policyRehydratePromise: Promise<void> | null = null;
+
+  async function reloadDeclarativePoliciesFromControlPlane(): Promise<void> {
+    const epochBefore = await controlPlaneStore.getSecurityEpoch();
+    if (isInProcessDeclarativePolicyEngine(cerbosService)) {
+      const storedPolicies = await controlPlaneStore.listPolicies();
+      cerbosService.replacePolicies(initialPolicies);
+      if (storedPolicies.length > 0) {
+        await cerbosService.upsertPolicies(storedPolicies.map((p) => p.policy));
+      }
+    }
+    hydratedPolicyRevision = epochBefore.policyRevision;
+    clearPrunedSliceCache();
+  }
 
   async function syncControlPlaneEpoch(): Promise<SecurityEpochState> {
     await ensureHydrated();
     let epochState = await controlPlaneStore.getSecurityEpoch();
-    applyEpochToSessionStore(epochState);
 
+    // Evict stale L1 session cache BEFORE applying epoch/policy revision so passive replicas
+    // never reuse pre-revocation or pre-demotion cached sessions (O(1) invalidation + per-session hydration).
     const remoteSessionRevision = epochState.sessionRevision ?? 1;
     if (sessionBridge && remoteSessionRevision > sessionBridge.hydratedSessionRevision) {
       if (!sessionRehydratePromise) {
         sessionRehydratePromise = sessionBridge
-          .hydrate()
-          .then(() => undefined)
+          .invalidateCacheForRevision(remoteSessionRevision)
           .finally(() => {
             sessionRehydratePromise = null;
           });
       }
       await sessionRehydratePromise;
       epochState = await controlPlaneStore.getSecurityEpoch();
-      applyEpochToSessionStore(epochState);
-      if ((epochState.sessionRevision ?? 1) > sessionBridge.hydratedSessionRevision) {
-        await sessionBridge.hydrate();
+      const latestSessionRevision = epochState.sessionRevision ?? 1;
+      if (latestSessionRevision > sessionBridge.hydratedSessionRevision) {
+        await sessionBridge.invalidateCacheForRevision(latestSessionRevision);
       }
     }
 
@@ -3243,9 +3260,23 @@ export function createPlatformServerRuntime(options: PlatformServerOptions) {
         clearPrunedSliceCache();
       }
       epochState = latestEpoch;
-      applyEpochToSessionStore(epochState);
     }
 
+    if (epochState.policyRevision > hydratedPolicyRevision) {
+      if (!policyRehydratePromise) {
+        policyRehydratePromise = reloadDeclarativePoliciesFromControlPlane().finally(() => {
+          policyRehydratePromise = null;
+        });
+      }
+      await policyRehydratePromise;
+      const latestEpoch = await controlPlaneStore.getSecurityEpoch();
+      if (latestEpoch.policyRevision > hydratedPolicyRevision) {
+        await reloadDeclarativePoliciesFromControlPlane();
+      }
+      epochState = latestEpoch;
+    }
+
+    applyEpochToSessionStore(epochState);
     return epochState;
   }
 

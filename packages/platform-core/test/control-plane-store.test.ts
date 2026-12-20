@@ -303,6 +303,7 @@ class MockPgPoolLike implements PgPoolLike {
         ...state.securityEpoch,
         mcp_enabled: Boolean(params[0]),
         kill_switch_active: false,
+        session_revision: state.securityEpoch.session_revision + 1,
         triggered_by: params[1] as string | null,
         reason: params[2] as string | null,
         updated_at: this.nextIso(),
@@ -347,11 +348,11 @@ class MockPgPoolLike implements PgPoolLike {
       return { rows: [{ ...state.securityEpoch }] as unknown as Row[], rowCount: 1 };
     }
 
-    if (norm.startsWith('DELETE FROM auth.auth_oauth_transaction WHERE expires_at <= $1::timestamptz')) {
+    if (norm.startsWith('DELETE FROM auth.auth_oauth_transaction WHERE state IN (')) {
       const cutoffMs = Date.parse(String(params[0]));
       let count = 0;
       for (const [k, row] of state.oauthTransactions.entries()) {
-        if (Date.parse(String(row.expires_at)) <= cutoffMs) {
+        if (Date.parse(String(row.expires_at)) <= cutoffMs && count < 64) {
           state.oauthTransactions.delete(k);
           count += 1;
         }

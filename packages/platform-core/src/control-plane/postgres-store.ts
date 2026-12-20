@@ -1175,6 +1175,7 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
              kill_switch_active = FALSE,
              triggered_by = $2,
              reason = $3,
+             session_revision = session_revision + 1,
              updated_at = now()
          WHERE id = 1
          RETURNING global_epoch, mcp_enabled, kill_switch_active, policy_revision, session_revision, org_revision, triggered_by, reason, updated_at;`,
@@ -1678,7 +1679,7 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
            SET user_snapshot_json = $2::jsonb,
                perm_version = $3,
                perm_hash = $4
-           WHERE session_id = $1 AND status = 'active';`,
+           WHERE session_id = $1 AND status = 'active' AND perm_version <= $3;`,
           [row.session_id, JSON.stringify(nextUser), patch.permVersion, permHash],
         );
         updated += updateRes.rowCount;
@@ -1762,7 +1763,14 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
     await this.pool.withTransaction(async (tx) => {
       await tx.query(
         `DELETE FROM auth.auth_oauth_transaction
-         WHERE expires_at <= $1::timestamptz;`,
+         WHERE state IN (
+           SELECT state
+           FROM auth.auth_oauth_transaction
+           WHERE expires_at <= $1::timestamptz
+           ORDER BY expires_at ASC
+           LIMIT 64
+           FOR UPDATE SKIP LOCKED
+         );`,
         [new Date(nowMs).toISOString()],
       );
       await tx.query(

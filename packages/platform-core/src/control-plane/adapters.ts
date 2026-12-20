@@ -126,6 +126,7 @@ export class ControlPlaneSessionStoreBridge implements SessionStore {
   private killSwitchActiveValue = false;
   private hydratedSessionRevisionValue = 0;
   private writeEpoch = 0;
+  private readonly pendingLocalRevocations = new Set<string>();
   private readonly sessions = new Map<string, PlatformSession>();
   // Kept separate from PlatformSession so upstream secrets are never serialized in session views.
   private readonly upstreamVault = new Map<string, UpstreamTokenRecord>();
@@ -150,9 +151,27 @@ export class ControlPlaneSessionStoreBridge implements SessionStore {
     return this.hydratedSessionRevisionValue;
   }
 
+  async invalidateCacheForRevision(remoteSessionRevision: number): Promise<void> {
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      await this.flush();
+      const startWriteEpoch = this.writeEpoch;
+      if (this.writeEpoch !== startWriteEpoch) {
+        continue;
+      }
+      this.sessions.clear();
+      this.upstreamVault.clear();
+      this.pendingLocalRevocations.clear();
+      this.hydratedSessionRevisionValue = Math.max(
+        this.hydratedSessionRevisionValue,
+        remoteSessionRevision,
+      );
+      return;
+    }
+  }
+
   async hydrate(): Promise<SecurityEpochState> {
     let lastEpochState!: SecurityEpochState;
-    for (let attempt = 0; attempt < 3; attempt += 1) {
+    for (let attempt = 0; attempt < 4; attempt += 1) {
       await this.flush();
       const startWriteEpoch = this.writeEpoch;
       // Read epoch BEFORE listing active sessions so any concurrent commit after
@@ -166,11 +185,27 @@ export class ControlPlaneSessionStoreBridge implements SessionStore {
       const nextSecurityEpoch = Math.max(this.securityEpochValue, epochState.globalEpoch);
       const nextPolicyRevision = Math.max(this.policyRevisionValue, epochState.policyRevision);
 
+      const eligible: PersistedSessionRecord[] = [];
       for (const persisted of activeSessions) {
         if (persisted.status !== 'active' || persisted.securityEpoch < nextSecurityEpoch) {
           continue;
         }
-        if (epochState.killSwitchActive && !persisted.user.roles.includes('platform_admin')) {
+        if (this.pendingLocalRevocations.has(persisted.sessionId)) {
+          continue;
+        }
+        eligible.push(persisted);
+      }
+
+      const tokenEntries = await Promise.all(
+        eligible.map(async (persisted) => {
+          const tokens = await this.controlPlane.getUpstreamTokens(persisted.sessionId);
+          return [persisted.sessionId, tokens] as const;
+        }),
+      );
+      const tokensBySessionId = new Map(tokenEntries);
+
+      for (const persisted of eligible) {
+        if (this.pendingLocalRevocations.has(persisted.sessionId)) {
           continue;
         }
         const platformSession = toPlatformSession(persisted);
@@ -179,13 +214,15 @@ export class ControlPlaneSessionStoreBridge implements SessionStore {
           nextPolicyRevision,
         );
         nextSessions.set(persisted.sessionId, platformSession);
-        const tokens = await this.controlPlane.getUpstreamTokens(persisted.sessionId);
+        const tokens = tokensBySessionId.get(persisted.sessionId);
         if (tokens) {
           nextUpstreamVault.set(persisted.sessionId, { ...tokens });
         }
       }
 
-      if (this.writeEpoch !== startWriteEpoch && attempt < 2) {
+      lastEpochState = epochState;
+      if (this.writeEpoch !== startWriteEpoch) {
+        // Never overwrite dirty local state or resurrect an in-flight local revocation.
         continue;
       }
 
@@ -197,11 +234,11 @@ export class ControlPlaneSessionStoreBridge implements SessionStore {
       for (const [sid, tokens] of nextUpstreamVault.entries()) {
         this.upstreamVault.set(sid, tokens);
       }
+      this.pendingLocalRevocations.clear();
       this.securityEpochValue = nextSecurityEpoch;
       this.policyRevisionValue = nextPolicyRevision;
       this.killSwitchActiveValue = epochState.killSwitchActive;
       this.hydratedSessionRevisionValue = epochState.sessionRevision ?? 1;
-      lastEpochState = epochState;
       break;
     }
 
@@ -213,7 +250,7 @@ export class ControlPlaneSessionStoreBridge implements SessionStore {
     if (
       persisted.status !== 'active' ||
       persisted.securityEpoch < this.securityEpochValue ||
-      (this.killSwitchActiveValue && !persisted.user.roles.includes('platform_admin'))
+      this.pendingLocalRevocations.has(persisted.sessionId)
     ) {
       platformSession.status = 'revoked';
       this.upstreamVault.delete(persisted.sessionId);
@@ -266,11 +303,34 @@ export class ControlPlaneSessionStoreBridge implements SessionStore {
     this.policyRevisionValue = Math.max(this.policyRevisionValue, state.policyRevision);
     this.killSwitchActiveValue = state.killSwitchActive;
     for (const [sessionId, session] of this.sessions.entries()) {
-      if (state.killSwitchActive || session.securityEpoch < this.securityEpochValue) {
+      // Only mark pre-epoch sessions revoked; active current-epoch sessions created during
+      // an active kill switch (e.g. RBAC-assigned platform_admin) are evaluated by route auth
+      // with full RBAC admin awareness rather than poisoned in-memory as revoked.
+      if (session.securityEpoch < this.securityEpochValue) {
         session.status = 'revoked';
         this.upstreamVault.delete(sessionId);
       }
     }
+  }
+
+  /**
+   * Passively applies a remote `policy_revision` observed from the control plane onto in-memory
+   * cached sessions without enqueueing write-back `syncUserSessions` mutations to PostgreSQL.
+   */
+  applyRemotePolicyRevision(revision: number): number {
+    if (!Number.isInteger(revision) || revision <= 0) {
+      throw new Error('policyRevision must be a positive integer');
+    }
+    if (revision <= this.policyRevisionValue) {
+      return this.policyRevisionValue;
+    }
+    this.policyRevisionValue = revision;
+    for (const session of this.sessions.values()) {
+      if (session.status === 'active') {
+        session.permHash = computeUserPermHash(session.user, this.policyRevisionValue);
+      }
+    }
+    return this.policyRevisionValue;
   }
 
   bumpSecurityEpoch(): number {
@@ -292,10 +352,20 @@ export class ControlPlaneSessionStoreBridge implements SessionStore {
     }
     this.writeQueue.enqueue(async () => {
       const remoteSessions = await this.controlPlane.listActiveSessions();
-      const usersToSync = new Map<string, AuthUserIdentity>(localUpdates);
+      const usersToSync = new Map<string, AuthUserIdentity>();
+      // Prefer authoritative remote session snapshots so a stale local cache can never
+      // roll back newer roles/departments/permVersion in the control plane.
       for (const remote of remoteSessions) {
-        if (remote.status === 'active' && !usersToSync.has(remote.userId)) {
-          usersToSync.set(remote.userId, remote.user);
+        if (remote.status === 'active') {
+          const existing = usersToSync.get(remote.userId);
+          if (!existing || remote.user.permVersion >= existing.permVersion) {
+            usersToSync.set(remote.userId, remote.user);
+          }
+        }
+      }
+      for (const [userId, localUser] of localUpdates.entries()) {
+        if (!usersToSync.has(userId)) {
+          usersToSync.set(userId, localUser);
         }
       }
       for (const [userId, user] of usersToSync.entries()) {
@@ -323,6 +393,21 @@ export class ControlPlaneSessionStoreBridge implements SessionStore {
     return this.policyRevisionValue;
   }
 
+  private enqueueSessionWrite(op: () => Promise<void>): void {
+    this.writeEpoch += 1;
+    this.writeQueue.enqueue(async () => {
+      const revBefore = (await this.controlPlane.getSecurityEpoch()).sessionRevision ?? 1;
+      await op();
+      const revAfter = (await this.controlPlane.getSecurityEpoch()).sessionRevision ?? 1;
+      if (
+        revBefore === this.hydratedSessionRevisionValue &&
+        (revAfter === revBefore || revAfter === revBefore + 1)
+      ) {
+        this.hydratedSessionRevisionValue = revAfter;
+      }
+    });
+  }
+
   createSession(input: CreateSessionInput): PlatformSession {
     const nowMs = input.nowMs ?? Date.now();
     const sessionId = randomUUID();
@@ -345,9 +430,8 @@ export class ControlPlaneSessionStoreBridge implements SessionStore {
       expiresAtMs: nowMs + input.ttlMs,
     };
     this.sessions.set(sessionId, session);
-    this.writeEpoch += 1;
     const persisted = toPersistedSessionRecord(session);
-    this.writeQueue.enqueue(() => this.controlPlane.createSession(persisted));
+    this.enqueueSessionWrite(() => this.controlPlane.createSession(persisted));
     return session;
   }
 
@@ -362,8 +446,7 @@ export class ControlPlaneSessionStoreBridge implements SessionStore {
     }
     const nextExpiresAtMs = Math.max(session.expiresAtMs, expiresAtMs);
     session.expiresAtMs = nextExpiresAtMs;
-    this.writeEpoch += 1;
-    this.writeQueue.enqueue(async () => {
+    this.enqueueSessionWrite(async () => {
       await this.controlPlane.extendSession(sessionId, nextExpiresAtMs);
     });
     return true;
@@ -382,30 +465,36 @@ export class ControlPlaneSessionStoreBridge implements SessionStore {
   revokeSession(sessionId: string, reason?: string): boolean {
     this.upstreamVault.delete(sessionId);
     const session = this.sessions.get(sessionId);
-    this.writeEpoch += 1;
+    this.pendingLocalRevocations.add(sessionId);
     if (session) {
       session.status = 'revoked';
     }
     // Always propagate to controlPlane so sessions created on sibling instances are revoked too.
-    this.writeQueue.enqueue(async () => {
+    this.enqueueSessionWrite(async () => {
       await this.controlPlane.revokeSession(sessionId, reason);
+      this.pendingLocalRevocations.delete(sessionId);
     });
     return Boolean(session);
   }
 
   revokeUserSessions(userId: string): number {
     let count = 0;
+    const revokedIds: string[] = [];
     for (const [sessionId, session] of this.sessions.entries()) {
       if (session.user.userId === userId && session.status !== 'revoked') {
         session.status = 'revoked';
         this.upstreamVault.delete(sessionId);
+        this.pendingLocalRevocations.add(sessionId);
+        revokedIds.push(sessionId);
         count += 1;
       }
     }
-    this.writeEpoch += 1;
     // Always propagate to controlPlane so unhydrated/other-instance sessions (WEB and MCP) are revoked.
-    this.writeQueue.enqueue(async () => {
+    this.enqueueSessionWrite(async () => {
       await this.controlPlane.revokeUserSessions(userId);
+      for (const sid of revokedIds) {
+        this.pendingLocalRevocations.delete(sid);
+      }
     });
     return count;
   }
@@ -425,8 +514,7 @@ export class ControlPlaneSessionStoreBridge implements SessionStore {
       }
     }
     // Always propagate to controlPlane so unhydrated/multi-instance sessions stay in sync.
-    this.writeEpoch += 1;
-    this.writeQueue.enqueue(async () => {
+    this.enqueueSessionWrite(async () => {
       let resolvedPermHash = latestPermHash;
       if (!resolvedPermHash) {
         const remote = (await this.controlPlane.listActiveSessions()).find(
@@ -456,8 +544,7 @@ export class ControlPlaneSessionStoreBridge implements SessionStore {
     }
     const cloned = { ...record };
     this.upstreamVault.set(sessionId, cloned);
-    this.writeEpoch += 1;
-    this.writeQueue.enqueue(() => this.controlPlane.setUpstreamTokens(sessionId, cloned));
+    this.enqueueSessionWrite(() => this.controlPlane.setUpstreamTokens(sessionId, cloned));
   }
 
   getUpstreamTokens(sessionId: string): UpstreamTokenRecord | null {
@@ -494,8 +581,7 @@ export class ControlPlaneSessionStoreBridge implements SessionStore {
       tokenVersion: nextVersion,
     };
     this.upstreamVault.set(sessionId, updatedRecord);
-    this.writeEpoch += 1;
-    this.writeQueue.enqueue(async () => {
+    this.enqueueSessionWrite(async () => {
       const swapped = await this.controlPlane.compareAndSwapUpstreamTokens(
         sessionId,
         expectedVersion,

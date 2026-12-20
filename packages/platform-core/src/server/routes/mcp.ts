@@ -945,10 +945,19 @@ export async function handleMcpRoutes(input: PlatformRouteRequest): Promise<bool
         } else {
           const parsedRefresh = parseCompositeRefreshToken(bodyToken);
           if (parsedRefresh) {
-            const candidate = sessionStore.getSession(parsedRefresh.sessionId);
-            const upstream = candidate
+            let candidate = sessionStore.getSession(parsedRefresh.sessionId);
+            if (!candidate && sessionBridge) {
+              candidate = await sessionBridge.hydrateSessionFromControlPlane(
+                parsedRefresh.sessionId,
+              );
+            }
+            let upstream = candidate
               ? sessionStore.getUpstreamTokens(parsedRefresh.sessionId)
               : null;
+            if (candidate && !upstream && sessionBridge) {
+              await sessionBridge.hydrateSessionFromControlPlane(parsedRefresh.sessionId);
+              upstream = sessionStore.getUpstreamTokens(parsedRefresh.sessionId);
+            }
             const meta = upstream ? parseMcpClientMetadata(upstream.accessToken) : null;
             if (
               candidate &&
@@ -997,11 +1006,41 @@ export async function handleMcpRoutes(input: PlatformRouteRequest): Promise<bool
         return;
       }
 
-      const mcpAuth = authenticateMcpRequest(req, {
+      let mcpAuth = authenticateMcpRequest(req, {
         sessionStore,
         sessionSecret: authConfig.sessionSecret,
         nowMs: nowMs(),
       });
+      if (!mcpAuth.ok && mcpAuth.statusCode === 401 && sessionBridge && typeof req.headers.authorization === 'string') {
+        const bearerMatch = /^Bearer\s+(\S+)$/i.exec(req.headers.authorization.trim());
+        if (bearerMatch?.[1]) {
+          const verifiedMcp = verifyMcpJwt(
+            bearerMatch[1],
+            authConfig.sessionSecret,
+            Math.floor(nowMs() / 1000),
+          );
+          if (verifiedMcp.ok) {
+            const claims = verifiedMcp.claims;
+            const persisted = await controlPlaneStore.getSession(claims.sid);
+            if (
+              persisted &&
+              persisted.clientType === 'MCP' &&
+              persisted.userId === claims.sub &&
+              (persisted.deviceCodeId ?? '') === claims.dcid &&
+              persisted.status === 'active' &&
+              persisted.securityEpoch === sessionStore.currentSecurityEpoch &&
+              persisted.expiresAtMs > nowMs()
+            ) {
+              await sessionBridge.hydrateSession(persisted);
+              mcpAuth = authenticateMcpRequest(req, {
+                sessionStore,
+                sessionSecret: authConfig.sessionSecret,
+                nowMs: nowMs(),
+              });
+            }
+          }
+        }
+      }
       if (!mcpAuth.ok) {
         sendAuthFailure(res, mcpAuth);
         return;

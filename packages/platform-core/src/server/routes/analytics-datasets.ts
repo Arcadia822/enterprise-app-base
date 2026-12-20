@@ -60,6 +60,7 @@ import {
   projectRowToAllowedColumns,
   resolveAllowedColumnsForSlice,
 } from '../../auth/data-source-expression.ts';
+import { resolveMatchingCatalogDataSources } from '../../permissions/index.ts';
 
 import {
   computeUserPermHash,
@@ -2306,11 +2307,17 @@ export async function handleAnalyticsDatasetRoutes(input: PlatformRouteRequest):
           return;
         }
 
-        const matchedDataSources = getPermissionsCatalog().dataSources.filter((ds) => {
-          if (sliceDesc && ds.sliceNames?.includes(sliceDesc.name)) {
-            return true;
-          }
-          return !sliceDesc && (ds.targetKinds?.includes(targetKind) ?? false);
+        const isEffectiveDataSourcePermDenied = (
+          perm: EffectiveDataSourcePermission | undefined,
+        ): boolean =>
+          !perm || perm.allowed !== true || perm.enabled === false || perm.mode === 'denied';
+
+        const matchedDataSources = resolveMatchingCatalogDataSources({
+          catalog: getPermissionsCatalog(),
+          dataSourceCatalog: domainExtension.dataSourceCatalog,
+          sliceName: sliceDesc?.name,
+          targetKind,
+          layer: 'layer2_row',
         });
         const activeDataSourceKey =
           matchedDataSources.length === 1 ? matchedDataSources[0]!.key : undefined;
@@ -2330,7 +2337,7 @@ export async function handleAnalyticsDatasetRoutes(input: PlatformRouteRequest):
         if (!isGuestCaller && !isAdminCaller && dsPerms && typeof dsPerms === 'object') {
           if (
             matchedDataSources.length > 0 &&
-            matchedDataSources.every((ds) => dsPerms[ds.key]?.allowed === false)
+            matchedDataSources.every((ds) => isEffectiveDataSourcePermDenied(dsPerms[ds.key]))
           ) {
             await auditLogger.logEvent({
               actorUserId: authed.session.user.userId,
@@ -2629,7 +2636,7 @@ export async function handleAnalyticsDatasetRoutes(input: PlatformRouteRequest):
                     !isGuestCaller &&
                     !isAdminCaller &&
                     dsPerms &&
-                    dsPerms[matchedDs.key]?.allowed === false
+                    isEffectiveDataSourcePermDenied(dsPerms[matchedDs.key])
                   ) {
                     continue;
                   }

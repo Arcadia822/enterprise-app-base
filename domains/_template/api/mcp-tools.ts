@@ -29,15 +29,9 @@ function matchesTemplateSyntheticScope(
   row: Record<string, unknown>,
   principal: McpToolExecutionContext['principal'],
 ): boolean {
-  const env = String(principal.attr.env ?? 'dev');
-  const isProdEnv = env === 'prod' || env === 'production';
   const hasOwnFlag = Object.hasOwn(row, 'is_synthetic') && typeof row.is_synthetic === 'boolean';
   if (!hasOwnFlag || typeof principal.attr.is_synthetic !== 'boolean') {
     return false;
-  }
-
-  if (!isProdEnv) {
-    return row.is_synthetic === true && principal.attr.is_synthetic === true;
   }
 
   return row.is_synthetic === principal.attr.is_synthetic;

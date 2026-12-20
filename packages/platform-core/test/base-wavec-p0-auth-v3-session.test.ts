@@ -224,6 +224,25 @@ class MultiReplicaMockPgPool implements PgPoolLike {
       this.epoch.updated_at = new Date().toISOString();
       return { rows: [{ ...this.epoch } as unknown as Row], rowCount: 1 };
     }
+    if (norm.startsWith('UPDATE auth.auth_security_epoch SET global_epoch = $1, mcp_enabled = $2')) {
+      this.epoch.global_epoch = Number(params[0]);
+      this.epoch.mcp_enabled = Boolean(params[1]);
+      this.epoch.kill_switch_active = true;
+      this.epoch.triggered_by = (params[2] as string | null) ?? null;
+      this.epoch.reason = (params[3] as string | null) ?? null;
+      this.epoch.session_revision += 1;
+      this.epoch.updated_at = new Date().toISOString();
+      return { rows: [{ ...this.epoch } as unknown as Row], rowCount: 1 };
+    }
+    if (norm.startsWith('UPDATE auth.auth_security_epoch SET mcp_enabled = $1, kill_switch_active = FALSE')) {
+      this.epoch.mcp_enabled = Boolean(params[0]);
+      this.epoch.kill_switch_active = false;
+      this.epoch.triggered_by = (params[1] as string | null) ?? null;
+      this.epoch.reason = (params[2] as string | null) ?? null;
+      this.epoch.session_revision += 1;
+      this.epoch.updated_at = new Date().toISOString();
+      return { rows: [{ ...this.epoch } as unknown as Row], rowCount: 1 };
+    }
 
     if (norm.startsWith('INSERT INTO auth.org_user')) {
       const userId = String(params[0]);
@@ -337,6 +356,39 @@ class MultiReplicaMockPgPool implements PgPoolLike {
       }
       return { rows: [], rowCount: count };
     }
+    if (norm.startsWith("UPDATE auth.auth_session SET status = 'revoked'") && norm.includes("WHERE status = 'active'")) {
+      let count = 0;
+      for (const row of this.sessions.values()) {
+        if (row.status === 'active') {
+          row.status = 'revoked';
+          row.upstream_tokens_enc = null;
+          row.revoked_at = new Date().toISOString();
+          row.revoke_reason = params[0] ?? null;
+          count += 1;
+        }
+      }
+      return { rows: [], rowCount: count };
+    }
+    if (norm.startsWith('SELECT session_id, user_snapshot_json FROM auth.auth_session WHERE user_id = $1')) {
+      const rows = Array.from(this.sessions.values())
+        .filter((s) => s.user_id === params[0] && s.status === 'active')
+        .map((s) => ({
+          session_id: s.session_id,
+          user_snapshot_json: structuredClone(s.user_snapshot_json),
+        }));
+      return { rows: rows as Row[], rowCount: rows.length };
+    }
+    if (norm.startsWith('UPDATE auth.auth_session SET user_snapshot_json = $2::jsonb')) {
+      const row = this.sessions.get(String(params[0]));
+      const nextPermVersion = Number(params[2]);
+      if (!row || row.status !== 'active' || Number(row.perm_version) > nextPermVersion) {
+        return { rows: [], rowCount: 0 };
+      }
+      row.user_snapshot_json = JSON.parse(String(params[1]));
+      row.perm_version = nextPermVersion;
+      row.perm_hash = params[3];
+      return { rows: [], rowCount: 1 };
+    }
     if (norm.startsWith('UPDATE auth.auth_session SET expires_at = GREATEST')) {
       const row = this.sessions.get(String(params[0]));
       if (!row || row.status !== 'active') return { rows: [], rowCount: 0 };
@@ -366,11 +418,11 @@ class MultiReplicaMockPgPool implements PgPoolLike {
       return { rows: [], rowCount: 1 };
     }
 
-    if (norm.startsWith('DELETE FROM auth.auth_oauth_transaction WHERE expires_at <= $1::timestamptz')) {
+    if (norm.startsWith('DELETE FROM auth.auth_oauth_transaction WHERE state IN (')) {
       const cutoff = Date.parse(String(params[0]));
       let count = 0;
       for (const [k, v] of this.oauthTransactions.entries()) {
-        if (Date.parse(String(v.expires_at)) <= cutoff) {
+        if (Date.parse(String(v.expires_at)) <= cutoff && count < 64) {
           this.oauthTransactions.delete(k);
           count += 1;
         }
@@ -438,6 +490,17 @@ class MultiReplicaMockPgPool implements PgPoolLike {
       found.approved_user_id = params[1];
       return { rows: [structuredClone(found) as unknown as Row], rowCount: 1 };
     }
+    if (norm.startsWith("UPDATE auth.auth_device_code SET status = 'EXPIRED'")) {
+      let count = 0;
+      for (const row of this.deviceCodes.values()) {
+        if (row.status === 'PENDING' || row.status === 'APPROVED') {
+          row.status = 'EXPIRED';
+          row.approved_user_id = null;
+          count += 1;
+        }
+      }
+      return { rows: [], rowCount: count };
+    }
     if (norm.startsWith("UPDATE auth.auth_device_code SET status = 'CONSUMED'")) {
       const found = this.deviceCodes.get(String(params[0]));
       if (!found) return { rows: [], rowCount: 0 };
@@ -465,10 +528,40 @@ class MultiReplicaMockPgPool implements PgPoolLike {
       return { rows: [structuredClone(entry) as unknown as Row], rowCount: 1 };
     }
 
+    if (norm.includes('FROM control.permissions_policy_config WHERE domain_id = $1')) {
+      const row = this.permissionsConfigs.get(String(params[0]));
+      return { rows: row ? ([structuredClone(row)] as Row[]) : [], rowCount: row ? 1 : 0 };
+    }
+    if (norm.startsWith('INSERT INTO control.permissions_policy_config')) {
+      const domainId = String(params[0]);
+      const row = {
+        domain_id: domainId,
+        config_json: JSON.parse(String(params[1])),
+        updated_by: params[2],
+        updated_at: params[3],
+      };
+      this.permissionsConfigs.set(domainId, row);
+      return { rows: [structuredClone(row) as unknown as Row], rowCount: 1 };
+    }
+    if (norm.includes('FROM control.user_role_assignments WHERE domain_id = $1 AND user_id = $2')) {
+      const rows = this.userRoleAssignments
+        .filter((r) => r.domain_id === params[0] && r.user_id === params[1])
+        .map((r) => structuredClone(r));
+      return { rows: rows as Row[], rowCount: rows.length };
+    }
+    if (norm.includes('FROM control.user_role_assignments WHERE domain_id = $1')) {
+      const rows = this.userRoleAssignments
+        .filter((r) => r.domain_id === params[0])
+        .map((r) => structuredClone(r));
+      return { rows: rows as Row[], rowCount: rows.length };
+    }
+    if (norm.includes('FROM control.login_allowlist WHERE domain_id = $1')) {
+      const rows = this.loginAllowlist
+        .filter((r) => r.domain_id === params[0])
+        .map((r) => structuredClone(r));
+      return { rows: rows as Row[], rowCount: rows.length };
+    }
     if (
-      norm.includes('FROM control.permissions_policy_config') ||
-      norm.includes('FROM control.user_role_assignments') ||
-      norm.includes('FROM control.login_allowlist') ||
       norm.includes('FROM control.data_release_pointer') ||
       norm.includes('FROM cerbos_policies.policy')
     ) {
@@ -1602,5 +1695,351 @@ describe('BASE-WAVEC-P0-A: Upstream Starter fixes for CARBON-S2-001, 002, 004, a
     assert.equal(builtDev.allowed, true);
     assert.equal(builtDev.principal.attr.is_synthetic, false);
     assert.equal(matchesSyntheticScope({ is_synthetic: false }, builtDev.principal), true);
+  });
+
+  test('Carbon CR Round 1 regressions: passive policy_revision never rolls back demotion, declarative policies sync across warm replicas, RBAC-assigned admin clears kill switch across replicas, and targetKinds-only drilldown fails closed with sliceName', async () => {
+    const lakeRoot = mkdtempSync(join(tmpdir(), 'wavec-cr1-'));
+    try {
+      const domainId = 'cr1-regression-domain';
+      const version = '20261220_000005';
+      writeTestLakeVersion(lakeRoot, domainId, version, {
+        'dwd/orders_detail.json': {
+          rows: [
+            { order_id: 'O-1', dept_id: 'DEPT_A', amount: 100, is_synthetic: true },
+            { order_id: 'O-2', dept_id: 'DEPT_B', amount: 200, is_synthetic: true },
+          ],
+        },
+      });
+
+      const domainExtension: ApiDomainExtension = {
+        domainId,
+        slices: [
+          {
+            name: 'orders_detail',
+            lakeArtifact: 'dwd/orders_detail.json',
+            wave: 2,
+            cerbosResource: 'order_row',
+            cerbosAction: 'view_detail',
+            targetKind: 'order_row',
+            orderBy: ['order_id'],
+          },
+        ],
+        columnWhitelists: {
+          order_row: {
+            order_id: { col: 'order_id', duckdbType: 'VARCHAR' },
+            dept_id: { col: 'dept_id', duckdbType: 'VARCHAR' },
+            amount: { col: 'amount', duckdbType: 'DOUBLE' },
+            is_synthetic: { col: 'is_synthetic', duckdbType: 'BOOLEAN' },
+          },
+        },
+        cerbos: {
+          domainId,
+          defaultMenus: ['orders'],
+          policies: [
+            {
+              id: 'cr1.order_row',
+              kind: 'resource',
+              resource: 'order_row',
+              version: 'default',
+              layer: 'layer2_row',
+              description: 'Permissive initial declarative policy for order_row',
+              rules: [
+                {
+                  actions: ['view_detail'],
+                  roles: ['platform_user', 'platform_admin'],
+                  effect: 'EFFECT_ALLOW',
+                },
+              ],
+            },
+          ],
+        },
+        permissionsCatalog: {
+          pages: [{ id: 'orders', group: 'detail', label: bi('Orders') }],
+          departmentOptions: [],
+          // Bind ONLY via targetKinds (deliberately omit sliceNames!) to test Finding #2
+          dataSources: [
+            {
+              key: 'orders',
+              label: bi('Orders'),
+              targetKinds: ['order_row'],
+              fields: [
+                { key: 'order_id', label: bi('Order ID'), type: 'string' },
+                { key: 'dept_id', label: bi('Dept'), type: 'org_hierarchy' },
+                { key: 'amount', label: bi('Amount'), type: 'number' },
+              ],
+            },
+          ],
+        },
+      };
+
+      const cpStore = new InMemoryControlPlaneStore();
+      const authConfig = makeAuthConfig({
+        PLATFORM_ADMIN_SUBJECT_IDS: 'usr_synth_admin',
+      });
+      const sharedIdp = createMockIdentityProvider();
+
+      const replicaA = await startTestServer({
+        domainExtension,
+        lakeRoot,
+        auth: { config: authConfig, provider: sharedIdp },
+        controlPlane: { store: cpStore },
+        cerbos: { config: authConfig.cerbos },
+      });
+      const replicaB = await startTestServer({
+        domainExtension,
+        lakeRoot,
+        auth: { config: authConfig, provider: sharedIdp },
+        controlPlane: { store: cpStore },
+        cerbos: { config: authConfig.cerbos },
+      });
+
+      try {
+        // (a) Finding #1: Passive replica observing policy_revision bump must NOT write stale admin roles back to control plane!
+        const adminLoginRes = await fetch(`${replicaA.baseUrl}/api/auth/mock/login`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', origin: replicaA.baseUrl },
+          body: JSON.stringify({ personaId: 'synth-admin' }),
+        });
+        assert.equal(adminLoginRes.status, 200);
+        const adminCookie = cookiePair(extractSetCookies(adminLoginRes), 'bi_sid');
+
+        // Warm Replica B's session cache with pre-demotion session (roles: ['platform_admin'], permVersion: 1)
+        const warmB = await fetch(`${replicaB.baseUrl}/api/auth/session`, {
+          headers: { cookie: adminCookie },
+        });
+        assert.equal(warmB.status, 200);
+
+        // Demote user on control plane (simulating Replica A org/role demotion) AND bump policy_revision
+        const activeSessionsBefore = await cpStore.listUserSessions('usr_synth_admin', 'WEB');
+        assert.equal(activeSessionsBefore.length, 1);
+        await cpStore.syncUserSessions(
+          'usr_synth_admin',
+          {
+            departmentId: 'DEPT_DEMOTED',
+            ancestorDeptIds: ['DEPT_DEMOTED'],
+            permVersion: 2,
+            roles: ['platform_user'],
+          },
+          'demoted-perm-hash',
+        );
+        await cpStore.bumpPolicyRevision('system', 'policy-change-after-demotion');
+
+        // Trigger passive observation on warm Replica B
+        const afterDemoteOnB = await fetch(`${replicaB.baseUrl}/api/auth/session`, {
+          headers: { cookie: adminCookie },
+        });
+        assert.equal(afterDemoteOnB.status, 200);
+
+        // Verify PostgreSQL / controlPlaneStore was NEVER overwritten back to permVersion 1 / DEPT_EXEC
+        const persistedAfterB = await cpStore.getSession(activeSessionsBefore[0]!.sessionId);
+        assert.equal(persistedAfterB?.permVersion, 2);
+        assert.equal(persistedAfterB?.user.departmentId, 'DEPT_DEMOTED');
+        assert.deepEqual(persistedAfterB?.user.roles, ['platform_user']);
+
+        // (d) Finding #2: POST /api/analytics/drilldown with { sliceName, targetKind } when dataSource binds ONLY via targetKinds
+        const baseConfig = createDefaultPermissionsConfig(domainExtension.permissionsCatalog!);
+        await cpStore.savePermissionsConfig(
+          domainId,
+          {
+            ...baseConfig,
+            schemaVersion: 1,
+            rules: undefined,
+            pagePolicies: {
+              ...baseConfig.pagePolicies,
+              defaultPolicy: {
+                ...baseConfig.pagePolicies.defaultPolicy,
+                allowedPages: ['orders'],
+              },
+            },
+            dataSourcePolicies: {
+              ...baseConfig.dataSourcePolicies,
+              defaultRules: {
+                orders: { mode: 'denied', manualValues: [] },
+              },
+            },
+            loginAllowlist: {
+              mode: 'allowlist',
+              allowedUserIds: ['usr_synth_admin', 'usr_synth_analyst'],
+              allowedEmails: [],
+              allowedDeptIds: [],
+            },
+          },
+          'usr_synth_admin',
+          'deny-orders-legacy-v1',
+        );
+        await cpStore.upsertLoginAllowlistEntry({
+          domainId,
+          entryType: 'user_id',
+          entryValue: 'usr_synth_analyst',
+          actorUserId: 'usr_synth_admin',
+        });
+
+        const analystLogin = await fetch(`${replicaA.baseUrl}/api/auth/mock/login`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', origin: replicaA.baseUrl },
+          body: JSON.stringify({ personaId: 'synth-analyst' }),
+        });
+        assert.equal(analystLogin.status, 200);
+        const analystCookie = cookiePair(extractSetCookies(analystLogin), 'bi_sid');
+
+        // Both without sliceName AND WITH sliceName must return 403 data_source_denied!
+        const ddNoSlice = await fetch(`${replicaA.baseUrl}/api/analytics/drilldown`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', origin: replicaA.baseUrl, cookie: analystCookie },
+          body: JSON.stringify({ targetKind: 'order_row', includeRows: true }),
+        });
+        assert.equal(ddNoSlice.status, 403);
+
+        const ddWithSlice = await fetch(`${replicaA.baseUrl}/api/analytics/drilldown`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', origin: replicaA.baseUrl, cookie: analystCookie },
+          body: JSON.stringify({ sliceName: 'orders_detail', targetKind: 'order_row', includeRows: true }),
+        });
+        assert.equal(
+          ddWithSlice.status,
+          403,
+          `Expected 403 when sliceName supplied for targetKinds-only denied data source, got ${ddWithSlice.status}`,
+        );
+
+        // (b) Finding #3: Declarative Cerbos policy tightened on Replica A -> warm Replica B enforces it immediately!
+        // First allow orders data source so declarative policy controls access
+        await cpStore.savePermissionsConfig(
+          domainId,
+          {
+            ...baseConfig,
+            schemaVersion: 3,
+            rules: [
+              {
+                id: 'r-allow-orders',
+                name: 'Allow orders for default role',
+                enabled: true,
+                scope: {
+                  combinator: 'and',
+                  conditions: [{ dimension: 'role', operator: 'in', values: ['__default__'] }],
+                },
+                pageConfigs: { orders: {} },
+                dataSourcePolicies: {
+                  orders: { enabled: true, actions: ['read'], recordScope: { kind: 'all' } },
+                },
+                createdAt: '2026-12-20T00:00:00.000Z',
+                updatedAt: '2026-12-20T00:00:00.000Z',
+              },
+            ],
+            loginAllowlist: {
+              mode: 'allowlist',
+              allowedUserIds: ['usr_synth_admin', 'usr_synth_analyst'],
+              allowedEmails: [],
+              allowedDeptIds: [],
+            },
+          },
+          'usr_synth_admin',
+          'allow-orders-for-cerbos-test',
+        );
+        await cpStore.upsertLoginAllowlistEntry({
+          domainId,
+          entryType: 'user_id',
+          entryValue: 'usr_synth_analyst',
+          actorUserId: 'usr_synth_admin',
+        });
+        const ddAllowedOnB = await fetch(`${replicaB.baseUrl}/api/analytics/drilldown`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', origin: replicaB.baseUrl, cookie: analystCookie },
+          body: JSON.stringify({ sliceName: 'orders_detail', targetKind: 'order_row', includeRows: true }),
+        });
+        assert.equal(ddAllowedOnB.status, 200, await ddAllowedOnB.clone().text());
+
+        // Tighten declarative policy in shared control plane (as if POST /api/admin/cerbos/policies ran on Replica A)
+        await cpStore.upsertPolicy(
+          {
+            id: 'cr1.order_row',
+            domainId,
+            kind: 'resource',
+            resource: 'order_row',
+            version: 'default',
+            scope: '',
+            description: 'Tightened policy denying platform_user',
+            disabled: false,
+            policy: {
+              id: 'cr1.order_row',
+              kind: 'resource',
+              resource: 'order_row',
+              version: 'default',
+              layer: 'layer2_row',
+              description: 'Tightened policy denying platform_user',
+              rules: [
+                {
+                  actions: ['view_detail'],
+                  roles: ['platform_admin'],
+                  effect: 'EFFECT_ALLOW',
+                },
+              ],
+            },
+            updatedAt: new Date().toISOString(),
+          },
+          'usr_synth_admin',
+        );
+
+        // Warm Replica B must reload declarative policies on policy_revision advance and deny immediately!
+        const ddDeniedOnB = await fetch(`${replicaB.baseUrl}/api/analytics/drilldown`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', origin: replicaB.baseUrl, cookie: analystCookie },
+          body: JSON.stringify({ sliceName: 'orders_detail', targetKind: 'order_row', includeRows: true }),
+        });
+        assert.equal(
+          ddDeniedOnB.status,
+          403,
+          'Warm Replica B must reload tightened declarative Cerbos policy on policy_revision advance',
+        );
+
+        // (c) Finding #5: RBAC-assigned platform_admin (NOT in PLATFORM_ADMIN_SUBJECT_IDS) logs in on Replica A
+        // during an active kill switch and clears kill switch on Replica B without being poisoned as revoked!
+        await cpStore.setUserRoleAssignment({
+          domainId,
+          userId: 'usr_synth_analyst',
+          roleIds: ['platform_admin'],
+          actorUserId: 'usr_synth_admin',
+        });
+        await cpStore.triggerKillSwitch({
+          actorUserId: 'usr_synth_admin',
+          reason: 'multi-replica-recovery-drill',
+        });
+
+        // RBAC-assigned admin logs in on Replica A during active kill switch
+        const rbacAdminLoginA = await fetch(`${replicaA.baseUrl}/api/auth/mock/login`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', origin: replicaA.baseUrl },
+          body: JSON.stringify({ personaId: 'synth-analyst' }),
+        });
+        assert.equal(rbacAdminLoginA.status, 200);
+        const rbacAdminCookie = cookiePair(extractSetCookies(rbacAdminLoginA), 'bi_sid');
+
+        // Clear kill switch on Replica B using RBAC-assigned admin cookie created on Replica A!
+        const clearOnB = await fetch(`${replicaB.baseUrl}/api/admin/kill-switch`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            origin: replicaB.baseUrl,
+            cookie: rbacAdminCookie,
+          },
+          body: JSON.stringify({
+            action: 'clear',
+            confirm: true,
+            reason: 'recovered-by-rbac-admin',
+            enableMcp: true,
+          }),
+        });
+        assert.equal(
+          clearOnB.status,
+          200,
+          `RBAC-assigned admin must be able to clear kill switch on Replica B, got ${clearOnB.status}: ${await clearOnB.clone().text()}`,
+        );
+        assert.equal((await cpStore.getSecurityEpoch()).killSwitchActive, false);
+      } finally {
+        await replicaA.close();
+        await replicaB.close();
+      }
+    } finally {
+      rmSync(lakeRoot, { recursive: true, force: true });
+    }
   });
 });
