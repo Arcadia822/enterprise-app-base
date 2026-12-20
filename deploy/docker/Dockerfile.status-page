@@ -9,9 +9,17 @@ ARG VITE_STATUS_CONFIG_URL=""
 RUN corepack enable && corepack prepare pnpm@10 --activate
 
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.base.json ./
+COPY packages/analytics-core/package.json ./packages/analytics-core/package.json
+COPY packages/app-shell/package.json ./packages/app-shell/package.json
+COPY packages/bi-shell/package.json ./packages/bi-shell/package.json
 COPY packages/contracts ./packages/contracts
+COPY packages/mcp-bridge/package.json ./packages/mcp-bridge/package.json
+COPY packages/platform-core/package.json ./packages/platform-core/package.json
 COPY packages/ui-kit ./packages/ui-kit
+COPY apps/api/package.json ./apps/api/package.json
+COPY apps/web/package.json ./apps/web/package.json
 COPY apps/status-page ./apps/status-page
+COPY domains/_template/package.json ./domains/_template/package.json
 
 RUN pnpm install --frozen-lockfile --filter @local-bi/status-page... && \
     VITE_STATUS_API_URL="${VITE_STATUS_API_URL}" \

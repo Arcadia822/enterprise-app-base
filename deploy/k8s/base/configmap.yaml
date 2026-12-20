@@ -25,5 +25,5 @@ data:
   LAKE_ARTIFACT_FORMAT: "both"
   LAKE_PARQUET_COMPRESSION: "uncompressed"
   CERBOS_MODE: "local"
-  CERBOS_RUNTIME_ENV: "prod"
+  CERBOS_RUNTIME_ENV: "production"
   VICTORIA_METRICS_ENDPOINT: "http://victoria-metrics.monitoring.svc.cluster.local:8428"

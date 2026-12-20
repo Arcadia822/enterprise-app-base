@@ -209,7 +209,7 @@ class ObjectStorageTests(unittest.TestCase):
 
         tos_cfg = ObjectStorageConfig(
             driver="tos",
-            endpoint="https://tos-cn-beijing.volces.com",
+            endpoint="https://tos-s3-cn-beijing.volces.com",
             region="cn-beijing",
             bucket="bi-lake",
             access_key_id="TOSAK",
@@ -218,10 +218,11 @@ class ObjectStorageTests(unittest.TestCase):
         tos = S3CompatibleObjectStorageAdapter(tos_cfg, wall_clock=lambda: 1700000000.0)
         self.assertEqual(tos.addressing_style, "virtual-hosted")
         treq = tos.build_signed_request(method="HEAD", key="d/m.json")
-        self.assertEqual(treq.headers["host"], "bi-lake.tos-cn-beijing.volces.com")
-        self.assertIn("/20231114/cn-beijing/tos/aws4_request", treq.headers["authorization"])
+        self.assertEqual(treq.headers["host"], "bi-lake.tos-s3-cn-beijing.volces.com")
+        self.assertIn("/20231114/cn-beijing/s3/aws4_request", treq.headers["authorization"])
 
         for endpoint_host in (
+            "tos-s3-cn-beijing.volces.com",
             "tos-s3-cn-beijing.bytepluses.com.cn",
             "tos-s3-cn-beijing.ivolces.com",
             "tos-s3-ap-southeast-1.bytepluses.com",
@@ -601,6 +602,154 @@ class ObjectStorageTests(unittest.TestCase):
         self.assertEqual(listed[0].etag, '"d1"')
         self.assertTrue(recorded[0][1].startswith("http://127.0.0.1:9000/bi-lake/demo/v1/slice.parquet"))
         self.assertEqual(recorded[0][2]["host"], "127.0.0.1:9000")
+
+    def test_native_tos_endpoints_and_aws4_tos_service_rejected(self) -> None:
+        native_hosts = (
+            "tos-cn-beijing.volces.com",
+            "tos-cn-beijing.ivolces.com",
+            "tos-ap-southeast-1.bytepluses.com",
+            "tos-ap-southeast-1.bytepluses.com.cn",
+            "tos-cn-beijing.vpc.example.internal",
+            "tos-ap-southeast-1.vpc.example.internal",
+            "tos.volces.com",
+            "my-bucket.tos-cn-beijing.volces.com",
+        )
+        for native_host in native_hosts:
+            for driver in ("tos", "s3"):
+                with self.assertRaises(ObjectStorageConfigError) as ctx:
+                    build_object_storage_from_env(
+                        {
+                            "OBJECT_STORAGE_DRIVER": driver,
+                            "OBJECT_STORAGE_ENDPOINT": f"https://{native_host}",
+                            "OBJECT_STORAGE_REGION": "cn-beijing",
+                            "OBJECT_STORAGE_BUCKET": "bi-lake",
+                            "OBJECT_STORAGE_ACCESS_KEY_ID": "TOSAK",
+                            "OBJECT_STORAGE_SECRET_ACCESS_KEY": "TOSSK",
+                        }
+                    )
+                self.assertIn("tos-s3-", str(ctx.exception))
+                self.assertIn("OBJECT_STORAGE_SIGNING_SERVICE=s3", str(ctx.exception))
+
+                with self.assertRaises(ObjectStorageConfigError):
+                    S3CompatibleObjectStorageAdapter(
+                        ObjectStorageConfig(
+                            driver=driver,  # type: ignore[arg-type]
+                            endpoint=f"https://{native_host}",
+                            region="cn-beijing",
+                            bucket="bi-lake",
+                            access_key_id="TOSAK",
+                            secret_access_key="TOSSK",
+                        )
+                    )
+
+        # Explicit signing_service='tos' under aws4 fails closed even for tos-s3-* endpoints.
+        with self.assertRaises(ObjectStorageConfigError):
+            build_object_storage_from_env(
+                {
+                    "OBJECT_STORAGE_DRIVER": "tos",
+                    "OBJECT_STORAGE_ENDPOINT": "https://tos-s3-cn-beijing.volces.com",
+                    "OBJECT_STORAGE_REGION": "cn-beijing",
+                    "OBJECT_STORAGE_BUCKET": "bi-lake",
+                    "OBJECT_STORAGE_SIGNING_PROTOCOL": "aws4",
+                    "OBJECT_STORAGE_SIGNING_SERVICE": "tos",
+                    "OBJECT_STORAGE_ACCESS_KEY_ID": "TOSAK",
+                    "OBJECT_STORAGE_SECRET_ACCESS_KEY": "TOSSK",
+                }
+            )
+        with self.assertRaises(ObjectStorageConfigError):
+            S3CompatibleObjectStorageAdapter(
+                ObjectStorageConfig(
+                    driver="tos",
+                    endpoint="https://tos-s3-cn-beijing.volces.com",
+                    region="cn-beijing",
+                    bucket="bi-lake",
+                    signing_protocol="aws4",
+                    signing_service="tos",
+                    access_key_id="TOSAK",
+                    secret_access_key="TOSSK",
+                )
+            )
+
+    def test_oss4_and_s3_path_style_list_objects_signing_parity(self) -> None:
+        specs = (
+            (
+                "oss",
+                "https://oss-cn-beijing.aliyuncs.com",
+                "cn-beijing",
+                "bi-oss-lake",
+                "oss4",
+                "oss",
+                b"aliyun_v4",
+                b"aliyun_v4_request",
+                False,
+            ),
+            (
+                "s3",
+                "http://127.0.0.1:9000",
+                "us-east-1",
+                "bi-s3-lake",
+                "aws4",
+                "s3",
+                b"AWS4",
+                b"aws4_request",
+                True,
+            ),
+        )
+        for driver, endpoint, region, bucket, protocol, service, key_prefix, req_type, allow_http in specs:
+            recorded_urls: list[str] = []
+
+            def _list_handler(method: str, url: str, headers: dict[str, str], body: bytes | None) -> HttpResponse:
+                del method, headers, body
+                recorded_urls.append(url)
+                xml = (
+                    b"<ListBucketResult><IsTruncated>false</IsTruncated>"
+                    b"<Contents><Key>pfx/dom/v1/cube.parquet</Key><Size>32</Size></Contents>"
+                    b"</ListBucketResult>"
+                )
+                return HttpResponse(200, {"Content-Type": "application/xml"}, xml)
+
+            transport = _ScriptedObjectStorageTransport(_list_handler)
+            adapter = S3CompatibleObjectStorageAdapter(
+                ObjectStorageConfig(
+                    driver=driver,  # type: ignore[arg-type]
+                    endpoint=endpoint,
+                    region=region,
+                    bucket=bucket,
+                    prefix="pfx",
+                    addressing_style="path",
+                    signing_protocol=protocol,  # type: ignore[arg-type]
+                    signing_service=service,
+                    access_key_id="PATHAK",
+                    secret_access_key="PATHSK",
+                    allow_insecure_http=allow_http,
+                ),
+                transport=transport,
+                wall_clock=lambda: 1700000000.0,
+            )
+            self.assertEqual(adapter.addressing_style, "path")
+
+            signed = adapter.build_signed_request(
+                method="GET",
+                key=None,
+                query_params=(("list-type", "2"), ("max-keys", "1000"), ("prefix", "pfx/dom/")),
+            )
+            self.assertTrue(
+                signed.url.startswith(f"{endpoint}/{bucket}/?"),
+                f"Expected trailing slash in path-style list URL, got {signed.url}",
+            )
+            self.assertEqual(signed.canonical_request.split("\n")[1], f"/{bucket}/")
+
+            k_date = hmac.new(key_prefix + b"PATHSK", b"20231114", hashlib.sha256).digest()
+            k_region = hmac.new(k_date, region.encode("utf-8"), hashlib.sha256).digest()
+            k_svc = hmac.new(k_region, service.encode("utf-8"), hashlib.sha256).digest()
+            k_sign = hmac.new(k_svc, req_type, hashlib.sha256).digest()
+            expected_sig = hmac.new(k_sign, signed.string_to_sign.encode("utf-8"), hashlib.sha256).hexdigest()
+            self.assertTrue(signed.headers["authorization"].endswith(f"Signature={expected_sig}"))
+
+            listed = adapter.list_objects("dom/")
+            self.assertEqual([item.key for item in listed], ["dom/v1/cube.parquet"])
+            self.assertEqual(len(recorded_urls), 1)
+            self.assertTrue(recorded_urls[0].startswith(f"{endpoint}/{bucket}/?"))
 
 
 if __name__ == "__main__":

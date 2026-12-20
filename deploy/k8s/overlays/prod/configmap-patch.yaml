@@ -3,6 +3,6 @@ kind: ConfigMap
 metadata:
   name: app-base-config
 data:
-  CERBOS_RUNTIME_ENV: "prod"
+  CERBOS_RUNTIME_ENV: "production"
   AUTH_ALLOWED_ORIGINS: "https://app.example.internal"
   FEISHU_REDIRECT_URI: "https://app.example.internal/api/auth/feishu/callback"

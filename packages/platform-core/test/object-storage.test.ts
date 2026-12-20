@@ -446,7 +446,7 @@ describe('@local-bi/platform-core ObjectStorageAdapter', () => {
     const tosAdapter = new S3CompatibleObjectStorageAdapter(
       {
         driver: 'tos',
-        endpoint: 'https://tos-cn-beijing.volces.com',
+        endpoint: 'https://tos-s3-cn-beijing.volces.com',
         region: 'cn-beijing',
         bucket: 'tos-lake',
         prefix: '',
@@ -454,7 +454,7 @@ describe('@local-bi/platform-core ObjectStorageAdapter', () => {
         secretAccessKey: 'tos-sk',
         addressingStyle: 'auto',
         signingProtocol: 'aws4',
-        signingService: 'tos',
+        signingService: 's3',
         allowInsecureHttp: false,
       },
       {
@@ -478,9 +478,14 @@ describe('@local-bi/platform-core ObjectStorageAdapter', () => {
       },
     );
     assert.equal(tosAdapter.addressingStyle, 'virtual-hosted');
+    assert.equal(tosAdapter.signingService, 's3');
     await assert.rejects(
       () => tosAdapter.putObject('dom/v1/manifest.json', '{}', { ifNoneMatch: true }),
       ObjectAlreadyExistsError,
+    );
+    assert.ok(
+      tosRequests[0]!.headers.authorization?.includes('/cn-beijing/s3/aws4_request'),
+      `Expected AWS4 s3 scope for tos-s3 endpoint: ${tosRequests[0]!.headers.authorization}`,
     );
     assert.equal(
       independentVerifySigV4({
@@ -621,26 +626,96 @@ describe('@local-bi/platform-core ObjectStorageAdapter', () => {
       () =>
         resolveObjectStorageConfigFromEnv({
           OBJECT_STORAGE_DRIVER: 'tos',
-          OBJECT_STORAGE_ENDPOINT: 'https://tos-cn-beijing.volces.com',
+          OBJECT_STORAGE_ENDPOINT: 'https://tos-s3-cn-beijing.volces.com',
           OBJECT_STORAGE_BUCKET: 'b',
         }),
       ObjectStorageConfigError,
     );
 
-    const tosNativeCfg = resolveObjectStorageConfigFromEnv({
-      OBJECT_STORAGE_DRIVER: 'tos',
-      OBJECT_STORAGE_ENDPOINT: 'https://tos-cn-beijing.volces.com',
-      OBJECT_STORAGE_REGION: 'cn-beijing',
-      OBJECT_STORAGE_BUCKET: 'tos-lake',
-      OBJECT_STORAGE_ACCESS_KEY_ID: 'ak-tos',
-      OBJECT_STORAGE_SECRET_ACCESS_KEY: 'sk-tos',
-    });
-    assert.equal(tosNativeCfg.signingService, 'tos');
-    const tosNativeAdapter = createObjectStorageFromConfig(tosNativeCfg) as S3CompatibleObjectStorageAdapter;
-    assert.equal(tosNativeAdapter.addressingStyle, 'virtual-hosted');
-    assert.equal(tosNativeAdapter.signingService, 'tos');
+    // CARBON-S2-007: Non-S3 native Volcengine/BytePlus TOS endpoints fail closed with actionable guidance.
+    const nativeTosHosts = [
+      'tos-cn-beijing.volces.com',
+      'tos-cn-beijing.ivolces.com',
+      'tos-ap-southeast-1.bytepluses.com',
+      'tos-ap-southeast-1.bytepluses.com.cn',
+      'tos-cn-beijing.vpc.example.internal',
+      'tos-ap-southeast-1.vpc.example.internal',
+      'tos.volces.com',
+      'my-bucket.tos-cn-beijing.volces.com',
+    ];
+    for (const nativeHost of nativeTosHosts) {
+      for (const drv of ['tos', 's3'] as const) {
+        assert.throws(
+          () =>
+            resolveObjectStorageConfigFromEnv({
+              OBJECT_STORAGE_DRIVER: drv,
+              OBJECT_STORAGE_ENDPOINT: `https://${nativeHost}`,
+              OBJECT_STORAGE_REGION: 'cn-beijing',
+              OBJECT_STORAGE_BUCKET: 'tos-lake',
+              OBJECT_STORAGE_ACCESS_KEY_ID: 'ak-tos',
+              OBJECT_STORAGE_SECRET_ACCESS_KEY: 'sk-tos',
+            }),
+          (err: unknown) =>
+            err instanceof ObjectStorageConfigError &&
+            err.message.includes('tos-s3-') &&
+            err.message.includes('OBJECT_STORAGE_SIGNING_SERVICE=s3'),
+          `resolveObjectStorageConfigFromEnv(${drv}) should reject native TOS host ${nativeHost}`,
+        );
+        assert.throws(
+          () =>
+            new S3CompatibleObjectStorageAdapter({
+              driver: drv,
+              endpoint: `https://${nativeHost}`,
+              region: 'cn-beijing',
+              bucket: 'tos-lake',
+              prefix: '',
+              accessKeyId: 'ak-tos',
+              secretAccessKey: 'sk-tos',
+              addressingStyle: 'auto',
+              signingProtocol: 'aws4',
+              allowInsecureHttp: false,
+            }),
+          ObjectStorageConfigError,
+          `S3CompatibleObjectStorageAdapter(${drv}) should reject native TOS host ${nativeHost}`,
+        );
+      }
+    }
+
+    // Explicit signingService="tos" with aws4 fails closed even on tos-s3-* endpoints.
+    assert.throws(
+      () =>
+        resolveObjectStorageConfigFromEnv({
+          OBJECT_STORAGE_DRIVER: 'tos',
+          OBJECT_STORAGE_ENDPOINT: 'https://tos-s3-cn-beijing.volces.com',
+          OBJECT_STORAGE_REGION: 'cn-beijing',
+          OBJECT_STORAGE_BUCKET: 'tos-lake',
+          OBJECT_STORAGE_SIGNING_PROTOCOL: 'aws4',
+          OBJECT_STORAGE_SIGNING_SERVICE: 'tos',
+          OBJECT_STORAGE_ACCESS_KEY_ID: 'ak-tos',
+          OBJECT_STORAGE_SECRET_ACCESS_KEY: 'sk-tos',
+        }),
+      ObjectStorageConfigError,
+    );
+    assert.throws(
+      () =>
+        new S3CompatibleObjectStorageAdapter({
+          driver: 'tos',
+          endpoint: 'https://tos-s3-cn-beijing.volces.com',
+          region: 'cn-beijing',
+          bucket: 'tos-lake',
+          prefix: '',
+          accessKeyId: 'ak-tos',
+          secretAccessKey: 'sk-tos',
+          addressingStyle: 'auto',
+          signingProtocol: 'aws4',
+          signingService: 'tos',
+          allowInsecureHttp: false,
+        }),
+      ObjectStorageConfigError,
+    );
 
     for (const endpointHost of [
+      'tos-s3-cn-beijing.volces.com',
       'tos-s3-cn-beijing.bytepluses.com.cn',
       'tos-s3-cn-beijing.ivolces.com',
       'tos-s3-ap-southeast-1.bytepluses.com',
@@ -915,5 +990,88 @@ describe('@local-bi/platform-core ObjectStorageAdapter', () => {
       },
     );
     await assert.rejects(() => loopAdapter.listObjects('dom/'), ObjectStorageError);
+  });
+
+  test('OSS4 and S3 path-style listObjects sign matching /<bucket>/ requestPath and canonicalUri (CARBON-S2-007)', async () => {
+    const fixedNowMs = Date.UTC(2026, 11, 15, 8, 0, 0);
+
+    for (const spec of [
+      {
+        label: 'oss4-path-style',
+        driver: 'oss' as const,
+        endpoint: 'https://oss-cn-hangzhou.aliyuncs.com',
+        region: 'cn-hangzhou',
+        bucket: 'lake-oss',
+        signingProtocol: 'oss4' as const,
+        signingService: 'oss',
+        allowInsecureHttp: false,
+      },
+      {
+        label: 's3-aws4-path-style',
+        driver: 's3' as const,
+        endpoint: 'http://127.0.0.1:9000',
+        region: 'us-east-1',
+        bucket: 'lake-s3',
+        signingProtocol: 'aws4' as const,
+        signingService: 's3',
+        allowInsecureHttp: true,
+      },
+    ]) {
+      const seen: Array<{ url: string; headers: Record<string, string> }> = [];
+      const adapter = new S3CompatibleObjectStorageAdapter(
+        {
+          driver: spec.driver,
+          endpoint: spec.endpoint,
+          region: spec.region,
+          bucket: spec.bucket,
+          prefix: 'pfx',
+          accessKeyId: 'ak-path',
+          secretAccessKey: 'sk-path',
+          addressingStyle: 'path',
+          signingProtocol: spec.signingProtocol,
+          signingService: spec.signingService,
+          allowInsecureHttp: spec.allowInsecureHttp,
+        },
+        {
+          nowMs: () => fixedNowMs,
+          fetchImpl: async (url, init) => {
+            seen.push({ url, headers: init.headers });
+            return {
+              status: 200,
+              headers: { 'content-type': 'application/xml' },
+              arrayBuffer: async () =>
+                Buffer.from(
+                  '<ListBucketResult><IsTruncated>false</IsTruncated>' +
+                    '<Contents><Key>pfx/dom/v1/slice.parquet</Key><Size>16</Size></Contents>' +
+                    '</ListBucketResult>',
+                  'utf8',
+                ).buffer,
+            };
+          },
+        },
+      );
+
+      assert.equal(adapter.addressingStyle, 'path', spec.label);
+      const listed = await adapter.listObjects('dom/');
+      assert.equal(listed.length, 1, spec.label);
+      assert.equal(listed[0]!.key, 'dom/v1/slice.parquet', spec.label);
+      assert.equal(seen.length, 1, spec.label);
+
+      const parsedUrl = new URL(seen[0]!.url);
+      assert.equal(parsedUrl.pathname, `/${spec.bucket}/`, `${spec.label} requestPath must end with /`);
+      const verified = independentVerifySigV4({
+        method: 'GET',
+        url: seen[0]!.url,
+        headers: seen[0]!.headers,
+        secretAccessKey: 'sk-path',
+        protocol: spec.signingProtocol,
+      });
+      assert.equal(
+        verified.canonicalRequest.split('\n')[1],
+        `/${spec.bucket}/`,
+        `${spec.label} canonicalUri must match requestPath /${spec.bucket}/`,
+      );
+      assert.equal(verified.signatureMatch, true, `${spec.label} signature must verify cleanly`);
+    }
   });
 });

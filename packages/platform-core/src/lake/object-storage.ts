@@ -763,26 +763,80 @@ export function signSigV4Request(input: SigV4SignInput): SigV4SignedResult {
   };
 }
 
-const VIRTUAL_HOSTED_SUFFIXES = [
-  '.amazonaws.com',
-  '.aliyuncs.com',
+const VOLC_BYTEPLUS_DOMAIN_SUFFIXES = [
   '.volces.com',
   '.ivolces.com',
   '.bytepluses.com',
   '.bytepluses.com.cn',
 ] as const;
 
+const VIRTUAL_HOSTED_SUFFIXES = [
+  '.amazonaws.com',
+  '.aliyuncs.com',
+  ...VOLC_BYTEPLUS_DOMAIN_SUFFIXES,
+] as const;
+
+function isTosS3Hostname(hostname: string): boolean {
+  const normalized = hostname.trim().toLowerCase().replace(/\.$/, '');
+  if (!normalized) {
+    return false;
+  }
+  return normalized.split('.').some((label) => label === 'tos-s3' || label.startsWith('tos-s3-'));
+}
+
+function isNativeTosEndpointHostname(hostname: string): boolean {
+  const normalized = hostname.trim().toLowerCase().replace(/\.$/, '');
+  if (!normalized || isTosS3Hostname(normalized)) {
+    return false;
+  }
+  const labels = normalized.split('.');
+  const hasNativeTosLabel = labels.some(
+    (label) =>
+      label === 'tos' ||
+      (label.startsWith('tos-') && label !== 'tos-s3' && !label.startsWith('tos-s3-')),
+  );
+  if (hasNativeTosLabel) {
+    return true;
+  }
+  return VOLC_BYTEPLUS_DOMAIN_SUFFIXES.some((suffix) => normalized.endsWith(suffix));
+}
+
+function suggestTosS3Hostname(hostname: string): string {
+  const normalized = hostname.trim().toLowerCase().replace(/\.$/, '');
+  if (normalized.startsWith('tos-') && !normalized.startsWith('tos-s3-') && !normalized.startsWith('tos-s3.')) {
+    return `tos-s3-${normalized.slice('tos-'.length)}`;
+  }
+  if (normalized.startsWith('tos.')) {
+    return `tos-s3-<region>.${normalized.slice('tos.'.length)}`;
+  }
+  return `tos-s3-<region>.${normalized}`;
+}
+
+function validateTosS3Compatibility(
+  hostname: string,
+  signingProtocol: ObjectStorageSigningProtocol,
+  signingService: string,
+): void {
+  const normalizedHost = hostname.trim().toLowerCase().replace(/\.$/, '');
+  if (isNativeTosEndpointHostname(normalizedHost)) {
+    const suggested = suggestTosS3Hostname(normalizedHost);
+    throw new ObjectStorageConfigError(
+      `Unsupported native Volcengine/BytePlus TOS endpoint "${normalizedHost}": this adapter uses AWS SigV4 (service="s3") and S3 XML; switch to the S3-compatible endpoint "${suggested}" (tos-s3-<region>.*) with OBJECT_STORAGE_SIGNING_SERVICE=s3`,
+    );
+  }
+  if (signingProtocol === 'aws4' && signingService.trim().toLowerCase() === 'tos') {
+    throw new ObjectStorageConfigError(
+      'Invalid OBJECT_STORAGE_SIGNING_SERVICE "tos" for aws4 signing: Volcengine/BytePlus S3-compatible endpoints (tos-s3-<region>.*) require signingService="s3" (native TOS4-HMAC-SHA256 is not supported)',
+    );
+  }
+}
+
 function resolveDefaultSigningService(
   driver: ObjectStorageDriver,
   signingProtocol: ObjectStorageSigningProtocol,
-  endpointHostname?: string,
 ): string {
   if (signingProtocol === 'oss4' || driver === 'oss') {
     return 'oss';
-  }
-  if (driver === 'tos') {
-    const host = (endpointHostname ?? '').toLowerCase();
-    return host.includes('tos-s3') ? 's3' : 'tos';
   }
   return 's3';
 }
@@ -1026,7 +1080,8 @@ export class S3CompatibleObjectStorageAdapter implements ObjectStorageAdapter {
     this.signingProtocol = config.signingProtocol;
     this.signingService =
       config.signingService?.trim() ||
-      resolveDefaultSigningService(config.driver, config.signingProtocol, parsedUrl.hostname);
+      resolveDefaultSigningService(config.driver, config.signingProtocol);
+    validateTosS3Compatibility(parsedUrl.hostname, this.signingProtocol, this.signingService);
 
     this.fetchImpl =
       options.fetchImpl ??
@@ -1409,7 +1464,10 @@ export function resolveObjectStorageConfigFromEnv(
 
   const signingService =
     env.OBJECT_STORAGE_SIGNING_SERVICE?.trim() ||
-    resolveDefaultSigningService(driver, signingProtocol, parsedEndpointUrl?.hostname);
+    resolveDefaultSigningService(driver, signingProtocol);
+  if (parsedEndpointUrl) {
+    validateTosS3Compatibility(parsedEndpointUrl.hostname, signingProtocol, signingService);
+  }
 
   return {
     driver,

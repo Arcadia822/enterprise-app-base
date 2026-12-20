@@ -434,7 +434,24 @@ describe('CBI-124 Standalone StatusPage (apps/status-page)', () => {
     assert.ok(dockerfile.includes('VITE_STATUS_API_URL'));
     assert.ok(dockerfile.includes('VITE_STATUS_CONFIG_URL'));
     assert.ok(dockerfile.includes('COPY --from=builder /app/apps/status-page/dist /usr/share/nginx/html'));
-    assert.equal(dockerfile.includes('COPY domains'), false, 'Dockerfile.status-page must not depend on domains/');
+    const domainCopyViolations = dockerfile
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => /^COPY\s+/i.test(line))
+      .flatMap((line) =>
+        line
+          .replace(/^COPY\s+/i, '')
+          .split(/\s+/)
+          .filter((tok) => tok.length > 0 && !tok.startsWith('--'))
+          .slice(0, -1),
+      )
+      .filter((src) => /^(?:\.\/)?domains(?:\/|$)/.test(src))
+      .filter((src) => !/^(?:\.\/)?domains\/[^/\s]+\/package\.json$/.test(src));
+    assert.deepEqual(
+      domainCopyViolations,
+      [],
+      'Dockerfile.status-page must not copy domain source directories (only package.json manifests for frozen-lockfile)',
+    );
     assert.equal(dockerfile.includes('RUN printf'), false, 'Dockerfile.status-page must not serve stub printf HTML');
 
     const nginxConf = readFileSync(resolve(REPO_ROOT, 'deploy/docker/nginx-status.conf'), 'utf8');

@@ -47,12 +47,16 @@ _VALID_DRIVERS = frozenset(_DRIVER_MAP)
 _VALID_ADDRESSING = frozenset(_ADDRESSING_MAP)
 _VALID_SIGNING_PROTOCOLS = frozenset(_SIGNING_PROTOCOL_MAP)
 _RETRYABLE_STATUSES = frozenset({429, 500, 502, 503, 504})
-_VIRTUAL_HOSTED_SUFFIXES = (
-    ".aliyuncs.com",
+_VOLC_BYTEPLUS_DOMAIN_SUFFIXES = (
     ".volces.com",
     ".ivolces.com",
     ".bytepluses.com",
     ".bytepluses.com.cn",
+)
+
+_VIRTUAL_HOSTED_SUFFIXES = (
+    ".aliyuncs.com",
+    *_VOLC_BYTEPLUS_DOMAIN_SUFFIXES,
     ".amazonaws.com",
 )
 
@@ -569,6 +573,57 @@ def _is_ip_or_localhost(hostname: str) -> bool:
         return False
 
 
+def _is_tos_s3_hostname(hostname: str) -> bool:
+    normalized = hostname.strip().lower().rstrip(".")
+    if not normalized:
+        return False
+    return any(label == "tos-s3" or label.startswith("tos-s3-") for label in normalized.split("."))
+
+
+def _is_native_tos_endpoint_hostname(hostname: str) -> bool:
+    normalized = hostname.strip().lower().rstrip(".")
+    if not normalized or _is_tos_s3_hostname(normalized):
+        return False
+    labels = normalized.split(".")
+    if any(
+        label == "tos" or (label.startswith("tos-") and label != "tos-s3" and not label.startswith("tos-s3-"))
+        for label in labels
+    ):
+        return True
+    return any(normalized.endswith(suffix) for suffix in _VOLC_BYTEPLUS_DOMAIN_SUFFIXES)
+
+
+def _suggest_tos_s3_hostname(hostname: str) -> str:
+    normalized = hostname.strip().lower().rstrip(".")
+    if normalized.startswith("tos-") and not normalized.startswith(("tos-s3-", "tos-s3.")):
+        return f"tos-s3-{normalized[len('tos-'):]}"
+    if normalized.startswith("tos."):
+        return f"tos-s3-<region>.{normalized[len('tos.'):]}"
+    return f"tos-s3-<region>.{normalized}"
+
+
+def _validate_tos_s3_compatibility(
+    hostname: str,
+    signing_protocol: SigningProtocol,
+    signing_service: str,
+) -> None:
+    normalized_host = hostname.strip().lower().rstrip(".")
+    if _is_native_tos_endpoint_hostname(normalized_host):
+        suggested = _suggest_tos_s3_hostname(normalized_host)
+        raise ObjectStorageConfigError(
+            f'Unsupported native Volcengine/BytePlus TOS endpoint "{normalized_host}": '
+            f'this adapter uses AWS SigV4 (service="s3") and S3 XML; '
+            f'switch to the S3-compatible endpoint "{suggested}" (tos-s3-<region>.*) '
+            f"with OBJECT_STORAGE_SIGNING_SERVICE=s3"
+        )
+    if signing_protocol == "aws4" and signing_service.strip().lower() == "tos":
+        raise ObjectStorageConfigError(
+            'Invalid OBJECT_STORAGE_SIGNING_SERVICE "tos" for aws4 signing: '
+            'Volcengine/BytePlus S3-compatible endpoints (tos-s3-<region>.*) require signing_service="s3" '
+            "(native TOS4-HMAC-SHA256 is not supported)"
+        )
+
+
 def _resolve_addressing_style(
     parsed_endpoint: urllib.parse.SplitResult,
     requested: AddressingStyle,
@@ -845,14 +900,11 @@ class S3CompatibleObjectStorageAdapter:
 
         default_service = (
             "oss"
-            if config.signing_protocol == "oss4"
-            else (
-                "tos"
-                if config.driver == "tos" and "tos-s3" not in self._endpoint_host
-                else "s3"
-            )
+            if (config.signing_protocol == "oss4" or config.driver == "oss")
+            else "s3"
         )
         service = (config.signing_service or default_service).strip()
+        _validate_tos_s3_compatibility(self._endpoint_host, config.signing_protocol, service)
         self._signer = SigV4Signer(
             protocol=config.signing_protocol,
             access_key_id=config.access_key_id or "",
@@ -898,15 +950,10 @@ class S3CompatibleObjectStorageAdapter:
         if full_key is None:
             if self._addressing == "virtual-hosted":
                 req_path = "/"
-            else:
-                req_path = f"/{enc_bucket}"
-            if self._signer.protocol == "oss4":
-                canonical_uri = f"/{enc_bucket}/"
-            elif self._addressing == "virtual-hosted":
-                canonical_uri = "/"
-            else:
-                canonical_uri = f"/{enc_bucket}"
-            return req_path, canonical_uri
+                canonical_uri = f"/{enc_bucket}/" if self._signer.protocol == "oss4" else "/"
+                return req_path, canonical_uri
+            req_path = f"/{enc_bucket}/"
+            return req_path, req_path
 
         enc_key = _uri_encode(full_key, encode_slash=False)
         if self._addressing == "virtual-hosted":

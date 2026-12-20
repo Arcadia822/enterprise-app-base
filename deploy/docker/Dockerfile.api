@@ -11,6 +11,7 @@ COPY packages ./packages
 COPY domains ./domains
 COPY apps/api ./apps/api
 COPY apps/web/package.json ./apps/web/package.json
+COPY apps/status-page/package.json ./apps/status-page/package.json
 COPY db ./db
 COPY policies ./policies
 

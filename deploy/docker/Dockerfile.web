@@ -12,6 +12,7 @@ COPY package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.base.json ./
 COPY packages ./packages
 COPY domains ./domains
 COPY apps/api/package.json ./apps/api/package.json
+COPY apps/status-page/package.json ./apps/status-page/package.json
 COPY apps/web ./apps/web
 
 RUN pnpm install --frozen-lockfile && \
