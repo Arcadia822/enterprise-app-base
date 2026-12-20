@@ -17,9 +17,11 @@ export type RemoteMcpCallResult =
   | {
       readonly kind: 'response';
       readonly payload: Record<string, unknown>;
+      readonly status?: number;
     }
   | {
       readonly kind: 'accepted';
+      readonly status?: number;
     }
   | {
       readonly kind: 'unauthorized';
@@ -126,7 +128,10 @@ export class RemoteMcpClient {
 
   async send(
     message: Record<string, unknown>,
-    options?: { readonly skipDiscovery?: boolean },
+    options?: {
+      readonly skipDiscovery?: boolean;
+      readonly strictDiscovery?: boolean;
+    },
   ): Promise<RemoteMcpCallResult> {
     let creds;
     try {
@@ -144,14 +149,17 @@ export class RemoteMcpClient {
     }
 
     if (!creds) {
-      const discovery = options?.skipDiscovery
-        ? {
+      if (options?.skipDiscovery) {
+        return {
+          kind: 'unauthorized',
+          discovery: {
             deviceAuthorizationEndpoint: '/api/auth/device/code',
             tokenEndpoint: '/api/auth/device/token',
             verificationUri: '/device',
-          }
-        : await this.discoverUnauthorized();
-      return { kind: 'unauthorized', discovery };
+          },
+        };
+      }
+      return this.probeUnauthenticated(options?.strictDiscovery === true);
     }
 
     let res = await this.postJsonRpc(message, creds.accessToken);
@@ -187,7 +195,7 @@ export class RemoteMcpClient {
     }
 
     if (res.status === 202 || res.status === 204) {
-      return { kind: 'accepted' };
+      return { kind: 'accepted', status: res.status };
     }
 
     const body = parseJsonObjectSafely(await res.text());
@@ -200,7 +208,7 @@ export class RemoteMcpClient {
     }
 
     if (body && body.jsonrpc === '2.0') {
-      return { kind: 'response', payload: body };
+      return { kind: 'response', payload: body, status: res.status };
     }
 
     if (!res.ok) {
@@ -218,6 +226,58 @@ export class RemoteMcpClient {
       kind: 'http_error',
       status: res.status,
       message: 'Remote MCP server returned a non-JSON-RPC response',
+    };
+  }
+
+  private async probeUnauthenticated(strict: boolean): Promise<RemoteMcpCallResult> {
+    let res: Response;
+    try {
+      res = await this.postJsonRpc({
+        jsonrpc: '2.0',
+        id: 'discovery-probe',
+        method: 'ping',
+      });
+    } catch (err) {
+      if (strict) {
+        throw err;
+      }
+      return {
+        kind: 'unauthorized',
+        discovery: {
+          deviceAuthorizationEndpoint: '/api/auth/device/code',
+          tokenEndpoint: '/api/auth/device/token',
+          verificationUri: '/device',
+        },
+      };
+    }
+
+    const body = parseJsonObjectSafely(await res.text());
+    if (res.status === 401) {
+      return {
+        kind: 'unauthorized',
+        discovery: extractDiscovery(res, body),
+      };
+    }
+    if (res.status === 403) {
+      return {
+        kind: 'forbidden',
+        code: typeof body?.code === 'string' ? body.code : 'FORBIDDEN',
+        message: typeof body?.message === 'string' ? body.message : 'MCP access forbidden',
+      };
+    }
+    if (strict) {
+      return {
+        kind: 'http_error',
+        status: res.status,
+        message:
+          typeof body?.message === 'string'
+            ? body.message
+            : `Remote MCP server returned unexpected HTTP ${res.status} without authentication`,
+      };
+    }
+    return {
+      kind: 'unauthorized',
+      discovery: extractDiscovery(res, body),
     };
   }
 
@@ -241,13 +301,47 @@ export class RemoteMcpClient {
 
   async probeStatus(): Promise<RemoteMcpProbeResult> {
     try {
-      const outcome = await this.send({
-        jsonrpc: '2.0',
-        id: 'status-ping',
-        method: 'ping',
-      });
-      if (outcome.kind === 'response' && !('error' in outcome.payload)) {
-        return { reachable: true, authenticated: true, status: 200 };
+      const outcome = await this.send(
+        {
+          jsonrpc: '2.0',
+          id: 'status-ping',
+          method: 'ping',
+        },
+        { strictDiscovery: true },
+      );
+      if (outcome.kind === 'response') {
+        const httpStatus = outcome.status ?? 200;
+        const rpcErr =
+          'error' in outcome.payload &&
+          outcome.payload.error !== null &&
+          typeof outcome.payload.error === 'object' &&
+          !Array.isArray(outcome.payload.error)
+            ? (outcome.payload.error as { message?: unknown; data?: { code?: unknown } })
+            : null;
+        if (httpStatus < 200 || httpStatus >= 300 || 'error' in outcome.payload) {
+          const errCode =
+            typeof rpcErr?.data?.code === 'string' ? rpcErr.data.code : undefined;
+          const errMsg =
+            typeof rpcErr?.message === 'string'
+              ? rpcErr.message
+              : `Remote MCP server returned error status ${httpStatus}`;
+          return {
+            reachable: true,
+            authenticated: false,
+            status: httpStatus,
+            ...(errCode ? { code: errCode } : {}),
+            message: errMsg,
+          };
+        }
+        return { reachable: true, authenticated: true, status: httpStatus };
+      }
+      if (outcome.kind === 'accepted') {
+        return {
+          reachable: true,
+          authenticated: false,
+          status: outcome.status ?? 202,
+          message: `Remote MCP server returned unexpected empty HTTP ${outcome.status ?? 202} for ping`,
+        };
       }
       if (outcome.kind === 'unauthorized') {
         return {
@@ -268,16 +362,22 @@ export class RemoteMcpClient {
           message: outcome.message,
         };
       }
-      if (outcome.kind === 'http_error') {
+      return {
+        reachable: true,
+        authenticated: false,
+        status: outcome.status,
+        message: outcome.message,
+      };
+    } catch (err) {
+      if (err instanceof DeviceFlowError && typeof err.statusCode === 'number') {
         return {
           reachable: true,
           authenticated: false,
-          status: outcome.status,
-          message: outcome.message,
+          status: err.statusCode,
+          code: err.code,
+          message: err.message,
         };
       }
-      return { reachable: true, authenticated: true, status: 200 };
-    } catch (err) {
       return {
         reachable: false,
         authenticated: false,

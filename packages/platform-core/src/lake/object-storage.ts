@@ -763,9 +763,34 @@ export function signSigV4Request(input: SigV4SignInput): SigV4SignedResult {
   };
 }
 
+const VIRTUAL_HOSTED_SUFFIXES = [
+  '.amazonaws.com',
+  '.aliyuncs.com',
+  '.volces.com',
+  '.ivolces.com',
+  '.bytepluses.com',
+  '.bytepluses.com.cn',
+] as const;
+
+function resolveDefaultSigningService(
+  driver: ObjectStorageDriver,
+  signingProtocol: ObjectStorageSigningProtocol,
+  endpointHostname?: string,
+): string {
+  if (signingProtocol === 'oss4' || driver === 'oss') {
+    return 'oss';
+  }
+  if (driver === 'tos') {
+    const host = (endpointHostname ?? '').toLowerCase();
+    return host.includes('tos-s3') ? 's3' : 'tos';
+  }
+  return 's3';
+}
+
 function resolveAddressingStyle(
   endpointUrl: URL,
   configured: ObjectStorageAddressingStyle,
+  driver?: ObjectStorageDriver,
 ): 'virtual-hosted' | 'path' {
   if (configured !== 'auto') {
     return configured;
@@ -779,11 +804,7 @@ function resolveAddressingStyle(
   ) {
     return 'path';
   }
-  if (
-    host.endsWith('.amazonaws.com') ||
-    host.endsWith('.aliyuncs.com') ||
-    host.endsWith('.volces.com')
-  ) {
+  if (driver === 'tos' || VIRTUAL_HOSTED_SUFFIXES.some((suffix) => host.endsWith(suffix))) {
     return 'virtual-hosted';
   }
   return 'path';
@@ -997,15 +1018,11 @@ export class S3CompatibleObjectStorageAdapter implements ObjectStorageAdapter {
     this.accessKeyId = config.accessKeyId;
     this.secretAccessKey = config.secretAccessKey;
     this.sessionToken = config.sessionToken;
-    this.addressingStyle = resolveAddressingStyle(parsedUrl, config.addressingStyle);
+    this.addressingStyle = resolveAddressingStyle(parsedUrl, config.addressingStyle, config.driver);
     this.signingProtocol = config.signingProtocol;
     this.signingService =
       config.signingService?.trim() ||
-      (config.signingProtocol === 'oss4' || config.driver === 'oss'
-        ? 'oss'
-        : config.driver === 'tos'
-          ? 'tos'
-          : 's3');
+      resolveDefaultSigningService(config.driver, config.signingProtocol, parsedUrl.hostname);
 
     this.fetchImpl =
       options.fetchImpl ??
@@ -1366,21 +1383,14 @@ export function resolveObjectStorageConfigFromEnv(
   const sessionToken = env.OBJECT_STORAGE_SESSION_TOKEN?.trim() || undefined;
   const allowInsecureHttp = parseBooleanFlag(env.OBJECT_STORAGE_ALLOW_INSECURE_HTTP);
   const rootDir = env.OBJECT_STORAGE_ROOT_DIR?.trim() || env.LAKE_ROOT?.trim() || undefined;
-  const signingService =
-    env.OBJECT_STORAGE_SIGNING_SERVICE?.trim() ||
-    (driver === 'oss' || signingProtocol === 'oss4'
-      ? 'oss'
-      : driver === 'tos'
-        ? 'tos'
-        : 's3');
-
+  let parsedEndpointUrl: URL | undefined;
   if (driver === 's3' || driver === 'oss' || driver === 'tos') {
     if (!endpoint) {
       throw new ObjectStorageConfigError(
         `OBJECT_STORAGE_DRIVER=${driver} requires OBJECT_STORAGE_ENDPOINT`,
       );
     }
-    parseAndValidateEndpointUrl(endpoint, allowInsecureHttp);
+    parsedEndpointUrl = parseAndValidateEndpointUrl(endpoint, allowInsecureHttp);
     if (!bucket) {
       throw new ObjectStorageConfigError(
         `OBJECT_STORAGE_DRIVER=${driver} requires OBJECT_STORAGE_BUCKET`,
@@ -1392,6 +1402,10 @@ export function resolveObjectStorageConfigFromEnv(
       );
     }
   }
+
+  const signingService =
+    env.OBJECT_STORAGE_SIGNING_SERVICE?.trim() ||
+    resolveDefaultSigningService(driver, signingProtocol, parsedEndpointUrl?.hostname);
 
   return {
     driver,

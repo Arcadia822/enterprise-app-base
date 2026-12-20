@@ -781,4 +781,227 @@ describe('@local-bi/mcp-bridge', () => {
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  test('CBI-75: status --json accurately reports unreachable server, 503/403 non-401 responses, and env-var config when logged out', async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'cbi75-status-unauth-'));
+    try {
+      const authFile = join(tmpDir, 'env-creds.json');
+
+      // 1. Unreachable server while logged out -> remoteMcpReachable: false (not false 401)
+      {
+        const stdoutBuf = createBufferWritable();
+        const stderrBuf = createBufferWritable();
+        const exitCode = await runCli(['status', '--json'], {
+          env: {
+            BI_MCP_URL: 'http://127.0.0.1:1',
+            BI_MCP_AUTH_FILE: authFile,
+            BI_MCP_CLIENT_NAME: 'bi-mcp-cli',
+          },
+          stdout: stdoutBuf.stream,
+          stderr: stderrBuf.stream,
+          fetchImpl: async () => {
+            throw new TypeError('fetch failed: ECONNREFUSED');
+          },
+        });
+        assert.equal(exitCode, 1);
+        const report = JSON.parse(stdoutBuf.read()) as {
+          origin: string;
+          authFile: string;
+          loggedIn: boolean;
+          remoteMcpReachable: boolean;
+          remoteMcpAuthenticated: boolean;
+          remoteStatus: number | null;
+          remoteMessage?: string;
+        };
+        assert.equal(report.origin, 'http://127.0.0.1:1');
+        assert.equal(report.authFile, authFile);
+        assert.equal(report.loggedIn, false);
+        assert.equal(report.remoteMcpReachable, false);
+        assert.equal(report.remoteMcpAuthenticated, false);
+        assert.equal(report.remoteStatus, null);
+        assert.match(report.remoteMessage ?? '', /ECONNREFUSED/);
+      }
+
+      // 2. Server returning 503 while logged out -> remoteStatus: 503 (not false 401)
+      {
+        const stdoutBuf = createBufferWritable();
+        const exitCode = await runCli(['status', '--url', 'https://bi.example.com', '--auth-file', authFile, '--json'], {
+          stdout: stdoutBuf.stream,
+          stderr: createBufferWritable().stream,
+          fetchImpl: async () =>
+            new Response(JSON.stringify({ ok: false, message: 'Service unavailable' }), {
+              status: 503,
+              headers: { 'content-type': 'application/json' },
+            }),
+        });
+        assert.equal(exitCode, 1);
+        const report = JSON.parse(stdoutBuf.read()) as {
+          remoteMcpReachable: boolean;
+          remoteMcpAuthenticated: boolean;
+          remoteStatus: number | null;
+          remoteMessage?: string;
+        };
+        assert.equal(report.remoteMcpReachable, true);
+        assert.equal(report.remoteMcpAuthenticated, false);
+        assert.equal(report.remoteStatus, 503);
+        assert.match(report.remoteMessage ?? '', /Service unavailable/);
+      }
+
+      // 3. Server returning 403 KILL_SWITCH_ACTIVE while logged out -> remoteStatus: 403 + remoteCode
+      {
+        const stdoutBuf = createBufferWritable();
+        const exitCode = await runCli(['status', '--url', 'https://bi.example.com', '--auth-file', authFile, '--json'], {
+          stdout: stdoutBuf.stream,
+          stderr: createBufferWritable().stream,
+          fetchImpl: async () =>
+            new Response(
+              JSON.stringify({ ok: false, code: 'KILL_SWITCH_ACTIVE', message: 'Kill switch engaged' }),
+              { status: 403, headers: { 'content-type': 'application/json' } },
+            ),
+        });
+        assert.equal(exitCode, 1);
+        const report = JSON.parse(stdoutBuf.read()) as {
+          remoteMcpReachable: boolean;
+          remoteMcpAuthenticated: boolean;
+          remoteStatus: number | null;
+          remoteCode?: string;
+        };
+        assert.equal(report.remoteMcpReachable, true);
+        assert.equal(report.remoteMcpAuthenticated, false);
+        assert.equal(report.remoteStatus, 403);
+        assert.equal(report.remoteCode, 'KILL_SWITCH_ACTIVE');
+      }
+
+      // 4. Unexpected unauthenticated 200 -> fail-closed authenticated: false
+      {
+        const stdoutBuf = createBufferWritable();
+        const exitCode = await runCli(['status', '--url', 'https://bi.example.com', '--auth-file', authFile, '--json'], {
+          stdout: stdoutBuf.stream,
+          stderr: createBufferWritable().stream,
+          fetchImpl: async () =>
+            new Response(JSON.stringify({ jsonrpc: '2.0', id: 'discovery-probe', result: {} }), {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+            }),
+        });
+        assert.equal(exitCode, 1);
+        const report = JSON.parse(stdoutBuf.read()) as {
+          remoteMcpReachable: boolean;
+          remoteMcpAuthenticated: boolean;
+          remoteStatus: number | null;
+        };
+        assert.equal(report.remoteMcpReachable, true);
+        assert.equal(report.remoteMcpAuthenticated, false);
+        assert.equal(report.remoteStatus, 200);
+      }
+
+      // 5. Authenticated near-expiry refresh HTTP 503 -> reachable: true, status: 503 (not reachable: false)
+      {
+        const store = new CredentialsFileStore(authFile);
+        const now = 1_766_200_000_000;
+        await store.save('https://bi.example.com', {
+          accessToken: 'near-expiry-access',
+          refreshToken: 'sess-1.sec-1',
+          expiresAtMs: now + 10_000,
+          scope: 'mcp:read offline_access',
+          clientId: 'bi-mcp-cli',
+          updatedAt: new Date(now).toISOString(),
+        });
+
+        const stdoutBuf = createBufferWritable();
+        const exitCode = await runCli(
+          ['status', '--url', 'https://bi.example.com', '--auth-file', authFile, '--json'],
+          {
+            stdout: stdoutBuf.stream,
+            stderr: createBufferWritable().stream,
+            nowMs: () => now,
+            fetchImpl: async () =>
+              new Response(JSON.stringify({ ok: false, message: 'Token endpoint overloaded' }), {
+                status: 503,
+                headers: { 'content-type': 'application/json' },
+              }),
+          },
+        );
+        assert.equal(exitCode, 1);
+        const report = JSON.parse(stdoutBuf.read()) as {
+          remoteMcpReachable: boolean;
+          remoteMcpAuthenticated: boolean;
+          remoteStatus: number | null;
+          remoteMessage?: string;
+        };
+        assert.equal(report.remoteMcpReachable, true);
+        assert.equal(report.remoteMcpAuthenticated, false);
+        assert.equal(report.remoteStatus, 503);
+        assert.match(report.remoteMessage ?? '', /Token endpoint overloaded/);
+      }
+
+      // 6. Authenticated ping returning JSON-RPC error or unexpected HTTP 202 -> fail-closed authenticated: false
+      {
+        const store = new CredentialsFileStore(authFile);
+        const now = 1_766_200_000_000;
+        await store.save('https://bi.example.com', {
+          accessToken: 'valid-access',
+          refreshToken: 'sess-2.sec-2',
+          expiresAtMs: now + 600_000,
+          scope: 'mcp:read offline_access',
+          clientId: 'bi-mcp-cli',
+          updatedAt: new Date(now).toISOString(),
+        });
+
+        const rpcErrOut = createBufferWritable();
+        const rpcErrExit = await runCli(
+          ['status', '--url', 'https://bi.example.com', '--auth-file', authFile, '--json'],
+          {
+            stdout: rpcErrOut.stream,
+            stderr: createBufferWritable().stream,
+            nowMs: () => now,
+            fetchImpl: async () =>
+              new Response(
+                JSON.stringify({
+                  jsonrpc: '2.0',
+                  id: 'status-ping',
+                  error: { code: -32603, message: 'Backend degraded', data: { code: 'CERBOS_UNAVAILABLE' } },
+                }),
+                { status: 500, headers: { 'content-type': 'application/json' } },
+              ),
+          },
+        );
+        assert.equal(rpcErrExit, 1);
+        const rpcErrReport = JSON.parse(rpcErrOut.read()) as {
+          remoteMcpReachable: boolean;
+          remoteMcpAuthenticated: boolean;
+          remoteStatus: number | null;
+          remoteCode?: string;
+          remoteMessage?: string;
+        };
+        assert.equal(rpcErrReport.remoteMcpReachable, true);
+        assert.equal(rpcErrReport.remoteMcpAuthenticated, false);
+        assert.equal(rpcErrReport.remoteStatus, 500);
+        assert.equal(rpcErrReport.remoteCode, 'CERBOS_UNAVAILABLE');
+        assert.match(rpcErrReport.remoteMessage ?? '', /Backend degraded/);
+
+        const empty202Out = createBufferWritable();
+        const empty202Exit = await runCli(
+          ['status', '--url', 'https://bi.example.com', '--auth-file', authFile, '--json'],
+          {
+            stdout: empty202Out.stream,
+            stderr: createBufferWritable().stream,
+            nowMs: () => now,
+            fetchImpl: async () => new Response(null, { status: 202 }),
+          },
+        );
+        assert.equal(empty202Exit, 1);
+        const empty202Report = JSON.parse(empty202Out.read()) as {
+          remoteMcpReachable: boolean;
+          remoteMcpAuthenticated: boolean;
+          remoteStatus: number | null;
+        };
+        assert.equal(empty202Report.remoteMcpReachable, true);
+        assert.equal(empty202Report.remoteMcpAuthenticated, false);
+        assert.equal(empty202Report.remoteStatus, 202);
+      }
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

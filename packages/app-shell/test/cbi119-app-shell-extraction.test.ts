@@ -1663,4 +1663,96 @@ describe('CBI-119: @local-bi/app-shell extraction, arc unification, and legacy u
     });
     assert.equal(findByAttr(activeDom.body, 'data-testid', 'device-code-form').length, 1, 'Clicking retry must return to manual code form');
   });
+
+  test('11. CBI-75: Starter resolveShellPostLoginPath and AppShellHost preserve /device?user_code=... and /?query returnTo while rejecting open redirects', async () => {
+    const { resolveShellPostLoginPath } = await import('../src/index.ts');
+
+    assert.equal(
+      resolveShellPostLoginPath('/device', '?user_code=ABCD-2345', '/'),
+      '/device?user_code=ABCD-2345',
+    );
+    assert.equal(
+      resolveShellPostLoginPath(
+        '/login',
+        `?returnTo=${encodeURIComponent('/device?user_code=ABCD-2345')}`,
+        'overview',
+      ),
+      '/device?user_code=ABCD-2345',
+    );
+    assert.equal(
+      resolveShellPostLoginPath(
+        '/login',
+        `?returnTo=${encodeURIComponent('/?datePreset=this_month')}`,
+        'overview',
+      ),
+      '/?datePreset=this_month',
+    );
+    assert.equal(resolveShellPostLoginPath('/login', '', 'overview'), 'overview');
+    assert.equal(resolveShellPostLoginPath('/status', '', 'overview'), 'overview');
+
+    for (const unsafe of [
+      'https://evil.example/device?user_code=ABCD-2345',
+      '//evil.example/device?user_code=ABCD-2345',
+      '/\\evil.example/device',
+      '/%2f%2fevil.example/device',
+      '/..//evil.example/device',
+      '/login?returnTo=/device',
+      '/status',
+    ]) {
+      assert.equal(
+        resolveShellPostLoginPath('/login', `?returnTo=${encodeURIComponent(unsafe)}`, 'overview'),
+        'overview',
+        `Expected unsafe returnTo "${unsafe}" to fall back to default route`,
+      );
+    }
+
+    // Mounted AppShell: authenticated landing on /login?returnTo=/device?user_code=ABCD-2345 redirects straight to /device?user_code=ABCD-2345
+    activeDom = installDomHarness({
+      href: `https://bi.example.org/login?returnTo=${encodeURIComponent('/device?user_code=ABCD-2345')}`,
+    });
+    const { AppShell } = await import('../src/index.ts');
+    const plugin = createSyntheticPlugin(false);
+    const verifyUrls: string[] = [];
+    const fetchStub = (async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes('/api/auth/device/verify')) {
+        verifyUrls.push(url);
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            userCode: 'ABCD-2345',
+            clientId: 'bi-mcp-cli',
+            scope: 'mcp:read',
+            status: 'PENDING',
+            expiresIn: 300,
+            activeProvider: 'mock',
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({ ok: true, views: [] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }) as typeof fetch;
+
+    activeRoot = createRoot(activeDom.rootContainer as unknown as Element);
+    await act(async () => {
+      activeRoot!.render(
+        React.createElement(AppShell, {
+          plugin,
+          auth: { enabled: false, fetchImpl: fetchStub, clientAuthHooks: [] },
+        }),
+      );
+      await flushMicrotasks(12);
+    });
+
+    const loc = activeDom.window.location as { pathname: string; search: string };
+    assert.equal(loc.pathname, '/device');
+    assert.equal(loc.search, '?user_code=ABCD-2345');
+    assert.ok(
+      verifyUrls.some((u) => u.includes('/api/auth/device/verify?user_code=ABCD-2345')),
+      'AppShell must auto-load /api/auth/device/verify?user_code=ABCD-2345 after redirecting from /login?returnTo=...',
+    );
+  });
 });

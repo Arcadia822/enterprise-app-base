@@ -27,7 +27,7 @@ import { DomainPluginProvider } from './domain-context.tsx';
 import { AppDeviceVerifyPage } from './pages/DeviceVerifyPage.tsx';
 import { AppLoginPage } from './pages/LoginPage.tsx';
 import { AppStatusPage } from './pages/StatusPage.tsx';
-import { normalizeShellPath } from './routing/route-state.ts';
+import { normalizeShellPath, resolveShellPostLoginPath } from './routing/route-state.ts';
 import styles from './AppShell.module.css';
 
 const LazyAppPermissionsPage = lazy(() =>
@@ -506,9 +506,22 @@ function AppShellRouterView() {
 
   useEffect(() => {
     if (isAuthenticated && routeId === 'login' && !shell?.renderProviders) {
-      navigate(plugin.navigation.defaultRoute, { replace: true });
+      const target = resolveShellPostLoginPath(
+        pathname,
+        search,
+        plugin.navigation.defaultRoute,
+      );
+      navigate(target, { replace: true });
     }
-  }, [isAuthenticated, navigate, plugin.navigation.defaultRoute, routeId, shell?.renderProviders]);
+  }, [
+    isAuthenticated,
+    navigate,
+    pathname,
+    plugin.navigation.defaultRoute,
+    routeId,
+    search,
+    shell?.renderProviders,
+  ]);
 
   const toastLabel = isZh ? '工作台提示' : 'Workspace notifications';
 
@@ -583,7 +596,7 @@ function AppShellRouterView() {
         loadingProviders={runtime.loadingProviders}
         providersError={runtime.providersError}
         notice={runtime.notice}
-        postLoginPath={pathname === '/login' ? '/' : `${pathname}${search}`}
+        postLoginPath={resolveShellPostLoginPath(pathname, search, '/')}
         apiBaseUrl={runtime.apiBaseUrl}
         fetchImpl={runtime.fetchImpl}
         onRetryProviders={runtime.retryProviders}

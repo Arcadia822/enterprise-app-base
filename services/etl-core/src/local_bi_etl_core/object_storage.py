@@ -47,7 +47,14 @@ _VALID_DRIVERS = frozenset(_DRIVER_MAP)
 _VALID_ADDRESSING = frozenset(_ADDRESSING_MAP)
 _VALID_SIGNING_PROTOCOLS = frozenset(_SIGNING_PROTOCOL_MAP)
 _RETRYABLE_STATUSES = frozenset({429, 500, 502, 503, 504})
-_VIRTUAL_HOSTED_SUFFIXES = (".aliyuncs.com", ".volces.com", ".amazonaws.com")
+_VIRTUAL_HOSTED_SUFFIXES = (
+    ".aliyuncs.com",
+    ".volces.com",
+    ".ivolces.com",
+    ".bytepluses.com",
+    ".bytepluses.com.cn",
+    ".amazonaws.com",
+)
 
 
 class ObjectStorageError(RuntimeError):
@@ -565,6 +572,7 @@ def _is_ip_or_localhost(hostname: str) -> bool:
 def _resolve_addressing_style(
     parsed_endpoint: urllib.parse.SplitResult,
     requested: AddressingStyle,
+    driver: StorageDriver | None = None,
 ) -> Literal["virtual-hosted", "path"]:
     if requested in ("virtual-hosted", "path"):
         return requested
@@ -575,7 +583,7 @@ def _resolve_addressing_style(
         return "path"
     if _is_ip_or_localhost(hostname):
         return "path"
-    if any(hostname.endswith(suffix) for suffix in _VIRTUAL_HOSTED_SUFFIXES):
+    if driver == "tos" or any(hostname.endswith(suffix) for suffix in _VIRTUAL_HOSTED_SUFFIXES):
         return "virtual-hosted"
     return "path"
 
@@ -829,7 +837,7 @@ class S3CompatibleObjectStorageAdapter:
         self._scheme = parsed.scheme
         self._endpoint_host = (parsed.hostname or "").lower()
         self._endpoint_port = parsed.port
-        self._addressing = _resolve_addressing_style(parsed, config.addressing_style)
+        self._addressing = _resolve_addressing_style(parsed, config.addressing_style, config.driver)
 
         default_service = (
             "oss"

@@ -221,6 +221,60 @@ class ObjectStorageTests(unittest.TestCase):
         self.assertEqual(treq.headers["host"], "bi-lake.tos-cn-beijing.volces.com")
         self.assertIn("/20231114/cn-beijing/tos/aws4_request", treq.headers["authorization"])
 
+        for endpoint_host in (
+            "tos-s3-cn-beijing.bytepluses.com.cn",
+            "tos-s3-cn-beijing.ivolces.com",
+            "tos-s3-ap-southeast-1.bytepluses.com",
+            "tos-s3-cn-beijing.vpc.example.internal",
+        ):
+            tos_s3_cfg = ObjectStorageConfig(
+                driver="tos",
+                endpoint=f"https://{endpoint_host}",
+                region="cn-beijing",
+                bucket="bi-lake",
+                access_key_id="TOSAK",
+                secret_access_key="TOSSK",
+                addressing_style="auto",
+            )
+            tos_s3 = S3CompatibleObjectStorageAdapter(tos_s3_cfg, wall_clock=lambda: 1700000000.0)
+            self.assertEqual(
+                tos_s3.addressing_style,
+                "virtual-hosted",
+                f"Expected virtual-hosted addressing for {endpoint_host}",
+            )
+            ts3_req = tos_s3.build_signed_request(method="HEAD", key="d/m.json")
+            self.assertEqual(ts3_req.headers["host"], f"bi-lake.{endpoint_host}")
+            self.assertIn("/20231114/cn-beijing/s3/aws4_request", ts3_req.headers["authorization"])
+
+        local_tos = S3CompatibleObjectStorageAdapter(
+            ObjectStorageConfig(
+                driver="tos",
+                endpoint="http://127.0.0.1:9000",
+                region="cn-beijing",
+                bucket="bi-lake",
+                access_key_id="TOSAK",
+                secret_access_key="TOSSK",
+                addressing_style="auto",
+                allow_insecure_http=True,
+            ),
+            wall_clock=lambda: 1700000000.0,
+        )
+        self.assertEqual(local_tos.addressing_style, "path")
+
+        custom_s3 = S3CompatibleObjectStorageAdapter(
+            ObjectStorageConfig(
+                driver="s3",
+                endpoint="https://s3.vpc.example.internal",
+                region="us-east-1",
+                bucket="bi-lake",
+                access_key_id="S3AK",
+                secret_access_key="S3SK",
+                addressing_style="auto",
+            ),
+            wall_clock=lambda: 1700000000.0,
+        )
+        self.assertEqual(custom_s3.addressing_style, "path")
+
     def test_oss4_canonical_uri_includes_bucket_even_in_virtual_hosted_mode(self) -> None:
         oss_cfg = ObjectStorageConfig(
             driver="oss",

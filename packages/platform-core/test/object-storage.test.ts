@@ -626,6 +626,107 @@ describe('@local-bi/platform-core ObjectStorageAdapter', () => {
         }),
       ObjectStorageConfigError,
     );
+
+    const tosNativeCfg = resolveObjectStorageConfigFromEnv({
+      OBJECT_STORAGE_DRIVER: 'tos',
+      OBJECT_STORAGE_ENDPOINT: 'https://tos-cn-beijing.volces.com',
+      OBJECT_STORAGE_REGION: 'cn-beijing',
+      OBJECT_STORAGE_BUCKET: 'tos-lake',
+      OBJECT_STORAGE_ACCESS_KEY_ID: 'ak-tos',
+      OBJECT_STORAGE_SECRET_ACCESS_KEY: 'sk-tos',
+    });
+    assert.equal(tosNativeCfg.signingService, 'tos');
+    const tosNativeAdapter = createObjectStorageFromConfig(tosNativeCfg) as S3CompatibleObjectStorageAdapter;
+    assert.equal(tosNativeAdapter.addressingStyle, 'virtual-hosted');
+    assert.equal(tosNativeAdapter.signingService, 'tos');
+
+    for (const endpointHost of [
+      'tos-s3-cn-beijing.bytepluses.com.cn',
+      'tos-s3-cn-beijing.ivolces.com',
+      'tos-s3-ap-southeast-1.bytepluses.com',
+      'tos-s3-cn-beijing.vpc.example.internal',
+    ]) {
+      const tosS3Cfg = resolveObjectStorageConfigFromEnv({
+        OBJECT_STORAGE_DRIVER: 'tos',
+        OBJECT_STORAGE_ENDPOINT: `https://${endpointHost}`,
+        OBJECT_STORAGE_REGION: 'cn-beijing',
+        OBJECT_STORAGE_BUCKET: 'tos-lake',
+        OBJECT_STORAGE_ACCESS_KEY_ID: 'ak-tos',
+        OBJECT_STORAGE_SECRET_ACCESS_KEY: 'sk-tos',
+      });
+      assert.equal(tosS3Cfg.addressingStyle, 'auto');
+      assert.equal(
+        tosS3Cfg.signingService,
+        's3',
+        `Expected default signingService=s3 for ${endpointHost}`,
+      );
+      const tosS3Adapter = createObjectStorageFromConfig(tosS3Cfg) as S3CompatibleObjectStorageAdapter;
+      assert.equal(
+        tosS3Adapter.addressingStyle,
+        'virtual-hosted',
+        `Expected auto addressingStyle=virtual-hosted for ${endpointHost}`,
+      );
+      assert.equal(tosS3Adapter.signingService, 's3');
+
+      const directAdapter = new S3CompatibleObjectStorageAdapter({
+        driver: 'tos',
+        endpoint: `https://${endpointHost}`,
+        region: 'cn-beijing',
+        bucket: 'tos-lake',
+        prefix: '',
+        accessKeyId: 'ak-tos',
+        secretAccessKey: 'sk-tos',
+        addressingStyle: 'auto',
+        signingProtocol: 'aws4',
+        allowInsecureHttp: false,
+      });
+      assert.equal(directAdapter.addressingStyle, 'virtual-hosted');
+      assert.equal(directAdapter.signingService, 's3');
+    }
+
+    // Localhost/IP/custom-port TOS mocks still resolve to path style under auto addressing
+    const localTosAdapter = new S3CompatibleObjectStorageAdapter({
+      driver: 'tos',
+      endpoint: 'http://127.0.0.1:9000',
+      region: 'cn-beijing',
+      bucket: 'tos-lake',
+      prefix: '',
+      accessKeyId: 'ak-tos',
+      secretAccessKey: 'sk-tos',
+      addressingStyle: 'auto',
+      signingProtocol: 'aws4',
+      allowInsecureHttp: true,
+    });
+    assert.equal(localTosAdapter.addressingStyle, 'path');
+
+    // Generic S3 driver auto-detects BytePlus public endpoints as virtual-hosted, but keeps custom internal hosts path-style
+    const byteplusS3Adapter = new S3CompatibleObjectStorageAdapter({
+      driver: 's3',
+      endpoint: 'https://tos-s3-ap-southeast-1.bytepluses.com',
+      region: 'ap-southeast-1',
+      bucket: 's3-lake',
+      prefix: '',
+      accessKeyId: 'ak-s3',
+      secretAccessKey: 'sk-s3',
+      addressingStyle: 'auto',
+      signingProtocol: 'aws4',
+      allowInsecureHttp: false,
+    });
+    assert.equal(byteplusS3Adapter.addressingStyle, 'virtual-hosted');
+
+    const customInternalS3Adapter = new S3CompatibleObjectStorageAdapter({
+      driver: 's3',
+      endpoint: 'https://s3.vpc.example.internal',
+      region: 'us-east-1',
+      bucket: 's3-lake',
+      prefix: '',
+      accessKeyId: 'ak-s3',
+      secretAccessKey: 'sk-s3',
+      addressingStyle: 'auto',
+      signingProtocol: 'aws4',
+      allowInsecureHttp: false,
+    });
+    assert.equal(customInternalS3Adapter.addressingStyle, 'path');
   });
 
   test('S3CompatibleObjectStorageAdapter decodes numeric XML entities, enforces endpoint hardening, resolves local path-style, and guards pagination loops', async () => {
