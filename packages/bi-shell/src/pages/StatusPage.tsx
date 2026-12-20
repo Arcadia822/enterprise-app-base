@@ -289,6 +289,8 @@ export interface AppStatusPageProps {
   readonly brandLogo?: ReactNode;
   readonly builtWithLabel?: string;
   readonly skipInitialFetch?: boolean;
+  /** Enable AI/MCP status lines. Set false for zero-residue no-AI deployments. Default true. */
+  readonly aiEnabled?: boolean;
   readonly renderAuditFilterBar?: (control: ReactNode) => ReactNode;
 }
 
@@ -309,6 +311,7 @@ export function AppStatusPage({
   brandLogo,
   builtWithLabel,
   skipInitialFetch = false,
+  aiEnabled = true,
   renderAuditFilterBar,
 }: AppStatusPageProps) {
   const { timeZone } = useTimezone();
@@ -397,6 +400,7 @@ export function AppStatusPage({
   });
 
   const brandName = resolveBrandName(plugin.brand.name, locale);
+  const brandMarkSeed = resolveBrandName(plugin.brand.name, plugin.brand.defaultLocale);
 
   const services = useMemo(
     () => mapPlatformStatusToServices(liveStatus, fallbackSpec, timeZone),
@@ -599,7 +603,7 @@ export function AppStatusPage({
       <div className={styles.inner}>
         <header className={styles.topBar}>
           <div className={styles.brandCluster}>
-            {brandLogo ?? <ScreenShellMark name={brandName} size={24} />}
+            {brandLogo ?? <ScreenShellMark name={brandMarkSeed} size={24} />}
             <span className={styles.brandName}>{brandName}</span>
             <span className={styles.brandSep} aria-hidden="true">/</span>
             <span className={styles.pageTag}>Status</span>
@@ -836,18 +840,20 @@ export function AppStatusPage({
                           ? '未触发（正常）'
                           : 'Inactive'}
                     </span>
-                    <span>
-                      MCP:{' '}
-                      {liveStatus
-                        ? liveStatus.controlPlaneHealth.mcpEnabled
-                          ? zh
-                            ? '已启用'
-                            : 'Enabled'
-                          : zh
-                            ? '已冻结'
-                            : 'Disabled'
-                        : '—'}
-                    </span>
+                    {aiEnabled ? (
+                      <span>
+                        MCP:{' '}
+                        {liveStatus
+                          ? liveStatus.controlPlaneHealth.mcpEnabled
+                            ? zh
+                              ? '已启用'
+                              : 'Enabled'
+                            : zh
+                              ? '已冻结'
+                              : 'Disabled'
+                          : '—'}
+                      </span>
+                    ) : null}
                   </div>
                 </div>
 
@@ -954,7 +960,13 @@ export function AppStatusPage({
                 <div className={styles.statCard}>
                   <div className={styles.statHead}>
                     <span className={styles.statLabel}>
-                      {zh ? '控制面存储与 MCP' : 'Control-Plane Driver & MCP'}
+                      {aiEnabled
+                        ? zh
+                          ? '控制面存储与 MCP'
+                          : 'Control-Plane Driver & MCP'
+                        : zh
+                          ? '控制面存储'
+                          : 'Control-Plane Driver'}
                     </span>
                     <Server size={14} strokeWidth={1.75} aria-hidden="true" />
                   </div>
@@ -968,18 +980,20 @@ export function AppStatusPage({
                         {liveStatus ? `#${liveStatus.controlPlaneHealth.policyRevision}` : '—'}
                       </span>
                     </span>
-                    <span>
-                      MCP:{' '}
-                      {liveStatus
-                        ? liveStatus.controlPlaneHealth.mcpEnabled
-                          ? zh
-                            ? '已启用'
-                            : 'Enabled'
-                          : zh
-                            ? '已冻结'
-                            : 'Disabled'
-                        : '—'}
-                    </span>
+                    {aiEnabled ? (
+                      <span>
+                        MCP:{' '}
+                        {liveStatus
+                          ? liveStatus.controlPlaneHealth.mcpEnabled
+                            ? zh
+                              ? '已启用'
+                              : 'Enabled'
+                            : zh
+                              ? '已冻结'
+                              : 'Disabled'
+                          : '—'}
+                      </span>
+                    ) : null}
                   </div>
                 </div>
               </div>

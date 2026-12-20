@@ -206,14 +206,25 @@
 }
 
 .dayGrid {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.weekRow {
   display: grid;
   grid-template-columns: repeat(7, 1fr);
   gap: 2px;
 }
 
+.dayCell {
+  display: flex;
+}
+
 .dayBtn {
   display: inline-grid;
   place-items: center;
+  width: 100%;
   height: 32px;
   padding: 0;
   border: 1px solid transparent;
@@ -359,12 +370,27 @@
     font-size: 16px;
   }
 
+  .trigger[data-filled="true"] {
+    padding-right: 44px;
+  }
+
+  .clearBtn {
+    right: 0;
+    width: 44px;
+    height: 44px;
+  }
+
+  .navBtn {
+    width: 44px;
+    height: 44px;
+  }
+
   .dayBtn {
-    height: 38px;
+    height: 44px;
   }
 
   .timeOption {
-    height: 36px;
+    height: 44px;
   }
 
   .dateTimeSplit {
@@ -372,7 +398,7 @@
   }
 
   .calendarPanel {
-    width: min(320px, calc(100vw - 24px));
+    width: min(328px, calc(100vw - 16px));
   }
 
   .timeColumns {
@@ -382,6 +408,6 @@
   }
 
   .timeLists {
-    height: 132px;
+    height: 140px;
   }
 }

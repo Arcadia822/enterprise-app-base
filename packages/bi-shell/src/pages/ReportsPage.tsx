@@ -274,7 +274,7 @@ function ReportRunRichView({
       {analysis ? (
         <div className={styles.analysisCard} data-testid="report-analysis-card">
           <RoutineReport report={analysis.markdown} streaming={false} />
-          {analysis.fallbackNotice ? (
+          {aiEnabled && analysis.fallbackNotice ? (
             <div className={styles.fallbackBanner} data-testid="report-fallback-notice">
               <span>{isZh ? analysis.fallbackNotice.zh : analysis.fallbackNotice.en}</span>
               <div className={styles.envCodeRow}>
@@ -436,18 +436,20 @@ export function AppReportsPage({
 
   const modelCatalog = useMemo<readonly RoutineModelOption[]>(
     () =>
-      modelCatalogProp ?? [
-        {
-          id: 'auto',
-          name: txt('服务端默认模型 / 自动降级', 'Server Default / Auto'),
-          short: txt('自动', 'Auto'),
-          provider: 'generic',
-        },
-        { id: 'gemini-3-8-flash', name: 'Gemini Flash', short: 'Gemini', provider: 'google' },
-        { id: 'claude-sonnet-5-5', name: 'Claude Sonnet', short: 'Sonnet', provider: 'anthropic' },
-        { id: 'gpt-6-luna', name: 'OpenAI GPT', short: 'GPT', provider: 'openai' },
-      ],
-    [modelCatalogProp, txt],
+      !aiEnabled
+        ? []
+        : (modelCatalogProp ?? [
+            {
+              id: 'auto',
+              name: txt('服务端默认模型 / 自动降级', 'Server Default / Auto'),
+              short: txt('自动', 'Auto'),
+              provider: 'generic',
+            },
+            { id: 'gemini-3-8-flash', name: 'Gemini Flash', short: 'Gemini', provider: 'google' },
+            { id: 'claude-sonnet-5-5', name: 'Claude Sonnet', short: 'Sonnet', provider: 'anthropic' },
+            { id: 'gpt-6-luna', name: 'OpenAI GPT', short: 'GPT', provider: 'openai' },
+          ]),
+    [aiEnabled, modelCatalogProp, txt],
   );
 
   const pageLabels = useMemo<ReportsPageLabels>(
@@ -868,9 +870,9 @@ export function AppReportsPage({
 
   const handleDownloadPdf = useCallback(
     (routine: ReportRoutineRecord, run: ReportRunRecord) => {
-      downloadReportRunPdf(routine, run, locale);
+      downloadReportRunPdf(routine, run, locale, { aiEnabled });
     },
-    [locale],
+    [aiEnabled, locale],
   );
 
   const renderRunActions = useCallback(
@@ -1059,6 +1061,7 @@ export function AppReportsPage({
         sourceCatalog={sourceCatalog}
         destinationCatalog={destinationCatalog}
         modelCatalog={modelCatalog}
+        aiEnabled={aiEnabled}
         onRun={handleRun}
         onToggle={(id, enabled) => void handleToggle(id, enabled)}
         onSave={(routine, meta) => void handleSave(routine, meta)}

@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, type HTMLAttributes, type ReactNode } from "react";
+import { useEffect, useState, type HTMLAttributes, type ReactNode } from "react";
 import { Building2 } from "lucide-react";
 import { Badge, type BadgeColor, type BadgeSize, type BadgeTone } from "../badge/badge";
 import styles from "./field-badges.module.css";
@@ -45,6 +45,9 @@ export function PersonBadge({
   ...props
 }: PersonBadgeProps) {
   const [imgFailed, setImgFailed] = useState(false);
+  useEffect(() => {
+    setImgFailed(false);
+  }, [avatarUrl]);
   const cleanName = name.trim() || "—";
   const displayName = masked ? "•" : cleanName;
   const initials = masked ? "•" : deriveInitials(cleanName);
@@ -57,7 +60,9 @@ export function PersonBadge({
       data-size={size}
       data-field-badge="person"
       data-testid={testId}
-      title={props.title ?? (secondaryLabel ? `${displayName} · ${secondaryLabel}` : displayName)}
+      title={
+        props.title ?? (!masked && secondaryLabel ? `${displayName} · ${secondaryLabel}` : displayName)
+      }
     >
       <span className={styles.personAvatar} aria-hidden="true">
         {showImage ? (

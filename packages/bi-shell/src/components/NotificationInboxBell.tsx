@@ -19,6 +19,27 @@ export interface NotificationInboxBellProps {
   readonly onNavigate?: (routeOrPath: string) => void;
 }
 
+function resolveSafeNotificationHref(rawHref: string | undefined): {
+  readonly kind: 'relative' | 'external';
+  readonly url: string;
+} | null {
+  if (!rawHref || typeof rawHref !== 'string') return null;
+  const trimmed = rawHref.trim();
+  if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) return null;
+  if (trimmed.startsWith('/') && !trimmed.startsWith('//')) {
+    return { kind: 'relative', url: trimmed };
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return { kind: 'external', url: parsed.toString() };
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 /**
  * Lightweight optional In-App Notification / Todo Inbox Bell SPI rendered in AppShell header.
  * Renders nothing when `notifications` is omitted or null.
@@ -61,6 +82,13 @@ export function NotificationInboxBell({
     }
     if (item.route && onNavigate) {
       onNavigate(item.route);
+      return;
+    }
+    const safeHref = resolveSafeNotificationHref(item.href);
+    if (safeHref?.kind === 'relative' && onNavigate) {
+      onNavigate(safeHref.url);
+    } else if (safeHref?.kind === 'external' && typeof window !== 'undefined') {
+      window.open(safeHref.url, '_blank', 'noopener,noreferrer');
     }
   };
 
@@ -130,34 +158,42 @@ export function NotificationInboxBell({
               {items.map((item) => {
                 const unread = item.read !== true;
                 return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    role="listitem"
-                    className={styles.item}
-                    data-unread={unread ? 'true' : undefined}
-                    data-tone={item.tone ?? 'info'}
-                    data-testid={`shell-notification-item-${item.id}`}
-                    onClick={() => handleSelectItem(item)}
-                  >
-                    <span
-                      className={styles.itemDot}
-                      data-visible={unread ? 'true' : 'false'}
+                  <div key={item.id} role="listitem" className={styles.listItem}>
+                    <button
+                      type="button"
+                      className={styles.item}
+                      data-unread={unread ? 'true' : undefined}
                       data-tone={item.tone ?? 'info'}
-                      aria-hidden="true"
-                    />
-                    <span className={styles.itemBody}>
-                      <span className={styles.itemTitleRow}>
-                        <span className={styles.itemTitle}>{item.title}</span>
-                        {item.timestamp ? (
-                          <span className={styles.itemTime}>{item.timestamp}</span>
+                      data-testid={`shell-notification-item-${item.id}`}
+                      onClick={() => handleSelectItem(item)}
+                    >
+                      <span
+                        className={styles.itemDot}
+                        data-visible={unread ? 'true' : 'false'}
+                        data-tone={item.tone ?? 'info'}
+                        aria-hidden="true"
+                      />
+                      <span className={styles.itemBody}>
+                        <span className={styles.itemTitleRow}>
+                          <span className={styles.itemTitle}>{item.title}</span>
+                          {item.timestamp ? (
+                            <span className={styles.itemTime}>{item.timestamp}</span>
+                          ) : null}
+                        </span>
+                        {item.category ? (
+                          <span
+                            className={styles.itemCategory}
+                            data-testid={`shell-notification-category-${item.id}`}
+                          >
+                            {item.category}
+                          </span>
+                        ) : null}
+                        {item.description ? (
+                          <span className={styles.itemDesc}>{item.description}</span>
                         ) : null}
                       </span>
-                      {item.description ? (
-                        <span className={styles.itemDesc}>{item.description}</span>
-                      ) : null}
-                    </span>
-                  </button>
+                    </button>
+                  </div>
                 );
               })}
             </div>

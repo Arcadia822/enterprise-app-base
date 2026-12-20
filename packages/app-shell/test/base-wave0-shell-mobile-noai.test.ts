@@ -20,6 +20,7 @@ import {
   AppShellHost,
   AppSidebarFooter,
   AppSidebarFooterCollapsed,
+  AppStatusPage,
   NotificationInboxBell,
   ToastStackProvider,
   createDomainStorage,
@@ -32,6 +33,7 @@ import {
 } from '../src/shell.ts';
 import { AppPermissionsPage } from '../src/permissions.ts';
 import { AppReportsPage } from '../src/reports.ts';
+import { buildReportRunPdfHtml } from '../src/reports-pdf.ts';
 import { DataTablePageLayout } from '../src/layouts.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -249,6 +251,9 @@ describe('BASE-WAVE0: Permissions UX, Mobile Table, Bilingual Brand/Title, Zero-
     assert.match(nonAdminPageHtml, /仅管理员可管理权限配置/);
     assert.match(nonAdminPageHtml, /Taylor Wu/);
     assert.match(nonAdminPageHtml, /运营一部/);
+    assert.match(nonAdminPageHtml, /普通成员/);
+    assert.doesNotMatch(nonAdminPageHtml, />platform_user</, 'Non-admin Chinese UI must localize built-in role IDs');
+    assert.doesNotMatch(nonAdminPageHtml, />work_items</, 'Non-admin Chinese UI must not expose raw internal dataSource keys');
     assert.match(nonAdminPageHtml, /任务中心/);
     assert.match(nonAdminPageHtml, /台账列表/);
     assert.doesNotMatch(
@@ -455,7 +460,7 @@ describe('BASE-WAVE0: Permissions UX, Mobile Table, Bilingual Brand/Title, Zero-
     );
     assert.equal(typeof settingsHtml, 'string');
 
-    // ReportsPage with aiEnabled=false removes AI copy from subtitle
+    // ReportsPage, PDF HTML, and StatusPage with aiEnabled=false leave zero AI/LLM/MCP residue
     const reportsNoAiHtml = renderToStaticMarkup(
       React.createElement(AppReportsPage, {
         locale: 'zh',
@@ -463,6 +468,95 @@ describe('BASE-WAVE0: Permissions UX, Mobile Table, Bilingual Brand/Title, Zero-
       }),
     );
     assert.doesNotMatch(reportsNoAiHtml, /结合 AI 生成分析报告/);
+    assert.doesNotMatch(reportsNoAiHtml, /Gemini|Claude|OpenAI|lucide-sparkles/);
+
+    const pdfNoAiHtml = buildReportRunPdfHtml(
+      {
+        id: 'rtn-1',
+        name: '周报',
+        instruction: '汇总周度指标',
+        sources: ['work_items'],
+        destination: 'workspace',
+        model: 'auto',
+      },
+      {
+        runId: 'run-1',
+        routineId: 'rtn-1',
+        domainId: 'ops-wave0',
+        ownerUserId: 'usr_member_1',
+        trigger: 'manual',
+        status: 'success',
+        startedAt: '2026-12-20T10:00:00Z',
+        completedAt: '2026-12-20T10:00:02Z',
+        durationMs: 2000,
+        aiMode: 'llm',
+        model: 'gemini-3-8-flash',
+        summary: '完成',
+        snapshot: null,
+        error: null,
+        analysis: {
+          title: '周度汇总',
+          summary: '指标平稳',
+          highlights: ['一切正常'],
+          provider: 'google',
+          model: 'gemini-3-8-flash',
+          aiMode: 'llm',
+          markdown: '一切正常',
+          fallbackNotice: {
+            zh: '未配置 LLM 环境变量',
+            en: 'LLM env vars missing',
+            envVars: ['LLM_API_KEY'],
+          },
+        },
+        delivery: null,
+      },
+      'zh',
+      { aiEnabled: false },
+    );
+    assert.doesNotMatch(pdfNoAiHtml, /AI 合成|AI 深度分析|LLM/);
+    assert.match(pdfNoAiHtml, /结构化数据快照/);
+
+    const statusNoAiHtml = renderToStaticMarkup(
+      React.createElement(AppStatusPage, {
+        plugin: noAiPlugin,
+        locale: 'zh',
+        onToggleLocale: () => {},
+        isAuthenticated: true,
+        onBack: () => {},
+        skipInitialFetch: true,
+        aiEnabled: false,
+      }),
+    );
+    assert.doesNotMatch(statusNoAiHtml, /控制面存储与 MCP|MCP:/);
+    assert.match(statusNoAiHtml, /控制面存储/);
+
+    // Verify stable ScreenShellMark across zh/en on AppStatusPage & AppShell
+    const statusZhHtml = renderToStaticMarkup(
+      React.createElement(AppStatusPage, {
+        plugin: noAiPlugin,
+        locale: 'zh',
+        onToggleLocale: () => {},
+        isAuthenticated: true,
+        onBack: () => {},
+        skipInitialFetch: true,
+        aiEnabled: false,
+      }),
+    );
+    const statusEnHtml = renderToStaticMarkup(
+      React.createElement(AppStatusPage, {
+        plugin: noAiPlugin,
+        locale: 'en',
+        onToggleLocale: () => {},
+        isAuthenticated: true,
+        onBack: () => {},
+        skipInitialFetch: true,
+        aiEnabled: false,
+      }),
+    );
+    const zhMarkPath = statusZhHtml.match(/viewBox="0 0 24 24"[^>]*><path d="([^"]+)"/)?.[1];
+    const enMarkPath = statusEnHtml.match(/viewBox="0 0 24 24"[^>]*><path d="([^"]+)"/)?.[1];
+    assert.ok(zhMarkPath, 'Expected ScreenShellMark path in zh StatusPage');
+    assert.equal(zhMarkPath, enMarkPath, 'ScreenShellMark must remain identical across zh/en locales');
   });
 
   test('6. BASE-06 UI: Lightweight In-App Notification Inbox Bell SPI renders nothing when unconfigured and unread badge when configured', () => {

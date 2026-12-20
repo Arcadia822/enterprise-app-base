@@ -1,15 +1,19 @@
 "use client";
 
-import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import type { CSSProperties, KeyboardEvent as ReactKeyboardEvent } from "react";
+import { createPortal } from "react-dom";
 import { Calendar, ChevronLeft, ChevronRight, Clock, X } from "lucide-react";
 import { Button } from "../button/button";
 import { ScrollArea } from "../scroll-area/scroll-area";
 import {
+  addDaysIso,
   buildMonthGrid,
   isValidIsoDate,
   parseMonthIsoParts,
   shiftMonthIso,
   toLocalIsoDate,
+  type CalendarGridCell,
 } from "../date-range-picker/date-range-utils";
 import styles from "./date-picker.module.css";
 
@@ -36,7 +40,8 @@ export interface DatePickerProps {
   readonly "data-testid"?: string;
 }
 
-export interface DateTimePickerProps extends Omit<DatePickerProps, "value" | "defaultValue" | "onChange"> {
+export interface DateTimePickerProps
+  extends Omit<DatePickerProps, "value" | "defaultValue" | "onChange"> {
   /** Selected local datetime string (`YYYY-MM-DDTHH:mm`) or ISO string. */
   readonly value?: string | null;
   readonly defaultValue?: string;
@@ -45,6 +50,8 @@ export interface DateTimePickerProps extends Omit<DatePickerProps, "value" | "de
   /** Step in minutes for the minute picker list (default 5; values 1, 5, 10, 15, 30 supported). */
   readonly minuteStep?: number;
 }
+
+const useIsoLayoutEffect = typeof window !== "undefined" ? useLayoutEffect : useEffect;
 
 function pad2(n: number): string {
   return String(n).padStart(2, "0");
@@ -79,6 +86,45 @@ function formatMonthHeading(monthIso: string, isZh: boolean): string {
   return `${parts.year}-${pad2(parts.month)}`;
 }
 
+function chunkGridWeeks(cells: readonly CalendarGridCell[]): CalendarGridCell[][] {
+  const weeks: CalendarGridCell[][] = [];
+  for (let i = 0; i < cells.length; i += 7) {
+    weeks.push(cells.slice(i, i + 7));
+  }
+  return weeks;
+}
+
+function computeFixedPopoverStyle(
+  trigger: HTMLElement | null,
+  align: "start" | "center" | "end",
+  preferredWidth: number,
+  preferredHeight: number,
+): CSSProperties | null {
+  if (!trigger || typeof window === "undefined") return null;
+  const rect = trigger.getBoundingClientRect();
+  const vw = window.innerWidth || 1024;
+  const vh = window.innerHeight || 768;
+  const panelWidth = Math.min(preferredWidth, Math.max(240, vw - 16));
+  let left = rect.left;
+  if (align === "end") {
+    left = rect.right - panelWidth;
+  } else if (align === "center") {
+    left = rect.left + rect.width / 2 - panelWidth / 2;
+  }
+  const clampedLeft = Math.max(8, Math.min(left, vw - panelWidth - 8));
+  const spaceBelow = vh - rect.bottom - 10;
+  const spaceAbove = rect.top - 10;
+  const openUp = spaceBelow < Math.min(preferredHeight, 260) && spaceAbove > spaceBelow;
+  return {
+    position: "fixed",
+    left: `${Math.round(clampedLeft)}px`,
+    maxWidth: `${Math.round(vw - 16)}px`,
+    ...(openUp
+      ? { bottom: `${Math.round(vh - rect.top + 6)}px`, top: "auto" }
+      : { top: `${Math.round(rect.bottom + 6)}px`, bottom: "auto" }),
+  };
+}
+
 /**
  * Parses `YYYY-MM-DDTHH:mm`, `YYYY-MM-DD HH:mm`, or full ISO timestamp into local date + HH:mm parts.
  */
@@ -93,7 +139,6 @@ export function parseDateTimeParts(raw: string | null | undefined): {
 
   const localMatch = trimmed.match(/^(\d{4}-\d{2}-\d{2})(?:[T ](\d{2}):(\d{2}))?/);
   if (localMatch && isValidIsoDate(localMatch[1]!)) {
-    // If string has explicit UTC/offset suffix (Z or +HH:MM / -HH:MM), convert via Date to local wall time
     if (/(?:Z|[+-]\d{2}:?\d{2})$/i.test(trimmed)) {
       const parsed = new Date(trimmed);
       if (!Number.isNaN(parsed.getTime())) {
@@ -123,7 +168,7 @@ export function formatDateTimeDisplay(
 }
 
 /**
- * Standard accessible single-date picker with custom styled calendar popover
+ * Standard accessible single-date picker with portaled custom calendar popover
  * (zero native `<input type="date">` browser quirks).
  */
 export function DatePicker({
@@ -160,28 +205,52 @@ export function DatePicker({
 
   const todayIso = useMemo(() => toLocalIsoDate(new Date()), []);
   const rootRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const popoverRef = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState(false);
   const [viewMonth, setViewMonth] = useState<string>(() =>
     (validSelectedDate || todayIso).slice(0, 7),
   );
+  const [focusedDate, setFocusedDate] = useState<string>(() => validSelectedDate || todayIso);
+  const [floatingStyle, setFloatingStyle] = useState<CSSProperties | null>(null);
+
+  const updatePosition = useCallback(() => {
+    setFloatingStyle(computeFixedPopoverStyle(triggerRef.current, align, 292, 340));
+  }, [align]);
+
+  useIsoLayoutEffect(() => {
+    if (!open) return;
+    updatePosition();
+    window.addEventListener("resize", updatePosition);
+    window.addEventListener("scroll", updatePosition, true);
+    return () => {
+      window.removeEventListener("resize", updatePosition);
+      window.removeEventListener("scroll", updatePosition, true);
+    };
+  }, [open, updatePosition]);
 
   useEffect(() => {
     if (!open) return;
     const onPointerDown = (event: PointerEvent) => {
-      if (!rootRef.current?.contains(event.target as Node)) {
-        setOpen(false);
+      const target = event.target as Node;
+      if (rootRef.current?.contains(target) || popoverRef.current?.contains(target)) {
+        return;
       }
+      setOpen(false);
     };
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
         setOpen(false);
+        triggerRef.current?.focus({ preventScroll: true });
       }
     };
     document.addEventListener("pointerdown", onPointerDown);
-    window.addEventListener("keydown", onKeyDown);
+    document.addEventListener("keydown", onKeyDown, true);
     return () => {
       document.removeEventListener("pointerdown", onPointerDown);
-      window.removeEventListener("keydown", onKeyDown);
+      document.removeEventListener("keydown", onKeyDown, true);
     };
   }, [open]);
 
@@ -198,12 +267,154 @@ export function DatePicker({
     if (nextOpen) {
       const anchor = validSelectedDate || todayIso;
       setViewMonth(anchor.slice(0, 7));
+      setFocusedDate(anchor);
     }
   };
 
+  const handleGridKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    let deltaDays = 0;
+    let deltaMonths = 0;
+    if (event.key === "ArrowLeft") deltaDays = -1;
+    else if (event.key === "ArrowRight") deltaDays = 1;
+    else if (event.key === "ArrowUp") deltaDays = -7;
+    else if (event.key === "ArrowDown") deltaDays = 7;
+    else if (event.key === "PageUp") deltaMonths = -1;
+    else if (event.key === "PageDown") deltaMonths = 1;
+    else return;
+
+    event.preventDefault();
+    const base = isValidIsoDate(focusedDate) ? focusedDate : todayIso;
+    const nextIso =
+      deltaMonths !== 0
+        ? `${shiftMonthIso(base.slice(0, 7), deltaMonths)}-${base.slice(8, 10)}`
+        : addDaysIso(base, deltaDays);
+    const resolvedIso = isValidIsoDate(nextIso)
+      ? nextIso
+      : `${shiftMonthIso(base.slice(0, 7), deltaMonths)}-01`;
+    setFocusedDate(resolvedIso);
+    setViewMonth(resolvedIso.slice(0, 7));
+    requestAnimationFrame(() => {
+      popoverRef.current
+        ?.querySelector<HTMLButtonElement>(`button[data-date="${resolvedIso}"]`)
+        ?.focus({ preventScroll: true });
+    });
+  };
+
   const grid = useMemo(() => buildMonthGrid(viewMonth, weekStartsOn), [viewMonth, weekStartsOn]);
+  const weeks = useMemo(() => chunkGridWeeks(grid), [grid]);
   const weekdays = useMemo(() => getWeekdays(isZh, weekStartsOn), [isZh, weekStartsOn]);
   const resolvedPlaceholder = placeholder ?? (isZh ? "选择日期" : "Select date");
+
+  const popoverNode = open ? (
+    <div
+      ref={popoverRef}
+      className={styles.popover}
+      style={floatingStyle ?? undefined}
+      data-align={align}
+    >
+      <div className={styles.calendarPanel} role="dialog" aria-label={resolvedPlaceholder}>
+        <div className={styles.calHeader}>
+          <button
+            type="button"
+            className={styles.navBtn}
+            aria-label={isZh ? "上个月" : "Previous month"}
+            onClick={() => setViewMonth((m) => shiftMonthIso(m, -1))}
+          >
+            <ChevronLeft size={15} strokeWidth={1.75} aria-hidden="true" />
+          </button>
+          <span className={styles.monthLabel}>{formatMonthHeading(viewMonth, isZh)}</span>
+          <button
+            type="button"
+            className={styles.navBtn}
+            aria-label={isZh ? "下个月" : "Next month"}
+            onClick={() => setViewMonth((m) => shiftMonthIso(m, 1))}
+          >
+            <ChevronRight size={15} strokeWidth={1.75} aria-hidden="true" />
+          </button>
+        </div>
+
+        <div className={styles.weekdayRow} aria-hidden="true">
+          {weekdays.map((day) => (
+            <span key={day} className={styles.weekday}>
+              {day}
+            </span>
+          ))}
+        </div>
+
+        <div
+          className={styles.dayGrid}
+          role="grid"
+          aria-label={formatMonthHeading(viewMonth, isZh)}
+          onKeyDown={handleGridKeyDown}
+        >
+          {weeks.map((week, weekIdx) => (
+            <div key={weekIdx} role="row" className={styles.weekRow}>
+              {week.map((cell) => {
+                const cellDisabled = isDateDisabled(cell.iso, minDate, maxDate);
+                const selected = cell.iso === validSelectedDate;
+                const isToday = cell.iso === todayIso;
+                const isFocusTarget = cell.iso === focusedDate;
+                return (
+                  <div key={cell.iso} role="gridcell" className={styles.dayCell}>
+                    <button
+                      type="button"
+                      className={styles.dayBtn}
+                      disabled={cellDisabled}
+                      tabIndex={isFocusTarget ? 0 : -1}
+                      aria-pressed={selected}
+                      aria-label={cell.iso}
+                      data-outside={!cell.inMonth ? "true" : undefined}
+                      data-selected={selected ? "true" : undefined}
+                      data-today={isToday ? "true" : undefined}
+                      data-date={cell.iso}
+                      onFocus={() => setFocusedDate(cell.iso)}
+                      onClick={() => {
+                        commit(cell.iso);
+                        setOpen(false);
+                        triggerRef.current?.focus({ preventScroll: true });
+                      }}
+                    >
+                      {cell.day}
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          ))}
+        </div>
+
+        <div className={styles.calFooter}>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            disabled={isDateDisabled(todayIso, minDate, maxDate)}
+            onClick={() => {
+              commit(todayIso);
+              setOpen(false);
+              triggerRef.current?.focus({ preventScroll: true });
+            }}
+          >
+            {isZh ? "今天" : "Today"}
+          </Button>
+          {clearable && validSelectedDate ? (
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              onClick={() => {
+                commit("");
+                setOpen(false);
+                triggerRef.current?.focus({ preventScroll: true });
+              }}
+            >
+              {isZh ? "清除" : "Clear"}
+            </Button>
+          ) : null}
+        </div>
+      </div>
+    </div>
+  ) : null;
 
   return (
     <div ref={rootRef} className={styles.field}>
@@ -221,6 +432,7 @@ export function DatePicker({
 
       <div className={styles.triggerShell}>
         <button
+          ref={triggerRef}
           type="button"
           id={controlId}
           disabled={disabled}
@@ -253,95 +465,9 @@ export function DatePicker({
           </button>
         ) : null}
 
-        {open ? (
-          <div className={styles.popover} data-align={align}>
-            <div className={styles.calendarPanel} role="dialog" aria-label={resolvedPlaceholder}>
-              <div className={styles.calHeader}>
-                <button
-                  type="button"
-                  className={styles.navBtn}
-                  aria-label={isZh ? "上个月" : "Previous month"}
-                  onClick={() => setViewMonth((m) => shiftMonthIso(m, -1))}
-                >
-                  <ChevronLeft size={15} strokeWidth={1.75} aria-hidden="true" />
-                </button>
-                <span className={styles.monthLabel}>{formatMonthHeading(viewMonth, isZh)}</span>
-                <button
-                  type="button"
-                  className={styles.navBtn}
-                  aria-label={isZh ? "下个月" : "Next month"}
-                  onClick={() => setViewMonth((m) => shiftMonthIso(m, 1))}
-                >
-                  <ChevronRight size={15} strokeWidth={1.75} aria-hidden="true" />
-                </button>
-              </div>
-
-              <div className={styles.weekdayRow} aria-hidden="true">
-                {weekdays.map((day) => (
-                  <span key={day} className={styles.weekday}>
-                    {day}
-                  </span>
-                ))}
-              </div>
-
-              <div className={styles.dayGrid} role="grid">
-                {grid.map((cell) => {
-                  const cellDisabled = isDateDisabled(cell.iso, minDate, maxDate);
-                  const selected = cell.iso === validSelectedDate;
-                  const isToday = cell.iso === todayIso;
-                  return (
-                    <button
-                      key={cell.iso}
-                      type="button"
-                      className={styles.dayBtn}
-                      disabled={cellDisabled}
-                      aria-pressed={selected}
-                      aria-label={cell.iso}
-                      data-outside={!cell.inMonth ? "true" : undefined}
-                      data-selected={selected ? "true" : undefined}
-                      data-today={isToday ? "true" : undefined}
-                      data-date={cell.iso}
-                      onClick={() => {
-                        commit(cell.iso);
-                        setOpen(false);
-                      }}
-                    >
-                      {cell.day}
-                    </button>
-                  );
-                })}
-              </div>
-
-              <div className={styles.calFooter}>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  disabled={isDateDisabled(todayIso, minDate, maxDate)}
-                  onClick={() => {
-                    commit(todayIso);
-                    setOpen(false);
-                  }}
-                >
-                  {isZh ? "今天" : "Today"}
-                </Button>
-                {clearable && validSelectedDate ? (
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    onClick={() => {
-                      commit("");
-                      setOpen(false);
-                    }}
-                  >
-                    {isZh ? "清除" : "Clear"}
-                  </Button>
-                ) : null}
-              </div>
-            </div>
-          </div>
-        ) : null}
+        {popoverNode && typeof document !== "undefined" && document.body
+          ? createPortal(popoverNode, document.body)
+          : popoverNode}
       </div>
 
       {description ? (
@@ -359,7 +485,7 @@ export function DatePicker({
 }
 
 /**
- * Standard accessible date + time picker with custom calendar and custom scrollable
+ * Standard accessible date + time picker with portaled custom calendar and custom scrollable
  * hour/minute selector (zero native `<input type="datetime-local">` or `<select>`).
  */
 export function DateTimePicker({
@@ -397,6 +523,8 @@ export function DateTimePicker({
 
   const todayIso = useMemo(() => toLocalIsoDate(new Date()), []);
   const rootRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const popoverRef = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState(false);
   const [viewMonth, setViewMonth] = useState<string>(() =>
     (parsed?.date || todayIso).slice(0, 7),
@@ -404,24 +532,48 @@ export function DateTimePicker({
   const [draftDate, setDraftDate] = useState<string>(() => parsed?.date || todayIso);
   const [draftHour, setDraftHour] = useState<number>(() => parsed?.hour ?? 18);
   const [draftMinute, setDraftMinute] = useState<number>(() => parsed?.minute ?? 0);
+  const [floatingStyle, setFloatingStyle] = useState<CSSProperties | null>(null);
+
+  const updatePosition = useCallback(() => {
+    const isNarrow = typeof window !== "undefined" && window.innerWidth < 640;
+    setFloatingStyle(
+      computeFixedPopoverStyle(triggerRef.current, align, isNarrow ? 332 : 400, isNarrow ? 460 : 340),
+    );
+  }, [align]);
+
+  useIsoLayoutEffect(() => {
+    if (!open) return;
+    updatePosition();
+    window.addEventListener("resize", updatePosition);
+    window.addEventListener("scroll", updatePosition, true);
+    return () => {
+      window.removeEventListener("resize", updatePosition);
+      window.removeEventListener("scroll", updatePosition, true);
+    };
+  }, [open, updatePosition]);
 
   useEffect(() => {
     if (!open) return;
     const onPointerDown = (event: PointerEvent) => {
-      if (!rootRef.current?.contains(event.target as Node)) {
-        setOpen(false);
+      const target = event.target as Node;
+      if (rootRef.current?.contains(target) || popoverRef.current?.contains(target)) {
+        return;
       }
+      setOpen(false);
     };
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
         setOpen(false);
+        triggerRef.current?.focus({ preventScroll: true });
       }
     };
     document.addEventListener("pointerdown", onPointerDown);
-    window.addEventListener("keydown", onKeyDown);
+    document.addEventListener("keydown", onKeyDown, true);
     return () => {
       document.removeEventListener("pointerdown", onPointerDown);
-      window.removeEventListener("keydown", onKeyDown);
+      document.removeEventListener("keydown", onKeyDown, true);
     };
   }, [open]);
 
@@ -458,7 +610,67 @@ export function DateTimePicker({
     }
   };
 
+  const handleGridKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    let deltaDays = 0;
+    let deltaMonths = 0;
+    if (event.key === "ArrowLeft") deltaDays = -1;
+    else if (event.key === "ArrowRight") deltaDays = 1;
+    else if (event.key === "ArrowUp") deltaDays = -7;
+    else if (event.key === "ArrowDown") deltaDays = 7;
+    else if (event.key === "PageUp") deltaMonths = -1;
+    else if (event.key === "PageDown") deltaMonths = 1;
+    else return;
+
+    event.preventDefault();
+    const base = isValidIsoDate(draftDate) ? draftDate : todayIso;
+    const nextIso =
+      deltaMonths !== 0
+        ? `${shiftMonthIso(base.slice(0, 7), deltaMonths)}-${base.slice(8, 10)}`
+        : addDaysIso(base, deltaDays);
+    const resolvedIso = isValidIsoDate(nextIso)
+      ? nextIso
+      : `${shiftMonthIso(base.slice(0, 7), deltaMonths)}-01`;
+    if (!isDateDisabled(resolvedIso, minDate, maxDate)) {
+      setDraftDate(resolvedIso);
+    }
+    setViewMonth(resolvedIso.slice(0, 7));
+    requestAnimationFrame(() => {
+      popoverRef.current
+        ?.querySelector<HTMLButtonElement>(`button[data-date="${resolvedIso}"]`)
+        ?.focus({ preventScroll: true });
+    });
+  };
+
+  const handleTimeListKeyDown = (
+    event: ReactKeyboardEvent<HTMLDivElement>,
+    values: readonly number[],
+    current: number,
+    onSelect: (next: number) => void,
+    kind: "hour" | "minute",
+  ) => {
+    const idx = values.indexOf(current);
+    let nextIdx = -1;
+    if (event.key === "ArrowDown") nextIdx = (idx + 1) % values.length;
+    else if (event.key === "ArrowUp") nextIdx = (idx - 1 + values.length) % values.length;
+    else if (event.key === "Home") nextIdx = 0;
+    else if (event.key === "End") nextIdx = values.length - 1;
+    else return;
+
+    event.preventDefault();
+    const nextVal = values[nextIdx];
+    if (nextVal === undefined) return;
+    onSelect(nextVal);
+    requestAnimationFrame(() => {
+      const btn = popoverRef.current?.querySelector<HTMLButtonElement>(
+        `button[data-time-${kind}="${nextVal}"]`,
+      );
+      btn?.focus({ preventScroll: true });
+      btn?.scrollIntoView?.({ block: "nearest" });
+    });
+  };
+
   const grid = useMemo(() => buildMonthGrid(viewMonth, weekStartsOn), [viewMonth, weekStartsOn]);
+  const weeks = useMemo(() => chunkGridWeeks(grid), [grid]);
   const weekdays = useMemo(() => getWeekdays(isZh, weekStartsOn), [isZh, weekStartsOn]);
   const resolvedPlaceholder = placeholder ?? (isZh ? "选择日期与时间" : "Select date & time");
   const displayValue = parsed ? formatDateTimeDisplay(currentValue, true) : "";
@@ -467,7 +679,200 @@ export function DateTimePicker({
     if (!isValidIsoDate(draftDate) || isDateDisabled(draftDate, minDate, maxDate)) return;
     commit(`${draftDate}T${pad2(draftHour)}:${pad2(draftMinute)}`);
     setOpen(false);
+    triggerRef.current?.focus({ preventScroll: true });
   };
+
+  const popoverNode = open ? (
+    <div
+      ref={popoverRef}
+      className={styles.popover}
+      style={floatingStyle ?? undefined}
+      data-align={align}
+    >
+      <div className={styles.dateTimeBody} role="dialog" aria-label={resolvedPlaceholder}>
+        <div className={styles.dateTimeSplit}>
+          <div className={styles.calendarPanel}>
+            <div className={styles.calHeader}>
+              <button
+                type="button"
+                className={styles.navBtn}
+                aria-label={isZh ? "上个月" : "Previous month"}
+                onClick={() => setViewMonth((m) => shiftMonthIso(m, -1))}
+              >
+                <ChevronLeft size={15} strokeWidth={1.75} aria-hidden="true" />
+              </button>
+              <span className={styles.monthLabel}>{formatMonthHeading(viewMonth, isZh)}</span>
+              <button
+                type="button"
+                className={styles.navBtn}
+                aria-label={isZh ? "下个月" : "Next month"}
+                onClick={() => setViewMonth((m) => shiftMonthIso(m, 1))}
+              >
+                <ChevronRight size={15} strokeWidth={1.75} aria-hidden="true" />
+              </button>
+            </div>
+
+            <div className={styles.weekdayRow} aria-hidden="true">
+              {weekdays.map((day) => (
+                <span key={day} className={styles.weekday}>
+                  {day}
+                </span>
+              ))}
+            </div>
+
+            <div
+              className={styles.dayGrid}
+              role="grid"
+              aria-label={formatMonthHeading(viewMonth, isZh)}
+              onKeyDown={handleGridKeyDown}
+            >
+              {weeks.map((week, weekIdx) => (
+                <div key={weekIdx} role="row" className={styles.weekRow}>
+                  {week.map((cell) => {
+                    const cellDisabled = isDateDisabled(cell.iso, minDate, maxDate);
+                    const selected = cell.iso === draftDate;
+                    const isToday = cell.iso === todayIso;
+                    return (
+                      <div key={cell.iso} role="gridcell" className={styles.dayCell}>
+                        <button
+                          type="button"
+                          className={styles.dayBtn}
+                          disabled={cellDisabled}
+                          tabIndex={selected ? 0 : -1}
+                          aria-pressed={selected}
+                          aria-label={cell.iso}
+                          data-outside={!cell.inMonth ? "true" : undefined}
+                          data-selected={selected ? "true" : undefined}
+                          data-today={isToday ? "true" : undefined}
+                          data-date={cell.iso}
+                          onClick={() => setDraftDate(cell.iso)}
+                        >
+                          {cell.day}
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <div className={styles.timeColumns}>
+            <div className={styles.timeHeader}>
+              <Clock size={13} strokeWidth={1.75} aria-hidden="true" />
+              <span>{`${pad2(draftHour)}:${pad2(draftMinute)}`}</span>
+            </div>
+            <div className={styles.timeLists}>
+              <ScrollArea axis="vertical" className={styles.timeScroll}>
+                <div
+                  className={styles.timeList}
+                  role="listbox"
+                  aria-label={isZh ? "小时" : "Hour"}
+                  onKeyDown={(e) =>
+                    handleTimeListKeyDown(e, hours, draftHour, setDraftHour, "hour")
+                  }
+                >
+                  {hours.map((h) => {
+                    const active = h === draftHour;
+                    return (
+                      <button
+                        key={h}
+                        type="button"
+                        role="option"
+                        tabIndex={active ? 0 : -1}
+                        aria-selected={active}
+                        className={styles.timeOption}
+                        data-time-hour={h}
+                        data-selected={active ? "true" : undefined}
+                        onClick={() => setDraftHour(h)}
+                      >
+                        {pad2(h)}
+                      </button>
+                    );
+                  })}
+                </div>
+              </ScrollArea>
+              <ScrollArea axis="vertical" className={styles.timeScroll}>
+                <div
+                  className={styles.timeList}
+                  role="listbox"
+                  aria-label={isZh ? "分钟" : "Minute"}
+                  onKeyDown={(e) =>
+                    handleTimeListKeyDown(e, minutes, draftMinute, setDraftMinute, "minute")
+                  }
+                >
+                  {minutes.map((m) => {
+                    const active = m === draftMinute;
+                    return (
+                      <button
+                        key={m}
+                        type="button"
+                        role="option"
+                        tabIndex={active ? 0 : -1}
+                        aria-selected={active}
+                        className={styles.timeOption}
+                        data-time-minute={m}
+                        data-selected={active ? "true" : undefined}
+                        onClick={() => setDraftMinute(m)}
+                      >
+                        {pad2(m)}
+                      </button>
+                    );
+                  })}
+                </div>
+              </ScrollArea>
+            </div>
+          </div>
+        </div>
+
+        <div className={styles.calFooter}>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            disabled={isDateDisabled(todayIso, minDate, maxDate)}
+            onClick={() => {
+              const now = new Date();
+              const nextDate = toLocalIsoDate(now);
+              const nextHour = now.getHours();
+              const nextMinute = Math.floor(now.getMinutes() / safeStep) * safeStep;
+              setDraftDate(nextDate);
+              setDraftHour(nextHour);
+              setDraftMinute(nextMinute);
+              setViewMonth(nextDate.slice(0, 7));
+            }}
+          >
+            {isZh ? "此刻" : "Now"}
+          </Button>
+          <div className={styles.calFooterRight}>
+            {clearable && displayValue ? (
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={() => {
+                  commit("");
+                  setOpen(false);
+                  triggerRef.current?.focus({ preventScroll: true });
+                }}
+              >
+                {isZh ? "清除" : "Clear"}
+              </Button>
+            ) : null}
+            <Button
+              type="button"
+              variant="primary"
+              size="sm"
+              data-testid={testId ? `${testId}-confirm` : "datetime-picker-confirm"}
+              onClick={applyDraft}
+            >
+              {isZh ? "确定" : "Confirm"}
+            </Button>
+          </div>
+        </div>
+      </div>
+    </div>
+  ) : null;
 
   return (
     <div ref={rootRef} className={styles.field}>
@@ -485,6 +890,7 @@ export function DateTimePicker({
 
       <div className={styles.triggerShell}>
         <button
+          ref={triggerRef}
           type="button"
           id={controlId}
           disabled={disabled}
@@ -517,170 +923,9 @@ export function DateTimePicker({
           </button>
         ) : null}
 
-        {open ? (
-          <div className={styles.popover} data-align={align}>
-            <div className={styles.dateTimeBody} role="dialog" aria-label={resolvedPlaceholder}>
-              <div className={styles.dateTimeSplit}>
-                <div className={styles.calendarPanel}>
-                  <div className={styles.calHeader}>
-                    <button
-                      type="button"
-                      className={styles.navBtn}
-                      aria-label={isZh ? "上个月" : "Previous month"}
-                      onClick={() => setViewMonth((m) => shiftMonthIso(m, -1))}
-                    >
-                      <ChevronLeft size={15} strokeWidth={1.75} aria-hidden="true" />
-                    </button>
-                    <span className={styles.monthLabel}>{formatMonthHeading(viewMonth, isZh)}</span>
-                    <button
-                      type="button"
-                      className={styles.navBtn}
-                      aria-label={isZh ? "下个月" : "Next month"}
-                      onClick={() => setViewMonth((m) => shiftMonthIso(m, 1))}
-                    >
-                      <ChevronRight size={15} strokeWidth={1.75} aria-hidden="true" />
-                    </button>
-                  </div>
-
-                  <div className={styles.weekdayRow} aria-hidden="true">
-                    {weekdays.map((day) => (
-                      <span key={day} className={styles.weekday}>
-                        {day}
-                      </span>
-                    ))}
-                  </div>
-
-                  <div className={styles.dayGrid} role="grid">
-                    {grid.map((cell) => {
-                      const cellDisabled = isDateDisabled(cell.iso, minDate, maxDate);
-                      const selected = cell.iso === draftDate;
-                      const isToday = cell.iso === todayIso;
-                      return (
-                        <button
-                          key={cell.iso}
-                          type="button"
-                          className={styles.dayBtn}
-                          disabled={cellDisabled}
-                          aria-pressed={selected}
-                          aria-label={cell.iso}
-                          data-outside={!cell.inMonth ? "true" : undefined}
-                          data-selected={selected ? "true" : undefined}
-                          data-today={isToday ? "true" : undefined}
-                          data-date={cell.iso}
-                          onClick={() => setDraftDate(cell.iso)}
-                        >
-                          {cell.day}
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-
-                <div className={styles.timeColumns}>
-                  <div className={styles.timeHeader}>
-                    <Clock size={13} strokeWidth={1.75} aria-hidden="true" />
-                    <span>{`${pad2(draftHour)}:${pad2(draftMinute)}`}</span>
-                  </div>
-                  <div className={styles.timeLists}>
-                    <ScrollArea axis="vertical" className={styles.timeScroll}>
-                      <div
-                        className={styles.timeList}
-                        role="listbox"
-                        aria-label={isZh ? "小时" : "Hour"}
-                      >
-                        {hours.map((h) => {
-                          const active = h === draftHour;
-                          return (
-                            <button
-                              key={h}
-                              type="button"
-                              role="option"
-                              aria-selected={active}
-                              className={styles.timeOption}
-                              data-selected={active ? "true" : undefined}
-                              onClick={() => setDraftHour(h)}
-                            >
-                              {pad2(h)}
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </ScrollArea>
-                    <ScrollArea axis="vertical" className={styles.timeScroll}>
-                      <div
-                        className={styles.timeList}
-                        role="listbox"
-                        aria-label={isZh ? "分钟" : "Minute"}
-                      >
-                        {minutes.map((m) => {
-                          const active = m === draftMinute;
-                          return (
-                            <button
-                              key={m}
-                              type="button"
-                              role="option"
-                              aria-selected={active}
-                              className={styles.timeOption}
-                              data-selected={active ? "true" : undefined}
-                              onClick={() => setDraftMinute(m)}
-                            >
-                              {pad2(m)}
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </ScrollArea>
-                  </div>
-                </div>
-              </div>
-
-              <div className={styles.calFooter}>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  disabled={isDateDisabled(todayIso, minDate, maxDate)}
-                  onClick={() => {
-                    const now = new Date();
-                    const nextDate = toLocalIsoDate(now);
-                    const nextHour = now.getHours();
-                    const nextMinute = Math.floor(now.getMinutes() / safeStep) * safeStep;
-                    setDraftDate(nextDate);
-                    setDraftHour(nextHour);
-                    setDraftMinute(nextMinute);
-                    setViewMonth(nextDate.slice(0, 7));
-                  }}
-                >
-                  {isZh ? "此刻" : "Now"}
-                </Button>
-                <div className={styles.calFooterRight}>
-                  {clearable && displayValue ? (
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="sm"
-                      onClick={() => {
-                        commit("");
-                        setOpen(false);
-                      }}
-                    >
-                      {isZh ? "清除" : "Clear"}
-                    </Button>
-                  ) : null}
-                  <Button
-                    type="button"
-                    variant="primary"
-                    size="sm"
-                    data-testid={testId ? `${testId}-confirm` : "datetime-picker-confirm"}
-                    onClick={applyDraft}
-                  >
-                    {isZh ? "确定" : "Confirm"}
-                  </Button>
-                </div>
-              </div>
-            </div>
-          </div>
-        ) : null}
+        {popoverNode && typeof document !== "undefined" && document.body
+          ? createPortal(popoverNode, document.body)
+          : popoverNode}
       </div>
 
       {description ? (

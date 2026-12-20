@@ -730,10 +730,18 @@ export function StandardDataTablePageLayout<T extends Record<string, unknown>>({
     };
   }, [isZh, savedViews]);
 
-  const selectedKeySet = useMemo(
-    () => new Set(rest.selectedKeys ?? rest.defaultSelectedKeys ?? []),
-    [rest.defaultSelectedKeys, rest.selectedKeys],
+  const [internalSelectedKeys, setInternalSelectedKeys] = useState<string[]>(
+    () => rest.defaultSelectedKeys ?? [],
   );
+  const effectiveSelectedKeys =
+    rest.selectedKeys !== undefined ? rest.selectedKeys : internalSelectedKeys;
+  const selectedKeySet = useMemo(() => new Set(effectiveSelectedKeys), [effectiveSelectedKeys]);
+  const handleMobileSelectionChange = (nextKeys: string[]) => {
+    if (rest.selectedKeys === undefined) {
+      setInternalSelectedKeys(nextKeys);
+    }
+    rest.onSelectionChange?.(nextKeys);
+  };
 
   const hasDrawerTools = Boolean(
     savedViews ||
@@ -904,11 +912,10 @@ export function StandardDataTablePageLayout<T extends Record<string, unknown>>({
                   const selected = selectedKeySet.has(id);
                   const onToggleSelect = rest.selectable
                     ? () => {
-                        const current = rest.selectedKeys ?? [];
                         const next = selected
-                          ? current.filter((entry) => entry !== id)
-                          : [...current, id];
-                        rest.onSelectionChange?.(next);
+                          ? effectiveSelectedKeys.filter((entry) => entry !== id)
+                          : [...effectiveSelectedKeys, id];
+                        handleMobileSelectionChange(next);
                       }
                     : undefined;
                   return (

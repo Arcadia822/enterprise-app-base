@@ -1,7 +1,7 @@
 "use client";
 
-import { forwardRef, useId } from "react";
-import type { TextareaHTMLAttributes } from "react";
+import { forwardRef, useId, useState } from "react";
+import type { ChangeEvent, TextareaHTMLAttributes } from "react";
 import styles from "./textarea.module.css";
 
 export interface TextareaProps extends TextareaHTMLAttributes<HTMLTextAreaElement> {
@@ -25,6 +25,7 @@ export const Textarea = forwardRef<HTMLTextAreaElement, TextareaProps>(function 
     maxLength,
     value,
     defaultValue,
+    onChange,
     ...props
   },
   ref,
@@ -36,12 +37,27 @@ export const Textarea = forwardRef<HTMLTextAreaElement, TextareaProps>(function 
   const describedBy =
     [props["aria-describedby"], hintId, errorId].filter(Boolean).join(" ") || undefined;
 
+  const [uncontrolledLength, setUncontrolledLength] = useState<number>(() =>
+    typeof defaultValue === "string"
+      ? defaultValue.length
+      : typeof defaultValue === "number"
+        ? String(defaultValue).length
+        : 0,
+  );
+
   const currentLength =
     typeof value === "string"
       ? value.length
-      : typeof defaultValue === "string"
-        ? defaultValue.length
-        : 0;
+      : typeof value === "number"
+        ? String(value).length
+        : uncontrolledLength;
+
+  const handleChange = (event: ChangeEvent<HTMLTextAreaElement>) => {
+    if (value === undefined) {
+      setUncontrolledLength(event.target.value.length);
+    }
+    onChange?.(event);
+  };
 
   return (
     <div className={styles.field}>
@@ -64,6 +80,7 @@ export const Textarea = forwardRef<HTMLTextAreaElement, TextareaProps>(function 
         maxLength={maxLength}
         value={value}
         defaultValue={defaultValue}
+        onChange={handleChange}
         required={required}
         aria-invalid={error ? true : props["aria-invalid"]}
         aria-describedby={describedBy}

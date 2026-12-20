@@ -42,8 +42,10 @@
 }
 
 .headerIconBtn {
-  display: inline-grid;
-  place-items: center;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
   width: var(--control-height-sm);
   height: var(--control-height-sm);
   padding: 0;
@@ -54,6 +56,34 @@
   cursor: pointer;
   transition: background-color var(--duration-fast) var(--ease-standard),
     color var(--duration-fast) var(--ease-standard);
+}
+
+.headerOverflowLabel {
+  display: none;
+  font-size: var(--text-sm);
+  color: var(--foreground);
+  white-space: nowrap;
+}
+
+:global([data-shell-overflow="true"]) .headerIconBtn {
+  width: 100%;
+  min-height: 44px;
+  height: auto;
+  justify-content: flex-start;
+  padding: 0 10px;
+}
+
+:global([data-shell-overflow="true"]) .headerOverflowLabel {
+  display: inline;
+}
+
+@media (max-width: 639px), (pointer: coarse) {
+  .headerIconBtn {
+    min-width: 44px;
+    min-height: 44px;
+    width: 44px;
+    height: 44px;
+  }
 }
 
 .headerIconBtn[data-active="true"] {

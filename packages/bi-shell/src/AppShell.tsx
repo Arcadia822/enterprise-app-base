@@ -15,6 +15,7 @@ import {
 import { ArcProvider } from '@local-bi/ui-kit/arc/lib/arc-provider.tsx';
 import {
   ScreenShell,
+  ScreenShellMark,
   type ScreenShellHeader,
   type ScreenShellIcon,
   type ScreenShellNavItem,
@@ -224,6 +225,21 @@ function useShellEffectivePermissions(
     readonly status: 'loaded' | 'error';
     readonly permissions: EffectivePermissionsResponse | null;
   } | null>(null);
+
+  useEffect(() => {
+    if (!needsFetch) {
+      setSettled(null);
+    }
+  }, [needsFetch]);
+
+  useEffect(() => {
+    const unregister = runtime.registerCachePurgeHook?.(() => {
+      setSettled(null);
+    });
+    return () => {
+      unregister?.();
+    };
+  }, [runtime]);
 
   useEffect(() => {
     if (typeof window === 'undefined' || !needsFetch) return;
@@ -484,6 +500,7 @@ function DefaultAppShellFrame({
   const locale = runtime.locale;
   const isZh = locale === 'zh';
   const brandName = resolveBrandName(plugin.brand.name, locale);
+  const brandMarkSeed = resolveBrandName(plugin.brand.name, plugin.brand.defaultLocale);
   const privacyMaskEnabled = shell?.features?.privacyMask === true;
   const effectivePrivacyMask = privacyMaskEnabled ? Boolean(runtime.privacyMask) : false;
   const permissionsEntryEnabled = shell?.features?.permissions !== false && isAdmin;
@@ -588,7 +605,7 @@ function DefaultAppShellFrame({
 
   const brandMark = shell?.renderBrandLogo
     ? (shell.renderBrandLogo({ size: 22 }) as ReactNode)
-    : undefined;
+    : <ScreenShellMark name={brandMarkSeed} size={22} />;
 
   const effectiveHeaderDivider =
     headerConfig?.divider !== undefined
@@ -638,10 +655,9 @@ function DefaultAppShellFrame({
     />
   ) : null;
 
-  const shellActions = (
+  const shellSecondaryActions = (
     <>
-      {headerConfig?.actions ?? null}
-      {notificationBellNode}
+      {headerConfig?.secondaryActions ?? null}
       {!hideFavoriteAction ? (
         <Tooltip
           content={
@@ -679,6 +695,15 @@ function DefaultAppShellFrame({
               fill={currentFavorited ? 'currentColor' : 'none'}
               aria-hidden="true"
             />
+            <span className={styles.headerOverflowLabel}>
+              {currentFavorited
+                ? isZh
+                  ? '取消收藏'
+                  : 'Remove favorite'
+                : isZh
+                  ? '收藏当前视图'
+                  : 'Favorite view'}
+            </span>
           </button>
         </Tooltip>
       ) : null}
@@ -709,6 +734,15 @@ function DefaultAppShellFrame({
             ) : (
               <Eye size={15} strokeWidth={1.75} aria-hidden="true" />
             )}
+            <span className={styles.headerOverflowLabel}>
+              {effectivePrivacyMask
+                ? isZh
+                  ? '关闭隐私脱敏'
+                  : 'Disable privacy mask'
+                : isZh
+                  ? '开启隐私脱敏'
+                  : 'Enable privacy mask'}
+            </span>
           </button>
         </Tooltip>
       )}
@@ -723,8 +757,9 @@ function DefaultAppShellFrame({
     breadcrumbs: headerConfig?.breadcrumbs,
     breadcrumbAriaLabel: headerConfig?.breadcrumbAriaLabel,
     meta: headerConfig?.meta,
-    actions: shellActions,
-    secondaryActions: headerConfig?.secondaryActions,
+    actions: headerConfig?.actions ?? null,
+    pinnedActions: notificationBellNode,
+    secondaryActions: shellSecondaryActions,
     divider: effectiveHeaderDivider,
   };
 
@@ -1062,6 +1097,7 @@ function AppShellRouterView() {
         apiBaseUrl={runtime.apiBaseUrl}
         fetchProtected={runtime.fetchProtected}
         fetchImpl={runtime.fetchImpl}
+        aiEnabled={aiEnabled}
         brandLogo={
           shell?.renderBrandLogo ? (shell.renderBrandLogo({ size: 24 }) as ReactNode) : undefined
         }
@@ -1206,12 +1242,21 @@ function AppShellRouterView() {
       runtime.user?.roles.includes('platform_admin') ||
       effectivePermsState.permissions?.isAdmin,
   );
-  const waitingPermissionsGate = !isBuiltInShellRoute && effectivePermsState.status === 'loading';
+  const waitingPermissionsGate =
+    (!isBuiltInShellRoute || routeId === 'permissions') && effectivePermsState.status === 'loading';
+  const pendingRootRedirect = Boolean(
+    isAuthenticated &&
+      effectivePermsState.status !== 'loading' &&
+      normalizedPath === '/' &&
+      resolvedRoleLandingRoute &&
+      firstAllowedRoute &&
+      normalizeShellPath(firstAllowedRoute) !== '/',
+  );
   const blockedByPermissions = !isBuiltInShellRoute && enforcedAllowedPages !== null && !isRouteAllowed;
   const showNoPageAccessState = blockedByPermissions && firstAllowedRoute === null;
 
   const pageContent: ReactNode =
-    waitingPermissionsGate || (blockedByPermissions && firstAllowedRoute !== null) ? (
+    waitingPermissionsGate || pendingRootRedirect || (blockedByPermissions && firstAllowedRoute !== null) ? (
       <div className={styles.routeLoading} role="status" aria-live="polite">
         <Loader2 size={16} strokeWidth={2} aria-hidden="true" className="app-shell-spinner" />
       </div>
@@ -1257,9 +1302,24 @@ function AppShellRouterView() {
           ? true
           : undefined;
 
-  const mobileBottomNavNode = shell?.renderMobileBottomNav
-    ? (shell.renderMobileBottomNav(routeCtx) as ReactNode)
-    : undefined;
+  const allowedMobileNavItems = useMemo(
+    () =>
+      [...filterNavItemsByAllowedPages(plugin.navigation.items, enforcedAllowedPages)].sort(
+        (a, b) => a.order - b.order,
+      ),
+    [enforcedAllowedPages, plugin.navigation.items],
+  );
+
+  const mobileBottomNavNode =
+    shell?.renderMobileBottomNav && !waitingPermissionsGate && !showNoPageAccessState
+      ? (shell.renderMobileBottomNav({
+          ...routeCtx,
+          allowedPages: enforcedAllowedPages,
+          navItems: allowedMobileNavItems,
+          effectivePermissions: effectivePermsState.permissions,
+          isAdmin: effectiveIsAdmin,
+        }) as ReactNode)
+      : undefined;
 
   const workspaceNode = shell?.renderWorkspaceShell ? (
     (shell.renderWorkspaceShell({ runtime, children: pageContent }) as ReactNode)

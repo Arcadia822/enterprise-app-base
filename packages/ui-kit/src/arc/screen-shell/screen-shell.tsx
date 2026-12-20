@@ -154,6 +154,8 @@ export interface ScreenShellHeader {
   meta?: ReactNode;
   /** Right aligned controls. ScreenShellButton fits the header height. */
   actions?: ReactNode;
+  /** Persistent controls (such as notification bell popover triggers) kept visible inline on phone (<640px). */
+  pinnedActions?: ReactNode;
   /** Optional secondary actions that render inline on desktop and automatically overflow into a `...` menu on mobile (<640px). */
   secondaryActions?: ReactNode;
   /** Maximum number of action elements kept visible inline on phone (<640px) before overflowing the rest into `...` (default 1). */
@@ -1081,6 +1083,7 @@ function flattenHeaderActionNodes(node: ReactNode): ReactNode[] {
 function HeaderBar({ header, isZh, isPhone, panelToggle }: { header: ScreenShellHeader; isZh: boolean; isPhone: boolean; panelToggle: { open: boolean; onToggle: () => void; label: string } | null }) {
   const [overflowOpen, setOverflowOpen] = useState(false);
   const overflowWrapRef = useRef<HTMLDivElement>(null);
+  const overflowBtnRef = useRef<HTMLButtonElement>(null);
   const backLabel = header.backLabel ?? (isZh ? "返回" : "Back");
   const breadcrumbAriaLabel = header.breadcrumbAriaLabel ?? (isZh ? "面包屑导航" : "Breadcrumb");
   const moreActionsLabel = isZh ? "更多操作" : "More actions";
@@ -1095,18 +1098,22 @@ function HeaderBar({ header, isZh, isPhone, panelToggle }: { header: ScreenShell
     };
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
         setOverflowOpen(false);
+        overflowBtnRef.current?.focus({ preventScroll: true });
       }
     };
     document.addEventListener("pointerdown", onPointerDown);
-    window.addEventListener("keydown", onKeyDown);
+    document.addEventListener("keydown", onKeyDown, true);
     return () => {
       document.removeEventListener("pointerdown", onPointerDown);
-      window.removeEventListener("keydown", onKeyDown);
+      document.removeEventListener("keydown", onKeyDown, true);
     };
   }, [overflowOpen]);
 
   const primaryActionList = useMemo(() => flattenHeaderActionNodes(header.actions), [header.actions]);
+  const pinnedActionList = useMemo(() => flattenHeaderActionNodes(header.pinnedActions), [header.pinnedActions]);
   const secondaryActionList = useMemo(() => flattenHeaderActionNodes(header.secondaryActions), [header.secondaryActions]);
   const maxVisibleOnPhone = Math.max(0, header.mobileMaxVisibleActions ?? 1);
 
@@ -1115,7 +1122,10 @@ function HeaderBar({ header, isZh, isPhone, panelToggle }: { header: ScreenShell
     ? [...primaryActionList.slice(maxVisibleOnPhone), ...secondaryActionList]
     : [];
   const hasActionsBlock = Boolean(
-    primaryActionList.length > 0 || secondaryActionList.length > 0 || panelToggle,
+    primaryActionList.length > 0 ||
+      pinnedActionList.length > 0 ||
+      secondaryActionList.length > 0 ||
+      panelToggle,
   );
 
   return <header className={styles.header} data-divider={header.divider === true ? "true" : header.divider === false ? "false" : undefined} data-testid="app-shell-header">
@@ -1152,14 +1162,16 @@ function HeaderBar({ header, isZh, isPhone, panelToggle }: { header: ScreenShell
         {isPhone ? (
           <>
             {visiblePhoneActions}
+            {pinnedActionList}
             {overflowPhoneActions.length > 0 && (
               <div ref={overflowWrapRef} className={styles.overflowWrap}>
                 <button
+                  ref={overflowBtnRef}
                   type="button"
                   className={cx(styles.iconButton, styles.overflowBtn)}
                   aria-label={moreActionsLabel}
                   title={moreActionsLabel}
-                  aria-haspopup="menu"
+                  aria-haspopup="true"
                   aria-expanded={overflowOpen}
                   data-testid="shell-header-overflow-btn"
                   onClick={() => setOverflowOpen((v) => !v)}
@@ -1168,11 +1180,22 @@ function HeaderBar({ header, isZh, isPhone, panelToggle }: { header: ScreenShell
                 </button>
                 {overflowOpen && (
                   <div
-                    role="menu"
+                    role="group"
                     aria-label={moreActionsLabel}
                     className={styles.overflowPopover}
                     data-testid="shell-header-overflow-menu"
-                    onClick={() => setOverflowOpen(false)}
+                    data-shell-overflow="true"
+                    onClick={(event) => {
+                      const target = event.target as HTMLElement | null;
+                      if (
+                        target &&
+                        typeof target.closest === "function" &&
+                        target.closest("[aria-haspopup], [role='dialog'], [role='listbox']")
+                      ) {
+                        return;
+                      }
+                      setOverflowOpen(false);
+                    }}
                   >
                     <div className={styles.overflowMenu}>
                       {overflowPhoneActions.map((actionNode, idx) => (
@@ -1189,6 +1212,7 @@ function HeaderBar({ header, isZh, isPhone, panelToggle }: { header: ScreenShell
         ) : (
           <>
             {header.actions}
+            {header.pinnedActions}
             {header.secondaryActions}
           </>
         )}

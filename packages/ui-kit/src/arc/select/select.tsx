@@ -1,7 +1,8 @@
 "use client";
 
-import { forwardRef, useEffect, useId, useRef, useState } from "react";
-import type { KeyboardEvent as ReactKeyboardEvent, ReactNode } from "react";
+import { forwardRef, useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import type { CSSProperties, KeyboardEvent as ReactKeyboardEvent, ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import type { Variants } from "motion/react";
 import { Check, ChevronDown } from "lucide-react";
@@ -51,8 +52,10 @@ const valueRoll: Variants = {
 /** Reduced motion keeps a short crossfade; the resting state matches valueRoll so server and client markup agree. */
 const valueFade: Variants = { enter: { opacity: 0 }, center: { opacity: 1, y: 0, filter: "blur(0px)", transition: { duration: motionTokens.duration.instant } }, exit: { opacity: 0, transition: { duration: motionTokens.duration.instant } } };
 
+const useIsoLayoutEffect = typeof window !== "undefined" ? useLayoutEffect : useEffect;
+
 /**
- * Custom accessible Select combobox + listbox popover (zero native `<select>` elements).
+ * Custom accessible Select combobox + portaled listbox popover (zero native `<select>` elements).
  */
 export const Select = forwardRef<HTMLButtonElement, SelectProps>(function Select(
   {
@@ -88,18 +91,38 @@ export const Select = forwardRef<HTMLButtonElement, SelectProps>(function Select
   const reduceMotion = useReducedMotion();
 
   const rootRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const popoverRef = useRef<HTMLDivElement>(null);
+  const optionRefs = useRef<(HTMLButtonElement | null)[]>([]);
+
+  const assignTriggerRef = useCallback(
+    (node: HTMLButtonElement | null) => {
+      triggerRef.current = node;
+      if (typeof ref === "function") {
+        ref(node);
+      } else if (ref) {
+        ref.current = node;
+      }
+    },
+    [ref],
+  );
+
   const [uncontrolledValue, setUncontrolledValue] = useState(defaultValue);
   const currentValue = value !== undefined ? value : uncontrolledValue;
   const [uncontrolledOpen, setUncontrolledOpen] = useState(defaultOpen);
   const isOpen = controlledOpen !== undefined ? controlledOpen : uncontrolledOpen;
+  const [floatingStyle, setFloatingStyle] = useState<CSSProperties | null>(null);
 
-  const setOpen = (next: boolean) => {
-    if (disabled && next) return;
-    if (controlledOpen === undefined) {
-      setUncontrolledOpen(next);
-    }
-    onOpenChange?.(next);
-  };
+  const setOpen = useCallback(
+    (next: boolean) => {
+      if (disabled && next) return;
+      if (controlledOpen === undefined) {
+        setUncontrolledOpen(next);
+      }
+      onOpenChange?.(next);
+    },
+    [controlledOpen, disabled, onOpenChange],
+  );
 
   const index = options.findIndex((option) => option.value === currentValue);
   const activeOption = index >= 0 ? options[index] : undefined;
@@ -115,26 +138,69 @@ export const Select = forwardRef<HTMLButtonElement, SelectProps>(function Select
     index >= 0 ? index : options.findIndex((o) => !o.disabled),
   );
 
+  const updatePosition = useCallback(() => {
+    if (!triggerRef.current || typeof window === "undefined") return;
+    const rect = triggerRef.current.getBoundingClientRect();
+    const vw = window.innerWidth || 1024;
+    const vh = window.innerHeight || 768;
+    const width = Math.min(Math.max(rect.width, 160), Math.max(160, vw - 16));
+    const clampedLeft = Math.max(8, Math.min(rect.left, vw - width - 8));
+    const spaceBelow = vh - rect.bottom - 12;
+    const spaceAbove = rect.top - 12;
+    const openUp = spaceBelow < 180 && spaceAbove > spaceBelow;
+    const maxHeight = Math.max(120, Math.min(280, openUp ? spaceAbove : spaceBelow));
+    setFloatingStyle({
+      position: "fixed",
+      left: `${Math.round(clampedLeft)}px`,
+      width: `${Math.round(width)}px`,
+      maxHeight: `${Math.round(maxHeight)}px`,
+      ...(openUp
+        ? { bottom: `${Math.round(vh - rect.top + 4)}px`, top: "auto" }
+        : { top: `${Math.round(rect.bottom + 4)}px`, bottom: "auto" }),
+    });
+  }, []);
+
+  useIsoLayoutEffect(() => {
+    if (!isOpen) return;
+    updatePosition();
+    window.addEventListener("resize", updatePosition);
+    window.addEventListener("scroll", updatePosition, true);
+    return () => {
+      window.removeEventListener("resize", updatePosition);
+      window.removeEventListener("scroll", updatePosition, true);
+    };
+  }, [isOpen, updatePosition]);
+
   useEffect(() => {
     if (!isOpen) return;
     setHighlightedIndex(index >= 0 ? index : options.findIndex((o) => !o.disabled));
     const onPointerDown = (event: PointerEvent) => {
-      if (!rootRef.current?.contains(event.target as Node)) {
-        setOpen(false);
+      const target = event.target as Node;
+      if (rootRef.current?.contains(target) || popoverRef.current?.contains(target)) {
+        return;
       }
+      setOpen(false);
     };
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
         setOpen(false);
+        triggerRef.current?.focus({ preventScroll: true });
       }
     };
     document.addEventListener("pointerdown", onPointerDown);
-    window.addEventListener("keydown", onKeyDown);
+    document.addEventListener("keydown", onKeyDown, true);
     return () => {
       document.removeEventListener("pointerdown", onPointerDown);
-      window.removeEventListener("keydown", onKeyDown);
+      document.removeEventListener("keydown", onKeyDown, true);
     };
-  }, [index, isOpen, options]);
+  }, [index, isOpen, options, setOpen]);
+
+  useEffect(() => {
+    if (!isOpen || highlightedIndex < 0) return;
+    optionRefs.current[highlightedIndex]?.scrollIntoView?.({ block: "nearest" });
+  }, [highlightedIndex, isOpen]);
 
   const selectOption = (opt: SelectOption) => {
     if (opt.disabled) return;
@@ -143,6 +209,7 @@ export const Select = forwardRef<HTMLButtonElement, SelectProps>(function Select
     }
     onValueChange?.(opt.value);
     setOpen(false);
+    triggerRef.current?.focus({ preventScroll: true });
   };
 
   const findNextEnabledIndex = (start: number, delta: 1 | -1): number => {
@@ -195,6 +262,70 @@ export const Select = forwardRef<HTMLButtonElement, SelectProps>(function Select
     }
   };
 
+  const activeDescendantId =
+    isOpen && highlightedIndex >= 0 && options[highlightedIndex]
+      ? `${listboxId}-opt-${highlightedIndex}`
+      : undefined;
+
+  const listboxPanel = isOpen ? (
+    <div
+      ref={popoverRef}
+      id={listboxId}
+      role="listbox"
+      aria-label={label ?? ariaLabel ?? placeholder}
+      className={styles.content}
+      style={floatingStyle ?? undefined}
+      data-state="open"
+    >
+      <ScrollArea axis="vertical" className={styles.scrollArea}>
+        <div className={styles.viewport}>
+          {options.map((option, optIndex) => {
+            const selected = option.value === currentValue;
+            const highlighted = optIndex === highlightedIndex;
+            return (
+              <button
+                key={option.value}
+                ref={(node) => {
+                  optionRefs.current[optIndex] = node;
+                }}
+                id={`${listboxId}-opt-${optIndex}`}
+                type="button"
+                role="option"
+                aria-selected={selected}
+                disabled={option.disabled}
+                data-disabled={option.disabled ? "" : undefined}
+                data-highlighted={highlighted ? "" : undefined}
+                data-state={selected ? "checked" : "unchecked"}
+                className={styles.item}
+                onPointerEnter={() => setHighlightedIndex(optIndex)}
+                onClick={() => selectOption(option)}
+              >
+                <span className={styles.itemBody}>
+                  {option.icon ? (
+                    <span className={styles.optionIcon} aria-hidden="true">{option.icon}</span>
+                  ) : option.tone ? (
+                    <span className={styles.toneDot} data-tone={option.tone} aria-hidden="true" />
+                  ) : null}
+                  <span className={styles.itemTextCol}>
+                    <span className={styles.itemLabel}>{option.label}</span>
+                    {option.description ? (
+                      <span className={styles.itemDesc}>{option.description}</span>
+                    ) : null}
+                  </span>
+                </span>
+                {selected ? (
+                  <span className={styles.indicator} aria-hidden="true">
+                    <Check size={15} strokeWidth={1.85} />
+                  </span>
+                ) : null}
+              </button>
+            );
+          })}
+        </div>
+      </ScrollArea>
+    </div>
+  ) : null;
+
   return (
     <div ref={rootRef} className={styles.field} dir={dir}>
       {label ? (
@@ -203,16 +334,19 @@ export const Select = forwardRef<HTMLButtonElement, SelectProps>(function Select
           {required ? <span className={styles.required} aria-hidden="true"> *</span> : null}
         </label>
       ) : null}
+      {name ? (
+        <input type="hidden" name={name} value={currentValue} disabled={disabled} />
+      ) : null}
       <div className={styles.controlWrap}>
         <button
-          ref={ref}
+          ref={assignTriggerRef}
           type="button"
           id={controlId}
-          name={name}
           role="combobox"
           aria-expanded={isOpen}
           aria-haspopup="listbox"
           aria-controls={listboxId}
+          aria-activedescendant={activeDescendantId}
           aria-required={required || undefined}
           aria-label={!label ? (ariaLabel ?? placeholder) : ariaLabel}
           aria-invalid={error ? true : undefined}
@@ -253,58 +387,9 @@ export const Select = forwardRef<HTMLButtonElement, SelectProps>(function Select
           </span>
         </button>
 
-        {isOpen ? (
-          <div
-            id={listboxId}
-            role="listbox"
-            aria-label={label ?? ariaLabel ?? placeholder}
-            className={styles.content}
-            data-state="open"
-          >
-            <ScrollArea axis="vertical" className={styles.scrollArea}>
-              <div className={styles.viewport}>
-                {options.map((option, optIndex) => {
-                  const selected = option.value === currentValue;
-                  const highlighted = optIndex === highlightedIndex;
-                  return (
-                    <button
-                      key={option.value}
-                      type="button"
-                      role="option"
-                      aria-selected={selected}
-                      disabled={option.disabled}
-                      data-disabled={option.disabled ? "" : undefined}
-                      data-highlighted={highlighted ? "" : undefined}
-                      data-state={selected ? "checked" : "unchecked"}
-                      className={styles.item}
-                      onPointerEnter={() => setHighlightedIndex(optIndex)}
-                      onClick={() => selectOption(option)}
-                    >
-                      <span className={styles.itemBody}>
-                        {option.icon ? (
-                          <span className={styles.optionIcon} aria-hidden="true">{option.icon}</span>
-                        ) : option.tone ? (
-                          <span className={styles.toneDot} data-tone={option.tone} aria-hidden="true" />
-                        ) : null}
-                        <span className={styles.itemTextCol}>
-                          <span className={styles.itemLabel}>{option.label}</span>
-                          {option.description ? (
-                            <span className={styles.itemDesc}>{option.description}</span>
-                          ) : null}
-                        </span>
-                      </span>
-                      {selected ? (
-                        <span className={styles.indicator} aria-hidden="true">
-                          <Check size={15} strokeWidth={1.85} />
-                        </span>
-                      ) : null}
-                    </button>
-                  );
-                })}
-              </div>
-            </ScrollArea>
-          </div>
-        ) : null}
+        {listboxPanel && typeof document !== "undefined" && document.body
+          ? createPortal(listboxPanel, document.body)
+          : listboxPanel}
       </div>
       {description ? <span id={hintId} className={styles.hint}>{description}</span> : null}
       {error ? <span id={errorId} className={styles.error} role="alert">{error}</span> : null}

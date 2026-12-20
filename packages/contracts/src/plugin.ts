@@ -149,6 +149,15 @@ export interface DomainShellRouteRenderContext {
   readonly navigate: (routeOrPath: string) => void;
 }
 
+export interface DomainShellMobileBottomNavContext extends DomainShellRouteRenderContext {
+  /** Allowed page IDs enforced by effective permissions (`null` when unrestricted). */
+  readonly allowedPages: readonly string[] | null;
+  /** Ordered navigation items already filtered by `allowedPages`. */
+  readonly navItems: readonly DomainNavItem[];
+  readonly effectivePermissions: EffectivePermissionsResponse | null;
+  readonly isAdmin: boolean;
+}
+
 export type DomainShellRouteLayout = 'default' | 'inbox' | 'table' | 'detail';
 
 export interface DomainShellRouteDescriptor {
@@ -236,8 +245,8 @@ export interface DomainShellConfig {
   readonly renderStatusPage?: (props: { readonly runtime: BiShellRuntimeContext }) => unknown;
   /** Optional global overlays mounted alongside the authenticated workspace (e.g. drilldown modal). */
   readonly renderOverlays?: (props: { readonly runtime: BiShellRuntimeContext }) => unknown;
-  /** Optional mobile (<640px) bottom navigation slot rendered inside ScreenShell. */
-  readonly renderMobileBottomNav?: (ctx: DomainShellRouteRenderContext) => unknown;
+  /** Optional mobile (<640px) bottom navigation slot rendered inside ScreenShell (gated on permissions). */
+  readonly renderMobileBottomNav?: (ctx: DomainShellMobileBottomNavContext) => unknown;
   /**
    * Optional role-aware landing route resolver SPI invoked when landing on `/` or redirecting
    * from an unauthorized route. Falls back to `effectivePermissions.defaultLandingRoute`.

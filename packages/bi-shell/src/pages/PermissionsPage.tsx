@@ -113,6 +113,7 @@ export interface AppPermissionsPageProps {
   readonly maskEmail?: (email: string) => string;
   readonly copy?: PermissionsPageCopy;
   readonly pageLabelFallbacks?: Readonly<Record<string, string>>;
+  readonly dataSourceLabelFallbacks?: Readonly<Record<string, string>>;
   readonly apiBaseUrl?: string;
   readonly fetchProtected?: typeof fetch;
   readonly authUser?: AuthUserIdentity | null;
@@ -375,6 +376,7 @@ export function AppPermissionsPage({
   maskEmail: maskEmailProp,
   copy: copyProp,
   pageLabelFallbacks,
+  dataSourceLabelFallbacks,
   apiBaseUrl: apiBaseUrlProp,
   fetchProtected: fetchProtectedProp,
   authUser: authUserProp,
@@ -1569,13 +1571,25 @@ export function AppPermissionsPage({
       return pageLabelFallbacks?.[pageId] ?? pageId;
     };
 
+    const formatRoleDisplay = (roleId: string): string => {
+      if (roleId === PLATFORM_ADMIN_ROLE_ID) return isZh ? '管理员' : 'Administrator';
+      if (roleId === 'platform_user') return isZh ? '普通成员' : 'Member';
+      if (roleId === DEFAULT_FALLBACK_ROLE_ID) return isZh ? '默认成员' : 'Default Member';
+      return roleId;
+    };
+
     const allowedPagesList = resolvedEffectivePerms?.allowedPages ?? [];
-    const roleLabels = (authUser?.roles ?? []).filter((r) => r.trim().length > 0);
+    const roleLabels = (authUser?.roles ?? [])
+      .filter((r) => r.trim().length > 0)
+      .map(formatRoleDisplay);
     const departmentDisplay = authUser?.departmentName ?? authUser?.departmentId ?? '';
     const defaultLanding = resolvedEffectivePerms?.defaultLandingRoute;
     const allowedDataSourceKeys = Object.entries(resolvedEffectivePerms?.dataSources ?? {})
       .filter(([, perm]) => perm?.allowed)
       .map(([key]) => key);
+    const labeledDataSources = allowedDataSourceKeys
+      .map((dsKey) => dataSourceLabelFallbacks?.[dsKey])
+      .filter((label): label is string => Boolean(label));
 
     return wrapWithI18n(
       <ScrollArea axis="vertical" className={styles.pageScroll}>
@@ -1667,14 +1681,22 @@ export function AppPermissionsPage({
               {allowedDataSourceKeys.length > 0 ? (
                 <div className={styles.nonAdminSummaryRow}>
                   <dt className={styles.nonAdminSummaryLabel}>
-                    {isZh ? '已授权数据源' : 'Authorized Data Sources'}
+                    {isZh ? '数据访问范围' : 'Data Access'}
                   </dt>
                   <dd className={styles.nonAdminBadgeRow}>
-                    {allowedDataSourceKeys.map((dsKey) => (
-                      <Badge key={dsKey} size="sm" tone="success">
-                        {dsKey}
+                    {labeledDataSources.length > 0 ? (
+                      labeledDataSources.map((dsLabel) => (
+                        <Badge key={dsLabel} size="sm" tone="success">
+                          {dsLabel}
+                        </Badge>
+                      ))
+                    ) : (
+                      <Badge size="sm" tone="success">
+                        {isZh
+                          ? `已授权 ${allowedDataSourceKeys.length} 项业务数据源`
+                          : `${allowedDataSourceKeys.length} authorized data source(s)`}
                       </Badge>
-                    ))}
+                    )}
                   </dd>
                 </div>
               ) : null}

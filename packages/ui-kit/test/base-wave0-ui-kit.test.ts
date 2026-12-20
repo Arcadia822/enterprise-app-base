@@ -59,6 +59,7 @@ describe('BASE-WAVE0: @local-bi/ui-kit form controls, single-column layout, fiel
     const selectHtml = renderToStaticMarkup(
       React.createElement(Select, {
         label: '状态',
+        name: 'record_status',
         required: true,
         value: 'in_progress',
         placeholder: '请选择状态',
@@ -71,6 +72,7 @@ describe('BASE-WAVE0: @local-bi/ui-kit form controls, single-column layout, fiel
     );
     assert.doesNotMatch(selectHtml, /<select\b/i, 'Standard Select must never render native <select>');
     assert.match(selectHtml, /role="combobox"/);
+    assert.match(selectHtml, /type="hidden"[^>]*name="record_status"[^>]*value="in_progress"/);
     assert.match(selectHtml, /处理中/);
     assert.match(selectHtml, /data-testid="std-select"/);
 
@@ -199,10 +201,12 @@ describe('BASE-WAVE0: @local-bi/ui-kit form controls, single-column layout, fiel
       React.createElement(PersonBadge, {
         name: 'Alex Chen',
         roleTag: '负责人',
+        secondaryLabel: '华东安全组',
         masked: true,
       }),
     );
     assert.doesNotMatch(maskedPersonHtml, /Alex Chen/);
+    assert.doesNotMatch(maskedPersonHtml, /华东安全组/, 'Masked PersonBadge must not leak secondaryLabel in title tooltip');
     assert.match(maskedPersonHtml, /•/);
 
     const orgHtml = renderToStaticMarkup(
