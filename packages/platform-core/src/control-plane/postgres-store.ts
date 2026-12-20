@@ -52,6 +52,10 @@ import {
   type UpsertSavedViewInput,
   type UserRoleAssignmentRecord,
 } from '@local-bi/contracts';
+import type {
+  OAuthTransaction,
+  PersistedOAuthTransactionRecord,
+} from '../auth/oauth-state.ts';
 import {
   applySessionUserPatch,
   type SyncUserSessionsPatch,
@@ -111,9 +115,24 @@ interface EpochRow {
   readonly mcp_enabled: boolean;
   readonly kill_switch_active: boolean;
   readonly policy_revision: number | string;
+  readonly session_revision?: number | string;
+  readonly org_revision?: number | string;
   readonly triggered_by: string | null;
   readonly reason: string | null;
   readonly updated_at: Date | string;
+}
+
+interface OAuthTransactionRow {
+  readonly state: string;
+  readonly provider_id: AuthProviderId;
+  readonly return_to: string;
+  readonly code_verifier: string;
+  readonly code_challenge: string;
+  readonly redirect_uri: string;
+  readonly nonce: string | null;
+  readonly persona_id: string | null;
+  readonly created_at: Date | string;
+  readonly expires_at: Date | string;
 }
 
 interface DepartmentRow {
@@ -501,9 +520,32 @@ function mapEpochRow(row: EpochRow): SecurityEpochState {
     mcpEnabled: row.mcp_enabled,
     killSwitchActive: row.kill_switch_active,
     policyRevision: toNumber(row.policy_revision),
+    sessionRevision:
+      row.session_revision !== undefined && row.session_revision !== null
+        ? toNumber(row.session_revision)
+        : 1,
+    orgRevision:
+      row.org_revision !== undefined && row.org_revision !== null
+        ? toNumber(row.org_revision)
+        : 1,
     triggeredBy: row.triggered_by,
     reason: row.reason,
     updatedAt: toIsoString(row.updated_at),
+  };
+}
+
+function mapOAuthTransactionRow(row: OAuthTransactionRow): OAuthTransaction {
+  return {
+    state: row.state,
+    providerId: row.provider_id,
+    returnTo: row.return_to,
+    codeVerifier: row.code_verifier,
+    codeChallenge: row.code_challenge,
+    redirectUri: row.redirect_uri,
+    ...(row.nonce !== null ? { nonce: row.nonce } : {}),
+    ...(row.persona_id !== null ? { personaId: row.persona_id } : {}),
+    createdAtMs: toMs(row.created_at),
+    expiresAtMs: toMs(row.expires_at),
   };
 }
 
@@ -937,7 +979,7 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
 
   async getSecurityEpoch(): Promise<SecurityEpochState> {
     const result = await this.pool.query<EpochRow>(
-      `SELECT global_epoch, mcp_enabled, kill_switch_active, policy_revision, triggered_by, reason, updated_at
+      `SELECT global_epoch, mcp_enabled, kill_switch_active, policy_revision, session_revision, org_revision, triggered_by, reason, updated_at
        FROM auth.auth_security_epoch
        WHERE id = 1;`,
     );
@@ -956,7 +998,7 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
 
     return this.pool.withTransaction(async (tx) => {
       const currentRes = await tx.query<EpochRow>(
-        `SELECT global_epoch, mcp_enabled, kill_switch_active, policy_revision, triggered_by, reason, updated_at
+        `SELECT global_epoch, mcp_enabled, kill_switch_active, policy_revision, session_revision, org_revision, triggered_by, reason, updated_at
          FROM auth.auth_security_epoch
          WHERE id = 1
          FOR UPDATE;`,
@@ -974,9 +1016,10 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
          SET global_epoch = $1,
              triggered_by = $2,
              reason = $3,
+             session_revision = session_revision + 1,
              updated_at = now()
          WHERE id = 1
-         RETURNING global_epoch, mcp_enabled, kill_switch_active, policy_revision, triggered_by, reason, updated_at;`,
+         RETURNING global_epoch, mcp_enabled, kill_switch_active, policy_revision, session_revision, org_revision, triggered_by, reason, updated_at;`,
         [nextEpoch, input.actorUserId, reason],
       );
       const updatedEpochRow = updatedEpochRes.rows[0];
@@ -1038,7 +1081,7 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
   async triggerKillSwitch(input: TriggerKillSwitchInput): Promise<TriggerKillSwitchResult> {
     return this.pool.withTransaction(async (tx) => {
       const currentRes = await tx.query<EpochRow>(
-        `SELECT global_epoch, mcp_enabled, kill_switch_active, policy_revision, triggered_by, reason, updated_at
+        `SELECT global_epoch, mcp_enabled, kill_switch_active, policy_revision, session_revision, org_revision, triggered_by, reason, updated_at
          FROM auth.auth_security_epoch
          WHERE id = 1
          FOR UPDATE;`,
@@ -1058,9 +1101,10 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
              kill_switch_active = TRUE,
              triggered_by = $3,
              reason = $4,
+             session_revision = session_revision + 1,
              updated_at = now()
          WHERE id = 1
-         RETURNING global_epoch, mcp_enabled, kill_switch_active, policy_revision, triggered_by, reason, updated_at;`,
+         RETURNING global_epoch, mcp_enabled, kill_switch_active, policy_revision, session_revision, org_revision, triggered_by, reason, updated_at;`,
         [nextEpoch, nextMcpEnabled, input.actorUserId, input.reason],
       );
       const updatedEpochRow = updatedEpochRes.rows[0];
@@ -1112,7 +1156,7 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
   async clearKillSwitch(input: ClearKillSwitchInput): Promise<SecurityEpochState> {
     return this.pool.withTransaction(async (tx) => {
       const currentRes = await tx.query<EpochRow>(
-        `SELECT global_epoch, mcp_enabled, kill_switch_active, policy_revision, triggered_by, reason, updated_at
+        `SELECT global_epoch, mcp_enabled, kill_switch_active, policy_revision, session_revision, org_revision, triggered_by, reason, updated_at
          FROM auth.auth_security_epoch
          WHERE id = 1
          FOR UPDATE;`,
@@ -1133,7 +1177,7 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
              reason = $3,
              updated_at = now()
          WHERE id = 1
-         RETURNING global_epoch, mcp_enabled, kill_switch_active, policy_revision, triggered_by, reason, updated_at;`,
+         RETURNING global_epoch, mcp_enabled, kill_switch_active, policy_revision, session_revision, org_revision, triggered_by, reason, updated_at;`,
         [nextMcpEnabled, input.actorUserId, reason],
       );
       const updated = updatedRes.rows[0];
@@ -1166,7 +1210,7 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
            reason = COALESCE($2, reason),
            updated_at = now()
        WHERE id = 1
-       RETURNING global_epoch, mcp_enabled, kill_switch_active, policy_revision, triggered_by, reason, updated_at;`,
+       RETURNING global_epoch, mcp_enabled, kill_switch_active, policy_revision, session_revision, org_revision, triggered_by, reason, updated_at;`,
       [actorUserId, reason ?? null],
     );
     const row = res.rows[0];
@@ -1176,42 +1220,63 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
     return mapEpochRow(row);
   }
 
+  private async bumpSessionRevision(executor: PgSqlExecutor): Promise<void> {
+    await executor.query(
+      `UPDATE auth.auth_security_epoch
+       SET session_revision = session_revision + 1,
+           updated_at = now()
+       WHERE id = 1;`,
+    );
+  }
+
+  private async bumpOrgRevision(executor: PgSqlExecutor): Promise<void> {
+    await executor.query(
+      `UPDATE auth.auth_security_epoch
+       SET org_revision = org_revision + 1,
+           updated_at = now()
+       WHERE id = 1;`,
+    );
+  }
+
   async upsertDepartment(record: OrgDirectoryDepartmentRecord): Promise<void> {
     const normalizedDepartmentId =
       typeof record.departmentId === 'string' && record.departmentId.trim().length > 0
         ? record.departmentId.trim()
         : null;
-    await this.pool.query(
-      `INSERT INTO auth.org_department (
-        dept_id, external_provider, external_id, dept_name, parent_dept_id, ancestor_ids,
-        is_deleted, unresolved_parent, last_event_ts, last_event_id, department_id, updated_at
-      ) VALUES ($1, $2, $3, $4, $5, $6::text[], $7, $8, $9, $10, $11, now())
-      ON CONFLICT (dept_id) DO UPDATE SET
-        external_provider = EXCLUDED.external_provider,
-        external_id = EXCLUDED.external_id,
-        dept_name = EXCLUDED.dept_name,
-        parent_dept_id = EXCLUDED.parent_dept_id,
-        ancestor_ids = EXCLUDED.ancestor_ids,
-        is_deleted = EXCLUDED.is_deleted,
-        unresolved_parent = EXCLUDED.unresolved_parent,
-        last_event_ts = EXCLUDED.last_event_ts,
-        last_event_id = EXCLUDED.last_event_id,
-        department_id = EXCLUDED.department_id,
-        updated_at = now();`,
-      [
-        record.deptId,
-        record.externalProvider,
-        record.externalId ?? null,
-        record.name,
-        record.parentDeptId,
-        [...record.ancestorDeptIds],
-        record.isDeleted,
-        record.unresolvedParent,
-        record.lastEventTs,
-        record.lastEventId,
-        normalizedDepartmentId,
-      ],
-    );
+    await this.pool.withTransaction(async (tx) => {
+      await tx.query(
+        `INSERT INTO auth.org_department (
+          dept_id, external_provider, external_id, dept_name, parent_dept_id, ancestor_ids,
+          is_deleted, unresolved_parent, last_event_ts, last_event_id, department_id, updated_at
+        ) VALUES ($1, $2, $3, $4, $5, $6::text[], $7, $8, $9, $10, $11, now())
+        ON CONFLICT (dept_id) DO UPDATE SET
+          external_provider = EXCLUDED.external_provider,
+          external_id = EXCLUDED.external_id,
+          dept_name = EXCLUDED.dept_name,
+          parent_dept_id = EXCLUDED.parent_dept_id,
+          ancestor_ids = EXCLUDED.ancestor_ids,
+          is_deleted = EXCLUDED.is_deleted,
+          unresolved_parent = EXCLUDED.unresolved_parent,
+          last_event_ts = EXCLUDED.last_event_ts,
+          last_event_id = EXCLUDED.last_event_id,
+          department_id = EXCLUDED.department_id,
+          updated_at = now();`,
+        [
+          record.deptId,
+          record.externalProvider,
+          record.externalId ?? null,
+          record.name,
+          record.parentDeptId,
+          [...record.ancestorDeptIds],
+          record.isDeleted,
+          record.unresolvedParent,
+          record.lastEventTs,
+          record.lastEventId,
+          normalizedDepartmentId,
+        ],
+      );
+      await this.bumpOrgRevision(tx);
+    });
   }
 
   async listDepartments(): Promise<readonly OrgDirectoryDepartmentRecord[]> {
@@ -1232,49 +1297,52 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
     } else {
       delete attrsJson.externalIdentities;
     }
-    await this.pool.query(
-      `INSERT INTO auth.org_user (
-        user_id, external_provider, external_subject_id, display_name, primary_dept_id,
-        dept_ids, ancestor_dept_ids, status, roles, attributes, perm_version,
-        is_synthetic, last_event_ts, last_event_id, resigned_at, updated_at
-      ) VALUES (
-        $1, $2, $3, $4, $5,
-        $6::text[], $7::text[], $8, $9::text[], $10::jsonb, $11,
-        $12, $13, $14, CASE WHEN $8 = 'inactive' THEN now() ELSE NULL END, now()
-      )
-      ON CONFLICT (user_id) DO UPDATE SET
-        external_provider = EXCLUDED.external_provider,
-        external_subject_id = EXCLUDED.external_subject_id,
-        display_name = EXCLUDED.display_name,
-        primary_dept_id = EXCLUDED.primary_dept_id,
-        dept_ids = EXCLUDED.dept_ids,
-        ancestor_dept_ids = EXCLUDED.ancestor_dept_ids,
-        status = EXCLUDED.status,
-        roles = EXCLUDED.roles,
-        attributes = EXCLUDED.attributes,
-        perm_version = EXCLUDED.perm_version,
-        is_synthetic = EXCLUDED.is_synthetic,
-        last_event_ts = EXCLUDED.last_event_ts,
-        last_event_id = EXCLUDED.last_event_id,
-        resigned_at = CASE WHEN EXCLUDED.status = 'inactive' THEN COALESCE(auth.org_user.resigned_at, now()) ELSE NULL END,
-        updated_at = now();`,
-      [
-        record.userId,
-        record.externalProvider,
-        record.externalSubjectId,
-        record.displayName,
-        record.primaryDeptId,
-        [...record.deptIds],
-        [...record.ancestorDeptIds],
-        record.status,
-        [...record.roles],
-        JSON.stringify(attrsJson),
-        record.permVersion,
-        record.isSynthetic,
-        record.lastEventTs,
-        record.lastEventId,
-      ],
-    );
+    await this.pool.withTransaction(async (tx) => {
+      await tx.query(
+        `INSERT INTO auth.org_user (
+          user_id, external_provider, external_subject_id, display_name, primary_dept_id,
+          dept_ids, ancestor_dept_ids, status, roles, attributes, perm_version,
+          is_synthetic, last_event_ts, last_event_id, resigned_at, updated_at
+        ) VALUES (
+          $1, $2, $3, $4, $5,
+          $6::text[], $7::text[], $8, $9::text[], $10::jsonb, $11,
+          $12, $13, $14, CASE WHEN $8 = 'inactive' THEN now() ELSE NULL END, now()
+        )
+        ON CONFLICT (user_id) DO UPDATE SET
+          external_provider = EXCLUDED.external_provider,
+          external_subject_id = EXCLUDED.external_subject_id,
+          display_name = EXCLUDED.display_name,
+          primary_dept_id = EXCLUDED.primary_dept_id,
+          dept_ids = EXCLUDED.dept_ids,
+          ancestor_dept_ids = EXCLUDED.ancestor_dept_ids,
+          status = EXCLUDED.status,
+          roles = EXCLUDED.roles,
+          attributes = EXCLUDED.attributes,
+          perm_version = EXCLUDED.perm_version,
+          is_synthetic = EXCLUDED.is_synthetic,
+          last_event_ts = EXCLUDED.last_event_ts,
+          last_event_id = EXCLUDED.last_event_id,
+          resigned_at = CASE WHEN EXCLUDED.status = 'inactive' THEN COALESCE(auth.org_user.resigned_at, now()) ELSE NULL END,
+          updated_at = now();`,
+        [
+          record.userId,
+          record.externalProvider,
+          record.externalSubjectId,
+          record.displayName,
+          record.primaryDeptId,
+          [...record.deptIds],
+          [...record.ancestorDeptIds],
+          record.status,
+          [...record.roles],
+          JSON.stringify(attrsJson),
+          record.permVersion,
+          record.isSynthetic,
+          record.lastEventTs,
+          record.lastEventId,
+        ],
+      );
+      await this.bumpOrgRevision(tx);
+    });
   }
 
   async getUser(userId: string): Promise<OrgDirectoryUserRecord | null> {
@@ -1400,33 +1468,36 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
   }
 
   async createSession(session: PersistedSessionRecord): Promise<void> {
-    await this.pool.query(
-      `INSERT INTO auth.auth_session (
-        session_id, user_id, provider_id, client_type, device_code_id, status,
-        user_snapshot_json, upstream_token_version, security_epoch, perm_version, perm_hash,
-        expires_at, revoked_at, revoke_reason, created_at
-      ) VALUES (
-        $1, $2, $3, $4, $5, $6,
-        $7::jsonb, 1, $8, $9, $10,
-        $11::timestamptz, $12::timestamptz, $13, $14::timestamptz
-      );`,
-      [
-        session.sessionId,
-        session.userId,
-        session.providerId,
-        session.clientType ?? 'WEB',
-        session.deviceCodeId ?? null,
-        session.status,
-        JSON.stringify(session.user),
-        session.securityEpoch,
-        session.permVersion,
-        session.permHash,
-        new Date(session.expiresAtMs).toISOString(),
-        session.revokedAtMs != null ? new Date(session.revokedAtMs).toISOString() : null,
-        session.revokeReason ?? null,
-        new Date(session.createdAtMs).toISOString(),
-      ],
-    );
+    await this.pool.withTransaction(async (tx) => {
+      await tx.query(
+        `INSERT INTO auth.auth_session (
+          session_id, user_id, provider_id, client_type, device_code_id, status,
+          user_snapshot_json, upstream_token_version, security_epoch, perm_version, perm_hash,
+          expires_at, revoked_at, revoke_reason, created_at
+        ) VALUES (
+          $1, $2, $3, $4, $5, $6,
+          $7::jsonb, 1, $8, $9, $10,
+          $11::timestamptz, $12::timestamptz, $13, $14::timestamptz
+        );`,
+        [
+          session.sessionId,
+          session.userId,
+          session.providerId,
+          session.clientType ?? 'WEB',
+          session.deviceCodeId ?? null,
+          session.status,
+          JSON.stringify(session.user),
+          session.securityEpoch,
+          session.permVersion,
+          session.permHash,
+          new Date(session.expiresAtMs).toISOString(),
+          session.revokedAtMs != null ? new Date(session.revokedAtMs).toISOString() : null,
+          session.revokeReason ?? null,
+          new Date(session.createdAtMs).toISOString(),
+        ],
+      );
+      await this.bumpSessionRevision(tx);
+    });
   }
 
   async getSession(sessionId: string): Promise<PersistedSessionRecord | null> {
@@ -1510,55 +1581,75 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
   }
 
   async revokeSession(sessionId: string, reason?: string): Promise<boolean> {
-    const res = await this.pool.query(
-      `UPDATE auth.auth_session
-       SET status = 'revoked',
-           upstream_tokens_enc = NULL,
-           revoked_at = COALESCE(revoked_at, now()),
-           revoke_reason = COALESCE($2, revoke_reason)
-       WHERE session_id = $1;`,
-      [sessionId, reason ?? null],
-    );
-    return res.rowCount > 0;
+    return this.pool.withTransaction(async (tx) => {
+      const res = await tx.query(
+        `UPDATE auth.auth_session
+         SET status = 'revoked',
+             upstream_tokens_enc = NULL,
+             revoked_at = COALESCE(revoked_at, now()),
+             revoke_reason = COALESCE($2, revoke_reason)
+         WHERE session_id = $1;`,
+        [sessionId, reason ?? null],
+      );
+      if (res.rowCount > 0) {
+        await this.bumpSessionRevision(tx);
+      }
+      return res.rowCount > 0;
+    });
   }
 
   async extendSession(sessionId: string, expiresAtMs: number): Promise<boolean> {
     if (!Number.isFinite(expiresAtMs)) {
       return false;
     }
-    const res = await this.pool.query(
-      `UPDATE auth.auth_session
-       SET expires_at = GREATEST(expires_at, $2::timestamptz)
-       WHERE session_id = $1 AND status = 'active';`,
-      [sessionId, new Date(expiresAtMs).toISOString()],
-    );
-    return res.rowCount > 0;
+    return this.pool.withTransaction(async (tx) => {
+      const res = await tx.query(
+        `UPDATE auth.auth_session
+         SET expires_at = GREATEST(expires_at, $2::timestamptz)
+         WHERE session_id = $1 AND status = 'active';`,
+        [sessionId, new Date(expiresAtMs).toISOString()],
+      );
+      if (res.rowCount > 0) {
+        await this.bumpSessionRevision(tx);
+      }
+      return res.rowCount > 0;
+    });
   }
 
   async revokeUserSessions(userId: string, reason?: string): Promise<number> {
-    const res = await this.pool.query(
-      `UPDATE auth.auth_session
-       SET status = 'revoked',
-           upstream_tokens_enc = NULL,
-           revoked_at = now(),
-           revoke_reason = $2
-       WHERE user_id = $1 AND status = 'active';`,
-      [userId, reason ?? null],
-    );
-    return res.rowCount;
+    return this.pool.withTransaction(async (tx) => {
+      const res = await tx.query(
+        `UPDATE auth.auth_session
+         SET status = 'revoked',
+             upstream_tokens_enc = NULL,
+             revoked_at = now(),
+             revoke_reason = $2
+         WHERE user_id = $1 AND status = 'active';`,
+        [userId, reason ?? null],
+      );
+      if (res.rowCount > 0) {
+        await this.bumpSessionRevision(tx);
+      }
+      return res.rowCount;
+    });
   }
 
   async revokeAllSessions(reason?: string): Promise<number> {
-    const res = await this.pool.query(
-      `UPDATE auth.auth_session
-       SET status = 'revoked',
-           upstream_tokens_enc = NULL,
-           revoked_at = now(),
-           revoke_reason = $1
-       WHERE status = 'active';`,
-      [reason ?? null],
-    );
-    return res.rowCount;
+    return this.pool.withTransaction(async (tx) => {
+      const res = await tx.query(
+        `UPDATE auth.auth_session
+         SET status = 'revoked',
+             upstream_tokens_enc = NULL,
+             revoked_at = now(),
+             revoke_reason = $1
+         WHERE status = 'active';`,
+        [reason ?? null],
+      );
+      if (res.rowCount > 0) {
+        await this.bumpSessionRevision(tx);
+      }
+      return res.rowCount;
+    });
   }
 
   async syncUserSessions(
@@ -1592,19 +1683,27 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
         );
         updated += updateRes.rowCount;
       }
+      if (updated > 0) {
+        await this.bumpSessionRevision(tx);
+      }
       return updated;
     });
   }
 
   async setUpstreamTokens(sessionId: string, record: UpstreamTokenRecord): Promise<void> {
     const encrypted = encryptUpstreamTokens(record, this.tokenEncryptionKey);
-    await this.pool.query(
-      `UPDATE auth.auth_session
-       SET upstream_tokens_enc = $2,
-           upstream_token_version = $3
-       WHERE session_id = $1 AND status = 'active';`,
-      [sessionId, encrypted, record.tokenVersion],
-    );
+    await this.pool.withTransaction(async (tx) => {
+      const res = await tx.query(
+        `UPDATE auth.auth_session
+         SET upstream_tokens_enc = $2,
+             upstream_token_version = $3
+         WHERE session_id = $1 AND status = 'active';`,
+        [sessionId, encrypted, record.tokenVersion],
+      );
+      if (res.rowCount > 0) {
+        await this.bumpSessionRevision(tx);
+      }
+    });
   }
 
   async getUpstreamTokens(sessionId: string): Promise<UpstreamTokenRecord | null> {
@@ -1641,14 +1740,75 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
     };
     const encrypted = encryptUpstreamTokens(persistedRecord, this.tokenEncryptionKey);
 
-    const res = await this.pool.query(
-      `UPDATE auth.auth_session
-       SET upstream_tokens_enc = $3,
-           upstream_token_version = $4
-       WHERE session_id = $1 AND status = 'active' AND upstream_token_version = $2 AND upstream_tokens_enc IS NOT NULL;`,
-      [sessionId, expectedVersion, encrypted, nextVersion],
+    return this.pool.withTransaction(async (tx) => {
+      const res = await tx.query(
+        `UPDATE auth.auth_session
+         SET upstream_tokens_enc = $3,
+             upstream_token_version = $4
+         WHERE session_id = $1 AND status = 'active' AND upstream_token_version = $2 AND upstream_tokens_enc IS NOT NULL;`,
+        [sessionId, expectedVersion, encrypted, nextVersion],
+      );
+      if (res.rowCount > 0) {
+        await this.bumpSessionRevision(tx);
+      }
+      return res.rowCount > 0;
+    });
+  }
+
+  async createOAuthTransaction(
+    record: PersistedOAuthTransactionRecord,
+    nowMs: number = Date.now(),
+  ): Promise<void> {
+    await this.pool.withTransaction(async (tx) => {
+      await tx.query(
+        `DELETE FROM auth.auth_oauth_transaction
+         WHERE expires_at <= $1::timestamptz;`,
+        [new Date(nowMs).toISOString()],
+      );
+      await tx.query(
+        `INSERT INTO auth.auth_oauth_transaction (
+          state, provider_id, return_to, code_verifier, code_challenge,
+          redirect_uri, nonce, persona_id, bind_token_hash, created_at, expires_at
+        ) VALUES (
+          $1, $2, $3, $4, $5,
+          $6, $7, $8, $9, $10::timestamptz, $11::timestamptz
+        );`,
+        [
+          record.state,
+          record.providerId,
+          record.returnTo,
+          record.codeVerifier,
+          record.codeChallenge,
+          record.redirectUri,
+          record.nonce ?? null,
+          record.personaId ?? null,
+          record.bindTokenHash,
+          new Date(record.createdAtMs).toISOString(),
+          new Date(record.expiresAtMs).toISOString(),
+        ],
+      );
+    });
+  }
+
+  async consumeOAuthTransaction(
+    state: string,
+    bindTokenHash: string,
+    nowMs: number = Date.now(),
+  ): Promise<OAuthTransaction | null> {
+    if (!state || !bindTokenHash) {
+      return null;
+    }
+    const res = await this.pool.query<OAuthTransactionRow>(
+      `DELETE FROM auth.auth_oauth_transaction
+       WHERE state = $1
+         AND bind_token_hash = $2
+         AND expires_at > $3::timestamptz
+       RETURNING state, provider_id, return_to, code_verifier, code_challenge,
+                 redirect_uri, nonce, persona_id, created_at, expires_at;`,
+      [state, bindTokenHash, new Date(nowMs).toISOString()],
     );
-    return res.rowCount > 0;
+    const row = res.rows[0];
+    return row ? mapOAuthTransactionRow(row) : null;
   }
 
   async createDeviceCode(record: DeviceCodeRecord): Promise<void> {
@@ -1939,7 +2099,7 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
              triggered_by = COALESCE($1, triggered_by),
              updated_at = now()
          WHERE id = 1
-         RETURNING global_epoch, mcp_enabled, kill_switch_active, policy_revision, triggered_by, reason, updated_at;`,
+         RETURNING global_epoch, mcp_enabled, kill_switch_active, policy_revision, session_revision, org_revision, triggered_by, reason, updated_at;`,
         [actorUserId ?? null],
       );
       const epochRow = epochRes.rows[0];
@@ -2246,7 +2406,7 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
              reason = COALESCE($2, reason),
              updated_at = now()
          WHERE id = 1
-         RETURNING global_epoch, mcp_enabled, kill_switch_active, policy_revision, triggered_by, reason, updated_at;`,
+         RETURNING global_epoch, mcp_enabled, kill_switch_active, policy_revision, session_revision, org_revision, triggered_by, reason, updated_at;`,
         [input.actorUserId, input.reason ?? null],
       );
       const epochRow = epochRes.rows[0];
@@ -2363,7 +2523,7 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
              reason = COALESCE($2, reason),
              updated_at = now()
          WHERE id = 1
-         RETURNING global_epoch, mcp_enabled, kill_switch_active, policy_revision, triggered_by, reason, updated_at;`,
+         RETURNING global_epoch, mcp_enabled, kill_switch_active, policy_revision, session_revision, org_revision, triggered_by, reason, updated_at;`,
         [actorUserId, reason ?? null],
       );
       const epochRow = epochRes.rows[0];
@@ -2564,7 +2724,7 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
              reason = COALESCE($2, reason),
              updated_at = now()
          WHERE id = 1
-         RETURNING global_epoch, mcp_enabled, kill_switch_active, policy_revision, triggered_by, reason, updated_at;`,
+         RETURNING global_epoch, mcp_enabled, kill_switch_active, policy_revision, session_revision, org_revision, triggered_by, reason, updated_at;`,
         [input.actorUserId, input.reason ?? null],
       );
       const epochRow = epochRes.rows[0];
@@ -2706,7 +2866,7 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
              reason = COALESCE($2, reason),
              updated_at = now()
          WHERE id = 1
-         RETURNING global_epoch, mcp_enabled, kill_switch_active, policy_revision, triggered_by, reason, updated_at;`,
+         RETURNING global_epoch, mcp_enabled, kill_switch_active, policy_revision, session_revision, org_revision, triggered_by, reason, updated_at;`,
         [input.actorUserId, input.reason ?? null],
       );
       const epochRow = epochRes.rows[0];
@@ -2789,7 +2949,7 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
              reason = COALESCE($2, reason),
              updated_at = now()
          WHERE id = 1
-         RETURNING global_epoch, mcp_enabled, kill_switch_active, policy_revision, triggered_by, reason, updated_at;`,
+         RETURNING global_epoch, mcp_enabled, kill_switch_active, policy_revision, session_revision, org_revision, triggered_by, reason, updated_at;`,
         [input.actorUserId, input.reason ?? null],
       );
       const epochRow = epochRes.rows[0];
@@ -2868,7 +3028,7 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
              reason = COALESCE($2, reason),
              updated_at = now()
          WHERE id = 1
-         RETURNING global_epoch, mcp_enabled, kill_switch_active, policy_revision, triggered_by, reason, updated_at;`,
+         RETURNING global_epoch, mcp_enabled, kill_switch_active, policy_revision, session_revision, org_revision, triggered_by, reason, updated_at;`,
         [input.actorUserId, input.reason ?? null],
       );
       const epochRow = epochRes.rows[0];

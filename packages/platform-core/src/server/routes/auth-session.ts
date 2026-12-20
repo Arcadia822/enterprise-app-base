@@ -586,7 +586,7 @@ export async function handleAuthSessionRoutes(input: PlatformRouteRequest): Prom
       const codeVerifier = generateCodeVerifier();
       const codeChallenge = deriveCodeChallengeS256(codeVerifier);
       const nonce = targetProvider !== 'mock' ? generateOidcNonce() : undefined;
-      const tx = oauthStore.create({
+      const tx = await oauthStore.create({
         providerId: targetProvider,
         returnTo,
         codeVerifier,
@@ -611,7 +611,7 @@ export async function handleAuthSessionRoutes(input: PlatformRouteRequest): Prom
           ? await provider.buildAuthorizeUrlAsync(authParams)
           : provider.buildAuthorizeUrl!(authParams);
       } catch {
-        oauthStore.consume(tx.state, tx.bindToken, nowMs());
+        await oauthStore.consume(tx.state, tx.bindToken, nowMs());
         sendError(res, 503, 'AUTH_PROVIDER_UNAVAILABLE', 'Failed to construct authorization URL');
         return;
       }
@@ -645,7 +645,7 @@ export async function handleAuthSessionRoutes(input: PlatformRouteRequest): Prom
       const errorParam = parsedUrl.searchParams.get('error');
 
       if (errorParam !== null) {
-        const tx = oauthStore.consume(state, bindToken, nowMs());
+        const tx = await oauthStore.consume(state, bindToken, nowMs());
         if (!tx || tx.providerId !== targetProvider) {
           sendError(res, 400, 'INVALID_OAUTH_STATE', 'Invalid or expired OAuth state', undefined, clearTxHeader);
           return;
@@ -666,7 +666,7 @@ export async function handleAuthSessionRoutes(input: PlatformRouteRequest): Prom
         return;
       }
 
-      const tx = oauthStore.consume(state, bindToken, nowMs());
+      const tx = await oauthStore.consume(state, bindToken, nowMs());
       if (!tx || tx.providerId !== targetProvider) {
         sendError(res, 400, 'INVALID_OAUTH_STATE', 'Invalid or expired OAuth state', undefined, clearTxHeader);
         return;
@@ -1349,7 +1349,7 @@ export async function handleAuthSessionRoutes(input: PlatformRouteRequest): Prom
         'set-cookie': [buildClearSessionCookie(), buildClearOauthTxCookie()],
       };
 
-      const session = sessionStore.getSession(cookieSid);
+      let session = sessionStore.getSession(cookieSid);
       if (!session) {
         const persisted = await controlPlaneStore.getSession(cookieSid);
         if (
@@ -1378,8 +1378,12 @@ export async function handleAuthSessionRoutes(input: PlatformRouteRequest): Prom
           return;
         }
 
-        sendError(res, 401, 'AUTH_REQUIRED', 'Session not found');
-        return;
+        if (persisted && persisted.status === 'active' && sessionBridge) {
+          session = await sessionBridge.hydrateSession(persisted);
+        } else {
+          sendError(res, 401, 'AUTH_REQUIRED', 'Session not found');
+          return;
+        }
       }
       if (session.clientType === 'MCP' || isGuestSession(session)) {
         sendError(res, 401, 'AUTH_REQUIRED', 'Session not found', undefined, clearCookieHeaders);

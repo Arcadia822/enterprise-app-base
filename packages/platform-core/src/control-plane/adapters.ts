@@ -124,6 +124,8 @@ export class ControlPlaneSessionStoreBridge implements SessionStore {
   private securityEpochValue = 1;
   private policyRevisionValue = 1;
   private killSwitchActiveValue = false;
+  private hydratedSessionRevisionValue = 0;
+  private writeEpoch = 0;
   private readonly sessions = new Map<string, PlatformSession>();
   // Kept separate from PlatformSession so upstream secrets are never serialized in session views.
   private readonly upstreamVault = new Map<string, UpstreamTokenRecord>();
@@ -144,39 +146,103 @@ export class ControlPlaneSessionStoreBridge implements SessionStore {
     return this.killSwitchActiveValue;
   }
 
+  get hydratedSessionRevision(): number {
+    return this.hydratedSessionRevisionValue;
+  }
+
   async hydrate(): Promise<SecurityEpochState> {
-    await this.flush();
-    const [epochState, activeSessions] = await Promise.all([
-      this.controlPlane.getSecurityEpoch(),
-      this.controlPlane.listActiveSessions(),
-    ]);
+    let lastEpochState!: SecurityEpochState;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      await this.flush();
+      const startWriteEpoch = this.writeEpoch;
+      // Read epoch BEFORE listing active sessions so any concurrent commit after
+      // epochState advances session_revision above hydratedSessionRevisionValue
+      // and triggers a follow-up re-hydration (no read-skew miss).
+      const epochState = await this.controlPlane.getSecurityEpoch();
+      const activeSessions = await this.controlPlane.listActiveSessions();
+      const nextSessions = new Map<string, PlatformSession>();
+      const nextUpstreamVault = new Map<string, UpstreamTokenRecord>();
 
-    this.sessions.clear();
-    this.upstreamVault.clear();
-    this.securityEpochValue = Math.max(this.securityEpochValue, epochState.globalEpoch);
-    this.policyRevisionValue = Math.max(this.policyRevisionValue, epochState.policyRevision);
-    this.killSwitchActiveValue = epochState.killSwitchActive;
+      const nextSecurityEpoch = Math.max(this.securityEpochValue, epochState.globalEpoch);
+      const nextPolicyRevision = Math.max(this.policyRevisionValue, epochState.policyRevision);
 
-    for (const persisted of activeSessions) {
-      if (persisted.status !== 'active' || persisted.securityEpoch < this.securityEpochValue) {
+      for (const persisted of activeSessions) {
+        if (persisted.status !== 'active' || persisted.securityEpoch < nextSecurityEpoch) {
+          continue;
+        }
+        if (epochState.killSwitchActive && !persisted.user.roles.includes('platform_admin')) {
+          continue;
+        }
+        const platformSession = toPlatformSession(persisted);
+        platformSession.permHash = computeUserPermHash(
+          platformSession.user,
+          nextPolicyRevision,
+        );
+        nextSessions.set(persisted.sessionId, platformSession);
+        const tokens = await this.controlPlane.getUpstreamTokens(persisted.sessionId);
+        if (tokens) {
+          nextUpstreamVault.set(persisted.sessionId, { ...tokens });
+        }
+      }
+
+      if (this.writeEpoch !== startWriteEpoch && attempt < 2) {
         continue;
       }
-      if (epochState.killSwitchActive && !persisted.user.roles.includes('platform_admin')) {
-        continue;
+
+      this.sessions.clear();
+      for (const [sid, session] of nextSessions.entries()) {
+        this.sessions.set(sid, session);
       }
-      const platformSession = toPlatformSession(persisted);
-      platformSession.permHash = computeUserPermHash(
-        platformSession.user,
-        epochState.policyRevision,
-      );
-      this.sessions.set(persisted.sessionId, platformSession);
-      const tokens = await this.controlPlane.getUpstreamTokens(persisted.sessionId);
-      if (tokens) {
-        this.upstreamVault.set(persisted.sessionId, { ...tokens });
+      this.upstreamVault.clear();
+      for (const [sid, tokens] of nextUpstreamVault.entries()) {
+        this.upstreamVault.set(sid, tokens);
       }
+      this.securityEpochValue = nextSecurityEpoch;
+      this.policyRevisionValue = nextPolicyRevision;
+      this.killSwitchActiveValue = epochState.killSwitchActive;
+      this.hydratedSessionRevisionValue = epochState.sessionRevision ?? 1;
+      lastEpochState = epochState;
+      break;
     }
 
-    return epochState;
+    return lastEpochState;
+  }
+
+  async hydrateSession(persisted: PersistedSessionRecord): Promise<PlatformSession> {
+    const platformSession = toPlatformSession(persisted);
+    if (
+      persisted.status !== 'active' ||
+      persisted.securityEpoch < this.securityEpochValue ||
+      (this.killSwitchActiveValue && !persisted.user.roles.includes('platform_admin'))
+    ) {
+      platformSession.status = 'revoked';
+      this.upstreamVault.delete(persisted.sessionId);
+      this.sessions.set(persisted.sessionId, platformSession);
+      return platformSession;
+    }
+    platformSession.permHash = computeUserPermHash(
+      platformSession.user,
+      this.policyRevisionValue,
+    );
+    this.sessions.set(persisted.sessionId, platformSession);
+    const tokens = await this.controlPlane.getUpstreamTokens(persisted.sessionId);
+    if (tokens) {
+      this.upstreamVault.set(persisted.sessionId, { ...tokens });
+    } else {
+      this.upstreamVault.delete(persisted.sessionId);
+    }
+    return platformSession;
+  }
+
+  async hydrateSessionFromControlPlane(sessionId: string): Promise<PlatformSession | null> {
+    await this.flush();
+    const persisted = await this.controlPlane.getSession(sessionId);
+    if (!persisted) {
+      this.sessions.delete(sessionId);
+      this.upstreamVault.delete(sessionId);
+      return null;
+    }
+    return this.hydrateSession(persisted);
   }
 
   async flush(): Promise<void> {
@@ -279,6 +345,7 @@ export class ControlPlaneSessionStoreBridge implements SessionStore {
       expiresAtMs: nowMs + input.ttlMs,
     };
     this.sessions.set(sessionId, session);
+    this.writeEpoch += 1;
     const persisted = toPersistedSessionRecord(session);
     this.writeQueue.enqueue(() => this.controlPlane.createSession(persisted));
     return session;
@@ -295,6 +362,7 @@ export class ControlPlaneSessionStoreBridge implements SessionStore {
     }
     const nextExpiresAtMs = Math.max(session.expiresAtMs, expiresAtMs);
     session.expiresAtMs = nextExpiresAtMs;
+    this.writeEpoch += 1;
     this.writeQueue.enqueue(async () => {
       await this.controlPlane.extendSession(sessionId, nextExpiresAtMs);
     });
@@ -314,14 +382,15 @@ export class ControlPlaneSessionStoreBridge implements SessionStore {
   revokeSession(sessionId: string, reason?: string): boolean {
     this.upstreamVault.delete(sessionId);
     const session = this.sessions.get(sessionId);
-    if (!session) {
-      return false;
+    this.writeEpoch += 1;
+    if (session) {
+      session.status = 'revoked';
     }
-    session.status = 'revoked';
+    // Always propagate to controlPlane so sessions created on sibling instances are revoked too.
     this.writeQueue.enqueue(async () => {
       await this.controlPlane.revokeSession(sessionId, reason);
     });
-    return true;
+    return Boolean(session);
   }
 
   revokeUserSessions(userId: string): number {
@@ -333,6 +402,7 @@ export class ControlPlaneSessionStoreBridge implements SessionStore {
         count += 1;
       }
     }
+    this.writeEpoch += 1;
     // Always propagate to controlPlane so unhydrated/other-instance sessions (WEB and MCP) are revoked.
     this.writeQueue.enqueue(async () => {
       await this.controlPlane.revokeUserSessions(userId);
@@ -355,6 +425,7 @@ export class ControlPlaneSessionStoreBridge implements SessionStore {
       }
     }
     // Always propagate to controlPlane so unhydrated/multi-instance sessions stay in sync.
+    this.writeEpoch += 1;
     this.writeQueue.enqueue(async () => {
       let resolvedPermHash = latestPermHash;
       if (!resolvedPermHash) {
@@ -385,6 +456,7 @@ export class ControlPlaneSessionStoreBridge implements SessionStore {
     }
     const cloned = { ...record };
     this.upstreamVault.set(sessionId, cloned);
+    this.writeEpoch += 1;
     this.writeQueue.enqueue(() => this.controlPlane.setUpstreamTokens(sessionId, cloned));
   }
 
@@ -422,6 +494,7 @@ export class ControlPlaneSessionStoreBridge implements SessionStore {
       tokenVersion: nextVersion,
     };
     this.upstreamVault.set(sessionId, updatedRecord);
+    this.writeEpoch += 1;
     this.writeQueue.enqueue(async () => {
       const swapped = await this.controlPlane.compareAndSwapUpstreamTokens(
         sessionId,
@@ -553,6 +626,8 @@ export class ControlPlaneOrgDirectoryBridge implements OrgDirectoryStore {
   private readonly controlPlane: ControlPlaneStore;
   private readonly l1: InMemoryOrgDirectoryStore;
   private readonly writeQueue = new SerialWriteQueue();
+  private hydratedOrgRevisionValue = 0;
+  private writeEpoch = 0;
 
   constructor(
     controlPlane: ControlPlaneStore,
@@ -562,24 +637,44 @@ export class ControlPlaneOrgDirectoryBridge implements OrgDirectoryStore {
     this.l1 = new InMemoryOrgDirectoryStore(options);
   }
 
-  async hydrate(): Promise<void> {
-    await this.flush();
-    const [departments, users, cursor, dedupEventIds] = await Promise.all([
-      this.controlPlane.listDepartments(),
-      this.controlPlane.listUsers(),
-      this.controlPlane.getOrgCursor(),
-      this.controlPlane.listProcessedOrgEventIds(),
-    ]);
+  get hydratedOrgRevision(): number {
+    return this.hydratedOrgRevisionValue;
+  }
 
-    this.l1.importSnapshot({
-      schemaVersion: 1,
-      providerId: cursor?.providerId ?? departments[0]?.externalProvider ?? users[0]?.externalProvider ?? 'hydrated',
-      generatedAt: new Date().toISOString(),
-      cursor,
-      departments,
-      users,
-      dedupEventIds,
-    });
+  async hydrate(): Promise<void> {
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      await this.flush();
+      const startWriteEpoch = this.writeEpoch;
+      // Read epoch BEFORE org snapshot so any concurrent org mutation bumps org_revision
+      // above hydratedOrgRevisionValue and triggers re-hydration on the next request.
+      const epochState = await this.controlPlane.getSecurityEpoch();
+      const [departments, users, cursor, dedupEventIds] = await Promise.all([
+        this.controlPlane.listDepartments(),
+        this.controlPlane.listUsers(),
+        this.controlPlane.getOrgCursor(),
+        this.controlPlane.listProcessedOrgEventIds(),
+      ]);
+
+      if (this.writeEpoch !== startWriteEpoch && attempt < 2) {
+        continue;
+      }
+
+      this.l1.importSnapshot({
+        schemaVersion: 1,
+        providerId:
+          cursor?.providerId ??
+          departments[0]?.externalProvider ??
+          users[0]?.externalProvider ??
+          'hydrated',
+        generatedAt: new Date().toISOString(),
+        cursor,
+        departments,
+        users,
+        dedupEventIds,
+      });
+      this.hydratedOrgRevisionValue = epochState.orgRevision ?? 1;
+      break;
+    }
   }
 
   async flush(): Promise<void> {
@@ -608,6 +703,7 @@ export class ControlPlaneOrgDirectoryBridge implements OrgDirectoryStore {
 
   upsertDepartment(record: OrgDirectoryDepartmentRecord): void {
     this.l1.upsertDepartment(record);
+    this.writeEpoch += 1;
     const cloned: OrgDirectoryDepartmentRecord = {
       ...record,
       ancestorDeptIds: [...record.ancestorDeptIds],
@@ -636,6 +732,7 @@ export class ControlPlaneOrgDirectoryBridge implements OrgDirectoryStore {
 
   upsertUser(record: OrgDirectoryUserRecord): void {
     this.l1.upsertUser(record);
+    this.writeEpoch += 1;
     const cloned: OrgDirectoryUserRecord = {
       ...record,
       ancestorDeptIds: [...record.ancestorDeptIds],

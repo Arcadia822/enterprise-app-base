@@ -34,6 +34,11 @@ import {
   type UpsertSavedViewInput,
   type UserRoleAssignmentRecord,
 } from '@local-bi/contracts';
+import { timingSafeEqual } from 'node:crypto';
+import type {
+  OAuthTransaction,
+  PersistedOAuthTransactionRecord,
+} from '../auth/oauth-state.ts';
 import {
   applySessionUserPatch,
   type SyncUserSessionsPatch,
@@ -91,6 +96,7 @@ export interface InMemoryDurableState {
   readonly securityEpoch: SecurityEpochState;
   readonly sessions: readonly PersistedSessionRecord[];
   readonly upstreamTokens: ReadonlyArray<readonly [string, UpstreamTokenRecord]>;
+  readonly oauthTransactions?: readonly PersistedOAuthTransactionRecord[];
   readonly departments: readonly OrgDirectoryDepartmentRecord[];
   readonly users: readonly OrgDirectoryUserRecord[];
   readonly orgCursors: readonly OrgSyncCursor[];
@@ -354,6 +360,7 @@ export class InMemoryControlPlaneStore implements ControlPlaneStore {
 
   private readonly sessions = new Map<string, PersistedSessionRecord>();
   private readonly upstreamTokens = new Map<string, UpstreamTokenRecord>();
+  private readonly oauthTransactions = new Map<string, PersistedOAuthTransactionRecord>();
   private readonly deviceCodes = new Map<string, DeviceCodeRecord>();
   private readonly deviceCodeHashIndex = new Map<string, string>();
   private readonly userCodeIndex = new Map<string, string>();
@@ -389,8 +396,26 @@ export class InMemoryControlPlaneStore implements ControlPlaneStore {
       mcpEnabled: true,
       killSwitchActive: false,
       policyRevision: 1,
+      sessionRevision: 1,
+      orgRevision: 1,
       triggeredBy: null,
       reason: null,
+      updatedAt: this.nowIso(),
+    };
+  }
+
+  private bumpSessionRevisionInPlace(): void {
+    this.securityEpoch = {
+      ...this.securityEpoch,
+      sessionRevision: (this.securityEpoch.sessionRevision ?? 1) + 1,
+      updatedAt: this.nowIso(),
+    };
+  }
+
+  private bumpOrgRevisionInPlace(): void {
+    this.securityEpoch = {
+      ...this.securityEpoch,
+      orgRevision: (this.securityEpoch.orgRevision ?? 1) + 1,
       updatedAt: this.nowIso(),
     };
   }
@@ -454,6 +479,8 @@ export class InMemoryControlPlaneStore implements ControlPlaneStore {
       mcpEnabled: this.securityEpoch.mcpEnabled,
       killSwitchActive: this.securityEpoch.killSwitchActive,
       policyRevision: this.securityEpoch.policyRevision,
+      sessionRevision: (this.securityEpoch.sessionRevision ?? 1) + 1,
+      orgRevision: this.securityEpoch.orgRevision ?? 1,
       triggeredBy: input.actorUserId,
       reason,
       updatedAt: nowIso,
@@ -499,6 +526,8 @@ export class InMemoryControlPlaneStore implements ControlPlaneStore {
       mcpEnabled: nextMcpEnabled,
       killSwitchActive: true,
       policyRevision: this.securityEpoch.policyRevision,
+      sessionRevision: (this.securityEpoch.sessionRevision ?? 1) + 1,
+      orgRevision: this.securityEpoch.orgRevision ?? 1,
       triggeredBy: input.actorUserId,
       reason: input.reason,
       updatedAt: nowIso,
@@ -570,6 +599,7 @@ export class InMemoryControlPlaneStore implements ControlPlaneStore {
 
   async upsertDepartment(record: OrgDirectoryDepartmentRecord): Promise<void> {
     this.departments.set(record.deptId, cloneDepartment(record));
+    this.bumpOrgRevisionInPlace();
   }
 
   async listDepartments(): Promise<readonly OrgDirectoryDepartmentRecord[]> {
@@ -593,6 +623,7 @@ export class InMemoryControlPlaneStore implements ControlPlaneStore {
     for (const key of nextKeys) {
       this.externalSubjectIndex.set(key, cloned.userId);
     }
+    this.bumpOrgRevisionInPlace();
   }
 
   async getUser(userId: string): Promise<OrgDirectoryUserRecord | null> {
@@ -668,6 +699,7 @@ export class InMemoryControlPlaneStore implements ControlPlaneStore {
 
   async createSession(session: PersistedSessionRecord): Promise<void> {
     this.sessions.set(session.sessionId, cloneSession(session));
+    this.bumpSessionRevisionInPlace();
   }
 
   async extendSession(sessionId: string, expiresAtMs: number): Promise<boolean> {
@@ -681,6 +713,7 @@ export class InMemoryControlPlaneStore implements ControlPlaneStore {
         ...existing,
         expiresAtMs: nextExpiresAtMs,
       });
+      this.bumpSessionRevisionInPlace();
     }
     return true;
   }
@@ -734,6 +767,7 @@ export class InMemoryControlPlaneStore implements ControlPlaneStore {
       revokedAtMs: existing.revokedAtMs ?? this.nowMs(),
       revokeReason: reason ?? existing.revokeReason ?? null,
     });
+    this.bumpSessionRevisionInPlace();
     return true;
   }
 
@@ -752,6 +786,9 @@ export class InMemoryControlPlaneStore implements ControlPlaneStore {
         count += 1;
       }
     }
+    if (count > 0) {
+      this.bumpSessionRevisionInPlace();
+    }
     return count;
   }
 
@@ -769,6 +806,9 @@ export class InMemoryControlPlaneStore implements ControlPlaneStore {
         this.upstreamTokens.delete(sessionId);
         count += 1;
       }
+    }
+    if (count > 0) {
+      this.bumpSessionRevisionInPlace();
     }
     return count;
   }
@@ -791,6 +831,9 @@ export class InMemoryControlPlaneStore implements ControlPlaneStore {
         count += 1;
       }
     }
+    if (count > 0) {
+      this.bumpSessionRevisionInPlace();
+    }
     return count;
   }
 
@@ -800,6 +843,7 @@ export class InMemoryControlPlaneStore implements ControlPlaneStore {
       return;
     }
     this.upstreamTokens.set(sessionId, cloneUpstreamTokens(record));
+    this.bumpSessionRevisionInPlace();
   }
 
   async getUpstreamTokens(sessionId: string): Promise<UpstreamTokenRecord | null> {
@@ -837,7 +881,56 @@ export class InMemoryControlPlaneStore implements ControlPlaneStore {
       expiresAtMs: nextRecord.expiresAtMs,
       tokenVersion: nextVersion,
     });
+    this.bumpSessionRevisionInPlace();
     return true;
+  }
+
+  async createOAuthTransaction(
+    record: PersistedOAuthTransactionRecord,
+    nowMs: number = this.nowMs(),
+  ): Promise<void> {
+    for (const [key, existing] of this.oauthTransactions.entries()) {
+      if (existing.expiresAtMs <= nowMs) {
+        this.oauthTransactions.delete(key);
+      }
+    }
+    this.oauthTransactions.set(record.state, { ...record });
+  }
+
+  async consumeOAuthTransaction(
+    state: string,
+    bindTokenHash: string,
+    nowMs: number = this.nowMs(),
+  ): Promise<OAuthTransaction | null> {
+    if (!state || !bindTokenHash) {
+      return null;
+    }
+    const existing = this.oauthTransactions.get(state);
+    if (!existing) {
+      return null;
+    }
+    if (existing.expiresAtMs <= nowMs) {
+      this.oauthTransactions.delete(state);
+      return null;
+    }
+    const expectedBuf = Buffer.from(existing.bindTokenHash, 'utf8');
+    const actualBuf = Buffer.from(bindTokenHash, 'utf8');
+    if (expectedBuf.length !== actualBuf.length || !timingSafeEqual(expectedBuf, actualBuf)) {
+      return null;
+    }
+    this.oauthTransactions.delete(state);
+    return {
+      state: existing.state,
+      providerId: existing.providerId,
+      returnTo: existing.returnTo,
+      codeVerifier: existing.codeVerifier,
+      codeChallenge: existing.codeChallenge,
+      redirectUri: existing.redirectUri,
+      ...(existing.nonce !== undefined ? { nonce: existing.nonce } : {}),
+      ...(existing.personaId !== undefined ? { personaId: existing.personaId } : {}),
+      createdAtMs: existing.createdAtMs,
+      expiresAtMs: existing.expiresAtMs,
+    };
   }
 
   async createDeviceCode(record: DeviceCodeRecord): Promise<void> {
@@ -2025,6 +2118,7 @@ export class InMemoryControlPlaneStore implements ControlPlaneStore {
       securityEpoch: cloneEpochState(this.securityEpoch),
       sessions: Array.from(this.sessions.values(), (session) => cloneSession(session)),
       upstreamTokens,
+      oauthTransactions: Array.from(this.oauthTransactions.values(), (tx) => ({ ...tx })),
       departments: Array.from(this.departments.values(), (dept) => cloneDepartment(dept)),
       users: Array.from(this.users.values(), (user) => cloneUser(user)),
       orgCursors: Array.from(this.orgCursors.values(), (cursor) => ({ ...cursor })),
@@ -2081,7 +2175,11 @@ export class InMemoryControlPlaneStore implements ControlPlaneStore {
   }
 
   protected importDurableState(state: InMemoryDurableState): void {
-    this.securityEpoch = cloneEpochState(state.securityEpoch);
+    this.securityEpoch = {
+      ...cloneEpochState(state.securityEpoch),
+      sessionRevision: state.securityEpoch.sessionRevision ?? 1,
+      orgRevision: state.securityEpoch.orgRevision ?? 1,
+    };
 
     this.sessions.clear();
     for (const session of state.sessions) {
@@ -2094,6 +2192,11 @@ export class InMemoryControlPlaneStore implements ControlPlaneStore {
       if (session && session.status === 'active') {
         this.upstreamTokens.set(sessionId, cloneUpstreamTokens(tokens));
       }
+    }
+
+    this.oauthTransactions.clear();
+    for (const tx of state.oauthTransactions ?? []) {
+      this.oauthTransactions.set(tx.state, { ...tx });
     }
 
     this.departments.clear();

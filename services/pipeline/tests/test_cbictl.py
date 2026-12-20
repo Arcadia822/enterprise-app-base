@@ -1060,7 +1060,7 @@ class TestCbictlAndOpsDeliverables(unittest.TestCase):
             self.assertEqual(receipt["previous_slot"], "blue")
             self.assertEqual(receipt["outcome"], "succeeded")
             # Addendum #2: deployment-receipt-v1.json MUST contain db_schema_version & pre_migration_backup_id!
-            self.assertTrue(receipt["db_schema_version"].startswith("0011_"))
+            self.assertTrue(receipt["db_schema_version"].startswith("0012_"))
             self.assertTrue(receipt["pre_migration_backup_id"].startswith("pg-preview-"))
             self.assertNotIn("adminpass999", Path(receipt["receipt_path"]).read_text(encoding="utf-8"))
 
@@ -1561,7 +1561,7 @@ class TestCbictlAndOpsDeliverables(unittest.TestCase):
             mig_obj = json.loads(mig_live.stdout)
             backup_id = mig_obj["pre_migration_backup_id"]
             self.assertTrue(backup_id.startswith("pg-preview-"))
-            self.assertTrue(mig_obj["db_schema_version"].startswith("0011_"))
+            self.assertTrue(mig_obj["db_schema_version"].startswith("0012_"))
             self.assertTrue(mig_obj["checksum_verified"])
             self.assertNotIn("adminpass999", mig_live.stdout)
 

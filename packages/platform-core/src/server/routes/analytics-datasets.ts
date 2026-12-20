@@ -2306,14 +2306,16 @@ export async function handleAnalyticsDatasetRoutes(input: PlatformRouteRequest):
           return;
         }
 
-        const matchedDataSource = getPermissionsCatalog().dataSources.find((ds) => {
+        const matchedDataSources = getPermissionsCatalog().dataSources.filter((ds) => {
           if (sliceDesc && ds.sliceNames?.includes(sliceDesc.name)) {
             return true;
           }
           return !sliceDesc && (ds.targetKinds?.includes(targetKind) ?? false);
         });
+        const activeDataSourceKey =
+          matchedDataSources.length === 1 ? matchedDataSources[0]!.key : undefined;
         const built = await buildEffectivePrincipal(authed.session, {
-          activeDrilldownDataSourceKey: matchedDataSource?.key,
+          activeDrilldownDataSourceKey: activeDataSourceKey,
         });
         if (!built.allowed) {
           sendError(res, 403, 'FORBIDDEN', 'User account is inactive in organization directory');
@@ -2326,7 +2328,10 @@ export async function handleAnalyticsDatasetRoutes(input: PlatformRouteRequest):
           | Readonly<Record<string, EffectiveDataSourcePermission>>
           | undefined;
         if (!isGuestCaller && !isAdminCaller && dsPerms && typeof dsPerms === 'object') {
-          if (matchedDataSource && dsPerms[matchedDataSource.key]?.allowed === false) {
+          if (
+            matchedDataSources.length > 0 &&
+            matchedDataSources.every((ds) => dsPerms[ds.key]?.allowed === false)
+          ) {
             await auditLogger.logEvent({
               actorUserId: authed.session.user.userId,
               eventAction: 'DRILLDOWN_DENIED',
@@ -2336,7 +2341,9 @@ export async function handleAnalyticsDatasetRoutes(input: PlatformRouteRequest):
               decision: 'DENY',
               detail: {
                 reason: 'data_source_denied',
-                dataSourceKey: matchedDataSource.key,
+                ...(activeDataSourceKey
+                  ? { dataSourceKey: activeDataSourceKey }
+                  : { dataSourceKeys: matchedDataSources.map((ds) => ds.key) }),
               },
             });
             sendJson(res, 403, {
@@ -2418,7 +2425,7 @@ export async function handleAnalyticsDatasetRoutes(input: PlatformRouteRequest):
           const extractedDsPerms = extractPrincipalDataSourcePermissions(built.principal);
           const drilldownEffectivePerms = extractInternalEffectivePermissions(built.principal);
           const drilldownColPerms = resolveAllowedColumnsForSlice(extractedDsPerms, {
-            activeDataSourceKey: matchedDataSource?.key,
+            activeDataSourceKey,
             catalog,
             dataSourceCatalog: domainExtension.dataSourceCatalog,
             sliceName: sliceDesc?.name,
@@ -2436,7 +2443,11 @@ export async function handleAnalyticsDatasetRoutes(input: PlatformRouteRequest):
               decision: 'DENY',
               detail: {
                 reason: 'no_readable_fields',
-                ...(matchedDataSource ? { dataSourceKey: matchedDataSource.key } : {}),
+                ...(activeDataSourceKey
+                  ? { dataSourceKey: activeDataSourceKey }
+                  : matchedDataSources.length > 0
+                    ? { dataSourceKeys: matchedDataSources.map((ds) => ds.key) }
+                    : {}),
               },
             });
             sendJson(res, 403, {
@@ -2463,14 +2474,14 @@ export async function handleAnalyticsDatasetRoutes(input: PlatformRouteRequest):
           const hasActiveExpr =
             hasActiveDataSourceExpressions(extractedDsPerms, {
               catalog,
-              activeDataSourceKey: matchedDataSource?.key,
+              activeDataSourceKey,
               sliceName: sliceDesc?.name,
               targetKind,
               layer: 'layer2_row',
             }) ||
             hasScopedDataSourcePolicy(extractedDsPerms, {
               catalog,
-              activeDataSourceKey: matchedDataSource?.key,
+              activeDataSourceKey,
               sliceName: sliceDesc?.name,
               targetKind,
               layer: 'layer2_row',
@@ -2484,7 +2495,7 @@ export async function handleAnalyticsDatasetRoutes(input: PlatformRouteRequest):
                 targetKind,
                 sliceName: sliceDesc?.name,
                 layer: 'layer2_row',
-                activeDataSourceKey: matchedDataSource?.key,
+                activeDataSourceKey,
                 principal: built.principal,
               })
             : result.compiledWhere;
@@ -2499,7 +2510,11 @@ export async function handleAnalyticsDatasetRoutes(input: PlatformRouteRequest):
               decision: 'DENY',
               detail: {
                 reason: 'policy_denied',
-                ...(matchedDataSource ? { dataSourceKey: matchedDataSource.key } : {}),
+                ...(activeDataSourceKey
+                  ? { dataSourceKey: activeDataSourceKey }
+                  : matchedDataSources.length > 0
+                    ? { dataSourceKeys: matchedDataSources.map((ds) => ds.key) }
+                    : {}),
               },
             });
             sendJson(res, 403, {
@@ -2518,8 +2533,11 @@ export async function handleAnalyticsDatasetRoutes(input: PlatformRouteRequest):
           }
 
           const isTargetDsWildcard =
-            matchedDataSource && dsPerms && dsPerms[matchedDataSource.key]
-              ? dsPerms[matchedDataSource.key]!.allowedValues.includes('*')
+            matchedDataSources.length > 0 && dsPerms
+              ? matchedDataSources.every((ds) => {
+                  const perm = dsPerms[ds.key];
+                  return Boolean(perm?.allowed && perm.allowedValues.includes('*'));
+                })
               : built.principal.attr.allowed_dept_ids.includes('*');
           const isAllScope =
             !hasActiveExpr &&
@@ -2606,18 +2624,28 @@ export async function handleAnalyticsDatasetRoutes(input: PlatformRouteRequest):
                 addStemFromManifest(sliceDesc.lakeArtifact, sliceDesc.name);
                 addStemFallbacks(sliceDesc.lakeArtifact, sliceDesc.name);
               } else {
-                if (matchedDataSource?.sliceNames && matchedDataSource.sliceNames.length > 0) {
-                  for (const preferredSliceName of matchedDataSource.sliceNames) {
-                    const s = domainSlices.find(
-                      (desc) => desc.name === preferredSliceName && desc.targetKind === targetKind,
-                    );
-                    if (s) {
-                      const byName = artifacts.find((a) => a.name === s.name);
-                      if (byName) {
-                        addStemFromManifest(byName.path, s.name);
+                for (const matchedDs of matchedDataSources) {
+                  if (
+                    !isGuestCaller &&
+                    !isAdminCaller &&
+                    dsPerms &&
+                    dsPerms[matchedDs.key]?.allowed === false
+                  ) {
+                    continue;
+                  }
+                  if (matchedDs.sliceNames && matchedDs.sliceNames.length > 0) {
+                    for (const preferredSliceName of matchedDs.sliceNames) {
+                      const s = domainSlices.find(
+                        (desc) => desc.name === preferredSliceName && desc.targetKind === targetKind,
+                      );
+                      if (s) {
+                        const byName = artifacts.find((a) => a.name === s.name);
+                        if (byName) {
+                          addStemFromManifest(byName.path, s.name);
+                        }
+                        addStemFromManifest(s.lakeArtifact, s.name);
+                        addStemFallbacks(s.lakeArtifact, s.name);
                       }
-                      addStemFromManifest(s.lakeArtifact, s.name);
-                      addStemFallbacks(s.lakeArtifact, s.name);
                     }
                   }
                 }
@@ -2676,7 +2704,7 @@ export async function handleAnalyticsDatasetRoutes(input: PlatformRouteRequest):
                         targetKind,
                         sliceName: candidateSliceName,
                         layer: 'layer2_row',
-                        activeDataSourceKey: matchedDataSource?.key,
+                        activeDataSourceKey,
                         principal: built.principal,
                       })
                     : effectiveWhere;
@@ -2707,7 +2735,7 @@ export async function handleAnalyticsDatasetRoutes(input: PlatformRouteRequest):
                       targetKind,
                       sliceName: candidateSliceName,
                       layer: 'layer2_row',
-                      activeDataSourceKey: matchedDataSource?.key,
+                      activeDataSourceKey,
                       principal: built.principal,
                       availableColumns,
                     });
@@ -2774,7 +2802,7 @@ export async function handleAnalyticsDatasetRoutes(input: PlatformRouteRequest):
                       targetKind,
                       sliceName: candidateSliceName,
                       layer: 'layer2_row',
-                      activeDataSourceKey: matchedDataSource?.key,
+                      activeDataSourceKey,
                       principal: built.principal,
                       dataSourcePermissions: extractedDsPerms ?? undefined,
                     })

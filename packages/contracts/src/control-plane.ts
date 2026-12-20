@@ -11,6 +11,8 @@ export interface SecurityEpochState {
   readonly mcpEnabled: boolean;
   readonly killSwitchActive: boolean;
   readonly policyRevision: number;
+  readonly sessionRevision?: number;
+  readonly orgRevision?: number;
   readonly triggeredBy: string | null;
   readonly reason: string | null;
   readonly updatedAt: string;

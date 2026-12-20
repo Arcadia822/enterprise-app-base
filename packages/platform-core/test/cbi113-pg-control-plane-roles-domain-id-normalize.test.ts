@@ -170,6 +170,8 @@ interface FakeNodePgState {
     mcp_enabled: boolean;
     kill_switch_active: boolean;
     policy_revision: number;
+    session_revision?: number;
+    org_revision?: number;
     triggered_by: string | null;
     reason: string | null;
     updated_at: string;
@@ -224,6 +226,7 @@ class FakeNodePgPool implements NodePgPoolLike {
       'auth.org_department',
       'auth.org_user',
       'auth.auth_session',
+      'auth.auth_oauth_transaction',
       'control.permissions_policy_config',
       'control.user_role_assignments',
       'control.login_allowlist',
@@ -303,6 +306,8 @@ class FakeNodePgPool implements NodePgPoolLike {
           mcp_enabled: true,
           kill_switch_active: false,
           policy_revision: 1,
+          session_revision: 1,
+          org_revision: 1,
           triggered_by: null,
           reason: null,
           updated_at: this.nextIso(),
@@ -331,6 +336,18 @@ class FakeNodePgPool implements NodePgPoolLike {
       st.epoch.policy_revision += 1;
       st.epoch.triggered_by = values[0] !== undefined ? (values[0] as string | null) : null;
       if (values[1] !== null && values[1] !== undefined) st.epoch.reason = String(values[1]);
+      st.epoch.updated_at = this.nextIso();
+      return { rows: [{ ...st.epoch }], rowCount: 1 };
+    }
+    if (norm.startsWith('UPDATE auth.auth_security_epoch SET session_revision = session_revision + 1')) {
+      if (!st.epoch) return { rows: [], rowCount: 0 };
+      st.epoch.session_revision = (st.epoch.session_revision ?? 1) + 1;
+      st.epoch.updated_at = this.nextIso();
+      return { rows: [{ ...st.epoch }], rowCount: 1 };
+    }
+    if (norm.startsWith('UPDATE auth.auth_security_epoch SET org_revision = org_revision + 1')) {
+      if (!st.epoch) return { rows: [], rowCount: 0 };
+      st.epoch.org_revision = (st.epoch.org_revision ?? 1) + 1;
       st.epoch.updated_at = this.nextIso();
       return { rows: [{ ...st.epoch }], rowCount: 1 };
     }
@@ -1054,12 +1071,12 @@ describe('CBI-113 (W1-C): Real PG Control Plane Wiring, Role Split, domain_id Is
     assert.equal(unmigratedPool.releasedCount, 2);
     assert.ok(unmigratedPool.releaseArgs[1] instanceof Error, 'Failed ROLLBACK must pass Error to client.release(err)');
 
-    // Readiness with autoMigrate=true runs all 11 migrations and becomes ready
+    // Readiness with autoMigrate=true runs all 12 migrations and becomes ready
     const readyRes = await verifyPostgresControlPlaneReadiness(executor, { autoMigrate: true });
     assert.equal(readyRes.ready, true);
     assert.equal(readyRes.securityEpochPresent, true);
-    assert.equal(readyRes.migrationResult?.applied.length, 11);
-    assert.equal(readyRes.appliedMigrationsCount, 11);
+    assert.equal(readyRes.migrationResult?.applied.length, 12);
+    assert.equal(readyRes.appliedMigrationsCount, 12);
 
     // Factory wiring for postgres
     const handle = createControlPlaneStoreFromConfig({

@@ -1701,6 +1701,9 @@ describe('@local-bi/platform-core Feishu Real Profile Sync (CBI-18)', () => {
           storedSnapshot = JSON.parse(String(params[1])) as AuthUserIdentity;
           return { rows: [], rowCount: 1 };
         }
+        if (sql.includes('UPDATE auth.auth_security_epoch')) {
+          return { rows: [], rowCount: 1 };
+        }
         throw new Error(`Unexpected SQL: ${sql}`);
       },
     };

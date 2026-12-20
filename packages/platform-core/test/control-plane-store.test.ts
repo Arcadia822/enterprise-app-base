@@ -52,6 +52,8 @@ interface MockPgState {
     mcp_enabled: boolean;
     kill_switch_active: boolean;
     policy_revision: number;
+    session_revision: number;
+    org_revision: number;
     triggered_by: string | null;
     reason: string | null;
     updated_at: string;
@@ -61,6 +63,7 @@ interface MockPgState {
   cursors: Map<string, Record<string, unknown>>;
   eventDedup: Map<string, { event_id: string; provider_id: string; event_type: string; received_at: string }>;
   sessions: Map<string, Record<string, unknown>>;
+  oauthTransactions: Map<string, Record<string, unknown>>;
   deviceCodes: Map<string, Record<string, unknown>>;
   policies: Map<string, Record<string, unknown>>;
   policyRevisions: Record<string, unknown>[];
@@ -94,6 +97,9 @@ function cloneMockState(state: MockPgState): MockPgState {
       Array.from(state.eventDedup.entries(), ([k, v]) => [k, { ...v }]),
     ),
     sessions: new Map(Array.from(state.sessions.entries(), ([k, v]) => [k, structuredClone(v)])),
+    oauthTransactions: new Map(
+      Array.from(state.oauthTransactions.entries(), ([k, v]) => [k, structuredClone(v)]),
+    ),
     deviceCodes: new Map(
       Array.from(state.deviceCodes.entries(), ([k, v]) => [k, structuredClone(v)]),
     ),
@@ -144,6 +150,7 @@ class MockPgPoolLike implements PgPoolLike {
     cursors: new Map(),
     eventDedup: new Map(),
     sessions: new Map(),
+    oauthTransactions: new Map(),
     deviceCodes: new Map(),
     policies: new Map(),
     policyRevisions: [],
@@ -230,6 +237,8 @@ class MockPgPoolLike implements PgPoolLike {
           mcp_enabled: true,
           kill_switch_active: false,
           policy_revision: 1,
+          session_revision: 1,
+          org_revision: 1,
           triggered_by: null,
           reason: null,
           updated_at: this.nextIso(),
@@ -265,6 +274,7 @@ class MockPgPoolLike implements PgPoolLike {
       state.securityEpoch = {
         ...state.securityEpoch,
         global_epoch: Number(params[0]),
+        session_revision: state.securityEpoch.session_revision + 1,
         triggered_by: params[1] as string | null,
         reason: params[2] as string | null,
         updated_at: this.nextIso(),
@@ -279,6 +289,7 @@ class MockPgPoolLike implements PgPoolLike {
         global_epoch: Number(params[0]),
         mcp_enabled: Boolean(params[1]),
         kill_switch_active: true,
+        session_revision: state.securityEpoch.session_revision + 1,
         triggered_by: params[2] as string | null,
         reason: params[3] as string | null,
         updated_at: this.nextIso(),
@@ -314,6 +325,72 @@ class MockPgPoolLike implements PgPoolLike {
         updated_at: this.nextIso(),
       };
       return { rows: [{ ...state.securityEpoch }] as unknown as Row[], rowCount: 1 };
+    }
+
+    if (norm.startsWith('UPDATE auth.auth_security_epoch SET session_revision = session_revision + 1')) {
+      if (!state.securityEpoch) return { rows: [], rowCount: 0 };
+      state.securityEpoch = {
+        ...state.securityEpoch,
+        session_revision: state.securityEpoch.session_revision + 1,
+        updated_at: this.nextIso(),
+      };
+      return { rows: [{ ...state.securityEpoch }] as unknown as Row[], rowCount: 1 };
+    }
+
+    if (norm.startsWith('UPDATE auth.auth_security_epoch SET org_revision = org_revision + 1')) {
+      if (!state.securityEpoch) return { rows: [], rowCount: 0 };
+      state.securityEpoch = {
+        ...state.securityEpoch,
+        org_revision: state.securityEpoch.org_revision + 1,
+        updated_at: this.nextIso(),
+      };
+      return { rows: [{ ...state.securityEpoch }] as unknown as Row[], rowCount: 1 };
+    }
+
+    if (norm.startsWith('DELETE FROM auth.auth_oauth_transaction WHERE expires_at <= $1::timestamptz')) {
+      const cutoffMs = Date.parse(String(params[0]));
+      let count = 0;
+      for (const [k, row] of state.oauthTransactions.entries()) {
+        if (Date.parse(String(row.expires_at)) <= cutoffMs) {
+          state.oauthTransactions.delete(k);
+          count += 1;
+        }
+      }
+      return { rows: [], rowCount: count };
+    }
+
+    if (norm.startsWith('INSERT INTO auth.auth_oauth_transaction')) {
+      const txState = String(params[0]);
+      state.oauthTransactions.set(txState, {
+        state: txState,
+        provider_id: params[1],
+        return_to: params[2],
+        code_verifier: params[3],
+        code_challenge: params[4],
+        redirect_uri: params[5],
+        nonce: params[6],
+        persona_id: params[7],
+        bind_token_hash: params[8],
+        created_at: params[9],
+        expires_at: params[10],
+      });
+      return { rows: [], rowCount: 1 };
+    }
+
+    if (norm.startsWith('DELETE FROM auth.auth_oauth_transaction WHERE state = $1')) {
+      const txState = String(params[0]);
+      const bindHash = String(params[1]);
+      const nowCutoffMs = Date.parse(String(params[2]));
+      const existing = state.oauthTransactions.get(txState);
+      if (
+        !existing ||
+        existing.bind_token_hash !== bindHash ||
+        Date.parse(String(existing.expires_at)) <= nowCutoffMs
+      ) {
+        return { rows: [], rowCount: 0 };
+      }
+      state.oauthTransactions.delete(txState);
+      return { rows: [structuredClone(existing)] as unknown as Row[], rowCount: 1 };
     }
 
     if (norm.startsWith('INSERT INTO auth.org_department')) {
@@ -2036,7 +2113,7 @@ async function runControlPlaneParitySuite(
 }
 
 describe('@local-bi/platform-core control-plane', () => {
-  test('loadControlPlaneMigrations loads 11 generic idempotent SQL migrations without business terms', () => {
+  test('loadControlPlaneMigrations loads 12 generic idempotent SQL migrations without business terms', () => {
     const migrations = loadControlPlaneMigrations();
     assert.deepEqual(
       migrations.map((m) => m.fileName),
@@ -2052,6 +2129,7 @@ describe('@local-bi/platform-core control-plane', () => {
         '0009_org_department_tenant_id.sql',
         '0010_roles_saved_views_domain_and_normalize_permissions.sql',
         '0011_report_schedule_leases.sql',
+        '0012_multi_replica_state_sync.sql',
       ],
     );
 
@@ -2070,6 +2148,7 @@ describe('@local-bi/platform-core control-plane', () => {
       'auth.auth_security_epoch',
       'auth.auth_session',
       'auth.auth_device_code',
+      'auth.auth_oauth_transaction',
       'auth.auth_perm_audit_log',
       'cerbos_policies.policy',
       'cerbos_policies.policy_ancestor',
@@ -2113,6 +2192,7 @@ describe('@local-bi/platform-core control-plane', () => {
     ).sort();
     assert.deepEqual(createdTables, [
       'auth.auth_device_code',
+      'auth.auth_oauth_transaction',
       'auth.auth_perm_audit_log',
       'auth.auth_security_epoch',
       'auth.auth_session',
@@ -2160,7 +2240,7 @@ describe('@local-bi/platform-core control-plane', () => {
     assert.deepEqual(first, {
       applied: migrations.map((m) => m.version),
       skipped: [],
-      total: 11,
+      total: 12,
     });
 
     const epoch = pool.getSecurityEpochRow();
@@ -2172,7 +2252,7 @@ describe('@local-bi/platform-core control-plane', () => {
     assert.deepEqual(second, {
       applied: [],
       skipped: migrations.map((m) => m.version),
-      total: 11,
+      total: 12,
     });
 
     const tampered: ControlPlaneMigration[] = migrations.map((m, idx) =>

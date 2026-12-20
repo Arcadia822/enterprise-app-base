@@ -516,15 +516,15 @@ describe('@local-bi/platform-core CBI-22 7-Day Session & Persistence', () => {
           executedQueries.push({ sql, params });
           return { rows: [], rowCount: nextRowCount };
         },
-        async withTransaction() {
-          throw new Error('unused');
+        async withTransaction<T>(fn: (tx: PgPoolLike) => Promise<T>): Promise<T> {
+          return fn(this);
         },
       };
       const pgStore = new PostgresControlPlaneStore(mockPool);
       assert.equal(await pgStore.extendSession('pg-s1', 1_770_604_800_000), true);
       nextRowCount = 0;
       assert.equal(await pgStore.extendSession('pg-revoked', 1_770_604_800_000), false);
-      assert.equal(executedQueries.length, 2);
+      assert.equal(executedQueries.length, 3);
       assert.match(executedQueries[0]!.sql, /UPDATE auth\.auth_session/i);
       assert.match(executedQueries[0]!.sql, /GREATEST\(expires_at,\s*\$2::timestamptz\)/i);
       assert.match(executedQueries[0]!.sql, /WHERE session_id = \$1 AND status = 'active'/i);
@@ -532,6 +532,8 @@ describe('@local-bi/platform-core CBI-22 7-Day Session & Persistence', () => {
         'pg-s1',
         new Date(1_770_604_800_000).toISOString(),
       ]);
+      assert.match(executedQueries[1]!.sql, /UPDATE auth\.auth_security_epoch\s+SET session_revision = session_revision \+ 1/i);
+      assert.match(executedQueries[2]!.sql, /UPDATE auth\.auth_session/i);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

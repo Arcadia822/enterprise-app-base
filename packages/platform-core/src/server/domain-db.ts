@@ -14,6 +14,7 @@ export class DomainDbAccessDeniedError extends Error {
 const FORBIDDEN_SECRET_TABLES: readonly string[] = [
   'auth.auth_session',
   'auth.auth_device_code',
+  'auth.auth_oauth_transaction',
   'auth.auth_security_epoch',
   'auth.auth_perm_audit_log',
   'auth.org_sync_cursor',

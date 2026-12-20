@@ -163,6 +163,29 @@ class OrgMockPgPool implements PgPoolLike {
       return { rows: [], rowCount: 0 };
     }
 
+    if (norm.startsWith('UPDATE auth.auth_security_epoch SET org_revision = org_revision + 1')) {
+      return { rows: [], rowCount: 1 };
+    }
+
+    if (norm.includes('FROM auth.auth_security_epoch WHERE id = 1')) {
+      return {
+        rows: [
+          {
+            global_epoch: 1,
+            mcp_enabled: true,
+            kill_switch_active: false,
+            policy_revision: 1,
+            session_revision: 1,
+            org_revision: 1,
+            triggered_by: null,
+            reason: null,
+            updated_at: '2026-12-17T00:00:00.000Z',
+          } as unknown as Row,
+        ],
+        rowCount: 1,
+      };
+    }
+
     throw new Error(`Unhandled SQL in OrgMockPgPool: ${norm}`);
   }
 

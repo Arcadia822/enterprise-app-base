@@ -151,19 +151,18 @@ function isGuestPrincipal(principal: CerbosPrincipal): boolean {
   return principal.attr.custom?.isGuest === true;
 }
 
-function matchesSyntheticScope(row: Record<string, unknown>, principal: CerbosPrincipal): boolean {
-  const env = String(principal.attr.env ?? 'dev');
-  const isProdEnv = env === 'prod' || env === 'production';
+export function matchesSyntheticScope(
+  row: Record<string, unknown>,
+  principal: CerbosPrincipal,
+): boolean {
   const hasOwnFlag = Object.hasOwn(row, 'is_synthetic') && row.is_synthetic !== undefined;
-
-  if (!isProdEnv) {
-    if (principal.attr.is_synthetic === false) {
-      return false;
-    }
-    return !hasOwnFlag || row.is_synthetic === true;
+  if (hasOwnFlag) {
+    return row.is_synthetic === principal.attr.is_synthetic;
   }
 
-  return hasOwnFlag && row.is_synthetic === principal.attr.is_synthetic;
+  const env = String(principal.attr.env ?? 'dev').trim().toLowerCase();
+  const isProdEnv = env === 'prod' || env === 'production';
+  return !isProdEnv && principal.attr.is_synthetic === true;
 }
 
 const DEFAULT_OPERATORS_BY_TYPE: Readonly<Record<McpStarterFieldType, readonly string[]>> = {

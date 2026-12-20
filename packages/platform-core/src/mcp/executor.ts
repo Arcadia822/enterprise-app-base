@@ -25,9 +25,13 @@ import type { PlatformSession } from '../auth/session-store.ts';
 import { createReadOnlyDomainDbExecutor } from '../server/domain-db.ts';
 import { checkEffectiveDataSourceAction } from '../server/request-context.ts';
 import {
+  excludeRowColumns,
   extractPrincipalDataSourcePermissions,
   hasActiveDataSourceExpressions,
   hasScopedDataSourcePolicy,
+  projectRowToAllowedColumns,
+  resolveAllowedColumnsForSlice,
+  type ResolvedSliceColumnPermissions,
 } from '../auth/data-source-expression.ts';
 import {
   compileGenericDataSourcePermissionsWhere,
@@ -70,6 +74,8 @@ export interface McpSlicePruner {
     readonly compiledWhere: CompiledDuckDbWhere;
     readonly limit: number;
     readonly offset: number;
+    readonly allowedColumns?: readonly string[];
+    readonly excludedColumns?: readonly string[];
   }): Promise<{ readonly rows: readonly Record<string, unknown>[]; readonly totalCount: number }>;
   inspectParquetColumns?(bytes: Uint8Array): Promise<readonly string[]>;
 }
@@ -121,31 +127,77 @@ function needsMcpV3FallbackRls(input: {
   );
 }
 
-export function findMatchingMcpDataSource(
+export function findMatchingMcpDataSources(
   tool: Pick<DomainMcpToolDef, 'dataSourceKey' | 'sliceName' | 'targetKind'>,
   domainExtension: Pick<ApiDomainExtension, 'permissionsCatalog'>,
-): DomainPermissionDataSourceMeta | undefined {
+): readonly DomainPermissionDataSourceMeta[] {
   const dataSources = domainExtension.permissionsCatalog?.dataSources;
   if (!dataSources || dataSources.length === 0) {
-    return undefined;
+    return [];
   }
   const trimmedKey = typeof tool.dataSourceKey === 'string' ? tool.dataSourceKey.trim() : '';
   if (trimmedKey) {
     const byKey = dataSources.find((ds) => ds.key === trimmedKey);
     if (byKey) {
-      return byKey;
+      return [byKey];
     }
   }
   if (tool.sliceName) {
-    const bySlice = dataSources.find((ds) => ds.sliceNames?.includes(tool.sliceName!));
-    if (bySlice) {
+    const bySlice = dataSources.filter((ds) => ds.sliceNames?.includes(tool.sliceName!));
+    if (bySlice.length > 0) {
       return bySlice;
     }
   }
   if (tool.targetKind) {
-    return dataSources.find((ds) => ds.targetKinds?.includes(tool.targetKind!));
+    return dataSources.filter((ds) => ds.targetKinds?.includes(tool.targetKind!));
   }
-  return undefined;
+  return [];
+}
+
+export function findMatchingMcpDataSource(
+  tool: Pick<DomainMcpToolDef, 'dataSourceKey' | 'sliceName' | 'targetKind'>,
+  domainExtension: Pick<ApiDomainExtension, 'permissionsCatalog'>,
+): DomainPermissionDataSourceMeta | undefined {
+  return findMatchingMcpDataSources(tool, domainExtension)[0];
+}
+
+function resolveSingleActiveDataSourceKey(
+  matched: readonly DomainPermissionDataSourceMeta[],
+  explicitDataSourceKey?: string,
+): string | undefined {
+  const trimmed = typeof explicitDataSourceKey === 'string' ? explicitDataSourceKey.trim() : '';
+  if (trimmed.length > 0) {
+    return trimmed;
+  }
+  return matched.length === 1 ? matched[0]!.key : undefined;
+}
+
+function extractEffectivePermissionsFromPrincipal(
+  principal: CerbosPrincipal,
+): EffectivePermissionsResponse | null {
+  const raw = principal.attr.custom?.__effectivePermissions;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return null;
+  }
+  return raw as EffectivePermissionsResponse;
+}
+
+function applySliceColumnPermissions(
+  rows: readonly Record<string, unknown>[],
+  colPerms: ResolvedSliceColumnPermissions,
+): readonly Record<string, unknown>[] {
+  if (colPerms.denied) {
+    return [];
+  }
+  let projected: readonly Record<string, unknown>[] = colPerms.allowedColumns
+    ? rows
+        .map((row) => projectRowToAllowedColumns(row, colPerms.allowedColumns!))
+        .filter((row) => Object.keys(row).length > 0)
+    : rows;
+  if (colPerms.excludedColumns && colPerms.excludedColumns.length > 0) {
+    projected = projected.map((row) => excludeRowColumns(row, colPerms.excludedColumns!));
+  }
+  return projected;
 }
 
 export function isMcpToolDataSourceDenied(
@@ -165,8 +217,11 @@ export function isMcpToolDataSourceDenied(
   if (trimmedKey && dsPerms[trimmedKey]?.allowed === false) {
     return true;
   }
-  const matchedDs = findMatchingMcpDataSource(tool, domainExtension);
-  return Boolean(matchedDs && dsPerms[matchedDs.key]?.allowed === false);
+  const matchedSources = findMatchingMcpDataSources(tool, domainExtension);
+  return (
+    matchedSources.length > 0 &&
+    matchedSources.every((ds) => dsPerms[ds.key]?.allowed === false)
+  );
 }
 
 export async function authorizeMcpTool(input: {
@@ -312,7 +367,11 @@ export async function authorizeMcpTool(input: {
     const basePlanWhere = authz.basePlanWhere ?? authz.compiledWhere;
     let effectiveWhere = authz.compiledWhere;
     const dsPerms = extractPrincipalDataSourcePermissions(principal);
-    const matchedDs = findMatchingMcpDataSource(tool, domainExtension);
+    const matchedSources = findMatchingMcpDataSources(tool, domainExtension);
+    const activeDataSourceKey = resolveSingleActiveDataSourceKey(
+      matchedSources,
+      tool.dataSourceKey,
+    );
     const needsV3FallbackRls = needsMcpV3FallbackRls({
       cerbosService,
       targetKind: tool.targetKind,
@@ -321,14 +380,14 @@ export async function authorizeMcpTool(input: {
     });
     const hasActiveExpr =
       hasActiveDataSourceExpressions(dsPerms, {
-        activeDataSourceKey: matchedDs?.key,
+        activeDataSourceKey,
         catalog: domainExtension.permissionsCatalog,
         sliceName: tool.sliceName,
         targetKind: tool.targetKind,
         layer: 'layer2_row',
       }) ||
       hasScopedDataSourcePolicy(dsPerms, {
-        activeDataSourceKey: matchedDs?.key,
+        activeDataSourceKey,
         catalog: domainExtension.permissionsCatalog,
         sliceName: tool.sliceName,
         targetKind: tool.targetKind,
@@ -350,7 +409,7 @@ export async function authorizeMcpTool(input: {
         ? domainExtension.compileDataSourcePermissionsWhere({
             targetKind: tool.targetKind,
             ...(tool.sliceName !== undefined ? { sliceName: tool.sliceName } : {}),
-            ...(matchedDs?.key !== undefined ? { activeDataSourceKey: matchedDs.key } : {}),
+            ...(activeDataSourceKey !== undefined ? { activeDataSourceKey } : {}),
             principal,
             dataSourcePermissions: dsPerms,
           })
@@ -361,7 +420,7 @@ export async function authorizeMcpTool(input: {
             targetKind: tool.targetKind,
             ...(tool.sliceName !== undefined ? { sliceName: tool.sliceName } : {}),
             layer: 'layer2_row',
-            ...(matchedDs?.key !== undefined ? { activeDataSourceKey: matchedDs.key } : {}),
+            ...(activeDataSourceKey !== undefined ? { activeDataSourceKey } : {}),
             principal,
             dataSourcePermissions: dsPerms,
           });
@@ -863,9 +922,82 @@ export async function executeMcpTool(input: ExecuteMcpToolInput): Promise<Execut
     ...(manifest !== undefined ? { manifest } : {}),
   };
   const resolveArtifact = createSliceArtifactResolver(readerInput);
-  const readSliceRows = createSliceRowReaderWithResolver(readerInput, resolveArtifact);
+  const baseReadSliceRows = createSliceRowReaderWithResolver(readerInput, resolveArtifact);
 
   const dsPerms = extractPrincipalDataSourcePermissions(built.principal);
+  const effectivePermissionsForColPerms =
+    input.effectivePermissions ?? extractEffectivePermissionsFromPrincipal(built.principal);
+  const sliceByName = new Map((domainExtension.slices ?? []).map((s) => [s.name, s]));
+  const toolDsKey = typeof tool.dataSourceKey === 'string' ? tool.dataSourceKey.trim() : '';
+  const rawRowLookup = new WeakMap<Record<string, unknown>, Record<string, unknown>>();
+  const rowSliceNameLookup = new WeakMap<Record<string, unknown>, string>();
+
+  const resolveColumnPermsForSlice = (params: {
+    readonly sliceName?: string;
+    readonly targetKind?: string;
+    readonly explicitDataSourceKey?: string;
+  }): ResolvedSliceColumnPermissions => {
+    const matched = findMatchingMcpDataSources(
+      {
+        ...(params.explicitDataSourceKey ? { dataSourceKey: params.explicitDataSourceKey } : {}),
+        ...(params.sliceName !== undefined ? { sliceName: params.sliceName } : {}),
+        ...(params.targetKind !== undefined ? { targetKind: params.targetKind } : {}),
+      },
+      domainExtension,
+    );
+    const activeDataSourceKey = resolveSingleActiveDataSourceKey(
+      matched,
+      params.explicitDataSourceKey,
+    );
+    return resolveAllowedColumnsForSlice(dsPerms, {
+      ...(activeDataSourceKey !== undefined ? { activeDataSourceKey } : {}),
+      catalog: domainExtension.permissionsCatalog,
+      dataSourceCatalog: domainExtension.dataSourceCatalog,
+      ...(params.sliceName !== undefined ? { sliceName: params.sliceName } : {}),
+      ...(params.targetKind !== undefined ? { targetKind: params.targetKind } : {}),
+      principal: built.principal,
+      effectivePermissions: effectivePermissionsForColPerms,
+    });
+  };
+
+  const readSliceRows: McpToolExecutionContext['readSliceRows'] = async (sliceName, options) => {
+    const sliceDesc = sliceByName.get(sliceName);
+    const colPerms = resolveColumnPermsForSlice({
+      sliceName,
+      targetKind: sliceDesc?.targetKind,
+      explicitDataSourceKey:
+        sliceName === tool.sliceName && toolDsKey.length > 0 ? toolDsKey : undefined,
+    });
+    if (colPerms.denied) {
+      return [];
+    }
+    const rawRows = await baseReadSliceRows(sliceName, options);
+    const hasProjection =
+      Boolean(colPerms.allowedColumns) ||
+      Boolean(colPerms.excludedColumns && colPerms.excludedColumns.length > 0);
+    if (!hasProjection) {
+      for (const row of rawRows) {
+        rowSliceNameLookup.set(row, sliceName);
+      }
+      return rawRows;
+    }
+    const projectedRows: Record<string, unknown>[] = [];
+    for (const rawRow of rawRows) {
+      let projected = colPerms.allowedColumns
+        ? projectRowToAllowedColumns(rawRow, colPerms.allowedColumns)
+        : rawRow;
+      if (colPerms.allowedColumns && Object.keys(projected).length === 0) {
+        continue;
+      }
+      if (colPerms.excludedColumns && colPerms.excludedColumns.length > 0) {
+        projected = excludeRowColumns(projected, colPerms.excludedColumns);
+      }
+      rawRowLookup.set(projected, rawRow);
+      rowSliceNameLookup.set(projected, sliceName);
+      projectedRows.push(projected);
+    }
+    return projectedRows;
+  };
 
   const filterRowsForTargetKind: NonNullable<McpToolExecutionContext['filterRowsForTargetKind']> = async (
     targetKind,
@@ -884,24 +1016,63 @@ export async function executeMcpTool(input: ExecuteMcpToolInput): Promise<Execut
     if (!targetAuthz.allowed) {
       return [];
     }
+    let inferredSliceName: string | undefined;
+    let sliceNameConsistent = rows.length > 0;
+    const sourceRows: Record<string, unknown>[] = [];
+    for (const row of rows) {
+      const sliceForRow = rowSliceNameLookup.get(row);
+      if (sliceForRow === undefined) {
+        sliceNameConsistent = false;
+      } else if (inferredSliceName === undefined) {
+        inferredSliceName = sliceForRow;
+      } else if (inferredSliceName !== sliceForRow) {
+        sliceNameConsistent = false;
+      }
+      sourceRows.push(rawRowLookup.get(row) ?? row);
+    }
+    const effectiveSliceName = sliceNameConsistent ? inferredSliceName : undefined;
+    const targetMatchedSources = findMatchingMcpDataSources(
+      {
+        ...(effectiveSliceName !== undefined ? { sliceName: effectiveSliceName } : {}),
+        targetKind,
+      },
+      domainExtension,
+    );
+    const targetActiveDataSourceKey = resolveSingleActiveDataSourceKey(targetMatchedSources);
+    const targetColPerms = resolveAllowedColumnsForSlice(dsPerms, {
+      ...(targetActiveDataSourceKey !== undefined
+        ? { activeDataSourceKey: targetActiveDataSourceKey }
+        : {}),
+      catalog: domainExtension.permissionsCatalog,
+      dataSourceCatalog: domainExtension.dataSourceCatalog,
+      ...(effectiveSliceName !== undefined ? { sliceName: effectiveSliceName } : {}),
+      targetKind,
+      principal: built.principal,
+      effectivePermissions: effectivePermissionsForColPerms,
+    });
+    if (targetColPerms.denied) {
+      return [];
+    }
+
     let filtered = filterRowsByCerbosPlan(
       targetAuthz.plan,
       targetKind,
       domainExtension.columnWhitelists ?? {},
-      rows,
+      sourceRows,
       { maxDepth: 32, maxNodes: 512 },
     );
-    const targetMatchedDs = findMatchingMcpDataSource({ targetKind }, domainExtension);
     if (
       hasActiveDataSourceExpressions(dsPerms, {
-        activeDataSourceKey: targetMatchedDs?.key,
+        activeDataSourceKey: targetActiveDataSourceKey,
         catalog: domainExtension.permissionsCatalog,
+        ...(effectiveSliceName !== undefined ? { sliceName: effectiveSliceName } : {}),
         targetKind,
         layer: 'layer2_row',
       }) ||
       hasScopedDataSourcePolicy(dsPerms, {
-        activeDataSourceKey: targetMatchedDs?.key,
+        activeDataSourceKey: targetActiveDataSourceKey,
         catalog: domainExtension.permissionsCatalog,
+        ...(effectiveSliceName !== undefined ? { sliceName: effectiveSliceName } : {}),
         targetKind,
         layer: 'layer2_row',
         principal: built.principal,
@@ -918,8 +1089,9 @@ export async function executeMcpTool(input: ExecuteMcpToolInput): Promise<Execut
         : domainExtension.filterRowsByDataSourcePermissions
           ? [...domainExtension.filterRowsByDataSourcePermissions({
               targetKind,
-              ...(targetMatchedDs?.key !== undefined
-                ? { activeDataSourceKey: targetMatchedDs.key }
+              ...(effectiveSliceName !== undefined ? { sliceName: effectiveSliceName } : {}),
+              ...(targetActiveDataSourceKey !== undefined
+                ? { activeDataSourceKey: targetActiveDataSourceKey }
                 : {}),
               principal: built.principal,
               dataSourcePermissions: dsPerms,
@@ -930,22 +1102,22 @@ export async function executeMcpTool(input: ExecuteMcpToolInput): Promise<Execut
               columnWhitelists: domainExtension.columnWhitelists,
               dataSourceCatalog: domainExtension.dataSourceCatalog,
               targetKind,
+              ...(effectiveSliceName !== undefined ? { sliceName: effectiveSliceName } : {}),
               layer: 'layer2_row',
-              ...(targetMatchedDs?.key !== undefined
-                ? { activeDataSourceKey: targetMatchedDs.key }
+              ...(targetActiveDataSourceKey !== undefined
+                ? { activeDataSourceKey: targetActiveDataSourceKey }
                 : {}),
               principal: built.principal,
               dataSourcePermissions: dsPerms,
               rows: filtered,
             })];
     }
-    return filtered;
+    return applySliceColumnPermissions(filtered, targetColPerms);
   };
 
   const grantedScopes = parseMcpScopeTokens(input.tokenScope);
   const isAdminPrincipal = built.principal.roles.includes('platform_admin');
   const isGuestPrincipal = built.principal.attr.custom?.isGuest === true;
-  const toolDsKey = typeof tool.dataSourceKey === 'string' ? tool.dataSourceKey.trim() : '';
   let externalActionAllowMap: ReadonlyMap<string, ReadonlySet<string>> | undefined;
   if (cerbosService.mode === 'http' && typeof tool.execute === 'function') {
     const allowMap = new Map<string, Set<string>>();
@@ -1109,6 +1281,30 @@ export async function executeMcpTool(input: ExecuteMcpToolInput): Promise<Execut
   } else if (tool.sliceName !== undefined) {
     const limit = typeof args.limit === 'number' ? args.limit : undefined;
     const offset = typeof args.offset === 'number' ? args.offset : undefined;
+    const toolSliceDesc = sliceByName.get(tool.sliceName);
+    const toolMatchedSources = findMatchingMcpDataSources(tool, domainExtension);
+    const toolActiveDataSourceKey = resolveSingleActiveDataSourceKey(
+      toolMatchedSources,
+      toolDsKey || undefined,
+    );
+    const toolColPerms = resolveAllowedColumnsForSlice(dsPerms, {
+      ...(toolActiveDataSourceKey !== undefined
+        ? { activeDataSourceKey: toolActiveDataSourceKey }
+        : {}),
+      catalog: domainExtension.permissionsCatalog,
+      dataSourceCatalog: domainExtension.dataSourceCatalog,
+      sliceName: tool.sliceName,
+      targetKind: tool.targetKind ?? toolSliceDesc?.targetKind,
+      principal: built.principal,
+      effectivePermissions: effectivePermissionsForColPerms,
+    });
+    if (toolColPerms.denied) {
+      return {
+        allowed: false,
+        resourceKind: authz.resourceKind,
+        reason: 'policy_denied',
+      };
+    }
 
     let rows: readonly Record<string, unknown>[];
     if (tool.targetKind !== undefined) {
@@ -1135,17 +1331,16 @@ export async function executeMcpTool(input: ExecuteMcpToolInput): Promise<Execut
             sql: authz.whereSql,
             params: authz.whereParams,
           };
-          const matchedDs = findMatchingMcpDataSource(tool, domainExtension);
           const hasActiveExpr =
             hasActiveDataSourceExpressions(dsPerms, {
-              activeDataSourceKey: matchedDs?.key,
+              activeDataSourceKey: toolActiveDataSourceKey,
               catalog: domainExtension.permissionsCatalog,
               sliceName: tool.sliceName,
               targetKind: tool.targetKind,
               layer: 'layer2_row',
             }) ||
             hasScopedDataSourcePolicy(dsPerms, {
-              activeDataSourceKey: matchedDs?.key,
+              activeDataSourceKey: toolActiveDataSourceKey,
               catalog: domainExtension.permissionsCatalog,
               sliceName: tool.sliceName,
               targetKind: tool.targetKind,
@@ -1167,7 +1362,9 @@ export async function executeMcpTool(input: ExecuteMcpToolInput): Promise<Execut
                 ? domainExtension.compileDataSourcePermissionsWhere({
                     targetKind: tool.targetKind,
                     ...(tool.sliceName !== undefined ? { sliceName: tool.sliceName } : {}),
-                    ...(matchedDs?.key !== undefined ? { activeDataSourceKey: matchedDs.key } : {}),
+                    ...(toolActiveDataSourceKey !== undefined
+                      ? { activeDataSourceKey: toolActiveDataSourceKey }
+                      : {}),
                     principal: built.principal,
                     dataSourcePermissions: dsPerms,
                     availableColumns,
@@ -1179,7 +1376,9 @@ export async function executeMcpTool(input: ExecuteMcpToolInput): Promise<Execut
                     targetKind: tool.targetKind,
                     ...(tool.sliceName !== undefined ? { sliceName: tool.sliceName } : {}),
                     layer: 'layer2_row',
-                    ...(matchedDs?.key !== undefined ? { activeDataSourceKey: matchedDs.key } : {}),
+                    ...(toolActiveDataSourceKey !== undefined
+                      ? { activeDataSourceKey: toolActiveDataSourceKey }
+                      : {}),
                     principal: built.principal,
                     dataSourcePermissions: dsPerms,
                     availableColumns,
@@ -1204,8 +1403,14 @@ export async function executeMcpTool(input: ExecuteMcpToolInput): Promise<Execut
               compiledWhere: parquetWhere,
               limit: page.limit,
               offset: page.offset,
+              ...(toolColPerms.allowedColumns
+                ? { allowedColumns: toolColPerms.allowedColumns }
+                : {}),
+              ...(toolColPerms.excludedColumns && toolColPerms.excludedColumns.length > 0
+                ? { excludedColumns: toolColPerms.excludedColumns }
+                : {}),
             });
-            rows = queried.rows;
+            rows = applySliceColumnPermissions(queried.rows, toolColPerms);
           }
         } else {
           const allRows = parseJsonRowsBuffer(resolved.bytes);
@@ -1216,17 +1421,16 @@ export async function executeMcpTool(input: ExecuteMcpToolInput): Promise<Execut
             allRows,
             { maxDepth: 32, maxNodes: 512 },
           );
-          const matchedDs = findMatchingMcpDataSource(tool, domainExtension);
           if (
             hasActiveDataSourceExpressions(dsPerms, {
-              activeDataSourceKey: matchedDs?.key,
+              activeDataSourceKey: toolActiveDataSourceKey,
               catalog: domainExtension.permissionsCatalog,
               sliceName: tool.sliceName,
               targetKind: tool.targetKind,
               layer: 'layer2_row',
             }) ||
             hasScopedDataSourcePolicy(dsPerms, {
-              activeDataSourceKey: matchedDs?.key,
+              activeDataSourceKey: toolActiveDataSourceKey,
               catalog: domainExtension.permissionsCatalog,
               sliceName: tool.sliceName,
               targetKind: tool.targetKind,
@@ -1246,7 +1450,9 @@ export async function executeMcpTool(input: ExecuteMcpToolInput): Promise<Execut
                 ? domainExtension.filterRowsByDataSourcePermissions({
                     targetKind: tool.targetKind,
                     ...(tool.sliceName !== undefined ? { sliceName: tool.sliceName } : {}),
-                    ...(matchedDs?.key !== undefined ? { activeDataSourceKey: matchedDs.key } : {}),
+                    ...(toolActiveDataSourceKey !== undefined
+                      ? { activeDataSourceKey: toolActiveDataSourceKey }
+                      : {}),
                     principal: built.principal,
                     dataSourcePermissions: dsPerms,
                     rows: filtered,
@@ -1258,13 +1464,16 @@ export async function executeMcpTool(input: ExecuteMcpToolInput): Promise<Execut
                     targetKind: tool.targetKind,
                     ...(tool.sliceName !== undefined ? { sliceName: tool.sliceName } : {}),
                     layer: 'layer2_row',
-                    ...(matchedDs?.key !== undefined ? { activeDataSourceKey: matchedDs.key } : {}),
+                    ...(toolActiveDataSourceKey !== undefined
+                      ? { activeDataSourceKey: toolActiveDataSourceKey }
+                      : {}),
                     principal: built.principal,
                     dataSourcePermissions: dsPerms,
                     rows: filtered,
                   });
           }
-          rows = filtered.slice(page.offset, page.offset + page.limit);
+          const projected = applySliceColumnPermissions(filtered, toolColPerms);
+          rows = projected.slice(page.offset, page.offset + page.limit);
         }
       }
     } else {

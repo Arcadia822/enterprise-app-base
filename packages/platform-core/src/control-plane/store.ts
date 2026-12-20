@@ -35,6 +35,10 @@ import {
   type UpsertSavedViewInput,
   type UserRoleAssignmentRecord,
 } from '@local-bi/contracts';
+import type {
+  OAuthTransaction,
+  PersistedOAuthTransactionRecord,
+} from '../auth/oauth-state.ts';
 import type { SyncUserSessionsPatch, UpstreamTokenRecord } from '../auth/session-store.ts';
 
 export class ImmutableVersionConflictError extends Error {
@@ -352,6 +356,13 @@ export interface ControlPlaneStore {
     expectedVersion: number,
     nextRecord: UpstreamTokenRecord,
   ): Promise<boolean>;
+
+  createOAuthTransaction(record: PersistedOAuthTransactionRecord, nowMs?: number): Promise<void>;
+  consumeOAuthTransaction(
+    state: string,
+    bindTokenHash: string,
+    nowMs?: number,
+  ): Promise<OAuthTransaction | null>;
 
   createDeviceCode(record: DeviceCodeRecord): Promise<void>;
   getDeviceCodeByHash(deviceCodeHash: string): Promise<DeviceCodeRecord | null>;

@@ -73,6 +73,7 @@ const REQUIRED_CONTROL_PLANE_TABLES: readonly string[] = [
   'auth.org_department',
   'auth.org_user',
   'auth.auth_session',
+  'auth.auth_oauth_transaction',
   'control.permissions_policy_config',
   'control.user_role_assignments',
   'control.login_allowlist',

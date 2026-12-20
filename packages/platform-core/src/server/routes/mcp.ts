@@ -639,7 +639,10 @@ export async function handleMcpRoutes(input: PlatformRouteRequest): Promise<bool
           return;
         }
 
-        const session = sessionStore.getSession(parsedRefresh.sessionId);
+        let session = sessionStore.getSession(parsedRefresh.sessionId);
+        if (!session && sessionBridge) {
+          session = await sessionBridge.hydrateSessionFromControlPlane(parsedRefresh.sessionId);
+        }
         if (!session || session.clientType !== 'MCP') {
           sendRfc8628Error(res, 400, 'invalid_grant', 'MCP session not found');
           return;
@@ -706,7 +709,11 @@ export async function handleMcpRoutes(input: PlatformRouteRequest): Promise<bool
           return;
         }
 
-        const currentTokens = sessionStore.getUpstreamTokens(session.sessionId);
+        let currentTokens = sessionStore.getUpstreamTokens(session.sessionId);
+        if (!currentTokens && sessionBridge) {
+          await sessionBridge.hydrateSessionFromControlPlane(session.sessionId);
+          currentTokens = sessionStore.getUpstreamTokens(session.sessionId);
+        }
         if (!currentTokens || !currentTokens.refreshToken) {
           sendRfc8628Error(res, 400, 'invalid_grant', 'Refresh token state unavailable');
           return;
@@ -769,7 +776,15 @@ export async function handleMcpRoutes(input: PlatformRouteRequest): Promise<bool
           sendRfc8628Error(res, 400, 'invalid_grant', 'Refresh token rotation conflict');
           return;
         }
-        await sessionBridge?.flush();
+        try {
+          await sessionBridge?.flush();
+        } catch {
+          sessionStore.revokeSession(session.sessionId, 'MCP_REFRESH_CAS_CONFLICT');
+          await controlPlaneStore.revokeSession(session.sessionId, 'MCP_REFRESH_CAS_CONFLICT');
+          await sessionBridge?.flush().catch(() => {});
+          sendRfc8628Error(res, 400, 'invalid_grant', 'Refresh token rotation conflict');
+          return;
+        }
 
         const accessToken = signMcpJwt(
           {

@@ -59,6 +59,10 @@ import {
   type UpsertSavedViewInput,
   type UserRoleAssignmentRecord,
 } from '@local-bi/contracts';
+import type {
+  OAuthTransaction,
+  PersistedOAuthTransactionRecord,
+} from '../auth/oauth-state.ts';
 import type { SyncUserSessionsPatch, UpstreamTokenRecord } from '../auth/session-store.ts';
 import { normalizePermissionsPolicyConfig } from '../auth/permissions-resolver.ts';
 import { validateDeclarativePolicy } from '../cerbos/engine.ts';
@@ -104,6 +108,7 @@ interface PersistedControlPlaneJson {
   readonly securityEpoch: SecurityEpochState;
   readonly sessions: readonly PersistedSessionRecord[];
   readonly upstreamTokensEnc?: Readonly<Record<string, string>>;
+  readonly oauthTransactions?: readonly PersistedOAuthTransactionRecord[];
   readonly departments: readonly OrgDirectoryDepartmentRecord[];
   readonly users: readonly OrgDirectoryUserRecord[];
   readonly orgCursors: readonly OrgSyncCursor[];
@@ -240,6 +245,8 @@ function validateSecurityEpoch(raw: unknown): SecurityEpochState {
     typeof raw.mcpEnabled !== 'boolean' ||
     typeof raw.killSwitchActive !== 'boolean' ||
     !isPositiveInt(raw.policyRevision) ||
+    (raw.sessionRevision !== undefined && !isPositiveInt(raw.sessionRevision)) ||
+    (raw.orgRevision !== undefined && !isPositiveInt(raw.orgRevision)) ||
     !isNullableString(raw.triggeredBy) ||
     !isNullableString(raw.reason) ||
     typeof raw.updatedAt !== 'string'
@@ -251,9 +258,45 @@ function validateSecurityEpoch(raw: unknown): SecurityEpochState {
     mcpEnabled: raw.mcpEnabled,
     killSwitchActive: raw.killSwitchActive,
     policyRevision: raw.policyRevision,
+    sessionRevision: typeof raw.sessionRevision === 'number' ? raw.sessionRevision : 1,
+    orgRevision: typeof raw.orgRevision === 'number' ? raw.orgRevision : 1,
     triggeredBy: raw.triggeredBy,
     reason: raw.reason,
     updatedAt: raw.updatedAt,
+  };
+}
+
+function validateOAuthTransactionRecord(raw: unknown): PersistedOAuthTransactionRecord {
+  if (
+    !isPlainObject(raw) ||
+    typeof raw.state !== 'string' ||
+    raw.state.length === 0 ||
+    !isValidAuthProviderId(raw.providerId) ||
+    typeof raw.returnTo !== 'string' ||
+    typeof raw.codeVerifier !== 'string' ||
+    typeof raw.codeChallenge !== 'string' ||
+    typeof raw.redirectUri !== 'string' ||
+    (raw.nonce !== undefined && typeof raw.nonce !== 'string') ||
+    (raw.personaId !== undefined && typeof raw.personaId !== 'string') ||
+    typeof raw.bindTokenHash !== 'string' ||
+    raw.bindTokenHash.length === 0 ||
+    !isFiniteNumber(raw.createdAtMs) ||
+    !isFiniteNumber(raw.expiresAtMs)
+  ) {
+    throw new Error('Invalid persisted control-plane state: malformed oauthTransaction record');
+  }
+  return {
+    state: raw.state,
+    providerId: raw.providerId,
+    returnTo: raw.returnTo,
+    codeVerifier: raw.codeVerifier,
+    codeChallenge: raw.codeChallenge,
+    redirectUri: raw.redirectUri,
+    ...(raw.nonce !== undefined ? { nonce: raw.nonce } : {}),
+    ...(raw.personaId !== undefined ? { personaId: raw.personaId } : {}),
+    bindTokenHash: raw.bindTokenHash,
+    createdAtMs: raw.createdAtMs,
+    expiresAtMs: raw.expiresAtMs,
   };
 }
 
@@ -1714,6 +1757,17 @@ function parseAndValidatePersistedState(
   const sessions = parsed.sessions.map(validateSessionRecord);
   assertUniqueKeys(sessions, (s) => s.sessionId, 'sessionId');
 
+  const oauthTransactions: PersistedOAuthTransactionRecord[] = [];
+  if (parsed.oauthTransactions !== undefined) {
+    if (!Array.isArray(parsed.oauthTransactions)) {
+      throw new Error('Invalid persisted control-plane state: oauthTransactions must be an array');
+    }
+    for (const item of parsed.oauthTransactions) {
+      oauthTransactions.push(validateOAuthTransactionRecord(item));
+    }
+    assertUniqueKeys(oauthTransactions, (tx) => tx.state, 'oauthTransaction.state');
+  }
+
   if (!Array.isArray(parsed.departments)) {
     throw new Error('Invalid persisted control-plane state: departments must be an array');
   }
@@ -1897,6 +1951,7 @@ function parseAndValidatePersistedState(
     securityEpoch,
     sessions,
     upstreamTokens,
+    ...(oauthTransactions.length > 0 ? { oauthTransactions } : {}),
     departments,
     users,
     orgCursors,
@@ -1993,6 +2048,9 @@ export class FileControlPlaneStore extends InMemoryControlPlaneStore {
       securityEpoch: durable.securityEpoch,
       sessions: durable.sessions,
       ...(upstreamTokensEnc !== undefined ? { upstreamTokensEnc } : {}),
+      ...(durable.oauthTransactions && durable.oauthTransactions.length > 0
+        ? { oauthTransactions: durable.oauthTransactions }
+        : {}),
       departments: durable.departments,
       users: durable.users,
       orgCursors: durable.orgCursors,
@@ -2208,6 +2266,24 @@ export class FileControlPlaneStore extends InMemoryControlPlaneStore {
     return this.runPersistedMutation(
       () => super.compareAndSwapUpstreamTokens(sessionId, expectedVersion, nextRecord),
       (swapped) => swapped,
+    );
+  }
+
+  override createOAuthTransaction(
+    record: PersistedOAuthTransactionRecord,
+    nowMs?: number,
+  ): Promise<void> {
+    return this.runPersistedMutation(() => super.createOAuthTransaction(record, nowMs));
+  }
+
+  override consumeOAuthTransaction(
+    state: string,
+    bindTokenHash: string,
+    nowMs?: number,
+  ): Promise<OAuthTransaction | null> {
+    return this.runPersistedMutation(
+      () => super.consumeOAuthTransaction(state, bindTokenHash, nowMs),
+      (consumed) => consumed !== null,
     );
   }
 

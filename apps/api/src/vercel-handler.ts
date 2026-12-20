@@ -11,6 +11,7 @@ import {
   type ControlPlaneStore,
   type ControlPlaneStoreHandle,
   type CreateControlPlaneStoreOptions,
+  type OAuthTransactionStore,
   type PlatformRequestHandler,
 } from '@local-bi/platform-core';
 import {
@@ -28,6 +29,7 @@ export interface CreateVercelHandlerOverrides {
   readonly duckdbDistDir?: string;
   readonly domainId?: string;
   readonly controlPlaneStore?: ControlPlaneStore;
+  readonly oauthTransactionStore?: OAuthTransactionStore;
   readonly pgPoolFactory?: CreateControlPlaneStoreOptions['poolFactory'];
 }
 
@@ -182,7 +184,12 @@ export function createVercelHandler(
       domainExtension,
       lakeRoot,
       slicePruner,
-      auth: { config: authConfig },
+      auth: {
+        config: authConfig,
+        ...(overrides?.oauthTransactionStore
+          ? { oauthTransactionStore: overrides.oauthTransactionStore }
+          : {}),
+      },
       cerbos: { config: authConfig.cerbos },
       controlPlane: controlPlaneOption,
       dcdn: {

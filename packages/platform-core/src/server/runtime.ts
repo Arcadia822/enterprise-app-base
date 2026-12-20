@@ -91,7 +91,7 @@ import {
 } from '../auth/middleware.ts';
 import { createMockIdentityProvider } from '../auth/mock-provider.ts';
 import {
-  InMemoryOAuthTransactionStore,
+  ControlPlaneOAuthTransactionStore,
 } from '../auth/oauth-state.ts';
 import {
   buildUserIdAliases,
@@ -309,7 +309,9 @@ export function createPlatformServerRuntime(options: PlatformServerOptions) {
     }
     sessionBrowserLabelById.set(sessionId, label);
   };
-  const oauthStore = options.auth?.oauthTransactionStore ?? new InMemoryOAuthTransactionStore();
+  const oauthStore =
+    options.auth?.oauthTransactionStore ??
+    new ControlPlaneOAuthTransactionStore(controlPlaneStore);
   const allowSimulateRevoked =
     options.auth?.allowSimulateRevoked ?? authConfig.allowSimulateRevoked;
 
@@ -3196,10 +3198,54 @@ export function createPlatformServerRuntime(options: PlatformServerOptions) {
     }
   }
 
+  let sessionRehydratePromise: Promise<void> | null = null;
+  let orgRehydratePromise: Promise<void> | null = null;
+
   async function syncControlPlaneEpoch(): Promise<SecurityEpochState> {
     await ensureHydrated();
-    const epochState = await controlPlaneStore.getSecurityEpoch();
+    let epochState = await controlPlaneStore.getSecurityEpoch();
     applyEpochToSessionStore(epochState);
+
+    const remoteSessionRevision = epochState.sessionRevision ?? 1;
+    if (sessionBridge && remoteSessionRevision > sessionBridge.hydratedSessionRevision) {
+      if (!sessionRehydratePromise) {
+        sessionRehydratePromise = sessionBridge
+          .hydrate()
+          .then(() => undefined)
+          .finally(() => {
+            sessionRehydratePromise = null;
+          });
+      }
+      await sessionRehydratePromise;
+      epochState = await controlPlaneStore.getSecurityEpoch();
+      applyEpochToSessionStore(epochState);
+      if ((epochState.sessionRevision ?? 1) > sessionBridge.hydratedSessionRevision) {
+        await sessionBridge.hydrate();
+      }
+    }
+
+    const remoteOrgRevision = epochState.orgRevision ?? 1;
+    if (orgBridge && remoteOrgRevision > orgBridge.hydratedOrgRevision) {
+      if (!orgRehydratePromise) {
+        orgRehydratePromise = orgBridge
+          .hydrate()
+          .then(() => {
+            clearPrunedSliceCache();
+          })
+          .finally(() => {
+            orgRehydratePromise = null;
+          });
+      }
+      await orgRehydratePromise;
+      const latestEpoch = await controlPlaneStore.getSecurityEpoch();
+      if ((latestEpoch.orgRevision ?? 1) > orgBridge.hydratedOrgRevision) {
+        await orgBridge.hydrate();
+        clearPrunedSliceCache();
+      }
+      epochState = latestEpoch;
+      applyEpochToSessionStore(epochState);
+    }
+
     return epochState;
   }
 
@@ -3353,62 +3399,73 @@ export function createPlatformServerRuntime(options: PlatformServerOptions) {
     };
   }
 
+  async function finalizeAuthenticatedWebRequest(
+    rawAuth: Extract<AuthenticateRequestResult, { readonly ok: true }>,
+    epochState: SecurityEpochState,
+  ): Promise<{
+    readonly auth: AuthenticateRequestResult;
+    readonly epochState: SecurityEpochState;
+  }> {
+    const isGuest = isGuestSession(rawAuth.session);
+    const effOrg = isGuest
+      ? { allowed: true as const, identity: rawAuth.session.user }
+      : orgSyncService.resolveEffectiveIdentity(rawAuth.session.user);
+    const rbacResolved = isGuest
+      ? { identity: rawAuth.session.user, isAdmin: false, isAssignedAdmin: false }
+      : await resolveIdentityWithRbacAdmin(effOrg.allowed ? effOrg.identity : rawAuth.session.user);
+    const baseIdentityForPermHash = effOrg.allowed ? effOrg.identity : rawAuth.session.user;
+    const rbacRoleChanged =
+      rbacResolved.isAdmin !== rawAuth.session.user.roles.includes('platform_admin');
+    const permHashUser = rbacResolved.isAdmin
+      ? rbacResolved.identity
+      : baseIdentityForPermHash;
+    const permHash = isGuest
+      ? rawAuth.session.permHash
+      : rbacRoleChanged
+        ? computeUserPermHash(permHashUser, epochState.policyRevision)
+        : sessionStore.policyRevision === epochState.policyRevision
+          ? rawAuth.session.permHash
+          : computeUserPermHash(permHashUser, epochState.policyRevision);
+    const auth: Extract<AuthenticateRequestResult, { readonly ok: true }> = {
+      ...rawAuth,
+      session: {
+        ...rawAuth.session,
+        user: {
+          ...rawAuth.session.user,
+          ancestorDeptIds: [...rawAuth.session.user.ancestorDeptIds],
+          roles: [...rawAuth.session.user.roles],
+        },
+        permHash,
+      },
+    };
+    if (epochState.killSwitchActive && !rbacResolved.isAdmin) {
+      return {
+        epochState,
+        auth: {
+          ok: false,
+          statusCode: 403,
+          code: 'KILL_SWITCH_ACTIVE',
+          message: 'Emergency kill-switch is active',
+          action: 'PURGE_LOCAL_CACHE',
+          epochMismatch: true,
+          session: auth.session,
+        },
+      };
+    }
+    return { auth, epochState };
+  }
+
   async function authenticateWithControlPlane(req: IncomingMessage): Promise<{
     readonly auth: AuthenticateRequestResult;
     readonly epochState: SecurityEpochState;
   }> {
     const epochState = await syncControlPlaneEpoch();
     const rawAuth = authenticate(req);
-    let auth: AuthenticateRequestResult = rawAuth;
     if (rawAuth.ok) {
-      const isGuest = isGuestSession(rawAuth.session);
-      const effOrg = isGuest
-        ? { allowed: true as const, identity: rawAuth.session.user }
-        : orgSyncService.resolveEffectiveIdentity(rawAuth.session.user);
-      const rbacResolved = isGuest
-        ? { identity: rawAuth.session.user, isAdmin: false, isAssignedAdmin: false }
-        : await resolveIdentityWithRbacAdmin(effOrg.allowed ? effOrg.identity : rawAuth.session.user);
-      const baseIdentityForPermHash = effOrg.allowed ? effOrg.identity : rawAuth.session.user;
-      const rbacRoleChanged =
-        rbacResolved.isAdmin !== rawAuth.session.user.roles.includes('platform_admin');
-      const permHashUser = rbacResolved.isAdmin
-        ? rbacResolved.identity
-        : baseIdentityForPermHash;
-      const permHash = isGuest
-        ? rawAuth.session.permHash
-        : rbacRoleChanged
-          ? computeUserPermHash(permHashUser, epochState.policyRevision)
-          : sessionStore.policyRevision === epochState.policyRevision
-            ? rawAuth.session.permHash
-            : computeUserPermHash(permHashUser, epochState.policyRevision);
-      auth = {
-        ...rawAuth,
-        session: {
-          ...rawAuth.session,
-          user: {
-            ...rawAuth.session.user,
-            ancestorDeptIds: [...rawAuth.session.user.ancestorDeptIds],
-            roles: [...rawAuth.session.user.roles],
-          },
-          permHash,
-        },
-      };
-      if (epochState.killSwitchActive && !rbacResolved.isAdmin) {
-        return {
-          epochState,
-          auth: {
-            ok: false,
-            statusCode: 403,
-            code: 'KILL_SWITCH_ACTIVE',
-            message: 'Emergency kill-switch is active',
-            action: 'PURGE_LOCAL_CACHE',
-            epochMismatch: true,
-            session: auth.session,
-          },
-        };
-      }
+      return finalizeAuthenticatedWebRequest(rawAuth, epochState);
     }
 
+    const auth: AuthenticateRequestResult = rawAuth;
     if (!auth.ok && auth.statusCode === 401) {
       const creds = extractVerifiedWebCredentials(req, Math.floor(nowMs() / 1000));
       if (creds) {
@@ -3447,6 +3504,21 @@ export function createPlatformServerRuntime(options: PlatformServerOptions) {
               ...(persisted ? { session: toPlatformSessionFromPersisted(persisted) } : {}),
             },
           };
+        }
+
+        if (
+          persisted &&
+          persisted.status === 'active' &&
+          persisted.securityEpoch === epochState.globalEpoch &&
+          persisted.expiresAtMs > nowMs() &&
+          sessionBridge
+        ) {
+          await sessionBridge.hydrateSession(persisted);
+          const reAuth = authenticate(req);
+          if (reAuth.ok) {
+            return finalizeAuthenticatedWebRequest(reAuth, epochState);
+          }
+          return { auth: reAuth, epochState };
         }
       }
     }
@@ -3778,7 +3850,7 @@ export function createPlatformServerRuntime(options: PlatformServerOptions) {
     readonly dcid: string;
   } | null> {
     const epochState = await syncControlPlaneEpoch();
-    const auth = authenticateMcpRequest(req, {
+    let auth = authenticateMcpRequest(req, {
       sessionStore,
       sessionSecret: authConfig.sessionSecret,
       nowMs: nowMs(),
@@ -3819,21 +3891,37 @@ export function createPlatformServerRuntime(options: PlatformServerOptions) {
               );
               return null;
             }
+            if (
+              persistedMatches &&
+              persisted.status === 'active' &&
+              persisted.securityEpoch === epochState.globalEpoch &&
+              persisted.expiresAtMs > nowMs() &&
+              sessionBridge
+            ) {
+              await sessionBridge.hydrateSession(persisted);
+              auth = authenticateMcpRequest(req, {
+                sessionStore,
+                sessionSecret: authConfig.sessionSecret,
+                nowMs: nowMs(),
+              });
+            }
           }
         }
       }
-      if (epochState.killSwitchActive && auth.code === 'SESSION_REVOKED') {
-        sendError(
-          res,
-          403,
-          'KILL_SWITCH_ACTIVE',
-          'Emergency kill-switch is active',
-          'PURGE_LOCAL_CACHE',
-        );
+      if (!auth.ok) {
+        if (epochState.killSwitchActive && auth.code === 'SESSION_REVOKED') {
+          sendError(
+            res,
+            403,
+            'KILL_SWITCH_ACTIVE',
+            'Emergency kill-switch is active',
+            'PURGE_LOCAL_CACHE',
+          );
+          return null;
+        }
+        sendAuthFailure(res, auth);
         return null;
       }
-      sendAuthFailure(res, auth);
-      return null;
     }
     if (!ensureMcpRuntimeAvailable(res, epochState)) {
       return null;
@@ -3864,7 +3952,7 @@ export function createPlatformServerRuntime(options: PlatformServerOptions) {
     const epochState = await syncControlPlaneEpoch();
     const hasAuthHeader =
       typeof req.headers.authorization === 'string' && req.headers.authorization.trim().length > 0;
-    const auth = authenticateMcpRequest(req, {
+    let auth = authenticateMcpRequest(req, {
       sessionStore,
       sessionSecret: authConfig.sessionSecret,
       nowMs: nowMs(),
@@ -3912,34 +4000,49 @@ export function createPlatformServerRuntime(options: PlatformServerOptions) {
                 persistedStale || jwtStale
                   ? 'Security epoch mismatch'
                   : 'MCP session has been revoked';
+            } else if (
+              persistedMatches &&
+              persisted.status === 'active' &&
+              persisted.securityEpoch === epochState.globalEpoch &&
+              persisted.expiresAtMs > nowMs() &&
+              sessionBridge
+            ) {
+              await sessionBridge.hydrateSession(persisted);
+              auth = authenticateMcpRequest(req, {
+                sessionStore,
+                sessionSecret: authConfig.sessionSecret,
+                nowMs: nowMs(),
+              });
             }
           }
         }
       }
 
-      if (epochState.killSwitchActive && auth.code === 'SESSION_REVOKED') {
-        sendError(
+      if (!auth.ok) {
+        if (epochState.killSwitchActive && auth.code === 'SESSION_REVOKED') {
+          sendError(
+            res,
+            403,
+            'KILL_SWITCH_ACTIVE',
+            'Emergency kill-switch is active',
+            'PURGE_LOCAL_CACHE',
+            { ...corsHeaders, 'mcp-protocol-version': MCP_PROTOCOL_VERSION },
+          );
+          return null;
+        }
+
+        sendJson(
           res,
-          403,
-          'KILL_SWITCH_ACTIVE',
-          'Emergency kill-switch is active',
-          'PURGE_LOCAL_CACHE',
-          { ...corsHeaders, 'mcp-protocol-version': MCP_PROTOCOL_VERSION },
+          401,
+          buildMcpUnauthorizedPayload({ code, message }),
+          buildMcpUnauthorizedHeaders({
+            hasAuthorizationHeader: hasAuthHeader,
+            errorDescription: message,
+            corsHeaders,
+          }),
         );
         return null;
       }
-
-      sendJson(
-        res,
-        401,
-        buildMcpUnauthorizedPayload({ code, message }),
-        buildMcpUnauthorizedHeaders({
-          hasAuthorizationHeader: hasAuthHeader,
-          errorDescription: message,
-          corsHeaders,
-        }),
-      );
-      return null;
     }
 
     if (epochState.killSwitchActive) {

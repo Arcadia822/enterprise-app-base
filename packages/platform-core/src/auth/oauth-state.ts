@@ -94,18 +94,91 @@ export interface OAuthTransaction {
   readonly expiresAtMs: number;
 }
 
+export interface PersistedOAuthTransactionRecord extends OAuthTransaction {
+  readonly bindTokenHash: string;
+}
+
 interface StoredOAuthTransaction extends OAuthTransaction {
   readonly bindTokenHash: Buffer;
   consumed: boolean;
 }
 
 export interface OAuthTransactionStore {
-  create(input: CreateOAuthTransactionInput): CreatedOAuthTransaction;
-  consume(state: string, bindToken: string, nowMs?: number): OAuthTransaction | null;
+  create(
+    input: CreateOAuthTransactionInput,
+  ): CreatedOAuthTransaction | Promise<CreatedOAuthTransaction>;
+  consume(
+    state: string,
+    bindToken: string,
+    nowMs?: number,
+  ): OAuthTransaction | null | Promise<OAuthTransaction | null>;
+}
+
+export interface OAuthTransactionBackingStore {
+  createOAuthTransaction(record: PersistedOAuthTransactionRecord, nowMs?: number): Promise<void>;
+  consumeOAuthTransaction(
+    state: string,
+    bindTokenHash: string,
+    nowMs?: number,
+  ): Promise<OAuthTransaction | null>;
 }
 
 function sha256Buffer(value: string): Buffer {
   return createHash('sha256').update(value, 'utf8').digest();
+}
+
+export function hashOAuthBindToken(bindToken: string): string {
+  return createHash('sha256').update(bindToken, 'utf8').digest('hex');
+}
+
+export class ControlPlaneOAuthTransactionStore implements OAuthTransactionStore {
+  private readonly store: OAuthTransactionBackingStore;
+
+  constructor(store: OAuthTransactionBackingStore) {
+    this.store = store;
+  }
+
+  async create(input: CreateOAuthTransactionInput): Promise<CreatedOAuthTransaction> {
+    const nowMs = input.nowMs ?? Date.now();
+    const ttlMs = input.ttlMs ?? DEFAULT_OAUTH_TX_TTL_MS;
+    const state = randomBytes(32).toString('base64url');
+    const bindToken = randomBytes(32).toString('base64url');
+    const expiresAtMs = nowMs + ttlMs;
+
+    await this.store.createOAuthTransaction(
+      {
+        state,
+        providerId: input.providerId,
+        returnTo: sanitizeReturnTo(input.returnTo),
+        codeVerifier: input.codeVerifier,
+        codeChallenge: input.codeChallenge,
+        redirectUri: input.redirectUri,
+        ...(input.nonce !== undefined ? { nonce: input.nonce } : {}),
+        ...(input.personaId !== undefined ? { personaId: input.personaId } : {}),
+        createdAtMs: nowMs,
+        expiresAtMs,
+        bindTokenHash: hashOAuthBindToken(bindToken),
+      },
+      nowMs,
+    );
+
+    return {
+      state,
+      bindToken,
+      expiresAtMs,
+    };
+  }
+
+  async consume(
+    state: string,
+    bindToken: string,
+    nowMs: number = Date.now(),
+  ): Promise<OAuthTransaction | null> {
+    if (!state || !bindToken) {
+      return null;
+    }
+    return this.store.consumeOAuthTransaction(state, hashOAuthBindToken(bindToken), nowMs);
+  }
 }
 
 export class InMemoryOAuthTransactionStore implements OAuthTransactionStore {
