@@ -116,6 +116,8 @@
   position: absolute;
   top: calc(100% + 6px);
   left: 0;
+  right: auto;
+  pointer-events: auto;
   z-index: var(--z-popover, 60);
   padding: 0;
   max-width: calc(100vw - 16px);
@@ -124,16 +126,6 @@
   background: var(--surface-raised);
   color: var(--foreground);
   box-shadow: var(--shadow-floating);
-}
-
-.popover[data-align="end"] {
-  left: auto;
-  right: 0;
-}
-
-.popover[data-align="center"] {
-  left: 50%;
-  transform: translateX(-50%);
 }
 
 .calendarPanel {
@@ -398,7 +390,12 @@
   }
 
   .calendarPanel {
-    width: min(328px, calc(100vw - 16px));
+    width: min(328px, calc(100vw - 18px));
+  }
+
+  .calFooter button {
+    min-height: 44px;
+    min-width: 44px;
   }
 
   .timeColumns {

@@ -135,7 +135,7 @@ export function AgentRoutines({
   className,
 }: AgentRoutinesProps) {
   const reduced = Boolean(useReducedMotionConfig());
-  const labels = resolveLabels(locale, labelsOverrides);
+  const labels = resolveLabels(locale, labelsOverrides, { aiEnabled });
   const resolvedTitle = title ?? labels.title;
   const composerId = useId();
 

@@ -311,7 +311,8 @@ export const RoutineItem = forwardRef<HTMLButtonElement, RoutineItemProps>(funct
         <div className={styles.line}>
           <div className={styles.meta}>
             <span className={styles.srOnly}>
-              {sourceNames.join(", ") || labels.sourcesLabel} → {destinationLabel} · {model.name}
+              {sourceNames.join(", ") || labels.sourcesLabel} → {destinationLabel}
+              {aiEnabled ? ` · ${model.name}` : ""}
             </span>
             <span className={styles.sources} aria-hidden="true">
               {sources.map((id) => {

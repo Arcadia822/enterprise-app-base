@@ -7,6 +7,11 @@ import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import type { Variants } from "motion/react";
 import { Check, ChevronDown } from "lucide-react";
 import type { BadgeTone } from "../badge/badge";
+import {
+  computeFloatingLayerStyle,
+  FLOATING_LAYER_ATTR,
+  resolveFloatingPortalContainer,
+} from "../lib/floating-portal";
 import { motionTokens } from "../lib/motion-tokens";
 import { ScrollArea } from "../scroll-area/scroll-area";
 import styles from "./select.module.css";
@@ -111,6 +116,7 @@ export const Select = forwardRef<HTMLButtonElement, SelectProps>(function Select
   const currentValue = value !== undefined ? value : uncontrolledValue;
   const [uncontrolledOpen, setUncontrolledOpen] = useState(defaultOpen);
   const isOpen = controlledOpen !== undefined ? controlledOpen : uncontrolledOpen;
+  const [portalContainer, setPortalContainer] = useState<HTMLElement | null>(null);
   const [floatingStyle, setFloatingStyle] = useState<CSSProperties | null>(null);
 
   const setOpen = useCallback(
@@ -139,33 +145,36 @@ export const Select = forwardRef<HTMLButtonElement, SelectProps>(function Select
   );
 
   const updatePosition = useCallback(() => {
-    if (!triggerRef.current || typeof window === "undefined") return;
-    const rect = triggerRef.current.getBoundingClientRect();
-    const vw = window.innerWidth || 1024;
-    const vh = window.innerHeight || 768;
-    const width = Math.min(Math.max(rect.width, 160), Math.max(160, vw - 16));
-    const clampedLeft = Math.max(8, Math.min(rect.left, vw - width - 8));
-    const spaceBelow = vh - rect.bottom - 12;
-    const spaceAbove = rect.top - 12;
-    const openUp = spaceBelow < 180 && spaceAbove > spaceBelow;
-    const maxHeight = Math.max(120, Math.min(280, openUp ? spaceAbove : spaceBelow));
-    setFloatingStyle({
-      position: "fixed",
-      left: `${Math.round(clampedLeft)}px`,
-      width: `${Math.round(width)}px`,
-      maxHeight: `${Math.round(maxHeight)}px`,
-      ...(openUp
-        ? { bottom: `${Math.round(vh - rect.top + 4)}px`, top: "auto" }
-        : { top: `${Math.round(rect.bottom + 4)}px`, bottom: "auto" }),
-    });
+    const container = resolveFloatingPortalContainer(triggerRef.current);
+    setPortalContainer(container);
+    setFloatingStyle(
+      computeFloatingLayerStyle({
+        trigger: triggerRef.current,
+        portalContainer: container,
+        align: "start",
+        preferredWidth: 160,
+        preferredHeight: 280,
+        minWidth: 160,
+        gap: 4,
+        matchTriggerWidth: true,
+        clampMaxHeight: true,
+      }),
+    );
   }, []);
 
   useIsoLayoutEffect(() => {
     if (!isOpen) return;
     updatePosition();
+    const rafId =
+      typeof window !== "undefined" && typeof window.requestAnimationFrame === "function"
+        ? window.requestAnimationFrame(updatePosition)
+        : 0;
     window.addEventListener("resize", updatePosition);
     window.addEventListener("scroll", updatePosition, true);
     return () => {
+      if (rafId && typeof window.cancelAnimationFrame === "function") {
+        window.cancelAnimationFrame(rafId);
+      }
       window.removeEventListener("resize", updatePosition);
       window.removeEventListener("scroll", updatePosition, true);
     };
@@ -190,10 +199,10 @@ export const Select = forwardRef<HTMLButtonElement, SelectProps>(function Select
       }
     };
     document.addEventListener("pointerdown", onPointerDown);
-    document.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("keydown", onKeyDown, true);
     return () => {
       document.removeEventListener("pointerdown", onPointerDown);
-      document.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("keydown", onKeyDown, true);
     };
   }, [index, isOpen, options, setOpen]);
 
@@ -276,6 +285,7 @@ export const Select = forwardRef<HTMLButtonElement, SelectProps>(function Select
       className={styles.content}
       style={floatingStyle ?? undefined}
       data-state="open"
+      {...{ [FLOATING_LAYER_ATTR]: "true" }}
     >
       <ScrollArea axis="vertical" className={styles.scrollArea}>
         <div className={styles.viewport}>
@@ -387,8 +397,11 @@ export const Select = forwardRef<HTMLButtonElement, SelectProps>(function Select
           </span>
         </button>
 
-        {listboxPanel && typeof document !== "undefined" && document.body
-          ? createPortal(listboxPanel, document.body)
+        {listboxPanel && typeof document !== "undefined"
+          ? (() => {
+              const target = portalContainer ?? resolveFloatingPortalContainer(triggerRef.current);
+              return target ? createPortal(listboxPanel, target) : listboxPanel;
+            })()
           : listboxPanel}
       </div>
       {description ? <span id={hintId} className={styles.hint}>{description}</span> : null}

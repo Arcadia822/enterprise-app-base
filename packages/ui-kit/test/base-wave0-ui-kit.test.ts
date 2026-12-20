@@ -3,6 +3,14 @@ import { describe, test } from 'node:test';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import {
+  computeFloatingLayerStyle,
+  FLOATING_LAYER_ATTR,
+  resolveFloatingPortalContainer,
+} from '../src/arc/lib/floating-portal.ts';
+import {
+  resolveLabels as resolveRoutineLabels,
+} from '../src/arc/blocks/agent-routines/agent-routines-data.ts';
+import {
   DatePicker,
   DateTimePicker,
   EnumBadge,
@@ -296,5 +304,134 @@ describe('BASE-WAVE0: @local-bi/ui-kit form controls, single-column layout, fiel
     assert.match(dialogTsx, /data-testid="dialog-pinned-footer"/);
     assert.match(dialogCss, /\.footer\s*\{[^}]*flex:\s*none/);
     assert.match(dialogCss, /\.body\s*\{[^}]*overflow-y:\s*auto/);
+  });
+
+  test('7. Floating portal positioning clamps cleanly on 390px mobile, respects Dialog/Popover layers, and keeps zero-residue no-AI routine labels', () => {
+    const prevWindow = (globalThis as Record<string, unknown>).window;
+    const prevDocument = (globalThis as Record<string, unknown>).document;
+    try {
+      const mockWindow = {
+        innerWidth: 390,
+        innerHeight: 844,
+        getComputedStyle: (el: { __transform?: string }) => ({
+          transform: el.__transform ?? 'none',
+          filter: 'none',
+          perspective: 'none',
+          backdropFilter: 'none',
+          contain: 'none',
+        }),
+      };
+      const fakeBody = { tagName: 'BODY', parentElement: null };
+      const fakeDialog = {
+        tagName: 'DIV',
+        parentElement: fakeBody,
+        __transform: 'none',
+        getBoundingClientRect: () => ({ left: 20, top: 80, right: 370, bottom: 720, width: 350, height: 640 }),
+      };
+      const fakePopperWrapper = {
+        tagName: 'DIV',
+        parentElement: fakeBody,
+        __transform: 'translate(100px, 120px)',
+        getBoundingClientRect: () => ({ left: 100, top: 120, right: 360, bottom: 420, width: 260, height: 300 }),
+      };
+      const fakePopoverDialog = {
+        tagName: 'DIV',
+        parentElement: fakePopperWrapper,
+        __transform: 'none',
+        getBoundingClientRect: () => ({ left: 100, top: 120, right: 360, bottom: 420, width: 260, height: 300 }),
+      };
+      (globalThis as Record<string, unknown>).window = mockWindow;
+      (globalThis as Record<string, unknown>).document = { body: fakeBody, documentElement: {} };
+
+      const triggerInDialog = {
+        closest: () => fakeDialog,
+        getBoundingClientRect: () => ({ left: 200, top: 180, right: 360, bottom: 224, width: 160, height: 44 }),
+      } as unknown as HTMLElement;
+      assert.equal(
+        resolveFloatingPortalContainer(triggerInDialog),
+        fakeDialog as unknown as HTMLElement,
+        'Triggers inside Dialog/Popover must portal into enclosing [role="dialog"]',
+      );
+
+      const triggerOutside = {
+        closest: () => null,
+        getBoundingClientRect: () => ({ left: 200, top: 180, right: 360, bottom: 224, width: 160, height: 44 }),
+      } as unknown as HTMLElement;
+      assert.equal(
+        resolveFloatingPortalContainer(triggerOutside),
+        fakeBody as unknown as HTMLElement,
+      );
+
+      // Mobile 390px clamping for all 3 alignments with 330px calendar panel (0px right overflow)
+      for (const align of ['start', 'center', 'end'] as const) {
+        const style = computeFloatingLayerStyle({
+          trigger: triggerOutside,
+          portalContainer: fakeBody as unknown as HTMLElement,
+          align,
+          preferredWidth: 330,
+          preferredHeight: 410,
+          minWidth: 240,
+          gap: 6,
+        });
+        assert.ok(style, `Expected floating style for align=${align}`);
+        const leftNum = Number.parseFloat(String(style!.left));
+        assert.ok(leftNum >= 8, `Expected left >= 8 for align=${align}, got ${leftNum}`);
+        assert.ok(
+          leftNum + 330 <= 390 - 8,
+          `Expected left + 330 <= 382 for align=${align}, got ${leftNum + 330}`,
+        );
+        assert.equal(style!.right, 'auto');
+        assert.equal(style!.pointerEvents, 'auto');
+      }
+
+      // Transformed Popover wrapper compensates left/top relative to wrapper origin
+      const triggerInPopover = {
+        closest: () => fakePopoverDialog,
+        getBoundingClientRect: () => ({ left: 140, top: 200, right: 320, bottom: 240, width: 180, height: 40 }),
+      } as unknown as HTMLElement;
+      const popoverStyle = computeFloatingLayerStyle({
+        trigger: triggerInPopover,
+        portalContainer: fakePopoverDialog as unknown as HTMLElement,
+        align: 'start',
+        preferredWidth: 180,
+        preferredHeight: 240,
+        minWidth: 160,
+        gap: 4,
+        matchTriggerWidth: true,
+      });
+      assert.equal(popoverStyle?.left, '40px', 'left should subtract wrapper left (140 - 100)');
+      assert.equal(popoverStyle?.top, '124px', 'top should subtract wrapper top (244 - 120)');
+    } finally {
+      if (prevWindow === undefined) delete (globalThis as Record<string, unknown>).window;
+      else (globalThis as Record<string, unknown>).window = prevWindow;
+      if (prevDocument === undefined) delete (globalThis as Record<string, unknown>).document;
+      else (globalThis as Record<string, unknown>).document = prevDocument;
+    }
+
+    // Verify CSS fixes: no conflicting data-align rules, pointer-events: auto, and 44px mobile footer buttons
+    const datePickerCss = fs.readFileSync(
+      path.join(UI_KIT_ROOT, 'src/arc/date-picker/date-picker.module.css'),
+      'utf8',
+    );
+    const selectCss = fs.readFileSync(
+      path.join(UI_KIT_ROOT, 'src/arc/select/select.module.css'),
+      'utf8',
+    );
+    const screenShellTsx = fs.readFileSync(
+      path.join(UI_KIT_ROOT, 'src/arc/screen-shell/screen-shell.tsx'),
+      'utf8',
+    );
+    assert.doesNotMatch(datePickerCss, /\.popover\[data-align=/);
+    assert.match(datePickerCss, /pointer-events:\s*auto/);
+    assert.match(datePickerCss, /\.calFooter button\s*\{[^}]*min-height:\s*44px/);
+    assert.match(selectCss, /pointer-events:\s*auto/);
+    assert.ok(screenShellTsx.includes(FLOATING_LAYER_ATTR));
+
+    // Verify zero-residue no-AI default labels in AgentRoutines
+    const enNoAi = resolveRoutineLabels('en', undefined, { aiEnabled: false });
+    assert.doesNotMatch(enNoAi.subtitleEmpty, /agent|ai/i);
+    assert.doesNotMatch(enNoAi.emptyText, /agent|ai/i);
+    const zhNoAi = resolveRoutineLabels('zh', undefined, { aiEnabled: false });
+    assert.doesNotMatch(zhNoAi.defaultSteps('workspace').join(' '), /AI|LLM/i);
   });
 });

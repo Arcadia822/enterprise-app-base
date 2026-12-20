@@ -631,4 +631,87 @@ describe('CBI-92: @local-bi/ui-kit agent-routines block', () => {
     });
     assert.ok(savedNames.includes('每周复盘'), 'Expected created routine to invoke onSave');
   });
+
+  test('4. aiEnabled=false emits zero LLM model names or agent copy across populated rows, details, and empty states', async () => {
+    const harness = installDomHarness();
+    let root: Root | null = null;
+    cleanups.push(async () => {
+      await act(async () => {
+        root?.unmount();
+        await flushMicrotasks();
+      });
+      harness.cleanup();
+    });
+
+    const { MotionConfig } = await import('motion/react');
+    const { AgentRoutines } = await import('../src/arc/blocks/agent-routines/index.ts');
+
+    await act(async () => {
+      root = createRoot(harness.rootContainer as unknown as Element);
+      root.render(
+        React.createElement(
+          MotionConfig,
+          { reducedMotion: 'always' },
+          React.createElement(AgentRoutines, {
+            locale: 'en',
+            aiEnabled: false,
+            defaultOpenId: 'rtn-noai-1',
+            routines: [
+              {
+                id: 'rtn-noai-1',
+                name: 'Daily Digest',
+                instruction: 'Summarize daily operational metrics',
+                schedule: { frequency: 'daily', time: '09:00' },
+                sources: ['workspace'],
+                destination: 'workspace',
+                model: 'gemini-3-8-flash',
+                enabled: true,
+                history: [
+                  {
+                    id: 'run-noai-1',
+                    status: 'success',
+                    at: '2026-12-20T09:00:00Z',
+                    durationMs: 1200,
+                    summary: 'Structured metrics captured.',
+                    model: 'gemini-3-8-flash',
+                  },
+                ],
+              },
+            ],
+          }),
+        ),
+      );
+      await flushMicrotasks();
+    });
+
+    const populatedText = collectText(harness.rootContainer);
+    assert.ok(populatedText.includes('Daily Digest'));
+    assert.doesNotMatch(
+      populatedText,
+      /Gemini 3\.8 Flash|Claude|GPT-6|Auto \(Server Default\)|analytical agent|Agents that run/i,
+      'Populated AgentRoutines with aiEnabled=false must not emit model names even in .srOnly text',
+    );
+
+    await act(async () => {
+      root?.render(
+        React.createElement(
+          MotionConfig,
+          { reducedMotion: 'always' },
+          React.createElement(AgentRoutines, {
+            locale: 'en',
+            aiEnabled: false,
+            routines: [],
+          }),
+        ),
+      );
+      await flushMicrotasks();
+    });
+
+    const emptyEnText = collectText(harness.rootContainer);
+    assert.doesNotMatch(
+      emptyEnText,
+      /Agents that run|analytical agent/i,
+      'Empty English AgentRoutines with aiEnabled=false must omit agent copy',
+    );
+  });
 });

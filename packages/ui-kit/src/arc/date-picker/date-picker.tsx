@@ -5,6 +5,11 @@ import type { CSSProperties, KeyboardEvent as ReactKeyboardEvent } from "react";
 import { createPortal } from "react-dom";
 import { Calendar, ChevronLeft, ChevronRight, Clock, X } from "lucide-react";
 import { Button } from "../button/button";
+import {
+  computeFloatingLayerStyle,
+  FLOATING_LAYER_ATTR,
+  resolveFloatingPortalContainer,
+} from "../lib/floating-portal";
 import { ScrollArea } from "../scroll-area/scroll-area";
 import {
   addDaysIso,
@@ -94,35 +99,32 @@ function chunkGridWeeks(cells: readonly CalendarGridCell[]): CalendarGridCell[][
   return weeks;
 }
 
-function computeFixedPopoverStyle(
-  trigger: HTMLElement | null,
-  align: "start" | "center" | "end",
-  preferredWidth: number,
-  preferredHeight: number,
-): CSSProperties | null {
-  if (!trigger || typeof window === "undefined") return null;
-  const rect = trigger.getBoundingClientRect();
-  const vw = window.innerWidth || 1024;
-  const vh = window.innerHeight || 768;
-  const panelWidth = Math.min(preferredWidth, Math.max(240, vw - 16));
-  let left = rect.left;
-  if (align === "end") {
-    left = rect.right - panelWidth;
-  } else if (align === "center") {
-    left = rect.left + rect.width / 2 - panelWidth / 2;
+function resolveGridTabStop(
+  grid: readonly CalendarGridCell[],
+  preferredIso: string,
+  minDate?: string,
+  maxDate?: string,
+): string | null {
+  if (
+    preferredIso &&
+    grid.some((c) => c.iso === preferredIso && !isDateDisabled(c.iso, minDate, maxDate))
+  ) {
+    return preferredIso;
   }
-  const clampedLeft = Math.max(8, Math.min(left, vw - panelWidth - 8));
-  const spaceBelow = vh - rect.bottom - 10;
-  const spaceAbove = rect.top - 10;
-  const openUp = spaceBelow < Math.min(preferredHeight, 260) && spaceAbove > spaceBelow;
-  return {
-    position: "fixed",
-    left: `${Math.round(clampedLeft)}px`,
-    maxWidth: `${Math.round(vw - 16)}px`,
-    ...(openUp
-      ? { bottom: `${Math.round(vh - rect.top + 6)}px`, top: "auto" }
-      : { top: `${Math.round(rect.bottom + 6)}px`, bottom: "auto" }),
-  };
+  const firstEnabledInMonth = grid.find(
+    (c) => c.inMonth && !isDateDisabled(c.iso, minDate, maxDate),
+  );
+  if (firstEnabledInMonth) return firstEnabledInMonth.iso;
+  const firstEnabledAny = grid.find((c) => !isDateDisabled(c.iso, minDate, maxDate));
+  return firstEnabledAny ? firstEnabledAny.iso : null;
+}
+
+function isNarrowViewport(): boolean {
+  if (typeof window === "undefined") return false;
+  if (window.innerWidth < 640) return true;
+  return Boolean(
+    typeof window.matchMedia === "function" && window.matchMedia("(pointer: coarse)").matches,
+  );
 }
 
 /**
@@ -212,18 +214,41 @@ export function DatePicker({
     (validSelectedDate || todayIso).slice(0, 7),
   );
   const [focusedDate, setFocusedDate] = useState<string>(() => validSelectedDate || todayIso);
+  const [portalContainer, setPortalContainer] = useState<HTMLElement | null>(null);
   const [floatingStyle, setFloatingStyle] = useState<CSSProperties | null>(null);
 
   const updatePosition = useCallback(() => {
-    setFloatingStyle(computeFixedPopoverStyle(triggerRef.current, align, 292, 340));
+    const container = resolveFloatingPortalContainer(triggerRef.current);
+    setPortalContainer(container);
+    const narrow = isNarrowViewport();
+    const measuredWidth = popoverRef.current?.offsetWidth || 0;
+    const preferredWidth = Math.max(narrow ? 330 : 266, measuredWidth);
+    setFloatingStyle(
+      computeFloatingLayerStyle({
+        trigger: triggerRef.current,
+        portalContainer: container,
+        align,
+        preferredWidth,
+        preferredHeight: narrow ? 410 : 340,
+        minWidth: 240,
+        gap: 6,
+      }),
+    );
   }, [align]);
 
   useIsoLayoutEffect(() => {
     if (!open) return;
     updatePosition();
+    const rafId =
+      typeof window !== "undefined" && typeof window.requestAnimationFrame === "function"
+        ? window.requestAnimationFrame(updatePosition)
+        : 0;
     window.addEventListener("resize", updatePosition);
     window.addEventListener("scroll", updatePosition, true);
     return () => {
+      if (rafId && typeof window.cancelAnimationFrame === "function") {
+        window.cancelAnimationFrame(rafId);
+      }
       window.removeEventListener("resize", updatePosition);
       window.removeEventListener("scroll", updatePosition, true);
     };
@@ -247,10 +272,10 @@ export function DatePicker({
       }
     };
     document.addEventListener("pointerdown", onPointerDown);
-    document.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("keydown", onKeyDown, true);
     return () => {
       document.removeEventListener("pointerdown", onPointerDown);
-      document.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("keydown", onKeyDown, true);
     };
   }, [open]);
 
@@ -302,8 +327,22 @@ export function DatePicker({
 
   const grid = useMemo(() => buildMonthGrid(viewMonth, weekStartsOn), [viewMonth, weekStartsOn]);
   const weeks = useMemo(() => chunkGridWeeks(grid), [grid]);
+  const tabStopIso = useMemo(
+    () => resolveGridTabStop(grid, focusedDate, minDate, maxDate),
+    [grid, focusedDate, minDate, maxDate],
+  );
   const weekdays = useMemo(() => getWeekdays(isZh, weekStartsOn), [isZh, weekStartsOn]);
   const resolvedPlaceholder = placeholder ?? (isZh ? "选择日期" : "Select date");
+
+  const shiftViewMonth = (delta: number) => {
+    const nextMonth = shiftMonthIso(viewMonth, delta);
+    setViewMonth(nextMonth);
+    const nextGrid = buildMonthGrid(nextMonth, weekStartsOn);
+    const nextFocus = resolveGridTabStop(nextGrid, "", minDate, maxDate);
+    if (nextFocus) {
+      setFocusedDate(nextFocus);
+    }
+  };
 
   const popoverNode = open ? (
     <div
@@ -311,6 +350,7 @@ export function DatePicker({
       className={styles.popover}
       style={floatingStyle ?? undefined}
       data-align={align}
+      {...{ [FLOATING_LAYER_ATTR]: "true" }}
     >
       <div className={styles.calendarPanel} role="dialog" aria-label={resolvedPlaceholder}>
         <div className={styles.calHeader}>
@@ -318,7 +358,7 @@ export function DatePicker({
             type="button"
             className={styles.navBtn}
             aria-label={isZh ? "上个月" : "Previous month"}
-            onClick={() => setViewMonth((m) => shiftMonthIso(m, -1))}
+            onClick={() => shiftViewMonth(-1)}
           >
             <ChevronLeft size={15} strokeWidth={1.75} aria-hidden="true" />
           </button>
@@ -327,7 +367,7 @@ export function DatePicker({
             type="button"
             className={styles.navBtn}
             aria-label={isZh ? "下个月" : "Next month"}
-            onClick={() => setViewMonth((m) => shiftMonthIso(m, 1))}
+            onClick={() => shiftViewMonth(1)}
           >
             <ChevronRight size={15} strokeWidth={1.75} aria-hidden="true" />
           </button>
@@ -353,14 +393,14 @@ export function DatePicker({
                 const cellDisabled = isDateDisabled(cell.iso, minDate, maxDate);
                 const selected = cell.iso === validSelectedDate;
                 const isToday = cell.iso === todayIso;
-                const isFocusTarget = cell.iso === focusedDate;
+                const isTabStop = !cellDisabled && cell.iso === tabStopIso;
                 return (
                   <div key={cell.iso} role="gridcell" className={styles.dayCell}>
                     <button
                       type="button"
                       className={styles.dayBtn}
                       disabled={cellDisabled}
-                      tabIndex={isFocusTarget ? 0 : -1}
+                      tabIndex={isTabStop ? 0 : -1}
                       aria-pressed={selected}
                       aria-label={cell.iso}
                       data-outside={!cell.inMonth ? "true" : undefined}
@@ -465,8 +505,11 @@ export function DatePicker({
           </button>
         ) : null}
 
-        {popoverNode && typeof document !== "undefined" && document.body
-          ? createPortal(popoverNode, document.body)
+        {popoverNode && typeof document !== "undefined"
+          ? (() => {
+              const target = portalContainer ?? resolveFloatingPortalContainer(triggerRef.current);
+              return target ? createPortal(popoverNode, target) : popoverNode;
+            })()
           : popoverNode}
       </div>
 
@@ -530,23 +573,44 @@ export function DateTimePicker({
     (parsed?.date || todayIso).slice(0, 7),
   );
   const [draftDate, setDraftDate] = useState<string>(() => parsed?.date || todayIso);
+  const [focusedDate, setFocusedDate] = useState<string>(() => parsed?.date || todayIso);
   const [draftHour, setDraftHour] = useState<number>(() => parsed?.hour ?? 18);
   const [draftMinute, setDraftMinute] = useState<number>(() => parsed?.minute ?? 0);
+  const [portalContainer, setPortalContainer] = useState<HTMLElement | null>(null);
   const [floatingStyle, setFloatingStyle] = useState<CSSProperties | null>(null);
 
   const updatePosition = useCallback(() => {
-    const isNarrow = typeof window !== "undefined" && window.innerWidth < 640;
+    const container = resolveFloatingPortalContainer(triggerRef.current);
+    setPortalContainer(container);
+    const narrow = isNarrowViewport();
+    const measuredWidth = popoverRef.current?.offsetWidth || 0;
+    const preferredWidth = Math.max(narrow ? 332 : 392, measuredWidth);
     setFloatingStyle(
-      computeFixedPopoverStyle(triggerRef.current, align, isNarrow ? 332 : 400, isNarrow ? 460 : 340),
+      computeFloatingLayerStyle({
+        trigger: triggerRef.current,
+        portalContainer: container,
+        align,
+        preferredWidth,
+        preferredHeight: narrow ? 490 : 340,
+        minWidth: 240,
+        gap: 6,
+      }),
     );
   }, [align]);
 
   useIsoLayoutEffect(() => {
     if (!open) return;
     updatePosition();
+    const rafId =
+      typeof window !== "undefined" && typeof window.requestAnimationFrame === "function"
+        ? window.requestAnimationFrame(updatePosition)
+        : 0;
     window.addEventListener("resize", updatePosition);
     window.addEventListener("scroll", updatePosition, true);
     return () => {
+      if (rafId && typeof window.cancelAnimationFrame === "function") {
+        window.cancelAnimationFrame(rafId);
+      }
       window.removeEventListener("resize", updatePosition);
       window.removeEventListener("scroll", updatePosition, true);
     };
@@ -570,10 +634,10 @@ export function DateTimePicker({
       }
     };
     document.addEventListener("pointerdown", onPointerDown);
-    document.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("keydown", onKeyDown, true);
     return () => {
       document.removeEventListener("pointerdown", onPointerDown);
-      document.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("keydown", onKeyDown, true);
     };
   }, [open]);
 
@@ -604,6 +668,7 @@ export function DateTimePicker({
     if (nextOpen) {
       const nextDate = parsed?.date || todayIso;
       setDraftDate(nextDate);
+      setFocusedDate(nextDate);
       setDraftHour(parsed?.hour ?? 18);
       setDraftMinute(parsed?.minute ?? 0);
       setViewMonth(nextDate.slice(0, 7));
@@ -622,7 +687,7 @@ export function DateTimePicker({
     else return;
 
     event.preventDefault();
-    const base = isValidIsoDate(draftDate) ? draftDate : todayIso;
+    const base = isValidIsoDate(focusedDate) ? focusedDate : draftDate || todayIso;
     const nextIso =
       deltaMonths !== 0
         ? `${shiftMonthIso(base.slice(0, 7), deltaMonths)}-${base.slice(8, 10)}`
@@ -630,9 +695,7 @@ export function DateTimePicker({
     const resolvedIso = isValidIsoDate(nextIso)
       ? nextIso
       : `${shiftMonthIso(base.slice(0, 7), deltaMonths)}-01`;
-    if (!isDateDisabled(resolvedIso, minDate, maxDate)) {
-      setDraftDate(resolvedIso);
-    }
+    setFocusedDate(resolvedIso);
     setViewMonth(resolvedIso.slice(0, 7));
     requestAnimationFrame(() => {
       popoverRef.current
@@ -671,9 +734,23 @@ export function DateTimePicker({
 
   const grid = useMemo(() => buildMonthGrid(viewMonth, weekStartsOn), [viewMonth, weekStartsOn]);
   const weeks = useMemo(() => chunkGridWeeks(grid), [grid]);
+  const tabStopIso = useMemo(
+    () => resolveGridTabStop(grid, focusedDate, minDate, maxDate),
+    [grid, focusedDate, minDate, maxDate],
+  );
   const weekdays = useMemo(() => getWeekdays(isZh, weekStartsOn), [isZh, weekStartsOn]);
   const resolvedPlaceholder = placeholder ?? (isZh ? "选择日期与时间" : "Select date & time");
   const displayValue = parsed ? formatDateTimeDisplay(currentValue, true) : "";
+
+  const shiftViewMonth = (delta: number) => {
+    const nextMonth = shiftMonthIso(viewMonth, delta);
+    setViewMonth(nextMonth);
+    const nextGrid = buildMonthGrid(nextMonth, weekStartsOn);
+    const nextFocus = resolveGridTabStop(nextGrid, "", minDate, maxDate);
+    if (nextFocus) {
+      setFocusedDate(nextFocus);
+    }
+  };
 
   const applyDraft = () => {
     if (!isValidIsoDate(draftDate) || isDateDisabled(draftDate, minDate, maxDate)) return;
@@ -688,6 +765,7 @@ export function DateTimePicker({
       className={styles.popover}
       style={floatingStyle ?? undefined}
       data-align={align}
+      {...{ [FLOATING_LAYER_ATTR]: "true" }}
     >
       <div className={styles.dateTimeBody} role="dialog" aria-label={resolvedPlaceholder}>
         <div className={styles.dateTimeSplit}>
@@ -697,7 +775,7 @@ export function DateTimePicker({
                 type="button"
                 className={styles.navBtn}
                 aria-label={isZh ? "上个月" : "Previous month"}
-                onClick={() => setViewMonth((m) => shiftMonthIso(m, -1))}
+                onClick={() => shiftViewMonth(-1)}
               >
                 <ChevronLeft size={15} strokeWidth={1.75} aria-hidden="true" />
               </button>
@@ -706,7 +784,7 @@ export function DateTimePicker({
                 type="button"
                 className={styles.navBtn}
                 aria-label={isZh ? "下个月" : "Next month"}
-                onClick={() => setViewMonth((m) => shiftMonthIso(m, 1))}
+                onClick={() => shiftViewMonth(1)}
               >
                 <ChevronRight size={15} strokeWidth={1.75} aria-hidden="true" />
               </button>
@@ -732,20 +810,25 @@ export function DateTimePicker({
                     const cellDisabled = isDateDisabled(cell.iso, minDate, maxDate);
                     const selected = cell.iso === draftDate;
                     const isToday = cell.iso === todayIso;
+                    const isTabStop = !cellDisabled && cell.iso === tabStopIso;
                     return (
                       <div key={cell.iso} role="gridcell" className={styles.dayCell}>
                         <button
                           type="button"
                           className={styles.dayBtn}
                           disabled={cellDisabled}
-                          tabIndex={selected ? 0 : -1}
+                          tabIndex={isTabStop ? 0 : -1}
                           aria-pressed={selected}
                           aria-label={cell.iso}
                           data-outside={!cell.inMonth ? "true" : undefined}
                           data-selected={selected ? "true" : undefined}
                           data-today={isToday ? "true" : undefined}
                           data-date={cell.iso}
-                          onClick={() => setDraftDate(cell.iso)}
+                          onFocus={() => setFocusedDate(cell.iso)}
+                          onClick={() => {
+                            setDraftDate(cell.iso);
+                            setFocusedDate(cell.iso);
+                          }}
                         >
                           {cell.day}
                         </button>
@@ -837,6 +920,7 @@ export function DateTimePicker({
               const nextHour = now.getHours();
               const nextMinute = Math.floor(now.getMinutes() / safeStep) * safeStep;
               setDraftDate(nextDate);
+              setFocusedDate(nextDate);
               setDraftHour(nextHour);
               setDraftMinute(nextMinute);
               setViewMonth(nextDate.slice(0, 7));
@@ -923,8 +1007,11 @@ export function DateTimePicker({
           </button>
         ) : null}
 
-        {popoverNode && typeof document !== "undefined" && document.body
-          ? createPortal(popoverNode, document.body)
+        {popoverNode && typeof document !== "undefined"
+          ? (() => {
+              const target = portalContainer ?? resolveFloatingPortalContainer(triggerRef.current);
+              return target ? createPortal(popoverNode, target) : popoverNode;
+            })()
           : popoverNode}
       </div>
 

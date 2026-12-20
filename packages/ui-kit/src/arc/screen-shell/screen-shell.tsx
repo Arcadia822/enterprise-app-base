@@ -1091,24 +1091,37 @@ function HeaderBar({ header, isZh, isPhone, panelToggle }: { header: ScreenShell
 
   useEffect(() => {
     if (!overflowOpen) return;
+    const nestedOverlaySelector =
+      '[data-arc-floating-layer="true"], [data-radix-popper-content-wrapper], [role="dialog"], [role="alertdialog"], [role="listbox"], [role="menu"]';
+    const openOverlaySelector =
+      '[data-arc-floating-layer="true"], [data-radix-popper-content-wrapper], [data-state="open"][role="dialog"], [data-state="open"][role="alertdialog"], [role="listbox"], [role="menu"]';
     const onPointerDown = (event: PointerEvent) => {
-      if (!overflowWrapRef.current?.contains(event.target as Node)) {
-        setOverflowOpen(false);
+      const target = event.target as Node | null;
+      if (overflowWrapRef.current?.contains(target)) {
+        return;
       }
+      const targetEl = target instanceof Element ? target : (target?.parentElement ?? null);
+      if (targetEl && typeof targetEl.closest === "function" && targetEl.closest(nestedOverlaySelector)) {
+        return;
+      }
+      setOverflowOpen(false);
     };
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        event.stopPropagation();
-        setOverflowOpen(false);
-        overflowBtnRef.current?.focus({ preventScroll: true });
+      if (event.key !== "Escape") return;
+      if (event.defaultPrevented) return;
+      if (document.querySelector(openOverlaySelector)) {
+        return;
       }
+      event.preventDefault();
+      event.stopPropagation();
+      setOverflowOpen(false);
+      overflowBtnRef.current?.focus({ preventScroll: true });
     };
     document.addEventListener("pointerdown", onPointerDown);
-    document.addEventListener("keydown", onKeyDown, true);
+    document.addEventListener("keydown", onKeyDown, false);
     return () => {
       document.removeEventListener("pointerdown", onPointerDown);
-      document.removeEventListener("keydown", onKeyDown, true);
+      document.removeEventListener("keydown", onKeyDown, false);
     };
   }, [overflowOpen]);
 
@@ -1190,7 +1203,9 @@ function HeaderBar({ header, isZh, isPhone, panelToggle }: { header: ScreenShell
                       if (
                         target &&
                         typeof target.closest === "function" &&
-                        target.closest("[aria-haspopup], [role='dialog'], [role='listbox']")
+                        target.closest(
+                          "[aria-haspopup], [role='dialog'], [role='alertdialog'], [role='listbox'], [role='menu'], [data-arc-floating-layer='true'], [data-radix-popper-content-wrapper]",
+                        )
                       ) {
                         return;
                       }
