@@ -864,11 +864,27 @@ export function validateBiDomainPlugin(
       message: 'brand must be an object',
     });
   } else {
-    if (!isNonEmptyString(plugin.brand.name)) {
+    if (typeof plugin.brand.name === 'string') {
+      if (!isNonEmptyString(plugin.brand.name)) {
+        issues.push({
+          code: 'PLUGIN_INVALID_BRAND_NAME',
+          path: 'brand.name',
+          message: 'brand.name must be a non-empty string or { zh, en } object',
+        });
+      }
+    } else if (isObjectRecord(plugin.brand.name)) {
+      if (!isNonEmptyString(plugin.brand.name.zh) || !isNonEmptyString(plugin.brand.name.en)) {
+        issues.push({
+          code: 'PLUGIN_INVALID_BRAND_NAME',
+          path: 'brand.name',
+          message: 'brand.name object must provide non-empty zh and en strings',
+        });
+      }
+    } else {
       issues.push({
         code: 'PLUGIN_INVALID_BRAND_NAME',
         path: 'brand.name',
-        message: 'brand.name must be a non-empty string',
+        message: 'brand.name must be a non-empty string or { zh, en } object',
       });
     }
     if (!isNonEmptyString(plugin.brand.shortName)) {

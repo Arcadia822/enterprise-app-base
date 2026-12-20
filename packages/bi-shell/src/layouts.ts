@@ -3,6 +3,7 @@ export {
   StandardDataTablePageLayout,
   type DataTableDisplayConfig,
   type DataTableSearchConfig,
+  type MobileCardRenderContext,
   type StandardDataTablePageLayoutProps as DataTablePageLayoutProps,
   type StandardDataTablePageLayoutProps,
 } from './components/workbench/StandardDataTablePageLayout.tsx';

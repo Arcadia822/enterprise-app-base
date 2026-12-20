@@ -142,6 +142,8 @@ export interface AppSidebarFooterCollapsedProps {
   readonly locale: Locale;
   readonly onOpenSettings: (section?: SettingsSectionId) => void;
   readonly supportsMcpWrite?: boolean;
+  /** Enable AI/Agent access entry & dialog. Set false for zero-residue no-AI applications. Default true. */
+  readonly aiEnabled?: boolean;
 }
 
 export function AppSidebarFooterCollapsed({
@@ -149,6 +151,7 @@ export function AppSidebarFooterCollapsed({
   locale,
   onOpenSettings,
   supportsMcpWrite = true,
+  aiEnabled = true,
 }: AppSidebarFooterCollapsedProps) {
   const [agentOpen, setAgentOpen] = useState(false);
   const isZh = locale === 'zh';
@@ -157,16 +160,18 @@ export function AppSidebarFooterCollapsed({
 
   return (
     <div className={styles.collapsedWrap}>
-      <button
-        type="button"
-        className={styles.gearBtn}
-        onClick={() => setAgentOpen(true)}
-        aria-label={agentLabel}
-        title={agentLabel}
-        data-agent-access-banner=""
-      >
-        <Bot size={16} strokeWidth={1.75} aria-hidden="true" />
-      </button>
+      {aiEnabled ? (
+        <button
+          type="button"
+          className={styles.gearBtn}
+          onClick={() => setAgentOpen(true)}
+          aria-label={agentLabel}
+          title={agentLabel}
+          data-agent-access-banner=""
+        >
+          <Bot size={16} strokeWidth={1.75} aria-hidden="true" />
+        </button>
+      ) : null}
       <button
         type="button"
         className={styles.gearBtn}
@@ -177,13 +182,15 @@ export function AppSidebarFooterCollapsed({
       >
         <Settings size={16} strokeWidth={1.75} aria-hidden="true" />
       </button>
-      <AgentAccessDialog
-        open={agentOpen}
-        onOpenChange={setAgentOpen}
-        locale={locale}
-        brandName={brandName}
-        supportsWriteScope={supportsMcpWrite}
-      />
+      {aiEnabled ? (
+        <AgentAccessDialog
+          open={agentOpen}
+          onOpenChange={setAgentOpen}
+          locale={locale}
+          brandName={brandName}
+          supportsWriteScope={supportsMcpWrite}
+        />
+      ) : null}
     </div>
   );
 }
@@ -205,6 +212,8 @@ export interface AppSidebarFooterProps {
   readonly statusPageUrl?: string | null;
   readonly onOpenStatus?: () => void;
   readonly supportsMcpWrite?: boolean;
+  /** Enable AI/Agent access entry & dialog. Set false for zero-residue no-AI applications. Default true. */
+  readonly aiEnabled?: boolean;
 }
 
 export function AppSidebarFooter({
@@ -224,6 +233,7 @@ export function AppSidebarFooter({
   statusPageUrl,
   onOpenStatus,
   supportsMcpWrite = true,
+  aiEnabled = true,
 }: AppSidebarFooterProps) {
   const [menuOpen, setMenuOpen] = useState(false);
   const [langMenuOpen, setLangMenuOpen] = useState(false);
@@ -255,16 +265,18 @@ export function AppSidebarFooter({
 
   return (
     <div className={styles.footerStack}>
-      <button
-        type="button"
-        className={styles.agentBanner}
-        onClick={() => setAgentOpen(true)}
-        data-agent-access-banner=""
-      >
-        <Bot size={14} strokeWidth={1.75} className={styles.agentBannerIcon} aria-hidden="true" />
-        <span className={styles.agentBannerTitle}>{bannerTitle}</span>
-        <ArrowUpRight size={14} strokeWidth={1.75} className={styles.agentBannerChevron} aria-hidden="true" />
-      </button>
+      {aiEnabled ? (
+        <button
+          type="button"
+          className={styles.agentBanner}
+          onClick={() => setAgentOpen(true)}
+          data-agent-access-banner=""
+        >
+          <Bot size={14} strokeWidth={1.75} className={styles.agentBannerIcon} aria-hidden="true" />
+          <span className={styles.agentBannerTitle}>{bannerTitle}</span>
+          <ArrowUpRight size={14} strokeWidth={1.75} className={styles.agentBannerChevron} aria-hidden="true" />
+        </button>
+      ) : null}
 
       <div className={styles.footerRow}>
         <Popover
@@ -507,13 +519,15 @@ export function AppSidebarFooter({
         </button>
       </div>
 
-      <AgentAccessDialog
-        open={agentOpen}
-        onOpenChange={setAgentOpen}
-        locale={locale}
-        brandName={brandName}
-        supportsWriteScope={supportsMcpWrite}
-      />
+      {aiEnabled ? (
+        <AgentAccessDialog
+          open={agentOpen}
+          onOpenChange={setAgentOpen}
+          locale={locale}
+          brandName={brandName}
+          supportsWriteScope={supportsMcpWrite}
+        />
+      ) : null}
     </div>
   );
 }

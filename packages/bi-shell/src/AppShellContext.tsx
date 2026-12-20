@@ -18,6 +18,7 @@ import type {
   BiDomainPlugin,
   BiShellRuntimeContext,
   DomainShellConfig,
+  DomainShellNotificationsConfig,
 } from '@local-bi/contracts';
 import { TimezoneProvider } from '@local-bi/ui-kit/arc/localized-timestamp';
 import {
@@ -64,6 +65,10 @@ export interface AppShellHeaderConfig {
   readonly meta?: ReactNode;
   /** Optional right-aligned page actions rendered in the AppShell header before shell controls. */
   readonly actions?: ReactNode;
+  /** Optional secondary actions that stay inline on desktop and overflow into a `...` menu on phone (<640px). */
+  readonly secondaryActions?: ReactNode;
+  /** Optional page-scoped in-app notification inbox bell config overriding shell.notifications. */
+  readonly notifications?: DomainShellNotificationsConfig | null;
   /** Optional explicit override for the AppShell header bottom divider (default false; true for inbox). */
   readonly divider?: boolean;
   /** Optional explicit override promoting the AppShell content region to full-bleed (padding: 0, height: 100%). */
@@ -104,6 +109,8 @@ export function mergeAppShellHeaderConfigs(
     breadcrumbAriaLabel?: string;
     meta?: ReactNode;
     actions?: ReactNode;
+    secondaryActions?: ReactNode;
+    notifications?: DomainShellNotificationsConfig | null;
     divider?: boolean;
     fullBleed?: boolean;
   } = {};
@@ -118,6 +125,8 @@ export function mergeAppShellHeaderConfigs(
     }
     if (config.meta !== undefined) merged.meta = config.meta;
     if (config.actions !== undefined) merged.actions = config.actions;
+    if (config.secondaryActions !== undefined) merged.secondaryActions = config.secondaryActions;
+    if (config.notifications !== undefined) merged.notifications = config.notifications;
     if (config.divider !== undefined) merged.divider = config.divider;
     if (config.fullBleed !== undefined) merged.fullBleed = config.fullBleed;
   }
@@ -189,6 +198,8 @@ function areHeaderConfigsEqual(
     a.breadcrumbAriaLabel === b.breadcrumbAriaLabel &&
     areReactNodesStructurallyEqual(a.meta, b.meta) &&
     areReactNodesStructurallyEqual(a.actions, b.actions) &&
+    areReactNodesStructurallyEqual(a.secondaryActions, b.secondaryActions) &&
+    Object.is(a.notifications, b.notifications) &&
     a.divider === b.divider &&
     a.fullBleed === b.fullBleed &&
     a.priority === b.priority &&
@@ -711,6 +722,12 @@ export function useAppShellHeader(config: AppShellHeaderConfig | null): void {
           actions: stabilizeReactNodeCallbacks(
             config.actions,
             'actions',
+            nextNodeFns,
+            getStableNodeFn,
+          ),
+          secondaryActions: stabilizeReactNodeCallbacks(
+            config.secondaryActions,
+            'secondaryActions',
             nextNodeFns,
             getStableNodeFn,
           ),

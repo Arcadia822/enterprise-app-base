@@ -5,14 +5,15 @@ import { join } from 'node:path';
 import { describe, test } from 'node:test';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import type {
-  BiDomainPlugin,
-  BiShellRuntimeContext,
-  CerbosPrincipal,
-  DeviceAuthorizationResponse,
-  DeviceTokenResponse,
-  DomainSqlExecutor,
-  EffectivePermissionsResponse,
+import {
+  resolveBrandName,
+  type BiDomainPlugin,
+  type BiShellRuntimeContext,
+  type CerbosPrincipal,
+  type DeviceAuthorizationResponse,
+  type DeviceTokenResponse,
+  type DomainSqlExecutor,
+  type EffectivePermissionsResponse,
 } from '@local-bi/contracts';
 import {
   ENTITY_TRIPLES_TABLE,
@@ -318,7 +319,7 @@ describe('CBI-121: Upgraded starter domain template (@local-bi/app-shell + Writa
         runtime: createRuntimeContext(templateWebPlugin, { authPhase: 'unauthenticated' }),
       }),
     );
-    assert.equal(loginHtml.includes(templateWebPlugin.brand.name), true);
+    assert.equal(loginHtml.includes(resolveBrandName(templateWebPlugin.brand.name, 'zh')), true);
     assert.equal(loginHtml.toLowerCase().includes(LEGACY_DOMAIN_TOKEN), false);
 
     const authOverviewHtml = renderToStaticMarkup(

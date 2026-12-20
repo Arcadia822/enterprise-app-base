@@ -228,6 +228,30 @@
   white-space: nowrap;
 }
 
+.mobileSummaryCard {
+  display: none;
+  padding: var(--space-3) var(--shell-pad-x, 12px) 0;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.stickyFooter {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-2);
+  width: 100%;
+  max-width: 100%;
+  box-sizing: border-box;
+  overflow-x: clip;
+  padding: var(--space-3) var(--shell-pad-x, 20px) calc(var(--space-3) + env(safe-area-inset-bottom, 0px));
+  border-top: 1px solid var(--border-subtle);
+  background: var(--surface);
+  z-index: 4;
+}
+
 @media (max-width: 960px) {
   .body {
     grid-template-columns: 1fr;
@@ -236,5 +260,21 @@
   .propertiesRail {
     border-left: 0;
     border-top: 1px solid var(--border-subtle);
+  }
+}
+
+@media (max-width: 639px) {
+  .mobileSummaryCard {
+    display: block;
+  }
+
+  .stickyFooter {
+    justify-content: stretch;
+    padding: var(--space-2) var(--shell-pad-x, 12px) calc(var(--space-2) + env(safe-area-inset-bottom, 0px));
+  }
+
+  .stickyFooter > button {
+    min-height: 44px;
+    flex: 1 1 auto;
   }
 }

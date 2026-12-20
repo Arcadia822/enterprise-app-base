@@ -48,6 +48,10 @@ export interface EntityDetailPageLayoutProps {
   readonly properties?: readonly EntityPropertyItem[];
   /** Optional additional or custom content rendered in the right rail. */
   readonly propertiesRailExtra?: ReactNode;
+  /** Optional mobile (<640px) top summary card rendered above the detail body on narrow screens. */
+  readonly mobileSummaryCard?: ReactNode;
+  /** Optional sticky bottom action bar pinned outside the scrollable body for single-thumb mobile actions. */
+  readonly stickyFooterActions?: ReactNode;
   /**
    * When true, `breadcrumbs`, `onBack`, and `actions` are hoisted into the enclosing AppShell
    * single-line header (set automatically by `@local-bi/app-shell/layouts`). When false/omitted
@@ -74,6 +78,8 @@ export function EntityDetailPageLayout({
   propertiesAriaLabel,
   properties,
   propertiesRailExtra,
+  mobileSummaryCard,
+  stickyFooterActions,
   headerHoisted = false,
   className,
   testId,
@@ -159,6 +165,14 @@ export function EntityDetailPageLayout({
       <ScrollArea axis="vertical" className={styles.scrollWrap}>
         <div className={styles.scrollInner}>
           {banners ? <div className={styles.banners}>{banners}</div> : null}
+          {mobileSummaryCard ? (
+            <div
+              className={styles.mobileSummaryCard}
+              data-testid="entity-detail-mobile-summary"
+            >
+              {mobileSummaryCard}
+            </div>
+          ) : null}
 
           <div className={styles.body}>
             <div className={styles.mainColumn} data-testid="entity-detail-main">
@@ -200,6 +214,15 @@ export function EntityDetailPageLayout({
           </div>
         </div>
       </ScrollArea>
+
+      {stickyFooterActions ? (
+        <div
+          className={styles.stickyFooter}
+          data-testid="entity-detail-sticky-footer"
+        >
+          {stickyFooterActions}
+        </div>
+      ) : null}
     </div>
   );
 }

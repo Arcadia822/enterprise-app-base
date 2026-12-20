@@ -363,19 +363,84 @@ button.search { cursor: pointer; }
   .headerRow { padding-left: 12px; }
 }
 
-/* Phone widths: the page goes edge to edge and the trail keeps only the current page. */
-@container screen-shell (max-width: 599px) {
+.overflowWrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.overflowPopover {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: var(--z-popover, 60);
+  padding: 6px;
+  min-width: 176px;
+  max-width: min(260px, calc(100vw - 16px));
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--surface-raised);
+  color: var(--foreground);
+  box-shadow: var(--shadow-floating);
+}
+
+.overflowMenu {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.overflowItem {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-width: 0;
+}
+
+.overflowItem > * {
+  width: 100%;
+  justify-content: flex-start;
+  min-height: 40px;
+}
+
+.mobileBottomNav {
+  display: none;
+  flex: none;
+  align-items: center;
+  justify-content: space-around;
+  gap: 4px;
+  min-height: 56px;
+  width: 100%;
+  max-width: 100%;
+  box-sizing: border-box;
+  overflow-x: clip;
+  padding: 4px 8px calc(4px + env(safe-area-inset-bottom, 0px));
+  border-top: 1px solid var(--border-subtle);
+  background: var(--ss-main);
+}
+
+/* Phone widths (<640px): edge to edge, guaranteed visible title, touch-friendly >=44px targets, 0px horizontal overflow. */
+@container screen-shell (max-width: 639px) {
   .root { --shell-pad-x: 12px; }
   .root[data-variant="inset"] .body { padding: 0; }
   .root[data-variant="inset"] .main { border: 0; border-radius: 0; box-shadow: none; }
   .root[data-variant="inset"] .main::before,
   .root[data-variant="inset"] .main::after { border: 0; border-radius: 0; box-shadow: none; }
-  .headerRow { height: 48px; padding-right: 8px; }
+  .headerRow { height: 52px; padding: 0 8px 0 6px; gap: 4px; overflow-x: clip; }
+  .crumbs { min-width: 64px; flex: 1 1 auto; }
+  .title { min-width: 48px; }
+  .headerActions { max-width: 52%; gap: 4px; flex-shrink: 0; }
+  .menuButton, .backButton, .overflowBtn { min-width: 44px; min-height: 44px; width: 44px; height: 44px; margin-left: 0; }
   .crumb { display: none; }
   .meta { display: none; }
   .content { padding: 0 var(--shell-pad-x) var(--space-6); }
   .static { padding: 0 var(--shell-pad-x) var(--space-6); }
+  .mobileBottomNav { display: flex; }
   .root[data-variant] .panel[data-sheet] { top: 0; right: 0; bottom: 0; width: 100%; border: 0; border-radius: 0; box-shadow: none; }
+}
+
+.root[data-size="phone"] .mobileBottomNav {
+  display: flex;
 }
 
 /* Touch: rows, the search field and icon buttons grow to a 40px-44px target. */

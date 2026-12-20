@@ -11,6 +11,7 @@ export * from './routing/route-state.ts';
 export * from './favorites/favorites-store.ts';
 export * from './preferences/appearance-manager.ts';
 export * from './components/AgentAccessDialog.tsx';
+export * from './components/NotificationInboxBell.tsx';
 export * from './components/SettingsModal.tsx';
 export * from './components/AppSidebarFooter.tsx';
 export * from './pages/LoginPage.tsx';

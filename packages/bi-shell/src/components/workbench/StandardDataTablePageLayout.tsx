@@ -1,4 +1,4 @@
-import { isValidElement, useMemo, useRef, useState, type ReactNode } from 'react';
+import { isValidElement, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import type { Locale } from '@local-bi/contracts';
 import {
   evaluateFilterConditions,
@@ -8,6 +8,7 @@ import {
   type FilterFieldDef,
 } from '@local-bi/ui-kit/filters';
 import { Button } from '@local-bi/ui-kit/arc/button/button.tsx';
+import { Dialog, DialogContent } from '@local-bi/ui-kit/arc/dialog/dialog.tsx';
 import { EmptyState } from '@local-bi/ui-kit/arc/empty-state/empty-state.tsx';
 import {
   DataTablePageLayout as UiKitDataTablePageLayout,
@@ -15,9 +16,10 @@ import {
   type DataTableDensity,
   type DataTablePageLayoutProps as UiKitDataTablePageLayoutProps,
 } from '@local-bi/ui-kit/arc/page-layouts';
-import type { SavedViewTabsProps } from '@local-bi/ui-kit/arc/saved-view-tabs';
+import { SavedViewTabs, type SavedViewTabsProps } from '@local-bi/ui-kit/arc/saved-view-tabs';
+import { ScrollArea } from '@local-bi/ui-kit/arc/scroll-area';
 import type { SortState } from '@local-bi/ui-kit/arc/sortable-data-table/sortable-data-table.tsx';
-import { Table2 } from 'lucide-react';
+import { Search, SlidersHorizontal, Table2, X } from 'lucide-react';
 import {
   useAppShellHeader,
   useOptionalAppShell,
@@ -36,6 +38,7 @@ import {
   type FilterBarLabels,
   type FilterBarSaveViewConfig,
 } from './FilterBar.tsx';
+import mobileStyles from './StandardDataTablePageLayout.module.css';
 
 export interface DataTableSearchConfig<T extends Record<string, unknown>> {
   /** Controlled search string (omit for uncontrolled local search). */
@@ -65,6 +68,49 @@ export interface DataTableDisplayConfig {
   readonly viewTypeSettings?: DisplayViewTypeSettingsConfig;
   readonly labels?: Partial<DisplayMenuLabels>;
   readonly onReset?: () => void;
+}
+
+export interface MobileCardRenderContext {
+  readonly index: number;
+  readonly rowId: string;
+  readonly selected: boolean;
+  readonly onToggleSelect?: () => void;
+}
+
+function useIsMobileViewport(breakpointPx: number): boolean {
+  const [isMobile, setIsMobile] = useState<boolean>(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+      return false;
+    }
+    return window.matchMedia(`(max-width: ${breakpointPx - 1}px)`).matches;
+  });
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+      return;
+    }
+    const mq = window.matchMedia(`(max-width: ${breakpointPx - 1}px)`);
+    const update = () => setIsMobile(mq.matches);
+    update();
+    if (typeof mq.addEventListener === 'function') {
+      mq.addEventListener('change', update);
+      return () => mq.removeEventListener('change', update);
+    }
+    mq.addListener(update);
+    return () => mq.removeListener(update);
+  }, [breakpointPx]);
+
+  return isMobile;
+}
+
+function resolveRowId<T extends Record<string, unknown>>(
+  row: T,
+  rowKey: keyof T | ((row: T) => string),
+  index: number,
+): string {
+  if (typeof rowKey === 'function') return rowKey(row);
+  const raw = row[rowKey];
+  return raw == null ? String(index) : String(raw);
 }
 
 export interface StandardDataTablePageLayoutProps<T extends Record<string, unknown>>
@@ -125,6 +171,20 @@ export interface StandardDataTablePageLayoutProps<T extends Record<string, unkno
   readonly locale?: Locale;
   /** Privacy mask override (inferred automatically from AppShellContext when omitted). */
   readonly privacyMask?: boolean;
+  /**
+   * Optional mobile (<640px) card renderer. When provided on narrow viewports, automatically renders
+   * a clean vertical card stream instead of the horizontal Bitable table and collapses multi-layer
+   * toolbars into a compact single-row search + filter drawer trigger.
+   */
+  readonly mobileCardRenderer?: (row: T, ctx: MobileCardRenderContext) => ReactNode;
+  /** Viewport width threshold in px below which `mobileCardRenderer` activates (default 640). */
+  readonly mobileBreakpoint?: number;
+  /** Gap between cards in mobile card stream (default 'md'). */
+  readonly mobileCardGap?: 'sm' | 'md';
+  /** Optional heading for the mobile filter/views drawer dialog. */
+  readonly mobileFiltersTitle?: string;
+  /** Optional override for forcing mobile card stream mode (useful for deterministic SSR/tests). */
+  readonly forceMobileMode?: boolean;
 }
 
 function isSavedViewTabsConfig(value: unknown): value is SavedViewTabsProps {
@@ -243,6 +303,11 @@ export function StandardDataTablePageLayout<T extends Record<string, unknown>>({
   fullBleed,
   locale: localeProp,
   privacyMask: privacyMaskProp,
+  mobileCardRenderer,
+  mobileBreakpoint = 640,
+  mobileCardGap = 'md',
+  mobileFiltersTitle,
+  forceMobileMode,
   emptyMessage,
   emptyState,
   filters,
@@ -257,6 +322,12 @@ export function StandardDataTablePageLayout<T extends Record<string, unknown>>({
   const locale: Locale = localeProp ?? appShell?.runtime.locale ?? 'zh';
   const privacyMask = privacyMaskProp ?? Boolean(appShell?.runtime.privacyMask);
   const isZh = locale === 'zh';
+
+  const detectedMobile = useIsMobileViewport(mobileBreakpoint);
+  const isMobileCardMode = Boolean(
+    mobileCardRenderer && (forceMobileMode !== undefined ? forceMobileMode : detectedMobile),
+  );
+  const [mobileFilterSheetOpen, setMobileFilterSheetOpen] = useState(false);
 
   const searchCfg = isSearchConfig<T>(search) ? search : null;
   const legacySearchNode = !searchCfg ? (search as ReactNode) : undefined;
@@ -659,21 +730,223 @@ export function StandardDataTablePageLayout<T extends Record<string, unknown>>({
     };
   }, [isZh, savedViews]);
 
+  const selectedKeySet = useMemo(
+    () => new Set(rest.selectedKeys ?? rest.defaultSelectedKeys ?? []),
+    [rest.defaultSelectedKeys, rest.selectedKeys],
+  );
+
+  const hasDrawerTools = Boolean(
+    savedViews ||
+      (filterFields && filterFields.length > 0) ||
+      primary ||
+      tabs ||
+      filterBarCustom ||
+      displayMenuNode ||
+      actions,
+  );
+
+  const activeMobileFilterCount = activeConditions.length;
+
+  const mobileCompactToolbar = isMobileCardMode ? (
+    <>
+      <div
+        className={mobileStyles.mobileToolbar}
+        data-testid="data-table-mobile-toolbar"
+      >
+        {searchCfg ? (
+          <div className={mobileStyles.mobileSearchWrap}>
+            <Search
+              size={15}
+              strokeWidth={1.75}
+              className={mobileStyles.mobileSearchIcon}
+              aria-hidden="true"
+            />
+            <input
+              type="search"
+              className={mobileStyles.mobileSearchInput}
+              value={searchValue}
+              onChange={(e) => handleSearchChange(e.target.value)}
+              placeholder={
+                searchCfg.placeholder ?? (isZh ? '搜索记录...' : 'Search records...')
+              }
+              aria-label={searchCfg.ariaLabel ?? (isZh ? '搜索记录' : 'Search records')}
+              data-testid="data-table-mobile-search"
+            />
+            {searchValue ? (
+              <button
+                type="button"
+                className={mobileStyles.mobileSearchClear}
+                aria-label={isZh ? '清除搜索' : 'Clear search'}
+                onClick={() => handleSearchChange('')}
+              >
+                <X size={14} strokeWidth={1.75} aria-hidden="true" />
+              </button>
+            ) : null}
+          </div>
+        ) : (
+          <div style={{ flex: 1, minWidth: 0 }}>{title ?? null}</div>
+        )}
+
+        {hasDrawerTools ? (
+          <button
+            type="button"
+            className={mobileStyles.mobileFilterBtn}
+            data-active={activeMobileFilterCount > 0 ? 'true' : undefined}
+            data-testid="data-table-mobile-filter-trigger"
+            aria-label={mobileFiltersTitle ?? (isZh ? '筛选与视图' : 'Filters & views')}
+            onClick={() => setMobileFilterSheetOpen(true)}
+          >
+            <SlidersHorizontal size={15} strokeWidth={1.75} aria-hidden="true" />
+            <span>{isZh ? '筛选' : 'Filter'}</span>
+            {activeMobileFilterCount > 0 ? (
+              <span
+                className={mobileStyles.mobileFilterBadge}
+                data-testid="data-table-mobile-filter-count"
+              >
+                {activeMobileFilterCount}
+              </span>
+            ) : null}
+          </button>
+        ) : null}
+      </div>
+
+      {hasDrawerTools ? (
+        <Dialog open={mobileFilterSheetOpen} onOpenChange={setMobileFilterSheetOpen}>
+          <DialogContent
+            title={mobileFiltersTitle ?? (isZh ? '筛选与视图' : 'Filters & Views')}
+            size="md"
+            closeLabel={isZh ? '关闭' : 'Close'}
+            data-testid="data-table-mobile-filter-sheet"
+            footer={
+              <>
+                {hasActiveFilters && !externalFilter ? (
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => {
+                      handleSearchChange('');
+                      handleConditionsChange([]);
+                    }}
+                  >
+                    {isZh ? '重置筛选' : 'Reset'}
+                  </Button>
+                ) : null}
+                <Button
+                  type="button"
+                  variant="primary"
+                  size="sm"
+                  onClick={() => setMobileFilterSheetOpen(false)}
+                >
+                  {isZh ? '完成' : 'Done'}
+                </Button>
+              </>
+            }
+          >
+            <div className={mobileStyles.mobileSheetBody}>
+              {resolvedSavedViews ? (
+                <div className={mobileStyles.mobileSheetSection}>
+                  <h4 className={mobileStyles.mobileSheetHeading}>
+                    {isZh ? '视图' : 'Views'}
+                  </h4>
+                  {isSavedViewTabsConfig(resolvedSavedViews) ? (
+                    <SavedViewTabs {...resolvedSavedViews} />
+                  ) : (
+                    resolvedSavedViews
+                  )}
+                </div>
+              ) : null}
+              {filterBarNode ? (
+                <div className={mobileStyles.mobileSheetSection}>
+                  <h4 className={mobileStyles.mobileSheetHeading}>
+                    {isZh ? '筛选条件' : 'Filters'}
+                  </h4>
+                  {filterBarNode}
+                </div>
+              ) : null}
+              {!filterBarNode && (actions || displayMenuNode) ? (
+                <div className={mobileStyles.mobileSheetActions}>
+                  {displayMenuNode}
+                  {actions}
+                </div>
+              ) : null}
+            </div>
+          </DialogContent>
+        </Dialog>
+      ) : null}
+    </>
+  ) : undefined;
+
+  const mobileRenderBody =
+    isMobileCardMode && mobileCardRenderer
+      ? (ctx: { readonly rows: readonly T[] }) => {
+          if (ctx.rows.length === 0) {
+            return (
+              <div className={mobileStyles.mobileEmptyWrap} data-testid="data-table-empty">
+                {resolvedEmptyState ?? (
+                  <EmptyState
+                    icon={<Table2 size={20} strokeWidth={1.75} aria-hidden="true" />}
+                    title={emptyMessage ?? (isZh ? '无匹配记录' : 'No matching records')}
+                  />
+                )}
+              </div>
+            );
+          }
+          return (
+            <ScrollArea axis="vertical" className={mobileStyles.mobileCardScroll}>
+              <div
+                className={mobileStyles.mobileCardStream}
+                data-gap={mobileCardGap}
+                data-testid="data-table-mobile-card-list"
+              >
+                {ctx.rows.map((row, index) => {
+                  const id = resolveRowId(row, rowKey, index);
+                  const selected = selectedKeySet.has(id);
+                  const onToggleSelect = rest.selectable
+                    ? () => {
+                        const current = rest.selectedKeys ?? [];
+                        const next = selected
+                          ? current.filter((entry) => entry !== id)
+                          : [...current, id];
+                        rest.onSelectionChange?.(next);
+                      }
+                    : undefined;
+                  return (
+                    <div
+                      key={id}
+                      className={mobileStyles.mobileCardItem}
+                      data-testid={rest.getRowTestId ? rest.getRowTestId(row, index) : undefined}
+                    >
+                      {mobileCardRenderer(row, {
+                        index,
+                        rowId: id,
+                        selected,
+                        onToggleSelect,
+                      })}
+                    </div>
+                  );
+                })}
+              </div>
+            </ScrollArea>
+          );
+        }
+      : rest.renderBody;
+
   return (
     <UiKitDataTablePageLayout
       {...rest}
-      title={useHelperHeader ? undefined : title}
-      savedViews={resolvedSavedViews}
-      filterBar={filterBarNode}
-      tabs={useHelperHeader ? undefined : tabs}
-      search={useHelperHeader ? undefined : legacySearchNode}
-      actions={useHelperHeader ? undefined : actions}
-      filters={useHelperHeader ? undefined : filters}
-      onRemoveFilter={useHelperHeader ? undefined : onRemoveFilter}
-      onClearAllFilters={useHelperHeader ? undefined : onClearAllFilters}
-      addFilter={useHelperHeader ? undefined : addFilter}
-      filterToolbarLabel={useHelperHeader ? undefined : filterToolbarLabel}
-      filterToolbarExtra={useHelperHeader ? undefined : filterToolbarExtra}
+      title={useHelperHeader || isMobileCardMode ? undefined : title}
+      savedViews={isMobileCardMode ? undefined : resolvedSavedViews}
+      filterBar={isMobileCardMode ? mobileCompactToolbar : filterBarNode}
+      tabs={useHelperHeader || isMobileCardMode ? undefined : tabs}
+      search={useHelperHeader || isMobileCardMode ? undefined : legacySearchNode}
+      actions={useHelperHeader || isMobileCardMode ? undefined : actions}
+      filters={useHelperHeader || isMobileCardMode ? undefined : filters}
+      onRemoveFilter={useHelperHeader || isMobileCardMode ? undefined : onRemoveFilter}
+      onClearAllFilters={useHelperHeader || isMobileCardMode ? undefined : onClearAllFilters}
+      addFilter={useHelperHeader || isMobileCardMode ? undefined : addFilter}
+      filterToolbarLabel={useHelperHeader || isMobileCardMode ? undefined : filterToolbarLabel}
+      filterToolbarExtra={useHelperHeader || isMobileCardMode ? undefined : filterToolbarExtra}
       rows={filteredRows}
       columns={columns}
       rowKey={rowKey}
@@ -687,12 +960,13 @@ export function StandardDataTablePageLayout<T extends Record<string, unknown>>({
       columnOrder={activeColumnOrder}
       visibleColumns={activeVisibleColumns}
       groupBy={activeGroupBy}
-      showSummaryBar={activeShowSummaryBar}
+      showSummaryBar={isMobileCardMode ? false : activeShowSummaryBar}
       resetWidthsKey={resetWidthsKey}
       locale={locale}
       privacyMask={privacyMask}
       emptyMessage={emptyMessage}
       emptyState={resolvedEmptyState}
+      renderBody={mobileRenderBody}
     />
   );
 }

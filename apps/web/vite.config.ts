@@ -18,8 +18,34 @@ export interface DiscoveredWebDomain {
   readonly domainDir: string;
   readonly webEntryPath: string;
   readonly status?: string;
+  readonly defaultLocale: 'zh' | 'en';
   readonly displayName: { readonly zh: string; readonly en: string };
   readonly aliases: readonly string[];
+}
+
+function detectDomainDefaultLocale(
+  manifestDefaultLocale: unknown,
+  webEntryPath: string,
+): 'zh' | 'en' {
+  if (manifestDefaultLocale === 'zh' || manifestDefaultLocale === 'en') {
+    return manifestDefaultLocale;
+  }
+  try {
+    const entrySource = readFileSync(webEntryPath, 'utf-8');
+    const match = entrySource.match(/\bdefaultLocale\s*:\s*['"](zh|en)['"]/);
+    if (match?.[1] === 'zh' || match?.[1] === 'en') {
+      return match[1];
+    }
+  } catch {
+    // Ignore read errors and fall back to default.
+  }
+  return 'zh';
+}
+
+export function resolveInitialHtmlTitle(domain: Pick<DiscoveredWebDomain, 'defaultLocale' | 'displayName'>): string {
+  return domain.defaultLocale === 'en'
+    ? domain.displayName.en || domain.displayName.zh
+    : domain.displayName.zh || domain.displayName.en;
 }
 
 function escapeHtml(text: string): string {
@@ -87,12 +113,14 @@ export function discoverWebDomains(
     let parsed: {
       readonly domainId?: unknown;
       readonly status?: unknown;
+      readonly defaultLocale?: unknown;
       readonly displayName?: { readonly zh?: unknown; readonly en?: unknown };
     };
     try {
       parsed = JSON.parse(readFileSync(manifestPath, 'utf-8')) as {
         readonly domainId?: unknown;
         readonly status?: unknown;
+        readonly defaultLocale?: unknown;
         readonly displayName?: { readonly zh?: unknown; readonly en?: unknown };
       };
     } catch {
@@ -126,6 +154,7 @@ export function discoverWebDomains(
       typeof parsed.displayName?.en === 'string' && parsed.displayName.en.trim().length > 0
         ? parsed.displayName.en.trim()
         : domainId;
+    const defaultLocale = detectDomainDefaultLocale(parsed.defaultLocale, webEntryPath);
     const aliases = dirName !== domainId ? [dirName] : [];
 
     discovered.push({
@@ -134,6 +163,7 @@ export function discoverWebDomains(
       domainDir,
       webEntryPath,
       ...(status ? { status } : {}),
+      defaultLocale,
       displayName: { zh, en },
       aliases,
     });
@@ -246,13 +276,21 @@ function createActiveDomainPlugin(): Plugin {
     },
     transformIndexHtml(html) {
       const resolved = ensureActiveDomain();
-      const pageTitle = resolved.displayName.en || resolved.displayName.zh;
+      const pageTitle = resolveInitialHtmlTitle(resolved);
+      const htmlLang = resolved.defaultLocale === 'zh' ? 'zh-CN' : 'en';
       return html
-        .replace(/<html([^>]*)>/, (_match, attrs: string) =>
-          attrs.includes('data-bi-domain=')
-            ? `<html${attrs.replace(/data-bi-domain="[^"]*"/, `data-bi-domain="${escapeHtml(resolved.domainId)}"`)}>`
-            : `<html${attrs} data-bi-domain="${escapeHtml(resolved.domainId)}">`,
-        )
+        .replace(/<html([^>]*)>/, (_match, attrs: string) => {
+          let nextAttrs = attrs.includes('data-bi-domain=')
+            ? attrs.replace(
+                /data-bi-domain="[^"]*"/,
+                `data-bi-domain="${escapeHtml(resolved.domainId)}"`,
+              )
+            : `${attrs} data-bi-domain="${escapeHtml(resolved.domainId)}"`;
+          nextAttrs = /\blang="[^"]*"/.test(nextAttrs)
+            ? nextAttrs.replace(/\blang="[^"]*"/, `lang="${htmlLang}"`)
+            : `${nextAttrs} lang="${htmlLang}"`;
+          return `<html${nextAttrs}>`;
+        })
         .replace(/<title>[^<]*<\/title>/, `<title>${escapeHtml(pageTitle)}</title>`);
     },
   };

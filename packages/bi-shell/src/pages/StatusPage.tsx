@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import {
   hasBatchObservabilityFacet,
+  resolveBrandName,
   type BatchObservabilityFacet,
   type BiDomainPlugin,
   type DomainObservabilitySpec,
@@ -31,6 +32,7 @@ import type { Service } from '@local-bi/ui-kit/arc/blocks/uptime-status/uptime-d
 import { UptimeStatus } from '@local-bi/ui-kit/arc/blocks/uptime-status/uptime-status.tsx';
 import { Badge } from '@local-bi/ui-kit/arc/badge/badge.tsx';
 import { Button } from '@local-bi/ui-kit/arc/button/button.tsx';
+import { Select } from '@local-bi/ui-kit/arc/select';
 import { LocalizedTimestamp, useTimezone } from '@local-bi/ui-kit/arc/localized-timestamp';
 import { ScreenShellMark } from '@local-bi/ui-kit/arc/screen-shell/screen-shell.tsx';
 import { ScrollArea } from '@local-bi/ui-kit/arc/scroll-area';
@@ -394,7 +396,7 @@ export function AppStatusPage({
     batchObservability: resolvedBatchFacet,
   });
 
-  const brandName = plugin.brand.name;
+  const brandName = resolveBrandName(plugin.brand.name, locale);
 
   const services = useMemo(
     () => mapPlatformStatusToServices(liveStatus, fallbackSpec, timeZone),
@@ -1210,22 +1212,22 @@ export function AppStatusPage({
                     <label htmlFor="rollback-target-select" className={styles.statLabel}>
                       {zh ? '目标回滚版本：' : 'Target version:'}
                     </label>
-                    <select
+                    <Select
                       id="rollback-target-select"
+                      size="sm"
                       className={styles.versionSelect}
+                      aria-label={zh ? '目标回滚版本' : 'Target version'}
                       value={effectiveRollbackTarget}
-                      onChange={(e) => {
-                        setSelectedRollbackTarget(e.target.value);
+                      onValueChange={(next) => {
+                        setSelectedRollbackTarget(next);
                         setConfirmExecuteOpen(false);
                       }}
                       disabled={drillPending}
-                    >
-                      {candidateRollbackVersions.map((ver) => (
-                        <option key={ver} value={ver}>
-                          {ver}
-                        </option>
-                      ))}
-                    </select>
+                      options={candidateRollbackVersions.map((ver) => ({
+                        value: ver,
+                        label: ver,
+                      }))}
+                    />
                   </div>
                   <div className={styles.adminControls}>
                     <Button

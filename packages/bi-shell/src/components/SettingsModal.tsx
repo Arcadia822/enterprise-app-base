@@ -441,6 +441,8 @@ export interface AppSettingsModalProps {
   readonly user: SettingsUserDisplay;
   readonly privacyMask?: boolean;
   readonly privacyMaskEnabled?: boolean;
+  /** Enable AI assistant / MCP session section. Set false for zero-residue no-AI applications. Default true. */
+  readonly aiEnabled?: boolean;
   readonly isAuthenticated: boolean;
   readonly apiBaseUrl?: string;
   readonly fetchProtected?: typeof fetch;
@@ -472,6 +474,7 @@ export function AppSettingsModal({
   user,
   privacyMask = false,
   privacyMaskEnabled = false,
+  aiEnabled = true,
   isAuthenticated,
   apiBaseUrl,
   fetchProtected,
@@ -1215,15 +1218,17 @@ export function AppSettingsModal({
                       emptyText: c.sessions.browserEmpty,
                       items: browserSessions,
                     })}
-                    {renderSessionGroup({
-                      id: 'setting-mcp-sessions',
-                      kind: 'mcp',
-                      sectionTestId: 'settings-mcp-sessions-section',
-                      listTestId: 'settings-mcp-sessions-list',
-                      heading: c.sessions.mcpHeading,
-                      emptyText: c.sessions.mcpEmpty,
-                      items: mcpSessions,
-                    })}
+                    {aiEnabled
+                      ? renderSessionGroup({
+                          id: 'setting-mcp-sessions',
+                          kind: 'mcp',
+                          sectionTestId: 'settings-mcp-sessions-section',
+                          listTestId: 'settings-mcp-sessions-list',
+                          heading: c.sessions.mcpHeading,
+                          emptyText: c.sessions.mcpEmpty,
+                          items: mcpSessions,
+                        })
+                      : null}
                   </>
                 )}
               </>

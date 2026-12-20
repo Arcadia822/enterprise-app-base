@@ -1,10 +1,10 @@
 "use client";
 
-import { Fragment, createContext, isValidElement, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Children, Fragment, createContext, isValidElement, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ButtonHTMLAttributes, ComponentType, CSSProperties, KeyboardEvent as ReactKeyboardEvent, PointerEvent as ReactPointerEvent, ReactNode } from "react";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import type { Transition } from "motion/react";
-import { ArrowLeft, Check, ChevronDown, ChevronRight, ChevronsUpDown, Hash, Menu, PanelLeft, PanelRight, Plus, Search, X } from "lucide-react";
+import { ArrowLeft, Check, ChevronDown, ChevronRight, ChevronsUpDown, Hash, Menu, MoreHorizontal, PanelLeft, PanelRight, Plus, Search, X } from "lucide-react";
 import { motionTokens } from "../lib/motion-tokens";
 import { Avatar as ArcAvatar } from "../avatar/avatar";
 import { Kbd } from "../kbd/kbd";
@@ -154,6 +154,10 @@ export interface ScreenShellHeader {
   meta?: ReactNode;
   /** Right aligned controls. ScreenShellButton fits the header height. */
   actions?: ReactNode;
+  /** Optional secondary actions that render inline on desktop and automatically overflow into a `...` menu on mobile (<640px). */
+  secondaryActions?: ReactNode;
+  /** Maximum number of action elements kept visible inline on phone (<640px) before overflowing the rest into `...` (default 1). */
+  mobileMaxVisibleActions?: number;
   /** A row under the bar, for tabs or filters. */
   below?: ReactNode;
   /** Whether to draw the bottom hairline divider under the header bar (default false). */
@@ -225,6 +229,8 @@ export interface ScreenShellProps {
   sidebarFooter?: ReactNode;
   /** Optional compact footer content shown in the collapsed rail when sidebarFooter is folded away. */
   sidebarFooterCollapsed?: ReactNode;
+  /** Optional mobile (<640px) bottom navigation slot rendered pinned below the main content region. */
+  mobileBottomNav?: ReactNode;
   /** Set false to hide search. */
   search?: ScreenShellSearch | false;
   /** Controlled rail state. */
@@ -267,7 +273,7 @@ export interface ScreenShellContextValue {
 const SIDEBAR_WIDTH = 248;
 const RAIL_WIDTH = 56;
 const COMPACT_BELOW = 900;
-const PHONE_BELOW = 600;
+const PHONE_BELOW = 640;
 const PANEL_DOCKED_FROM = 1080;
 
 const cx = (...names: (string | false | null | undefined)[]) => names.filter(Boolean).join(" ");
@@ -496,7 +502,7 @@ type AnyItem = ScreenShellNavItem | ScreenShellSectionItem;
  */
 export function ScreenShell({
   workspace, nav, sections, activeId: activeProp, defaultActiveId, onNavigate, account, header, rightPanel, variant = "inset", cards, sidebarTop, sidebarFooter, sidebarFooterCollapsed,
-  search = {}, collapsed: collapsedProp, defaultCollapsed = false, onCollapsedChange, scroll = true, padding = "default", children, className, style, locale = "en",
+  mobileBottomNav, search = {}, collapsed: collapsedProp, defaultCollapsed = false, onCollapsedChange, scroll = true, padding = "default", children, className, style, locale = "en",
   "aria-label": ariaLabel = "Workspace",
 }: ScreenShellProps) {
   const isZh = locale === "zh";
@@ -752,7 +758,7 @@ export function ScreenShell({
   };
 
   const headerNode = header == null || header === false ? null : isHeaderConfig(header)
-    ? <HeaderBar header={header} isZh={isZh} panelToggle={panel && panel.toggle !== false ? { open: panelOpen, onToggle: () => setPanelOpen(!panelOpen), label: panel.label ?? "Details" } : null} />
+    ? <HeaderBar header={header} isZh={isZh} isPhone={size === "phone"} panelToggle={panel && panel.toggle !== false ? { open: panelOpen, onToggle: () => setPanelOpen(!panelOpen), label: panel.label ?? "Details" } : null} />
     : header;
 
   return <ShellContext.Provider value={context}>
@@ -871,6 +877,15 @@ export function ScreenShell({
           <div className={styles.main} inert={(compact && sheetOpen) || panelSheetOpen || undefined}>
             {headerNode ?? <div className={styles.compactBar}><ScreenShellMenuButton /><span className={styles.compactName}>{currentWorkspace.name}</span></div>}
             <MainRegion scroll={scroll} padding={padding}>{children}</MainRegion>
+            {mobileBottomNav != null && mobileBottomNav !== false && (
+              <nav
+                className={styles.mobileBottomNav}
+                data-testid="shell-mobile-bottom-nav"
+                aria-label={isZh ? "底部导航" : "Bottom navigation"}
+              >
+                {mobileBottomNav}
+              </nav>
+            )}
           </div>
 
           {panel && (docked
@@ -1046,10 +1061,63 @@ function SidebarCards({ cards, hidden, reduce }: { cards: ScreenShellCards; hidd
   </AnimatePresence>;
 }
 
-function HeaderBar({ header, isZh, panelToggle }: { header: ScreenShellHeader; isZh: boolean; panelToggle: { open: boolean; onToggle: () => void; label: string } | null }) {
+function flattenHeaderActionNodes(node: ReactNode): ReactNode[] {
+  const out: ReactNode[] = [];
+  Children.forEach(node, (child) => {
+    if (child == null || typeof child === "boolean") return;
+    if (isValidElement<{ children?: ReactNode }>(child) && child.type === Fragment) {
+      out.push(...flattenHeaderActionNodes(child.props.children));
+      return;
+    }
+    if (Array.isArray(child)) {
+      out.push(...flattenHeaderActionNodes(child));
+      return;
+    }
+    out.push(child);
+  });
+  return out;
+}
+
+function HeaderBar({ header, isZh, isPhone, panelToggle }: { header: ScreenShellHeader; isZh: boolean; isPhone: boolean; panelToggle: { open: boolean; onToggle: () => void; label: string } | null }) {
+  const [overflowOpen, setOverflowOpen] = useState(false);
+  const overflowWrapRef = useRef<HTMLDivElement>(null);
   const backLabel = header.backLabel ?? (isZh ? "返回" : "Back");
   const breadcrumbAriaLabel = header.breadcrumbAriaLabel ?? (isZh ? "面包屑导航" : "Breadcrumb");
+  const moreActionsLabel = isZh ? "更多操作" : "More actions";
   const hasCrumbs = Boolean(header.breadcrumbs && header.breadcrumbs.length > 0);
+
+  useEffect(() => {
+    if (!overflowOpen) return;
+    const onPointerDown = (event: PointerEvent) => {
+      if (!overflowWrapRef.current?.contains(event.target as Node)) {
+        setOverflowOpen(false);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setOverflowOpen(false);
+      }
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [overflowOpen]);
+
+  const primaryActionList = useMemo(() => flattenHeaderActionNodes(header.actions), [header.actions]);
+  const secondaryActionList = useMemo(() => flattenHeaderActionNodes(header.secondaryActions), [header.secondaryActions]);
+  const maxVisibleOnPhone = Math.max(0, header.mobileMaxVisibleActions ?? 1);
+
+  const visiblePhoneActions = isPhone ? primaryActionList.slice(0, maxVisibleOnPhone) : null;
+  const overflowPhoneActions = isPhone
+    ? [...primaryActionList.slice(maxVisibleOnPhone), ...secondaryActionList]
+    : [];
+  const hasActionsBlock = Boolean(
+    primaryActionList.length > 0 || secondaryActionList.length > 0 || panelToggle,
+  );
+
   return <header className={styles.header} data-divider={header.divider === true ? "true" : header.divider === false ? "false" : undefined} data-testid="app-shell-header">
     <div className={styles.headerRow}>
       <ScreenShellMenuButton />
@@ -1080,8 +1148,50 @@ function HeaderBar({ header, isZh, panelToggle }: { header: ScreenShellHeader; i
           {header.meta && <span className={styles.meta}>{header.meta}</span>}
         </div>
       )}
-      {(header.actions || panelToggle) && <div className={styles.headerActions}>
-        {header.actions}
+      {hasActionsBlock && <div className={styles.headerActions}>
+        {isPhone ? (
+          <>
+            {visiblePhoneActions}
+            {overflowPhoneActions.length > 0 && (
+              <div ref={overflowWrapRef} className={styles.overflowWrap}>
+                <button
+                  type="button"
+                  className={cx(styles.iconButton, styles.overflowBtn)}
+                  aria-label={moreActionsLabel}
+                  title={moreActionsLabel}
+                  aria-haspopup="menu"
+                  aria-expanded={overflowOpen}
+                  data-testid="shell-header-overflow-btn"
+                  onClick={() => setOverflowOpen((v) => !v)}
+                >
+                  <MoreHorizontal size={16} strokeWidth={1.75} aria-hidden="true" />
+                </button>
+                {overflowOpen && (
+                  <div
+                    role="menu"
+                    aria-label={moreActionsLabel}
+                    className={styles.overflowPopover}
+                    data-testid="shell-header-overflow-menu"
+                    onClick={() => setOverflowOpen(false)}
+                  >
+                    <div className={styles.overflowMenu}>
+                      {overflowPhoneActions.map((actionNode, idx) => (
+                        <div key={idx} className={styles.overflowItem}>
+                          {actionNode}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+          </>
+        ) : (
+          <>
+            {header.actions}
+            {header.secondaryActions}
+          </>
+        )}
         {panelToggle && <button type="button" className={styles.iconButton} aria-label={panelToggle.open ? `Hide ${panelToggle.label.toLowerCase()}` : `Show ${panelToggle.label.toLowerCase()}`} aria-pressed={panelToggle.open} onClick={panelToggle.onToggle}><PanelRight size={16} strokeWidth={1.75} aria-hidden="true" /></button>}
       </div>}
     </div>

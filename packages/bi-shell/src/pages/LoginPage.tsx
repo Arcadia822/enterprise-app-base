@@ -1,14 +1,15 @@
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { KeyRound, Loader2, Moon, Sun, UserRound, UserRoundX } from 'lucide-react';
-import type {
-  AuthProviderId,
-  AuthProvidersResponse,
-  BiDomainPlugin,
-  BiShellAuthPhase,
-  BiShellGuestLoginResult,
-  BiShellLoginOptions,
-  BiShellNotice,
-  Locale,
+import {
+  resolveBrandName,
+  type AuthProviderId,
+  type AuthProvidersResponse,
+  type BiDomainPlugin,
+  type BiShellAuthPhase,
+  type BiShellGuestLoginResult,
+  type BiShellLoginOptions,
+  type BiShellNotice,
+  type Locale,
 } from '@local-bi/contracts';
 import { Button } from '@local-bi/ui-kit/arc/button/button.tsx';
 import { ScreenShellMark } from '@local-bi/ui-kit/arc/screen-shell/screen-shell.tsx';
@@ -238,7 +239,9 @@ export function AppLoginPage({
   const showRememberedCard = Boolean(usableRememberedAccount) && !pickingAnotherAccount;
 
   const isZh = locale === 'zh';
-  const title = copy?.title ?? plugin.brand.name;
+  const brandName = resolveBrandName(plugin.brand.name, locale);
+  const brandMarkSeed = resolveBrandName(plugin.brand.name, plugin.brand.defaultLocale);
+  const title = copy?.title ?? brandName;
   const continueAsPrefix = copy?.continueAsPrefix ?? (isZh ? '以 ' : 'Continue as ');
   const continueAsSuffix = copy?.continueAsSuffix ?? (isZh ? ' 继续' : '');
   const switchAccountLabel = copy?.switchAccount ?? (isZh ? '切换其他账号' : 'Use another account');
@@ -448,7 +451,7 @@ export function AppLoginPage({
 
       <section className={styles.authPanel} aria-label={title}>
         <header className={styles.brandHeader}>
-          {brandLogo ?? <ScreenShellMark name={plugin.brand.name} size={32} />}
+          {brandLogo ?? <ScreenShellMark name={brandMarkSeed} size={32} />}
           <h1 className={styles.title}>{title}</h1>
           {copy?.subtitle ? <p className={styles.subtitle}>{copy.subtitle}</p> : null}
         </header>

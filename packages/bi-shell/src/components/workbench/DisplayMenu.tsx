@@ -25,6 +25,7 @@ import {
   PopoverTrigger,
 } from '@local-bi/ui-kit/arc/popover/popover.tsx';
 import { ScrollArea } from '@local-bi/ui-kit/arc/scroll-area';
+import { Select } from '@local-bi/ui-kit/arc/select';
 import SegmentedControl from '@local-bi/ui-kit/arc/segmented-control/segmented-control.tsx';
 import { Switch } from '@local-bi/ui-kit/arc/switch/switch.tsx';
 import { useOptionalAppShell } from '../../AppShellContext.tsx';
@@ -343,24 +344,14 @@ function InlineSettingSelect({
     <div className={styles.sectionRow}>
       <span className={styles.rowLabel}>{label}</span>
       <span className={styles.selectWrap}>
-        <select
-          className={styles.compactSelect}
+        <Select
+          size="sm"
           value={value}
+          onValueChange={onChange}
           aria-label={label}
           data-testid={testId}
-          onChange={(e) => onChange(e.target.value)}
-        >
-          {options.map((opt) => (
-            <option key={opt.value} value={opt.value}>
-              {opt.label}
-            </option>
-          ))}
-        </select>
-        <ChevronDown
-          size={12}
-          strokeWidth={1.75}
-          className={styles.selectChevron}
-          aria-hidden="true"
+          className={styles.compactSelect}
+          options={options}
         />
       </span>
     </div>

@@ -1,6 +1,7 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Loader2,
+  Lock,
   Pencil,
   Plus,
   ShieldCheck,
@@ -18,6 +19,7 @@ import {
   type AuthUserIdentity,
   type DirectoryUserItem,
   type DomainPermissionsCatalog,
+  type EffectivePermissionsResponse,
   type Locale,
   type LoginAllowlistConfig,
   type OrgDirectoryDepartmentRecord,
@@ -117,6 +119,7 @@ export interface AppPermissionsPageProps {
   readonly authSession?: AuthSessionView | null;
   readonly isGuest?: boolean;
   readonly isAdmin?: boolean;
+  readonly effectivePermissions?: EffectivePermissionsResponse | null;
   readonly effectivePolicyRevision?: number;
   readonly directoryUsers?: readonly DirectoryUserItem[];
   readonly onRefreshEffectivePermissions?: () => Promise<unknown> | void;
@@ -378,6 +381,7 @@ export function AppPermissionsPage({
   authSession: authSessionProp,
   isGuest: isGuestProp,
   isAdmin: isAdminProp,
+  effectivePermissions: effectivePermissionsProp,
   effectivePolicyRevision = 0,
   directoryUsers = EMPTY_DIRECTORY_USERS,
   onRefreshEffectivePermissions,
@@ -439,6 +443,37 @@ export function AppPermissionsPage({
       ? !isGuest && isAdminProp
       : !isGuest && Boolean(authUser?.roles.includes('platform_admin'));
 
+  const [fetchedEffectivePerms, setFetchedEffectivePerms] =
+    useState<EffectivePermissionsResponse | null>(null);
+
+  useEffect(() => {
+    if (
+      isConfirmedAdmin ||
+      effectivePermissionsProp !== undefined ||
+      typeof fetchProtected !== 'function' ||
+      typeof window === 'undefined'
+    ) {
+      return;
+    }
+    let cancelled = false;
+    void fetchProtected(resolvePermApiUrl('/api/permissions/effective', apiBaseUrl), {
+      credentials: 'include',
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: EffectivePermissionsResponse | null) => {
+        if (!cancelled && data && Array.isArray(data.allowedPages)) {
+          setFetchedEffectivePerms(data);
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [apiBaseUrl, effectivePermissionsProp, fetchProtected, isConfirmedAdmin, authUser?.userId]);
+
+  const resolvedEffectivePerms =
+    effectivePermissionsProp !== undefined ? effectivePermissionsProp : fetchedEffectivePerms;
+
   const swrUserId = authUser?.userId ?? '';
   const swrCacheKey = buildPermissionsSwrKey(
     swrUserId,
@@ -456,7 +491,7 @@ export function AppPermissionsPage({
     [fetchProtected, isConfirmedAdmin, swrCacheKey],
   );
 
-  const [loading, setLoading] = useState<boolean>(() => !initialSwrEntry);
+  const [loading, setLoading] = useState<boolean>(() => isConfirmedAdmin && !initialSwrEntry);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [catalog, setCatalog] = useState<DomainPermissionsCatalog | null>(
     () => initialSwrEntry?.configData.catalog ?? null,
@@ -1520,6 +1555,135 @@ export function AppPermissionsPage({
       {children}
     </PermissionsI18nProvider>
   );
+
+  if (!isConfirmedAdmin) {
+    const navItems = appShell?.plugin.navigation.items ?? [];
+    const resolvePageName = (pageId: string): string => {
+      if (pageId === '*') {
+        return isZh ? '全部业务页面' : 'All workspace pages';
+      }
+      const navHit = navItems.find((item) => item.id === pageId || item.menuCode === pageId);
+      if (navHit) {
+        return navHit.label[locale];
+      }
+      return pageLabelFallbacks?.[pageId] ?? pageId;
+    };
+
+    const allowedPagesList = resolvedEffectivePerms?.allowedPages ?? [];
+    const roleLabels = (authUser?.roles ?? []).filter((r) => r.trim().length > 0);
+    const departmentDisplay = authUser?.departmentName ?? authUser?.departmentId ?? '';
+    const defaultLanding = resolvedEffectivePerms?.defaultLandingRoute;
+    const allowedDataSourceKeys = Object.entries(resolvedEffectivePerms?.dataSources ?? {})
+      .filter(([, perm]) => perm?.allowed)
+      .map(([key]) => key);
+
+    return wrapWithI18n(
+      <ScrollArea axis="vertical" className={styles.pageScroll}>
+        <div
+          className={styles.nonAdminWrap}
+          data-testid="permissions-non-admin-notice"
+          role="region"
+          aria-label={isZh ? '权限配置访问说明' : 'Permission Settings Access Notice'}
+        >
+          <div className={styles.nonAdminCard}>
+            <div className={styles.nonAdminHeader}>
+              <span className={styles.nonAdminIcon} aria-hidden="true">
+                <Lock size={18} strokeWidth={1.75} />
+              </span>
+              <div className={styles.nonAdminHeadingGroup}>
+                <h2 className={styles.nonAdminTitle}>
+                  {isZh ? '仅管理员可管理权限配置' : 'Administrator Access Required'}
+                </h2>
+                <p className={styles.nonAdminDesc}>
+                  {isZh
+                    ? '您当前为非管理员账号，仅平台管理员可编辑登录授权、角色及数据权限规则。以下为您当前生效的只读权限摘要。'
+                    : 'Only administrators can edit login access, roles, and permission rules. Below is a read-only summary of your current active access.'}
+                </p>
+              </div>
+            </div>
+
+            <dl className={styles.nonAdminSummaryList} data-testid="permissions-non-admin-summary">
+              {authUser?.displayName ? (
+                <div className={styles.nonAdminSummaryRow}>
+                  <dt className={styles.nonAdminSummaryLabel}>
+                    {isZh ? '当前账号' : 'Account'}
+                  </dt>
+                  <dd className={styles.nonAdminSummaryValue}>
+                    {maskName(authUser.displayName)}
+                  </dd>
+                </div>
+              ) : null}
+
+              {departmentDisplay ? (
+                <div className={styles.nonAdminSummaryRow}>
+                  <dt className={styles.nonAdminSummaryLabel}>
+                    {isZh ? '所属部门' : 'Department'}
+                  </dt>
+                  <dd className={styles.nonAdminSummaryValue}>{departmentDisplay}</dd>
+                </div>
+              ) : null}
+
+              {roleLabels.length > 0 ? (
+                <div className={styles.nonAdminSummaryRow}>
+                  <dt className={styles.nonAdminSummaryLabel}>
+                    {isZh ? '当前角色' : 'Active Roles'}
+                  </dt>
+                  <dd className={styles.nonAdminBadgeRow}>
+                    {roleLabels.map((roleId) => (
+                      <Badge key={roleId} size="sm" tone="neutral">
+                        {roleId}
+                      </Badge>
+                    ))}
+                  </dd>
+                </div>
+              ) : null}
+
+              {allowedPagesList.length > 0 ? (
+                <div className={styles.nonAdminSummaryRow}>
+                  <dt className={styles.nonAdminSummaryLabel}>
+                    {isZh ? '可访问页面' : 'Accessible Pages'}
+                  </dt>
+                  <dd className={styles.nonAdminBadgeRow}>
+                    {allowedPagesList.map((pageId) => (
+                      <Badge key={pageId} size="sm" tone="info">
+                        {resolvePageName(pageId)}
+                      </Badge>
+                    ))}
+                  </dd>
+                </div>
+              ) : null}
+
+              {defaultLanding ? (
+                <div className={styles.nonAdminSummaryRow}>
+                  <dt className={styles.nonAdminSummaryLabel}>
+                    {isZh ? '默认工作台' : 'Default Workbench'}
+                  </dt>
+                  <dd className={styles.nonAdminSummaryValue}>
+                    {resolvePageName(defaultLanding)}
+                  </dd>
+                </div>
+              ) : null}
+
+              {allowedDataSourceKeys.length > 0 ? (
+                <div className={styles.nonAdminSummaryRow}>
+                  <dt className={styles.nonAdminSummaryLabel}>
+                    {isZh ? '已授权数据源' : 'Authorized Data Sources'}
+                  </dt>
+                  <dd className={styles.nonAdminBadgeRow}>
+                    {allowedDataSourceKeys.map((dsKey) => (
+                      <Badge key={dsKey} size="sm" tone="success">
+                        {dsKey}
+                      </Badge>
+                    ))}
+                  </dd>
+                </div>
+              ) : null}
+            </dl>
+          </div>
+        </div>
+      </ScrollArea>,
+    );
+  }
 
   if (loading) {
     return wrapWithI18n(

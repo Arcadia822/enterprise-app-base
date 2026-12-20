@@ -11,6 +11,10 @@ members = [
   "services/pipeline",
 ]
 
+[tool.uv.sources]
+feishu-bitable-kit = { workspace = true }
+local-bi-etl-core = { workspace = true }
+
 [tool.importlinter]
 root_packages = [
   "feishu_bitable_kit",

@@ -8,6 +8,7 @@ import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import {
   createCatalogOrgHierarchyMatcher,
+  resolveBrandName,
   validateApiDomainExtension,
   validateDomainManifest,
   type BiDomainPlugin,
@@ -512,7 +513,7 @@ describe('domains/_template SPI, policies, MCP tools, and analytics bridge', () 
         runtime: createRuntimeContext(templateWebPlugin, { authPhase: 'unauthenticated' }),
       }),
     );
-    assert.equal(loginHtml.includes(templateWebPlugin.brand.name), true);
+    assert.equal(loginHtml.includes(resolveBrandName(templateWebPlugin.brand.name, 'zh')), true);
 
     const overviewHtml = renderToStaticMarkup(
       React.createElement(AppShellHost, {
