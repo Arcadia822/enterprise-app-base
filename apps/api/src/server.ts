@@ -6,7 +6,7 @@ import {
   resolveAuthConfigFromEnv,
   resolveDcdnConfigFromEnv,
 } from '@local-bi/platform-core';
-import { DEFAULT_API_DOMAIN_ID, resolveApiDomainExtensionAsync } from './domain-registry.ts';
+import { resolveActiveApiDomainId, resolveApiDomainExtensionAsync } from './domain-registry.ts';
 
 function readFlag(args: readonly string[], name: string): string | undefined {
   const idx = args.indexOf(name);
@@ -115,7 +115,10 @@ if (args.includes('--help') || args.includes('-h')) {
   process.exit(0);
 }
 
-const domainId = readFlag(args, '--domain') ?? process.env.BI_ACTIVE_DOMAIN ?? DEFAULT_API_DOMAIN_ID;
+const domainId = resolveActiveApiDomainId({
+  explicitDomainId: readFlag(args, '--domain'),
+  env: process.env,
+});
 const lakeRoot = resolve(readFlag(args, '--lake-root') ?? process.env.LAKE_ROOT ?? '.local-lake');
 const port = Number(readFlag(args, '--port') ?? process.env.API_PORT ?? '3001');
 const authConfig = resolveAuthConfigFromEnv(process.env);

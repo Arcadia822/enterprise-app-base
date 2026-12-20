@@ -2238,16 +2238,108 @@ export function resolveAllowedColumnsForSlice(
     return { restricted: false, denied: false, allowedColumns: null, excludedColumns: null };
   }
 
+  const SAFE_SQL_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+  const mcpMatchesSameSchemaSlice = (
+    ds: McpStarterDataSourceDescriptor,
+    targetSlice: string,
+  ): boolean =>
+    ds.sliceName === targetSlice ||
+    ds.fallbackSliceName === targetSlice ||
+    Boolean(ds.additionalSliceNames?.includes(targetSlice));
+
+  // Alternate-schema slices governed via explicit `sliceFieldExclusionMap` (consistent across
+  // `/api/datasets/manifest`, `/slices/*`, and `POST /api/analytics/drilldown` even when `activeKey` is set).
+  if (sliceName) {
+    const mappedMcpDescriptors = mcpCatalog.filter((ds) => {
+      if (!ds.sliceFieldExclusionMap || !Object.prototype.hasOwnProperty.call(ds.sliceFieldExclusionMap, sliceName)) {
+        return false;
+      }
+      if (mcpMatchesSameSchemaSlice(ds, sliceName)) {
+        return false;
+      }
+      const key = ds.permissionDataSourceKey ?? ds.key;
+      return activeKey ? key === activeKey : Boolean(ds.permissionDataSourceKey);
+    });
+    if (mappedMcpDescriptors.length > 0) {
+      const enabledCustomDescriptors: Array<{
+        readonly ds: McpStarterDataSourceDescriptor;
+        readonly perm: EffectiveDataSourcePermission;
+      }> = [];
+      let anyEnabledUnrestrictedMapped = false;
+      for (const ds of mappedMcpDescriptors) {
+        const key = ds.permissionDataSourceKey ?? ds.key;
+        const perm = dsPerms[key];
+        if (!perm || !perm.allowed || perm.mode === 'denied') {
+          continue;
+        }
+        if (perm.fieldPermissions?.mode === 'custom') {
+          enabledCustomDescriptors.push({ ds, perm });
+        } else {
+          anyEnabledUnrestrictedMapped = true;
+        }
+      }
+      if (enabledCustomDescriptors.length === 0 || anyEnabledUnrestrictedMapped) {
+        return { restricted: false, denied: false, allowedColumns: null, excludedColumns: null };
+      }
+      let totalValidReadableFields = 0;
+      const permittedPhysicalCols = new Set<string>();
+      const omittedPhysicalCols = new Set<string>();
+      for (const { ds, perm } of enabledCustomDescriptors) {
+        const sliceMap = ds.sliceFieldExclusionMap?.[sliceName] ?? {};
+        const readable = perm.fieldPermissions?.readableFields ?? [];
+        const readableLower = new Set(readable.map((f) => f.trim().toLowerCase()).filter(Boolean));
+        const catalogDs = catalogDataSources.find(
+          (c) => c.key === (ds.permissionDataSourceKey ?? ds.key),
+        );
+        const catalogFieldKeys = new Set(
+          (catalogDs?.fields ?? []).map((f) => f.key.toLowerCase()),
+        );
+        for (const field of ds.fields) {
+          const isReadable =
+            readableLower.has(field.key.toLowerCase()) ||
+            (field.aliases ?? []).some((a) => readableLower.has(a.toLowerCase()));
+          if (isReadable) {
+            totalValidReadableFields += 1;
+            for (const col of sliceMap[field.key] ?? []) {
+              permittedPhysicalCols.add(col);
+            }
+          } else {
+            for (const col of sliceMap[field.key] ?? []) {
+              omittedPhysicalCols.add(col);
+            }
+          }
+        }
+        for (const r of readableLower) {
+          if (catalogFieldKeys.has(r) && !ds.fields.some((f) => f.key.toLowerCase() === r)) {
+            totalValidReadableFields += 1;
+          }
+        }
+      }
+      if (totalValidReadableFields === 0) {
+        return { restricted: true, denied: true, allowedColumns: [], excludedColumns: null };
+      }
+      const excludedColumns = Array.from(omittedPhysicalCols).filter(
+        (col) => !permittedPhysicalCols.has(col) && SAFE_SQL_IDENT_RE.test(col),
+      );
+      if (excludedColumns.length === 0) {
+        return { restricted: false, denied: false, allowedColumns: null, excludedColumns: null };
+      }
+      return {
+        restricted: true,
+        denied: false,
+        allowedColumns: null,
+        excludedColumns,
+      };
+    }
+  }
+
   const matchedKeys = new Set<string>();
   if (activeKey) {
     matchedKeys.add(activeKey);
   } else {
     if (sliceName) {
       for (const ds of mcpCatalog) {
-        if (
-          (ds.sliceName === sliceName || ds.fallbackSliceName === sliceName) &&
-          ds.permissionDataSourceKey
-        ) {
+        if (mcpMatchesSameSchemaSlice(ds, sliceName) && ds.permissionDataSourceKey) {
           matchedKeys.add(ds.permissionDataSourceKey);
         }
       }
@@ -2256,20 +2348,40 @@ export function resolveAllowedColumnsForSlice(
           // Only apply a data source's fieldPermissions to slices whose schema matches its MCP
           // descriptor (avoid clobbering unrelated schemas like account_managers or calendar_milestones).
           const mcpDs = mcpCatalog.find((m) => (m.permissionDataSourceKey ?? m.key) === ds.key);
-          if (!mcpDs || mcpDs.sliceName === sliceName || mcpDs.fallbackSliceName === sliceName) {
+          if (!mcpDs || mcpMatchesSameSchemaSlice(mcpDs, sliceName)) {
             matchedKeys.add(ds.key);
           }
         }
       }
     }
     if (matchedKeys.size === 0 && targetKind) {
+      const hasSliceScopedMcpForTarget =
+        Boolean(sliceName) &&
+        mcpCatalog.some(
+          (m) =>
+            m.targetKind === targetKind &&
+            Boolean(m.permissionDataSourceKey) &&
+            Boolean(m.sliceName),
+        );
       for (const ds of mcpCatalog) {
         if (ds.targetKind === targetKind && ds.permissionDataSourceKey) {
+          if (sliceName && ds.sliceName && !mcpMatchesSameSchemaSlice(ds, sliceName)) {
+            continue;
+          }
           matchedKeys.add(ds.permissionDataSourceKey);
         }
       }
       for (const ds of catalogDataSources) {
         if (ds.targetKinds?.includes(targetKind)) {
+          const mcpDs = mcpCatalog.find((m) => (m.permissionDataSourceKey ?? m.key) === ds.key);
+          if (
+            sliceName &&
+            (hasSliceScopedMcpForTarget || Boolean(mcpDs?.sliceName)) &&
+            mcpDs &&
+            !mcpMatchesSameSchemaSlice(mcpDs, sliceName)
+          ) {
+            continue;
+          }
           matchedKeys.add(ds.key);
         }
       }
@@ -2298,7 +2410,6 @@ export function resolveAllowedColumnsForSlice(
     return { restricted: false, denied: false, allowedColumns: null, excludedColumns: null };
   }
 
-  const SAFE_SQL_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
   const allowedCols = new Set<string>();
   for (const key of enabledCustomKeys) {
     const perm = dsPerms[key]!;

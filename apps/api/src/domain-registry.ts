@@ -4,7 +4,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { ApiDomainExtension } from '@local-bi/contracts';
 import { BUNDLED_API_DOMAINS, BUNDLED_DEFAULT_DOMAIN_ID } from './bundled-domain.ts';
 
-export const DEFAULT_API_DOMAIN_ID = 'template-demo';
+export const FALLBACK_API_DOMAIN_ID = 'template-demo';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -17,6 +17,7 @@ export interface DiscoveredApiDomain {
   readonly dirName: string;
   readonly domainDir: string;
   readonly apiEntryPath: string;
+  readonly status?: string;
   readonly aliases: readonly string[];
 }
 
@@ -118,9 +119,12 @@ export function discoverApiDomainManifests(
     if (!apiEntryPath) {
       continue;
     }
-    let parsed: { readonly domainId?: unknown };
+    let parsed: { readonly domainId?: unknown; readonly status?: unknown };
     try {
-      parsed = JSON.parse(readFileSync(manifestPath, 'utf-8')) as { readonly domainId?: unknown };
+      parsed = JSON.parse(readFileSync(manifestPath, 'utf-8')) as {
+        readonly domainId?: unknown;
+        readonly status?: unknown;
+      };
     } catch {
       continue;
     }
@@ -138,12 +142,17 @@ export function discoverApiDomainManifests(
       );
     }
     seenDomainIds.set(domainId, domainDir);
+    const status =
+      typeof parsed.status === 'string' && parsed.status.trim().length > 0
+        ? parsed.status.trim()
+        : undefined;
     const aliases = dirName !== domainId ? [dirName] : [];
     discovered.push({
       domainId,
       dirName,
       domainDir,
       apiEntryPath,
+      ...(status ? { status } : {}),
       aliases,
     });
   }
@@ -169,6 +178,64 @@ export function findDiscoveredApiDomain(
 export function getBundledDefaultDomainId(): string | null {
   return BUNDLED_DEFAULT_DOMAIN_ID;
 }
+
+/**
+ * Resolve the default API domain ID without per-repo hardcoding.
+ * Matches `apps/web/vite.config.ts` auto-discovery order:
+ * 1. Compile-time bundled default domain (when not overriding `domainsRoot` / `BI_DOMAINS_DIR`)
+ * 2. First discovered non-template business domain under `domains/` (`!dirName.startsWith('_') && status !== 'template'`)
+ * 3. Fallback to `'template-demo'` when no business domain is present.
+ */
+export function resolveDefaultApiDomainId(
+  domainsRoot?: string,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): string {
+  const customDomainsRoot =
+    domainsRoot ?? (env.BI_DOMAINS_DIR?.trim() ? resolve(env.BI_DOMAINS_DIR.trim()) : undefined);
+  if (!customDomainsRoot && BUNDLED_DEFAULT_DOMAIN_ID?.trim()) {
+    return BUNDLED_DEFAULT_DOMAIN_ID.trim();
+  }
+  const discovered = discoverApiDomainManifests(customDomainsRoot ?? DEFAULT_DOMAINS_ROOT);
+  const firstBusinessDomain = discovered.find(
+    (entry) => !entry.dirName.startsWith('_') && entry.status !== 'template',
+  );
+  return firstBusinessDomain?.domainId ?? FALLBACK_API_DOMAIN_ID;
+}
+
+export interface ResolveActiveApiDomainIdOptions {
+  readonly explicitDomainId?: string | null;
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly domainsRoot?: string;
+  readonly allowViteDomainFallback?: boolean;
+}
+
+/**
+ * Resolve the active API domain ID with strict priority:
+ * 1. Explicit override (e.g. CLI `--domain` or handler override)
+ * 2. `BI_ACTIVE_DOMAIN` environment variable
+ * 3. `VITE_BI_DOMAIN` environment variable (only when `allowViteDomainFallback` is true)
+ * 4. Auto-discovered default domain (`resolveDefaultApiDomainId`)
+ */
+export function resolveActiveApiDomainId(options?: ResolveActiveApiDomainIdOptions): string {
+  const env = options?.env ?? process.env;
+  const explicit = options?.explicitDomainId?.trim();
+  if (explicit) {
+    return explicit;
+  }
+  const envActive = env.BI_ACTIVE_DOMAIN?.trim();
+  if (envActive) {
+    return envActive;
+  }
+  if (options?.allowViteDomainFallback) {
+    const envVite = env.VITE_BI_DOMAIN?.trim();
+    if (envVite) {
+      return envVite;
+    }
+  }
+  return resolveDefaultApiDomainId(options?.domainsRoot, env);
+}
+
+export const DEFAULT_API_DOMAIN_ID: string = resolveDefaultApiDomainId();
 
 export function registerApiDomainExtension(
   ext: ApiDomainExtension,

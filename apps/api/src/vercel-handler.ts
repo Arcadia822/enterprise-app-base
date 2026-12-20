@@ -14,10 +14,9 @@ import {
   type PlatformRequestHandler,
 } from '@local-bi/platform-core';
 import {
-  DEFAULT_API_DOMAIN_ID,
   assertSupportedApiDomain,
-  getBundledDefaultDomainId,
   getRegisteredApiDomainExtension,
+  resolveActiveApiDomainId,
   resolveApiDomainExtensionAsync,
 } from './domain-registry.ts';
 
@@ -117,14 +116,13 @@ export function createVercelHandler(
     ? rawEnv
     : { ...rawEnv, OBJECT_STORAGE_DRIVER: 'local' };
 
-  const domainId = (
-    overrides?.domainId?.trim() ||
-    env.BI_ACTIVE_DOMAIN?.trim() ||
-    env.VITE_BI_DOMAIN?.trim() ||
-    getBundledDefaultDomainId() ||
-    DEFAULT_API_DOMAIN_ID
-  ).trim();
   const domainsRoot = env.BI_DOMAINS_DIR?.trim() ? resolve(env.BI_DOMAINS_DIR.trim()) : undefined;
+  const domainId = resolveActiveApiDomainId({
+    explicitDomainId: overrides?.domainId,
+    env,
+    domainsRoot,
+    allowViteDomainFallback: true,
+  });
   const lakeRoot = overrides?.lakeRoot
     ? resolve(overrides.lakeRoot)
     : env.LAKE_ROOT

@@ -63,6 +63,16 @@ export interface McpStarterDataSourceDescriptor {
   readonly primaryEntityType: string;
   readonly sliceName: string;
   readonly fallbackSliceName?: string;
+  /** Additional slices that share the same physical schema as `sliceName` / `fallbackSliceName`. */
+  readonly additionalSliceNames?: readonly string[];
+  /**
+   * Alternate-schema slices governed by this data source's `fieldPermissions` via column exclusion.
+   * Maps `sliceName -> { [mcpFieldKey]: physicalColumnsToExcludeWhenOmitted }` so structural columns
+   * remain intact while omitted sensitive fields are stripped across manifest, `/slices/*`, and drilldown.
+   */
+  readonly sliceFieldExclusionMap?: Readonly<
+    Record<string, Readonly<Record<string, readonly string[]>>>
+  >;
   readonly targetKind?: string;
   readonly cerbosAction?: string;
   readonly defaultSort?: { readonly field: string; readonly direction: 'asc' | 'desc' };
