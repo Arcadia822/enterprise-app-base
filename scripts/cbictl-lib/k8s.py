@@ -31,7 +31,6 @@ from receipts import build_deployment_receipt, detect_git_sha, write_deployment_
 from redact import extract_known_secrets, is_sensitive_key, redact_text
 
 WORKLOAD_DEPLOYMENTS = ("app-base-api", "app-base-web")
-APP_WORKLOAD_COMPONENTS = frozenset({"api", "web", "status-page", "pipeline"})
 COMPONENT_DEPLOYMENT_MAP = {
     "api": "app-base-api",
     "web": "app-base-web",
@@ -136,11 +135,11 @@ def run_kubectl(
 
 
 def is_database_pod(pod: dict[str, Any]) -> bool:
-    """Return True for CloudNativePG pods (instances/jobs) or legacy PostgreSQL/migration pods."""
+    """Return True for CloudNativePG pods (instances/jobs/poolers) or legacy PostgreSQL/migration pods."""
     meta = pod.get("metadata") or {}
     name = str(meta.get("name") or "")
     labels = meta.get("labels") or {}
-    if labels.get("cnpg.io/cluster") or labels.get("cnpg.io/jobRole"):
+    if labels.get("cnpg.io/cluster") or labels.get("cnpg.io/jobRole") or labels.get("cnpg.io/poolerName"):
         return True
     comp = str(labels.get("app.kubernetes.io/component") or "").lower()
     app_name = str(labels.get("app.kubernetes.io/name") or "").lower()
@@ -157,16 +156,31 @@ def is_database_pod(pod: dict[str, Any]) -> bool:
 
 
 def validate_resolve_ip(resolve_ip: str | None) -> str | None:
-    """Validate an optional IPv4/IPv6 literal used to override Ingress DNS resolution."""
+    """Validate an optional IPv4/IPv6 unicast literal used to override Ingress DNS resolution."""
     if resolve_ip is None:
         return None
     clean = resolve_ip.strip()
     if not clean:
         return None
     try:
-        return str(ipaddress.ip_address(clean))
+        ip = ipaddress.ip_address(clean)
     except ValueError as exc:
         raise SafetyGuardError(f"非法 --resolve-ip / CBI_INGRESS_RESOLVE_IP 地址: {resolve_ip!r}") from exc
+    if ip.is_unspecified or ip.is_multicast or str(ip) == "255.255.255.255":
+        raise SafetyGuardError(
+            f"非法 --resolve-ip / CBI_INGRESS_RESOLVE_IP 地址 (不允许未指定/组播/广播地址): {resolve_ip!r}"
+        )
+    return str(ip)
+
+
+def validate_ca_file(ca_file: str | None) -> str:
+    """Validate an optional custom CA bundle file path (rejects symlinks and missing files)."""
+    if not ca_file or not ca_file.strip():
+        return ""
+    ca_path = reject_symlinks(Path(ca_file.strip()))
+    if not ca_path.is_file():
+        raise SafetyGuardError(f"CA 证书文件不存在: {ca_path}")
+    return str(ca_path)
 
 
 def resolve_ingress_ip(profile: dict[str, Any], cli_resolve_ip: str | None = None) -> str | None:
@@ -187,6 +201,27 @@ def _is_ip_literal(host: str | None) -> bool:
         return True
     except ValueError:
         return False
+
+
+class _NoHttpsDowngradeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse https:// -> http:// protocol downgrade redirects fail-closed."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> Any:
+        orig_scheme = urllib.parse.urlsplit(req.full_url).scheme.lower()
+        dest_scheme = urllib.parse.urlsplit(newurl).scheme.lower()
+        if orig_scheme == "https" and dest_scheme != "https":
+            raise urllib.error.URLError(
+                f"拒绝将 HTTPS 请求降级重定向至非 HTTPS 地址: {newurl}"
+            )
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 class _ResolvedHTTPConnection(http.client.HTTPConnection):
@@ -234,35 +269,43 @@ class _ResolvedHTTPSConnection(http.client.HTTPSConnection):
 
 
 class _ResolvedHTTPHandler(urllib.request.HTTPHandler):
-    def __init__(self, resolve_ip: str) -> None:
+    def __init__(self, resolve_ip: str, origin_host: str) -> None:
         super().__init__()
         self._resolve_ip = resolve_ip
+        self._origin_host = origin_host.lower()
 
     def http_open(self, req: urllib.request.Request) -> Any:
-        rip = self._resolve_ip
-        return self.do_open(
-            lambda host, **kw: _ResolvedHTTPConnection(host, resolve_ip=rip, **kw),
-            req,
-        )
+        req_host = (urllib.parse.urlsplit(req.full_url).hostname or "").lower()
+        if req_host == self._origin_host and not _is_ip_literal(req_host):
+            rip = self._resolve_ip
+            return self.do_open(
+                lambda host, **kw: _ResolvedHTTPConnection(host, resolve_ip=rip, **kw),
+                req,
+            )
+        return super().http_open(req)
 
 
 class _ResolvedHTTPSHandler(urllib.request.HTTPSHandler):
-    def __init__(self, resolve_ip: str, context: ssl.SSLContext | None = None) -> None:
+    def __init__(self, resolve_ip: str, origin_host: str, context: ssl.SSLContext | None = None) -> None:
         super().__init__(context=context)
         self._resolve_ip = resolve_ip
+        self._origin_host = origin_host.lower()
 
     def https_open(self, req: urllib.request.Request) -> Any:
-        rip = self._resolve_ip
-        ctx = self._context
-        return self.do_open(
-            lambda host, **kw: _ResolvedHTTPSConnection(
-                host,
-                resolve_ip=rip,
-                context=kw.pop("context", ctx),
-                **kw,
-            ),
-            req,
-        )
+        req_host = (urllib.parse.urlsplit(req.full_url).hostname or "").lower()
+        if req_host == self._origin_host and not _is_ip_literal(req_host):
+            rip = self._resolve_ip
+            ctx = self._context
+            return self.do_open(
+                lambda host, **kw: _ResolvedHTTPSConnection(
+                    host,
+                    resolve_ip=rip,
+                    context=kw.pop("context", ctx),
+                    **kw,
+                ),
+                req,
+            )
+        return super().https_open(req)
 
 
 def open_http_request(
@@ -272,31 +315,29 @@ def open_http_request(
     resolve_ip: str | None = None,
     ca_file: str = "",
 ) -> Any:
-    """Open an HTTP(S) request, optionally connecting directly to resolve_ip while preserving Host & TLS SNI."""
+    """Open an HTTP(S) request, optionally connecting directly to resolve_ip for origin host while preserving Host & TLS SNI."""
     valid_ip = validate_resolve_ip(resolve_ip)
-    ssl_ctx: ssl.SSLContext | None = None
-    if ca_file and ca_file.strip():
-        ca_path = reject_symlinks(Path(ca_file.strip()))
-        if not ca_path.is_file():
-            raise SafetyGuardError(f"CA 证书文件不存在: {ca_path}")
-        ssl_ctx = ssl.create_default_context(cafile=str(ca_path))
+    valid_ca = validate_ca_file(ca_file)
+    ssl_ctx = ssl.create_default_context(cafile=valid_ca) if valid_ca else None
 
     parsed = urllib.parse.urlsplit(req.full_url)
-    use_resolved = bool(valid_ip) and not _is_ip_literal(parsed.hostname)
+    origin_host = (parsed.hostname or "").lower()
+    use_resolved = bool(valid_ip) and bool(origin_host) and not _is_ip_literal(origin_host)
     if use_resolved:
         assert valid_ip is not None
         opener = urllib.request.build_opener(
             urllib.request.ProxyHandler({}),
-            _ResolvedHTTPHandler(valid_ip),
-            _ResolvedHTTPSHandler(valid_ip, context=ssl_ctx),
+            _NoHttpsDowngradeRedirectHandler(),
+            _ResolvedHTTPHandler(valid_ip, origin_host),
+            _ResolvedHTTPSHandler(valid_ip, origin_host, context=ssl_ctx),
         )
         return opener.open(req, timeout=timeout)
 
+    handlers: list[Any] = [_NoHttpsDowngradeRedirectHandler()]
     if ssl_ctx is not None:
-        opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=ssl_ctx))
-        return opener.open(req, timeout=timeout)
-
-    return urllib.request.urlopen(req, timeout=timeout)
+        handlers.append(urllib.request.HTTPSHandler(context=ssl_ctx))
+    opener = urllib.request.build_opener(*handlers)
+    return opener.open(req, timeout=timeout)
 
 
 def run_kubectl_json(
@@ -862,6 +903,7 @@ def execute_rollout_action(
         reason=reason,
         action_label=f"cbictl --env {profile['env']} {action}",
     )
+    effective_resolve_ip = resolve_ingress_ip(profile)
 
     env_name = str(profile["env"])
     if scope == "status":
@@ -1330,7 +1372,7 @@ def execute_rollout_action(
             if api_base:
                 probe = _probe_http_simple(
                     f"{api_base}/readyz",
-                    resolve_ip=resolve_ingress_ip(profile),
+                    resolve_ip=effective_resolve_ip,
                 )
                 post_checks.append({"name": "http_readyz", **probe})
                 if not probe["ok"]:

@@ -351,6 +351,18 @@ def normalize_and_validate_profile(env_name: str, raw_kv: dict[str, str]) -> dic
             if not (url_val.startswith("http://") or url_val.startswith("https://")):
                 raise ValueError(f"{url_key} 必须以 http:// 或 https:// 开头: {redact_text(url_val)!r}")
 
+    resolve_ip_raw = kv.get("CBI_INGRESS_RESOLVE_IP", "").strip()
+    if resolve_ip_raw:
+        try:
+            rip = ipaddress.ip_address(resolve_ip_raw)
+        except ValueError as exc:
+            raise ValueError(f"CBI_INGRESS_RESOLVE_IP 必须为合法 IPv4/IPv6 地址: {resolve_ip_raw!r}") from exc
+        if rip.is_unspecified or rip.is_multicast or str(rip) == "255.255.255.255":
+            raise ValueError(
+                f"CBI_INGRESS_RESOLVE_IP 不允许未指定/组播/广播地址: {resolve_ip_raw!r}"
+            )
+        kv["CBI_INGRESS_RESOLVE_IP"] = str(rip)
+
     kv["CBI_KUBECONFIG"] = kubeconfig
     kv["CBI_CONTEXT"] = context
     kv["CBI_NAMESPACE"] = namespace

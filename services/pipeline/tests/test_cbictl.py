@@ -9,6 +9,7 @@ import json
 import os
 import re
 import shutil
+import ssl
 import stat
 import subprocess
 import sys
@@ -96,8 +97,11 @@ def _make_stub_kubectl(
     include_postgres_pod: bool = False,
     include_cnpg_pods: bool = False,
     cnpg_only_replicas: bool = False,
+    include_cnpg_pooler: bool = False,
     cnpg_clusters: list[dict[str, Any]] | None = None,
+    cnpg_forbidden: bool = False,
     kube_system_ha: dict[str, list[int]] | None = None,
+    kube_system_forbidden: bool = False,
 ) -> tuple[Path, Path]:
     """Create a hermetic stub kubectl that records all invocations, staged kustomizations, & stdin."""
     log_file = td / "kubectl-invocations.jsonl"
@@ -118,8 +122,11 @@ def _make_stub_kubectl(
                 "include_postgres_pod": include_postgres_pod,
                 "include_cnpg_pods": include_cnpg_pods,
                 "cnpg_only_replicas": cnpg_only_replicas,
+                "include_cnpg_pooler": include_cnpg_pooler,
                 "cnpg_clusters": cnpg_clusters,
+                "cnpg_forbidden": cnpg_forbidden,
                 "kube_system_ha": kube_system_ha,
+                "kube_system_forbidden": kube_system_forbidden,
             }
         ),
         encoding="utf-8",
@@ -179,6 +186,9 @@ if cmd == "get":
         sys.exit(0)
     if sub == "deployment":
         if ns == "kube-system":
+            if state.get("kube_system_forbidden"):
+                print('Error from server (Forbidden): deployments.apps is forbidden in namespace "kube-system"', file=sys.stderr)
+                sys.exit(1)
             ks_ha = state.get("kube_system_ha")
             if ks_ha is None or target not in ks_ha:
                 print(f'Error from server (NotFound): deployments.apps "{{target}}" not found', file=sys.stderr)
@@ -203,6 +213,9 @@ if cmd == "get":
         }}))
         sys.exit(0)
     if sub == "clusters.postgresql.cnpg.io":
+        if state.get("cnpg_forbidden"):
+            print('Error from server (Forbidden): clusters.postgresql.cnpg.io is forbidden', file=sys.stderr)
+            sys.exit(1)
         cnpg_clusters = state.get("cnpg_clusters")
         if cnpg_clusters is None:
             print('error: the server doesn\\'t have a resource type "clusters.postgresql.cnpg.io"', file=sys.stderr)
@@ -330,6 +343,24 @@ if cmd == "get":
                         ],
                     }},
                 }})
+        if state.get("include_cnpg_pooler"):
+            pod_list.append({{
+                "metadata": {{
+                    "name": "app-base-pg-pooler-rw-0",
+                    "labels": {{"cnpg.io/poolerName": "app-base-pg-pooler-rw"}},
+                }},
+                "status": {{
+                    "phase": "Running",
+                    "containerStatuses": [
+                        {{
+                            "name": "pgbouncer",
+                            "ready": True,
+                            "image": "ghcr.io/cloudnative-pg/pgbouncer:1.23.1",
+                            "imageID": "docker-pullable://ghcr.io/cloudnative-pg/pgbouncer@sha256:" + "d" * 64,
+                        }},
+                    ],
+                }},
+            }})
         print(json.dumps({{"items": pod_list}}))
         sys.exit(0)
 
@@ -1467,6 +1498,8 @@ class TestCbictlAndOpsDeliverables(unittest.TestCase):
         self.assertEqual(traefik_vals["topologySpreadConstraints"][0]["maxSkew"], 1)
         self.assertEqual(traefik_vals["topologySpreadConstraints"][0]["topologyKey"], "kubernetes.io/hostname")
         self.assertEqual(traefik_vals["topologySpreadConstraints"][0]["whenUnsatisfiable"], "DoNotSchedule")
+        self.assertEqual(traefik_vals["topologySpreadConstraints"][0]["nodeAffinityPolicy"], "Honor")
+        self.assertEqual(traefik_vals["topologySpreadConstraints"][0]["nodeTaintsPolicy"], "Honor")
         self.assertIn("preferredDuringSchedulingIgnoredDuringExecution", traefik_vals["affinity"]["podAntiAffinity"])
 
         coredns_pdb = next(d for d in cluster_ha_docs if d.get("kind") == "PodDisruptionBudget")
@@ -2538,6 +2571,423 @@ class TestCbictlAndOpsDeliverables(unittest.TestCase):
             self.assertFalse(no_crd_obj["database"]["crd_present"])
             self.assertEqual(no_crd_obj["database"]["clusters"], [])
             self.assertEqual(no_crd_obj["excluded_db_pod_count"], 1)
+
+    def test_16_carbon_cr_round1_https_sni_redirects_cnpg_coexistence_and_guards(self) -> None:
+        sys.path.insert(0, str(REPO_ROOT / "scripts" / "cbictl-lib"))
+        from k8s import open_http_request
+
+        with tempfile.TemporaryDirectory() as raw_td:
+            td = Path(raw_td)
+            home = td / "cbictl-home"
+            kc = td / "kubeconfig.yaml"
+            kc.write_text("apiVersion: v1\nkind: Config\n", encoding="utf-8")
+
+            # 1) CBI_INGRESS_RESOLVE_IP validation in profile.py & pre-mutation execute_rollout_action
+            for bad_ip in ("app.example.internal", "0.0.0.0", "::", "255.255.255.255", "224.0.0.1"):
+                bad_env_file = self._write_env_file(td, extra_lines=[f"CBI_INGRESS_RESOLVE_IP={bad_ip}"])
+                res_bad = self._run_cli(["env", "create", "--env", "preview", "--file", str(bad_env_file), "--json"], home=home)
+                self.assertEqual(res_bad.returncode, 2, f"env create must reject CBI_INGRESS_RESOLVE_IP={bad_ip}")
+
+            # Pre-mutation guard in deploy --dry-run if ambient CBI_INGRESS_RESOLVE_IP is malformed
+            valid_env_file = self._write_env_file(td)
+            self.assertEqual(self._run_cli(["env", "create", "--env", "preview", "--file", str(valid_env_file)], home=home).returncode, 0)
+            dep_bad_ip = self._run_cli(
+                ["--env", "preview", "deploy", "--dry-run", "--json"],
+                home=home,
+                extra_env={"CBI_INGRESS_RESOLVE_IP": "0.0.0.0"},
+            )
+            self.assertEqual(dep_bad_ip.returncode, 2)
+
+            # 2) --ca-file fails closed in status even when CBI_STATUSPAGE_URL is unset
+            no_sp_env = td / "no-sp.env.k8s"
+            no_sp_env.write_text(
+                "\n".join(
+                    [
+                        f"CBI_KUBECONFIG={kc}",
+                        "CBI_CONTEXT=k3s-app-base",
+                        "CBI_NAMESPACE=bi-preview",
+                        "CBI_REGISTRY=registry.example.internal",
+                        "CBI_REPLICAS=2",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            home_nosp = td / "home-nosp"
+            self.assertEqual(self._run_cli(["env", "create", "--env", "preview", "--file", str(no_sp_env)], home=home_nosp).returncode, 0)
+            stub_nosp, _ = _make_stub_kubectl(td / "nosp_k" if (td / "nosp_k").mkdir() or True else td)
+            bad_ca_st = self._run_cli(
+                ["--env", "preview", "status", "--ca-file", str(td / "missing-ca.crt"), "--json"],
+                home=home_nosp,
+                extra_env={"CBICTL_KUBECTL_BIN": str(stub_nosp)},
+            )
+            self.assertEqual(bad_ca_st.returncode, 2)
+
+            # 3) Explicit --pg-pod on CNPG infers `-c postgres`, rejects replica, honors --pg-container,
+            #    and CNPG+legacy coexistence fails closed when target CNPG cluster has only replicas!
+            prod_home = td / "prod-home"
+            prod_env = td / "prod-coexist.env.k8s"
+            prod_env.write_text(
+                "\n".join(
+                    [
+                        f"CBI_KUBECONFIG={kc}",
+                        "CBI_CONTEXT=k3s-app-base",
+                        "CBI_NAMESPACE=bi-prod",
+                        "CBI_REGISTRY=registry.example.internal",
+                        "CBI_REPLICAS=3",
+                        "CONTROL_PLANE_ADMIN_PG_URL=postgres://bi_migrator:secret123@app-base-pg-rw.bi-prod.svc.cluster.local:5432/app_base",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(self._run_cli(["env", "create", "--env", "prod", "--file", str(prod_env)], home=prod_home).returncode, 0)
+
+            coexist_ok_dir = td / "coexist_ok"
+            coexist_ok_dir.mkdir()
+            coexist_ok_kubectl, coexist_ok_log = _make_stub_kubectl(
+                coexist_ok_dir,
+                include_postgres_pod=True,
+                include_cnpg_pods=True,
+                include_cnpg_pooler=True,
+            )
+            # Explicit --pg-pod app-base-pg-2 infers `-c postgres`!
+            exp_ok = self._run_cli(
+                ["--env", "prod", "db", "status", "--pg-pod", "app-base-pg-2", "--json"],
+                home=prod_home,
+                extra_env={"CBICTL_KUBECTL_BIN": str(coexist_ok_kubectl)},
+            )
+            self.assertEqual(exp_ok.returncode, 0, exp_ok.stderr)
+            self.assertEqual(json.loads(exp_ok.stdout)["pg_container"], "postgres")
+            exp_calls = [json.loads(l) for l in coexist_ok_log.read_text(encoding="utf-8").splitlines()]
+            exp_exec = next(c for c in exp_calls if "exec" in c["argv"])
+            self.assertEqual(exp_exec["argv"][exp_exec["argv"].index("-c") + 1], "postgres")
+
+            # Explicit --pg-pod pointing to CNPG replica app-base-pg-1 is rejected fail-closed (exit 2)
+            exp_rep = self._run_cli(
+                ["--env", "prod", "db", "status", "--pg-pod", "app-base-pg-1", "--json"],
+                home=prod_home,
+                extra_env={"CBICTL_KUBECTL_BIN": str(coexist_ok_kubectl)},
+            )
+            self.assertEqual(exp_rep.returncode, 2)
+
+            # Explicit --pg-container custom-pg overrides container name
+            coexist_ok_log.unlink(missing_ok=True)
+            exp_c = self._run_cli(
+                ["--env", "prod", "db", "status", "--pg-pod", "app-base-pg-2", "--pg-container", "custom-pg", "--json"],
+                home=prod_home,
+                extra_env={"CBICTL_KUBECTL_BIN": str(coexist_ok_kubectl)},
+            )
+            self.assertEqual(exp_c.returncode, 0, exp_c.stderr)
+            self.assertEqual(json.loads(exp_c.stdout)["pg_container"], "custom-pg")
+
+            # CNPG+legacy failover coexistence: CNPG has only replicas while legacy app-base-postgres-0 is Running -> MUST FAIL CLOSED!
+            coexist_fail_dir = td / "coexist_fail"
+            coexist_fail_dir.mkdir()
+            coexist_fail_kubectl, _ = _make_stub_kubectl(
+                coexist_fail_dir,
+                include_postgres_pod=True,
+                include_cnpg_pods=True,
+                cnpg_only_replicas=True,
+            )
+            st_coexist_fail = self._run_cli(
+                ["--env", "prod", "db", "status", "--json"],
+                home=prod_home,
+                extra_env={"CBICTL_KUBECTL_BIN": str(coexist_fail_kubectl)},
+            )
+            self.assertEqual(st_coexist_fail.returncode, 1)
+            self.assertIn("app-base-pg", st_coexist_fail.stderr)
+
+            # 4) RBAC Forbidden & "unhealthy" word-boundary phase & Pooler pod exclusion
+            with _MockOpsHttpServer() as srv:
+                reg_host = f"127.0.0.1:{srv.port}"
+                bm = td / "b.json"
+                bm.write_text(
+                    json.dumps(
+                        {
+                            "components": [
+                                {"component": "api", "digest": SAMPLE_DIGEST_API},
+                                {"component": "web", "digest": SAMPLE_DIGEST_WEB},
+                            ]
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                rb_env = self._write_env_file(td, namespace="bi-prod", replicas=3, base_url=srv.base_url, registry=reg_host)
+                rb_home = td / "rb-home"
+                self.assertEqual(self._run_cli(["env", "create", "--env", "prod", "--file", str(rb_env)], home=rb_home).returncode, 0)
+
+                # (a) RBAC Forbidden WITH active CNPG pods -> fails verify & marks status unhealthy!
+                forb_cnpg_dir = td / "forb_cnpg"
+                forb_cnpg_dir.mkdir()
+                forb_cnpg_kubectl, _ = _make_stub_kubectl(
+                    forb_cnpg_dir,
+                    pod_image_api=f"{reg_host}/app-base/api:prod-abc",
+                    pod_image_web=f"{reg_host}/app-base/web:prod-abc",
+                    include_cnpg_pods=True,
+                    include_cnpg_pooler=True,
+                    cnpg_forbidden=True,
+                    kube_system_forbidden=True,
+                )
+                ver_forb = self._run_cli(
+                    ["--env", "prod", "verify", "--build-manifest", str(bm), "--json"],
+                    home=rb_home,
+                    extra_env={"CBICTL_KUBECTL_BIN": str(forb_cnpg_kubectl)},
+                )
+                self.assertEqual(ver_forb.returncode, 1)
+                ver_forb_obj = json.loads(ver_forb.stdout)
+                self.assertIsNone(ver_forb_obj["database"]["crd_present"])
+                self.assertEqual(ver_forb_obj["excluded_db_pod_count"], 4)  # 3 CNPG + 1 Pooler
+                self.assertTrue(any(c["name"] == "cnpg_cluster_inspection" and not c["ok"] for c in ver_forb_obj["checks"]))
+                self.assertFalse(ver_forb_obj["cluster_ha"]["traefik"]["present"])
+
+                st_forb = self._run_cli(
+                    ["--env", "prod", "status", "--json"],
+                    home=rb_home,
+                    extra_env={"CBICTL_KUBECTL_BIN": str(forb_cnpg_kubectl)},
+                )
+                self.assertFalse(json.loads(st_forb.stdout)["healthy"])
+
+                # (b) RBAC Forbidden WITHOUT CNPG pods -> gracefully skips!
+                forb_nocnpg_dir = td / "forb_nocnpg"
+                forb_nocnpg_dir.mkdir()
+                forb_nocnpg_kubectl, _ = _make_stub_kubectl(
+                    forb_nocnpg_dir,
+                    pod_image_api=f"{reg_host}/app-base/api:prod-abc",
+                    pod_image_web=f"{reg_host}/app-base/web:prod-abc",
+                    include_cnpg_pods=False,
+                    cnpg_forbidden=True,
+                    kube_system_forbidden=True,
+                )
+                ver_forb_skip = self._run_cli(
+                    ["--env", "prod", "verify", "--build-manifest", str(bm), "--json"],
+                    home=rb_home,
+                    extra_env={"CBICTL_KUBECTL_BIN": str(forb_nocnpg_kubectl)},
+                )
+                self.assertEqual(ver_forb_skip.returncode, 0, ver_forb_skip.stdout + ver_forb_skip.stderr)
+
+                # (c) Phase "Cluster in unhealthy state" must NOT match "healthy" substring!
+                unhealthy_dir = td / "unhealthy_phase"
+                unhealthy_dir.mkdir()
+                unhealthy_kubectl, _ = _make_stub_kubectl(
+                    unhealthy_dir,
+                    pod_image_api=f"{reg_host}/app-base/api:prod-abc",
+                    pod_image_web=f"{reg_host}/app-base/web:prod-abc",
+                    include_cnpg_pods=True,
+                    cnpg_clusters=[
+                        {
+                            "metadata": {"name": "app-base-pg", "namespace": "bi-prod"},
+                            "spec": {"instances": 3},
+                            "status": {
+                                "instances": 3,
+                                "readyInstances": 3,
+                                "currentPrimary": "app-base-pg-2",
+                                "phase": "Cluster in unhealthy state",
+                            },
+                        }
+                    ],
+                )
+                ver_unh = self._run_cli(
+                    ["--env", "prod", "verify", "--build-manifest", str(bm), "--json"],
+                    home=rb_home,
+                    extra_env={"CBICTL_KUBECTL_BIN": str(unhealthy_kubectl)},
+                )
+                self.assertEqual(ver_unh.returncode, 1)
+                self.assertFalse(
+                    next(c for c in json.loads(ver_unh.stdout)["checks"] if c["name"] == "cnpg_cluster:app-base-pg")["ok"]
+                )
+
+            # 5) Hermetic HTTPS --resolve-ip + TLS SNI + --ca-file + redirect isolation & no-downgrade tests
+            if shutil.which("openssl"):
+                cert_pem = td / "tls-cert.pem"
+                key_pem = td / "tls-key.pem"
+                subprocess.run(
+                    [
+                        "openssl",
+                        "req",
+                        "-x509",
+                        "-newkey",
+                        "rsa:2048",
+                        "-nodes",
+                        "-days",
+                        "1",
+                        "-keyout",
+                        str(key_pem),
+                        "-out",
+                        str(cert_pem),
+                        "-subj",
+                        "/CN=bi-resolve-test.example.internal",
+                        "-addext",
+                        "subjectAltName=DNS:bi-resolve-test.example.internal",
+                    ],
+                    capture_output=True,
+                    check=True,
+                    timeout=15,
+                )
+
+                seen_sni: list[str] = []
+                seen_tls_hosts: list[str] = []
+                seen_other_hits: list[str] = []
+
+                class OtherHandler(BaseHTTPRequestHandler):
+                    def log_message(self, fmt: str, *args: Any) -> None:
+                        return
+
+                    def do_GET(self) -> None:
+                        seen_other_hits.append(self.path)
+                        body = json.dumps({"ok": True, "source": "other"}).encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+
+                other_srv = ThreadingHTTPServer(("127.0.0.1", 0), OtherHandler)
+                other_port = other_srv.server_address[1]
+                other_thread = threading.Thread(target=other_srv.serve_forever, daemon=True)
+                other_thread.start()
+
+                https_port_holder: dict[str, int] = {"https": 0, "http": 0}
+
+                class TlsHandler(BaseHTTPRequestHandler):
+                    def log_message(self, fmt: str, *args: Any) -> None:
+                        return
+
+                    def do_GET(self) -> None:
+                        seen_tls_hosts.append(self.headers.get("Host", ""))
+                        if self.path == "/downgrade-http":
+                            self.send_response(302)
+                            self.send_header("Location", f"http://bi-resolve-test.example.internal:{https_port_holder['http']}/api/health")
+                            self.end_headers()
+                            return
+                        if self.path in ("/api/health", "/healthz", "/readyz"):
+                            body = json.dumps({"ok": True, "status": "ok"}).encode("utf-8")
+                            ctype = "application/json"
+                        elif self.path == "/api/status":
+                            body = json.dumps({"ok": True, "overallStatus": "healthy"}).encode("utf-8")
+                            ctype = "application/json"
+                        else:
+                            body = b"<!doctype html><html><body>ok</body></html>"
+                            ctype = "text/html"
+                        self.send_response(200)
+                        self.send_header("Content-Type", ctype)
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+
+                https_srv = ThreadingHTTPServer(("127.0.0.1", 0), TlsHandler)
+                https_port_holder["https"] = https_srv.server_address[1]
+                srv_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                srv_ctx.load_cert_chain(certfile=str(cert_pem), keyfile=str(key_pem))
+
+                def _sni_cb(_sock: Any, server_name: str, _ctx: Any) -> None:
+                    if server_name:
+                        seen_sni.append(server_name)
+
+                srv_ctx.sni_callback = _sni_cb
+                https_srv.socket = srv_ctx.wrap_socket(https_srv.socket, server_side=True)
+                https_thread = threading.Thread(target=https_srv.serve_forever, daemon=True)
+                https_thread.start()
+
+                class HttpRedirector(BaseHTTPRequestHandler):
+                    def log_message(self, fmt: str, *args: Any) -> None:
+                        return
+
+                    def do_GET(self) -> None:
+                        if self.path == "/same-host-https":
+                            self.send_response(308)
+                            self.send_header(
+                                "Location",
+                                f"https://bi-resolve-test.example.internal:{https_port_holder['https']}/api/health",
+                            )
+                            self.end_headers()
+                            return
+                        if self.path == "/cross-host-ip":
+                            self.send_response(302)
+                            self.send_header("Location", f"http://127.0.0.1:{other_port}/target")
+                            self.end_headers()
+                            return
+                        if self.path == "/cross-host-dns":
+                            self.send_response(302)
+                            self.send_header(
+                                "Location",
+                                f"http://other-host.invalid:{https_port_holder['http']}/should-not-hit-resolve-ip",
+                            )
+                            self.end_headers()
+                            return
+                        self.send_response(200)
+                        self.end_headers()
+
+                http_srv = ThreadingHTTPServer(("127.0.0.1", 0), HttpRedirector)
+                https_port_holder["http"] = http_srv.server_address[1]
+                http_thread = threading.Thread(target=http_srv.serve_forever, daemon=True)
+                http_thread.start()
+
+                try:
+                    import urllib.error as _urlerr
+                    import urllib.request as _urlreq
+
+                    # (a) Direct HTTPS with --resolve-ip + --ca-file preserves SNI & Host
+                    with open_http_request(
+                        _urlreq.Request(f"https://bi-resolve-test.example.internal:{https_port_holder['https']}/api/health"),
+                        resolve_ip="127.0.0.1",
+                        ca_file=str(cert_pem),
+                    ) as resp:
+                        self.assertEqual(resp.status, 200)
+                    self.assertIn("bi-resolve-test.example.internal", seen_sni)
+                    self.assertTrue(any(h.startswith("bi-resolve-test.example.internal") for h in seen_tls_hosts))
+
+                    # (b) Hostname mismatch fails TLS verification!
+                    with self.assertRaises((_urlerr.URLError, ssl.SSLError)):
+                        open_http_request(
+                            _urlreq.Request(f"https://wrong-host.example.internal:{https_port_holder['https']}/api/health"),
+                            resolve_ip="127.0.0.1",
+                            ca_file=str(cert_pem),
+                        )
+
+                    # (c) Same-host 308 HTTP -> HTTPS redirect stays on resolve_ip & verifies TLS SNI!
+                    with open_http_request(
+                        _urlreq.Request(f"http://bi-resolve-test.example.internal:{https_port_holder['http']}/same-host-https"),
+                        resolve_ip="127.0.0.1",
+                        ca_file=str(cert_pem),
+                    ) as resp:
+                        self.assertEqual(resp.status, 200)
+
+                    # (d) Cross-host IP-literal redirect goes directly to redirect target,
+                    #     and cross-host DNS redirect is NOT hijacked onto resolve_ip!
+                    with open_http_request(
+                        _urlreq.Request(f"http://bi-resolve-test.example.internal:{https_port_holder['http']}/cross-host-ip"),
+                        resolve_ip="127.0.0.1",
+                        ca_file=str(cert_pem),
+                    ) as resp:
+                        self.assertEqual(resp.status, 200)
+                    self.assertIn("/target", seen_other_hits)
+
+                    with self.assertRaises(_urlerr.URLError):
+                        open_http_request(
+                            _urlreq.Request(f"http://bi-resolve-test.example.internal:{https_port_holder['http']}/cross-host-dns"),
+                            resolve_ip="127.0.0.1",
+                            ca_file=str(cert_pem),
+                        )
+
+                    # (e) HTTPS -> HTTP downgrade redirect is refused fail-closed!
+                    with self.assertRaises(_urlerr.URLError) as ctx_down:
+                        open_http_request(
+                            _urlreq.Request(f"https://bi-resolve-test.example.internal:{https_port_holder['https']}/downgrade-http"),
+                            resolve_ip="127.0.0.1",
+                            ca_file=str(cert_pem),
+                        )
+                    self.assertIn("HTTPS", str(ctx_down.exception))
+                finally:
+                    https_srv.shutdown()
+                    https_srv.server_close()
+                    http_srv.shutdown()
+                    http_srv.server_close()
+                    other_srv.shutdown()
+                    other_srv.server_close()
+                    https_thread.join(timeout=5)
+                    http_thread.join(timeout=5)
+                    other_thread.join(timeout=5)
 
 
 if __name__ == "__main__":

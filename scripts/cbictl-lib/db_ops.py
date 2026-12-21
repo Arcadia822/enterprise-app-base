@@ -270,12 +270,37 @@ def _discover_postgres_pod(
     explicit_container = (pg_container or os.environ.get("CBICTL_PG_CONTAINER") or "").strip() or None
     if explicit_container and not POD_NAME_RE.fullmatch(explicit_container):
         raise SafetyGuardError(f"非法 PostgreSQL 容器名称: {explicit_container!r}")
-    if explicit:
-        if not POD_NAME_RE.fullmatch(explicit):
-            raise SafetyGuardError(f"非法 --pg-pod 名称: {explicit!r}")
-        return explicit, explicit_container
+    if explicit and not POD_NAME_RE.fullmatch(explicit):
+        raise SafetyGuardError(f"非法 --pg-pod 名称: {explicit!r}")
 
     namespace = str(profile["namespace"])
+    if explicit:
+        # Inspect pods to infer `-c postgres` for CNPG pods and reject accidentally targeting a CNPG replica.
+        pods_raw = run_kubectl_json(
+            profile,
+            ["get", "pods"],
+            namespace=namespace,
+            allow_not_found=True,
+            known_secrets=known_secrets,
+        )
+        for item in (pods_raw or {}).get("items") or []:
+            if not isinstance(item, dict):
+                continue
+            meta = item.get("metadata") or {}
+            if str(meta.get("name") or "") != explicit:
+                continue
+            labels = meta.get("labels") or {}
+            is_cnpg = bool(labels.get("cnpg.io/cluster"))
+            if is_cnpg:
+                role = str(labels.get("cnpg.io/instanceRole") or labels.get("role") or "").strip().lower()
+                if role and role != "primary":
+                    raise SafetyGuardError(
+                        f"拒绝在 CNPG replica Pod {explicit!r} (role={role}) 上执行数据库操作; 请指定 CNPG primary Pod"
+                    )
+            container = explicit_container or _pick_postgres_container(item, is_cnpg=is_cnpg)
+            return explicit, container
+        return explicit, explicit_container
+
     pods_raw = run_kubectl_json(
         profile,
         ["get", "pods"],
@@ -284,7 +309,9 @@ def _discover_postgres_pod(
         known_secrets=known_secrets,
     )
     cluster_hint = _extract_cnpg_cluster_hint(pg_host)
+    hinted_candidates: list[tuple[int, str, str | None]] = []
     candidates: list[tuple[int, int, str, str | None]] = []
+    saw_hinted_cluster = False
     saw_cnpg_non_primary = False
 
     for item in (pods_raw or {}).get("items") or []:
@@ -296,20 +323,24 @@ def _discover_postgres_pod(
         status = item.get("status") or {}
         if status.get("phase") != "Running" or not POD_NAME_RE.fullmatch(name):
             continue
-        if labels.get("cnpg.io/jobRole"):
+        if labels.get("cnpg.io/jobRole") or labels.get("cnpg.io/poolerName"):
             continue
         statuses = status.get("containerStatuses") or []
         is_ready = bool(statuses) and all(bool(s.get("ready")) for s in statuses)
 
         cnpg_cluster = str(labels.get("cnpg.io/cluster") or "").strip()
         if cnpg_cluster:
+            matches_hint = bool(cluster_hint) and cnpg_cluster.lower() == cluster_hint
+            if matches_hint:
+                saw_hinted_cluster = True
             role = str(labels.get("cnpg.io/instanceRole") or labels.get("role") or "").strip().lower()
             if role != "primary":
                 saw_cnpg_non_primary = True
                 continue
-            rank = 0 if (cluster_hint and cnpg_cluster.lower() == cluster_hint) else 1
             container = explicit_container or _pick_postgres_container(item, is_cnpg=True)
-            candidates.append((rank, 0 if is_ready else 1, name, container))
+            if matches_hint:
+                hinted_candidates.append((0 if is_ready else 1, name, container))
+            candidates.append((0 if matches_hint else 1, 0 if is_ready else 1, name, container))
             continue
 
         comp = str(labels.get("app.kubernetes.io/component") or "").lower()
@@ -325,6 +356,15 @@ def _discover_postgres_pod(
             continue
         container = explicit_container or _pick_postgres_container(item, is_cnpg=False)
         candidates.append((2, 0 if is_ready else 1, name, container))
+
+    if cluster_hint and (saw_hinted_cluster or saw_cnpg_non_primary):
+        if not hinted_candidates:
+            raise OperationalError(
+                f"命名空间 {namespace} 中目标 CNPG 集群 {cluster_hint!r} 未找到运行中的 primary Pod "
+                f"(cnpg.io/instanceRole=primary; 拒绝回退至其他数据库 Pod)"
+            )
+        hinted_candidates.sort(key=lambda entry: (entry[0], entry[1]))
+        return hinted_candidates[0][1], hinted_candidates[0][2]
 
     if not candidates:
         if saw_cnpg_non_primary:
@@ -485,6 +525,7 @@ def run_db_status(
     backup_dir: Path | None = None,
     in_cluster_psql: bool | None = None,
     pg_pod: str | None = None,
+    pg_container: str | None = None,
 ) -> dict[str, Any]:
     """Read-only inspection of control.schema_migrations checksums, pending migrations, and backups."""
     env_name = str(profile["env"])
@@ -505,6 +546,7 @@ def run_db_status(
         resolved_pg_pod, resolved_pg_container = _discover_postgres_pod(
             profile,
             pg_pod=pg_pod,
+            pg_container=pg_container,
             pg_host=libpq_env["PGHOST"],
             known_secrets=known_secrets,
         )
@@ -601,6 +643,7 @@ def run_db_backup(
     meta_out: Path | None = None,
     in_cluster_psql: bool | None = None,
     pg_pod: str | None = None,
+    pg_container: str | None = None,
 ) -> dict[str, Any]:
     """Create a mandatory custom-format pg_dump snapshot (--format=custom)."""
     env_name = str(profile["env"])
@@ -655,6 +698,7 @@ def run_db_backup(
             known_secrets=known_secrets,
             in_cluster_psql=in_cluster_psql,
             pg_pod=pg_pod,
+            pg_container=pg_container,
         )
         if applied:
             current_schema = _latest_applied_by_scope(sorted(applied.keys()), "control")
@@ -679,6 +723,7 @@ def run_db_backup(
         pod_name, container_name = _discover_postgres_pod(
             profile,
             pg_pod=pg_pod,
+            pg_container=pg_container,
             pg_host=libpq_env["PGHOST"],
             known_secrets=known_secrets,
         )
@@ -817,6 +862,7 @@ def run_db_migrate(
     meta_out: Path | None = None,
     in_cluster_psql: bool | None = None,
     pg_pod: str | None = None,
+    pg_container: str | None = None,
 ) -> dict[str, Any]:
     """Execute mandatory pre-migration pg_dump snapshot followed by checksum-verified platform & domain migrations."""
     env_name = str(profile["env"])
@@ -882,6 +928,7 @@ def run_db_migrate(
             reason=f"pre-migration snapshot: {(reason or '').strip()}",
             in_cluster_psql=in_cluster_psql,
             pg_pod=pg_pod,
+            pg_container=pg_container,
         )
         pre_backup_id = str(backup_meta["backup_id"])
 
@@ -901,6 +948,7 @@ def run_db_migrate(
         known_secrets=known_secrets,
         in_cluster_psql=in_cluster_psql,
         pg_pod=pg_pod,
+        pg_container=pg_container,
     )
     applied_map = _fetch_applied_migrations(
         pg_url,
@@ -908,6 +956,7 @@ def run_db_migrate(
         known_secrets=known_secrets,
         in_cluster_psql=in_cluster_psql,
         pg_pod=pg_pod,
+        pg_container=pg_container,
     )
 
     pending: list[dict[str, str]] = []
@@ -945,6 +994,7 @@ def run_db_migrate(
             known_secrets=known_secrets,
             in_cluster_psql=in_cluster_psql,
             pg_pod=pg_pod,
+            pg_container=pg_container,
         )
 
     result = {
@@ -983,6 +1033,7 @@ def run_db_rollback(
     reason: str | None,
     in_cluster_psql: bool | None = None,
     pg_pod: str | None = None,
+    pg_container: str | None = None,
 ) -> dict[str, Any]:
     """Destructive point-in-time pg_restore rollback — fail-closed unless --backup-id + --confirm-data-loss + --yes + --reason."""
     env_name = str(profile["env"])
@@ -1037,6 +1088,7 @@ def run_db_rollback(
         pod_name, container_name = _discover_postgres_pod(
             profile,
             pg_pod=pg_pod,
+            pg_container=pg_container,
             pg_host=libpq_env["PGHOST"],
             known_secrets=known_secrets,
         )
@@ -1106,6 +1158,7 @@ def run_db_rollback(
             known_secrets=known_secrets,
             in_cluster_psql=in_cluster_psql,
             pg_pod=pg_pod,
+            pg_container=pg_container,
         )
         if applied:
             restored_schema = _latest_applied_by_scope(sorted(applied.keys()), "control")

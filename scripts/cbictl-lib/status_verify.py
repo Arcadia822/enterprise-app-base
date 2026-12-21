@@ -17,6 +17,7 @@ from k8s import (
     open_http_request,
     resolve_ingress_ip,
     run_kubectl_json,
+    validate_ca_file,
 )
 from profile import (
     DEFAULT_ETL_NAMESPACE,
@@ -154,13 +155,13 @@ def _resolve_glitchtip_dsn(profile: dict[str, Any]) -> str:
     return ""
 
 
-def _probe_victoriametrics(vm_url: str | None) -> dict[str, Any]:
+def _probe_victoriametrics(vm_url: str | None, *, ca_file: str = "") -> dict[str, Any]:
     if not vm_url:
         return {"configured": False, "reachable": False, "http_status": None, "url": None}
     base = vm_url.rstrip("/")
-    res = _http_probe(f"{base}/health")
+    res = _http_probe(f"{base}/health", ca_file=ca_file)
     if not res["ok"] and res["http_status"] == 404:
-        res = _http_probe(f"{base}/-/healthy")
+        res = _http_probe(f"{base}/-/healthy", ca_file=ca_file)
     return {
         "configured": True,
         "reachable": res["ok"],
@@ -170,14 +171,14 @@ def _probe_victoriametrics(vm_url: str | None) -> dict[str, Any]:
     }
 
 
-def _probe_glitchtip(profile: dict[str, Any]) -> dict[str, Any]:
+def _probe_glitchtip(profile: dict[str, Any], *, ca_file: str = "") -> dict[str, Any]:
     dsn = _resolve_glitchtip_dsn(profile)
     info = parse_dsn_safe(dsn)
     if not info.get("configured"):
         return {"configured": False, "reachable": False, "host": None, "http_status": None}
     if not info.get("valid") or not info.get("health_url"):
         return {"configured": True, "valid": False, "reachable": False, "host": None, "http_status": None}
-    res = _http_probe(str(info["health_url"]))
+    res = _http_probe(str(info["health_url"]), ca_file=ca_file)
     return {
         "configured": True,
         "valid": True,
@@ -226,7 +227,7 @@ def _inspect_cnpg_clusters(
             known_secrets=known_secrets,
         )
     except OperationalError as exc:
-        return {"crd_present": False, "clusters": [], "error": str(exc)}
+        return {"crd_present": None, "clusters": [], "error": str(exc)}
 
     if raw is None:
         return {"crd_present": False, "clusters": []}
@@ -242,7 +243,7 @@ def _inspect_cnpg_clusters(
         ready = int(status.get("readyInstances") or 0)
         current_primary = status.get("currentPrimary") or None
         phase = str(status.get("phase") or "").strip() or None
-        phase_ok = phase is None or "healthy" in phase.lower()
+        phase_ok = phase is None or re.search(r"\bhealthy\b", phase.lower()) is not None
         healthy = desired > 0 and ready >= desired and bool(current_primary) and phase_ok
         clusters.append(
             {
@@ -257,6 +258,23 @@ def _inspect_cnpg_clusters(
             }
         )
     return {"crd_present": True, "clusters": clusters}
+
+
+def _has_cnpg_pods(pods: list[dict[str, Any]]) -> bool:
+    for pod in pods:
+        labels = (pod.get("metadata") or {}).get("labels") or {}
+        if labels.get("cnpg.io/cluster") or labels.get("cnpg.io/jobRole") or labels.get("cnpg.io/poolerName"):
+            return True
+    return False
+
+
+def _cnpg_inspection_error_is_blocking(cnpg_info: dict[str, Any], has_cnpg_pods: bool) -> bool:
+    err = str(cnpg_info.get("error") or "").strip()
+    if not err:
+        return False
+    if has_cnpg_pods:
+        return True
+    return "forbidden" not in err.lower()
 
 
 def _inspect_cluster_ha(
@@ -308,6 +326,7 @@ def run_status(
     etl_ns = str(profile.get("etl_namespace") or DEFAULT_ETL_NAMESPACE)
     status_ns = str(profile.get("status_namespace") or DEFAULT_STATUS_NAMESPACE)
     effective_resolve_ip = resolve_ingress_ip(profile, resolve_ip)
+    valid_ca_file = validate_ca_file(ca_file)
 
     deps_raw = run_kubectl_json(
         profile, ["get", "deployments"], namespace=namespace, allow_not_found=True, known_secrets=known_secrets
@@ -329,11 +348,10 @@ def run_status(
     ingresses = _summarize_ingresses(ings_raw.get("items") or [])
     active_slot = detect_active_slot(profile, known_secrets=known_secrets)
 
+    all_pods = [p for p in (pods_raw.get("items") or []) if isinstance(p, dict)]
     ready_pods = 0
     total_pods = 0
-    for pod in pods_raw.get("items") or []:
-        if not isinstance(pod, dict):
-            continue
+    for pod in all_pods:
         total_pods += 1
         statuses = (pod.get("status") or {}).get("containerStatuses") or []
         if statuses and all(bool(s.get("ready")) for s in statuses):
@@ -351,12 +369,12 @@ def run_status(
     ]
     status_workloads = _summarize_deployments(sp_raw.get("items") or [])
 
-    vm_health = _probe_victoriametrics(profile.get("victoriametrics_url"))
-    glitchtip_health = _probe_glitchtip(profile)
+    vm_health = _probe_victoriametrics(profile.get("victoriametrics_url"), ca_file=valid_ca_file)
+    glitchtip_health = _probe_glitchtip(profile, ca_file=valid_ca_file)
     statuspage_health = _probe_statuspage(
         profile.get("statuspage_url"),
         resolve_ip=effective_resolve_ip,
-        ca_file=ca_file,
+        ca_file=valid_ca_file,
     )
     cnpg_info = _inspect_cnpg_clusters(profile, namespace, known_secrets)
     cluster_ha = _inspect_cluster_ha(profile, known_secrets)
@@ -386,7 +404,10 @@ def run_status(
         )
 
     cnpg_clusters = cnpg_info.get("clusters") or []
-    all_cnpg_healthy = all(bool(c.get("healthy")) for c in cnpg_clusters)
+    all_cnpg_healthy = (
+        all(bool(c.get("healthy")) for c in cnpg_clusters)
+        and not _cnpg_inspection_error_is_blocking(cnpg_info, _has_cnpg_pods(all_pods))
+    )
 
     payload = {
         "env": profile["env"],
@@ -413,7 +434,13 @@ def run_status(
     return redact_mapping(payload, known_secrets)
 
 
-def _fetch_registry_digest(registry: str, repo_path: str, tag: str) -> tuple[str | None, str | None]:
+def _fetch_registry_digest(
+    registry: str,
+    repo_path: str,
+    tag: str,
+    *,
+    ca_file: str = "",
+) -> tuple[str | None, str | None]:
     """Query private Docker Registry v2 API for manifest Docker-Content-Digest."""
     scheme = "https" if registry.startswith("https://") else "http"
     host = registry.replace("https://", "").replace("http://", "").rstrip("/")
@@ -426,7 +453,7 @@ def _fetch_registry_digest(registry: str, repo_path: str, tag: str) -> tuple[str
             "application/vnd.docker.distribution.manifest.list.v2+json",
         ]
     )
-    res = _http_probe(url, method="HEAD", headers={"Accept": accept}, timeout=5.0)
+    res = _http_probe(url, method="HEAD", headers={"Accept": accept}, timeout=5.0, ca_file=ca_file)
     if res["ok"]:
         digest = res["headers"].get("docker-content-digest")
         if digest and DIGEST_FULL_RE.fullmatch(digest):
@@ -504,6 +531,7 @@ def run_verify(
     web_base = (profile.get("app_base_url") or "").rstrip("/")
     statuspage_base = (profile.get("statuspage_url") or "").rstrip("/")
     effective_resolve_ip = resolve_ingress_ip(profile, resolve_ip)
+    valid_ca_file = validate_ca_file(ca_file)
 
     checks: list[dict[str, Any]] = []
 
@@ -512,14 +540,14 @@ def run_verify(
         api_health = _http_probe(
             f"{api_base}/api/health",
             resolve_ip=effective_resolve_ip,
-            ca_file=ca_file,
+            ca_file=valid_ca_file,
         )
         health_endpoint = "/api/health"
         if not api_health["ok"] and api_health["http_status"] == 404:
             api_health = _http_probe(
                 f"{api_base}/healthz",
                 resolve_ip=effective_resolve_ip,
-                ca_file=ca_file,
+                ca_file=valid_ca_file,
             )
             health_endpoint = "/healthz"
         checks.append(
@@ -535,7 +563,7 @@ def run_verify(
         api_status = _http_probe(
             f"{api_base}/api/status",
             resolve_ip=effective_resolve_ip,
-            ca_file=ca_file,
+            ca_file=valid_ca_file,
         )
         status_json = api_status.get("body_json") or {}
         status_ok = api_status["ok"] and (
@@ -560,7 +588,7 @@ def run_verify(
         web_res = _http_probe(
             f"{web_base}/",
             resolve_ip=effective_resolve_ip,
-            ca_file=ca_file,
+            ca_file=valid_ca_file,
         )
         checks.append(
             {
@@ -579,7 +607,7 @@ def run_verify(
         sp_probe = _probe_statuspage(
             statuspage_base,
             resolve_ip=effective_resolve_ip,
-            ca_file=ca_file,
+            ca_file=valid_ca_file,
         )
         checks.append(
             {
@@ -592,9 +620,26 @@ def run_verify(
     else:
         checks.append({"name": "statuspage_availability", "ok": False, "error": "CBI_STATUSPAGE_URL 未配置"})
 
-    # 4. Optional CNPG Cluster CRD health (gracefully skipped when CNPG CRD or Cluster is absent) & Cluster HA visibility
+    # 4. Fetch namespace pods first so CNPG CRD inspection knows whether CNPG pods are active
+    pods_raw = run_kubectl_json(
+        profile, ["get", "pods"], namespace=namespace, allow_not_found=True, known_secrets=known_secrets
+    ) or {}
+    all_pods = [p for p in (pods_raw.get("items") or []) if isinstance(p, dict)]
+    db_pods = [p for p in all_pods if is_database_pod(p)]
+    app_pods = [p for p in all_pods if not is_database_pod(p)]
+    has_cnpg_pods = _has_cnpg_pods(all_pods)
+
+    # 5. Optional CNPG Cluster CRD health (gracefully skipped only when CRD absent or non-CNPG namespace RBAC) & Cluster HA visibility
     cnpg_info = _inspect_cnpg_clusters(profile, namespace, known_secrets)
     cluster_ha = _inspect_cluster_ha(profile, known_secrets)
+    if _cnpg_inspection_error_is_blocking(cnpg_info, has_cnpg_pods):
+        checks.append(
+            {
+                "name": "cnpg_cluster_inspection",
+                "ok": False,
+                "error": cnpg_info["error"],
+            }
+        )
     for cluster in cnpg_info.get("clusters") or []:
         c_ok = bool(cluster.get("healthy"))
         c_entry: dict[str, Any] = {
@@ -613,7 +658,7 @@ def run_verify(
             )
         checks.append(c_entry)
 
-    # 5. Slot consistency & private registry digest parity against active-slot application workload pods ONLY
+    # 6. Slot consistency & private registry digest parity against active-slot application workload pods ONLY
     active_slot = detect_active_slot(profile, known_secrets=known_secrets)
     if active_slot.startswith("split:"):
         checks.append(
@@ -627,12 +672,6 @@ def run_verify(
     expected_map = _load_expected_digests(
         home, str(profile["env"]), expected_digests_cli or [], build_manifest=build_manifest
     )
-    pods_raw = run_kubectl_json(
-        profile, ["get", "pods"], namespace=namespace, allow_not_found=True, known_secrets=known_secrets
-    ) or {}
-    all_pods = [p for p in (pods_raw.get("items") or []) if isinstance(p, dict)]
-    db_pods = [p for p in all_pods if is_database_pod(p)]
-    app_pods = [p for p in all_pods if not is_database_pod(p)]
 
     # In Blue/Green mode, verify ONLY active-slot app pods (standby slot keeps previous digest for instant rollback).
     if active_slot in ("blue", "green"):
@@ -676,7 +715,9 @@ def run_verify(
                 digest_source = "expected_manifest"
                 reg_err: str | None = None
                 if not expected_digest and from_private_registry:
-                    expected_digest, reg_err = _fetch_registry_digest(registry, repo_path, tag)
+                    expected_digest, reg_err = _fetch_registry_digest(
+                        registry, repo_path, tag, ca_file=valid_ca_file
+                    )
                     digest_source = "private_registry_v2"
 
                 parity_ok = (
