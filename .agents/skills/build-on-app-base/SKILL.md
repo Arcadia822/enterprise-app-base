@@ -19,7 +19,7 @@ Never hand-roll page grids, custom tables, custom tab bars, or gray slide-over d
 | Image preview & before/after comparison | `LightboxGallery` / `LightboxViewer` / `ImageCompare` | Import from `@local-bi/app-shell/layouts` or `@local-bi/ui-kit/arc/lightbox-gallery` & `@local-bi/ui-kit/arc/image-compare`. Theme-aware light/dark veil, viewport zoom/pan, Esc/Arrow navigation. **NEVER** hand-roll dark image modal overlays. |
 | AppShell header divider & page spacing | `AppShell` (`layout`, `fullBleed`, `headerDivider`, `useAppShellHeader`) | Main header bottom divider is hidden by default and enabled ONLY for Inbox / explicit split-pane views. Standard routes (`fullBleed: false`) receive unified top & horizontal padding from `AppShell`; Inbox & Bitable table routes use `fullBleed: true`. |
 | All tab & filter switches | Ghost `NavTabs` or `Tabs` | Open-track Ghost button styling (`border: 0`, transparent track, subtle tint on active). **NEVER** build custom pill/boxed/accent-filled tab bars. |
-| Permissions & access control | Built-in `AppPermissionsPage` | Reached through `AppShell`'s built-in `/permissions` route and sidebar footer menu (`features.permissions !== false`). **DO NOT** add a duplicate sidebar menu item for permissions. |
+| Permissions & access control | Built-in `AppPermissionsPage` | Reached through `AppShell`'s built-in `/permissions` route and fixed sidebar entry directly above `AppSidebarFooter` (`features.permissions !== false`). **DO NOT** add a duplicate sidebar menu item for permissions. |
 | Scroll containers | `ScrollArea` (`@local-bi/ui-kit/arc/scroll-area`) | Zero raw native scrollbars and zero `scrollbar-lint-ignore` exemptions. |
 | Privacy mask ("打码") | `shell.features.privacyMask` | Opt-in ONLY (`false` by default). Enable ONLY for BI / financial analytics domains where screen-sharing obfuscation is required. |
 
@@ -58,7 +58,7 @@ Write plain, factual operational labels. Strictly forbid both marketing/AI fille
 
 - **Mock login (`AUTH_PROVIDER=mock`)**:
   - The out-of-the-box default V3 `loginAllowlist` permits all built-in mock personas without manual admin seeding.
-  - The login screen displays **ONLY avatar + name** per account — never role badges, department IDs, `"Synthetic"` tags, or technical footers/disclaimers.
+  - The login screen displays **avatar + name + human-readable role badge** per account — never raw department IDs, `"Synthetic"` tags, or technical footers/disclaimers.
 - **Full bilingual localization (`zh` / `en`)**:
   - All controls, including the `SettingsModal` timezone selector and all domain page labels, must render complete Chinese and English localization with no raw English technical identifiers leaking into Chinese UI.
 

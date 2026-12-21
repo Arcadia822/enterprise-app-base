@@ -23,6 +23,7 @@ import {
   PopoverTrigger,
 } from '@local-bi/ui-kit/arc/popover/popover.tsx';
 import { ScrollArea } from '@local-bi/ui-kit/arc/scroll-area';
+import { Tooltip } from '@local-bi/ui-kit/arc/tooltip/tooltip.tsx';
 import type { Appearance } from '@local-bi/ui-kit/theme/factory-themes';
 import { AgentAccessDialog } from './AgentAccessDialog.tsx';
 import type { SettingsSectionId, SettingsUserDisplay } from './SettingsModal.tsx';
@@ -141,6 +142,8 @@ export interface AppSidebarFooterCollapsedProps {
   readonly brandName: string;
   readonly locale: Locale;
   readonly onOpenSettings: (section?: SettingsSectionId) => void;
+  readonly onOpenPermissions?: () => void;
+  readonly permissionsActive?: boolean;
   readonly supportsMcpWrite?: boolean;
   /** Enable AI/Agent access entry & dialog. Set false for zero-residue no-AI applications. Default true. */
   readonly aiEnabled?: boolean;
@@ -150,12 +153,15 @@ export function AppSidebarFooterCollapsed({
   brandName,
   locale,
   onOpenSettings,
+  onOpenPermissions,
+  permissionsActive = false,
   supportsMcpWrite = true,
   aiEnabled = true,
 }: AppSidebarFooterCollapsedProps) {
   const [agentOpen, setAgentOpen] = useState(false);
   const isZh = locale === 'zh';
   const settingsLabel = isZh ? '设置 (⌘,)' : 'Settings (⌘,)';
+  const permissionsLabel = isZh ? '权限管理' : 'Permissions';
   const agentLabel = isZh ? `使用我的 Agent 访问 ${brandName}` : `Use my Agent with ${brandName}`;
 
   return (
@@ -171,6 +177,22 @@ export function AppSidebarFooterCollapsed({
         >
           <Bot size={16} strokeWidth={1.75} aria-hidden="true" />
         </button>
+      ) : null}
+      {onOpenPermissions ? (
+        <Tooltip content={permissionsLabel} side="right">
+          <button
+            type="button"
+            className={styles.permissionsCollapsedBtn}
+            onClick={onOpenPermissions}
+            aria-label={permissionsLabel}
+            title={permissionsLabel}
+            data-testid="sidebar-permissions-nav-collapsed"
+            data-active={permissionsActive ? 'true' : undefined}
+            aria-current={permissionsActive ? 'page' : undefined}
+          >
+            <ShieldCheck size={16} strokeWidth={1.75} aria-hidden="true" />
+          </button>
+        </Tooltip>
       ) : null}
       <button
         type="button"
@@ -205,6 +227,7 @@ export interface AppSidebarFooterProps {
   readonly onAppearanceChange: (next: Appearance) => void;
   readonly onOpenSettings: (section?: SettingsSectionId) => void;
   readonly onOpenPermissions?: () => void;
+  readonly permissionsActive?: boolean;
   readonly onLogout?: () => void | Promise<void>;
   readonly signingOut?: boolean;
   readonly authEnabled?: boolean;
@@ -226,6 +249,7 @@ export function AppSidebarFooter({
   onAppearanceChange,
   onOpenSettings,
   onOpenPermissions,
+  permissionsActive = false,
   onLogout,
   signingOut = false,
   authEnabled = true,
@@ -276,6 +300,29 @@ export function AppSidebarFooter({
           <span className={styles.agentBannerTitle}>{bannerTitle}</span>
           <ArrowUpRight size={14} strokeWidth={1.75} className={styles.agentBannerChevron} aria-hidden="true" />
         </button>
+      ) : null}
+
+      {onOpenPermissions ? (
+        <div className={styles.permissionsWrap} data-testid="sidebar-permissions-slot">
+          <button
+            type="button"
+            className={styles.permissionsNavBtn}
+            data-testid="sidebar-permissions-nav"
+            data-active={permissionsActive ? 'true' : undefined}
+            aria-current={permissionsActive ? 'page' : undefined}
+            onClick={onOpenPermissions}
+          >
+            <ShieldCheck
+              size={15}
+              strokeWidth={1.75}
+              className={styles.permissionsNavIcon}
+              aria-hidden="true"
+            />
+            <span className={styles.permissionsNavLabel}>
+              {isZh ? '权限管理' : 'Permissions'}
+            </span>
+          </button>
+        </div>
       ) : null}
 
       <div className={styles.footerRow}>
@@ -362,21 +409,6 @@ export function AppSidebarFooter({
                 <span className={styles.menuItemLabel}>{isZh ? '设置' : 'Settings'}</span>
                 <Kbd size="sm" keys="mod+," className={styles.menuKbd} />
               </button>
-
-              {onOpenPermissions && (
-                <button
-                  type="button"
-                  className={styles.menuItem}
-                  data-testid="sidebar-permissions-entry"
-                  onClick={() => {
-                    setMenuOpen(false);
-                    onOpenPermissions();
-                  }}
-                >
-                  <ShieldCheck size={15} strokeWidth={1.75} className={styles.menuItemIcon} aria-hidden="true" />
-                  <span className={styles.menuItemLabel}>{isZh ? '权限管理' : 'Permissions'}</span>
-                </button>
-              )}
 
               <div className={styles.separator} role="separator" />
 

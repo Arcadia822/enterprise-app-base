@@ -14,5 +14,6 @@ export * from "./input/index.ts";
 export * from "./textarea/index.ts";
 export * from "./select/index.ts";
 export * from "./date-picker/index.ts";
+export * from "./date-range-picker/index.ts";
 export * from "./form-layout/index.ts";
 export * from "./field-badges/index.ts";

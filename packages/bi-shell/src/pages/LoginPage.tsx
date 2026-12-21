@@ -10,6 +10,8 @@ import {
   type BiShellLoginOptions,
   type BiShellNotice,
   type Locale,
+  type MockPersonaRoleTone,
+  type MockPersonaSummary,
 } from '@local-bi/contracts';
 import { Button } from '@local-bi/ui-kit/arc/button/button.tsx';
 import { ScreenShellMark } from '@local-bi/ui-kit/arc/screen-shell/screen-shell.tsx';
@@ -90,6 +92,63 @@ function resolveAccountInitials(displayName: string): string {
     return `${first}${second}`.toUpperCase() || '?';
   }
   return (Array.from(trimmed)[0] ?? '?').toUpperCase();
+}
+
+export interface ResolvedPersonaRoleBadge {
+  readonly label: string;
+  readonly tone: MockPersonaRoleTone;
+}
+
+function formatFallbackRoleCode(code: string, locale: Locale): string {
+  const normalized = code.trim().toLowerCase();
+  const isZh = locale === 'zh';
+  if (normalized === 'platform_admin' || normalized === 'admin') {
+    return isZh ? '管理员' : 'Admin';
+  }
+  if (normalized === 'platform_user' || normalized === 'member' || normalized === 'user') {
+    return isZh ? '成员' : 'Member';
+  }
+  return code
+    .trim()
+    .replace(/[_-]+/g, ' ')
+    .replace(/\b[a-z]/g, (ch) => ch.toUpperCase());
+}
+
+export function resolvePersonaRoleBadge(
+  persona: Pick<MockPersonaSummary, 'role' | 'roleLabel' | 'roleTone' | 'roles'>,
+  locale: Locale,
+): ResolvedPersonaRoleBadge | null {
+  const isAdmin =
+    persona.roles.includes('platform_admin') ||
+    persona.role?.trim().toLowerCase() === 'platform_admin';
+  const defaultTone: MockPersonaRoleTone = isAdmin ? 'accent' : 'neutral';
+  const tone = persona.roleTone ?? defaultTone;
+
+  if (persona.roleLabel !== undefined) {
+    const label =
+      typeof persona.roleLabel === 'string'
+        ? persona.roleLabel.trim()
+        : (locale === 'zh'
+            ? persona.roleLabel.zh.trim() || persona.roleLabel.en.trim()
+            : persona.roleLabel.en.trim() || persona.roleLabel.zh.trim());
+    if (label) {
+      return { label, tone };
+    }
+  }
+
+  if (typeof persona.role === 'string' && persona.role.trim().length > 0) {
+    return { label: formatFallbackRoleCode(persona.role, locale), tone };
+  }
+
+  if (persona.roles.includes('platform_admin')) {
+    return { label: locale === 'zh' ? '管理员' : 'Admin', tone };
+  }
+
+  if (persona.roles.length > 0) {
+    return { label: formatFallbackRoleCode(persona.roles[0]!, locale), tone };
+  }
+
+  return null;
 }
 
 const ALLOWLIST_DENIED_COPY = {
@@ -534,8 +593,29 @@ export function AppLoginPage({
                       )}
                     </span>
                     <span className={styles.rememberedIdentity}>
-                      <span className={styles.rememberedPrimaryText}>
-                        {`${continueAsPrefix}${usableRememberedAccount.displayName}${continueAsSuffix}`}
+                      <span className={styles.rememberedPrimaryRow}>
+                        <span className={styles.rememberedPrimaryText}>
+                          {`${continueAsPrefix}${usableRememberedAccount.displayName}${continueAsSuffix}`}
+                        </span>
+                        {(() => {
+                          if (!usableRememberedAccount.personaId) return null;
+                          const matchedPersona = mockPersonas.find(
+                            (p) => p.personaId === usableRememberedAccount.personaId,
+                          );
+                          const badge = matchedPersona
+                            ? resolvePersonaRoleBadge(matchedPersona, locale)
+                            : null;
+                          if (!badge) return null;
+                          return (
+                            <span
+                              className={styles.personaRoleBadge}
+                              data-tone={badge.tone}
+                              data-testid="remembered-account-role-badge"
+                            >
+                              {badge.label}
+                            </span>
+                          );
+                        })()}
                       </span>
                       {usableRememberedAccount.email && (
                         <span className={styles.rememberedEmail}>
@@ -607,6 +687,7 @@ export function AppLoginPage({
                             const showPersonaAvatar =
                               Boolean(persona.avatarUrl) &&
                               !failedPersonaAvatars[persona.personaId];
+                            const roleBadge = resolvePersonaRoleBadge(persona, locale);
                             return (
                               <button
                                 key={persona.personaId}
@@ -640,6 +721,15 @@ export function AppLoginPage({
                                   )}
                                 </span>
                                 <span className={styles.personaName}>{persona.displayName}</span>
+                                {roleBadge ? (
+                                  <span
+                                    className={styles.personaRoleBadge}
+                                    data-tone={roleBadge.tone}
+                                    data-testid={`login-persona-role-${persona.personaId}`}
+                                  >
+                                    {roleBadge.label}
+                                  </span>
+                                ) : null}
                               </button>
                             );
                           })}

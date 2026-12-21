@@ -503,7 +503,8 @@ function DefaultAppShellFrame({
   const brandMarkSeed = resolveBrandName(plugin.brand.name, plugin.brand.defaultLocale);
   const privacyMaskEnabled = shell?.features?.privacyMask === true;
   const effectivePrivacyMask = privacyMaskEnabled ? Boolean(runtime.privacyMask) : false;
-  const permissionsEntryEnabled = shell?.features?.permissions !== false && isAdmin;
+  const permissionsEntryEnabled =
+    !permissionsLoading && shell?.features?.permissions !== false && isAdmin;
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -795,6 +796,7 @@ function DefaultAppShellFrame({
             onAppearanceChange={setAppearance}
             onOpenSettings={openSettings}
             onOpenPermissions={permissionsEntryEnabled ? () => navigate('/permissions') : undefined}
+            permissionsActive={routeId === 'permissions'}
             onLogout={runtime.logout}
             signingOut={runtime.signingOut}
             authEnabled={runtime.authEnabled}
@@ -810,6 +812,8 @@ function DefaultAppShellFrame({
             brandName={brandName}
             locale={locale}
             onOpenSettings={openSettings}
+            onOpenPermissions={permissionsEntryEnabled ? () => navigate('/permissions') : undefined}
+            permissionsActive={routeId === 'permissions'}
             supportsMcpWrite={shell?.supportsMcpWrite ?? true}
             aiEnabled={aiEnabled}
           />

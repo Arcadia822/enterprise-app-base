@@ -190,6 +190,10 @@ export interface AuthorizeUrlParams {
   readonly prompt?: 'consent' | 'login' | 'select_account';
 }
 
+export type MockPersonaRoleTone = 'neutral' | 'info' | 'warning' | 'danger' | 'success' | 'accent';
+
+export type LocalizedPersonaLabel = string | { readonly zh: string; readonly en: string };
+
 export interface MockPersonaSummary {
   readonly personaId: string;
   readonly userId: string;
@@ -197,6 +201,12 @@ export interface MockPersonaSummary {
   readonly avatarUrl?: string;
   readonly departmentId: string;
   readonly roles: readonly PlatformRole[];
+  /** Optional domain-defined role identifier (e.g. 'inspector', 'approver'). */
+  readonly role?: string;
+  /** Optional human-readable role badge label displayed on pre-login persona selectors. */
+  readonly roleLabel?: LocalizedPersonaLabel;
+  /** Optional semantic tone for the pre-login persona role badge. */
+  readonly roleTone?: MockPersonaRoleTone;
   readonly isSynthetic: true;
   readonly allowDetailDrilldown?: boolean;
   readonly scopeSummary?: string;

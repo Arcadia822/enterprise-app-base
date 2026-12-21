@@ -209,6 +209,7 @@ describe('BASE-WAVE0: Permissions UX, Mobile Table, Bilingual Brand/Title, Zero-
         onOpenPermissions: undefined,
       }),
     );
+    assert.doesNotMatch(footerNonAdminHtml, /sidebar-permissions-nav/);
     assert.doesNotMatch(footerNonAdminHtml, /sidebar-permissions-entry/);
 
     const effectivePerms: EffectivePermissionsResponse = {

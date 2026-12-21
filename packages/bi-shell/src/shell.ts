@@ -12,6 +12,7 @@ export * from './components/AgentAccessDialog.tsx';
 export * from './components/NotificationInboxBell.tsx';
 export * from './components/SettingsModal.tsx';
 export * from './components/AppSidebarFooter.tsx';
+export * from './pages/ActivitiesPage.tsx';
 export * from './pages/LoginPage.tsx';
 export * from './pages/DeviceVerifyPage.tsx';
 export * from './pages/StatusPage.tsx';

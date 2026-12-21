@@ -932,7 +932,8 @@ export function AppSettingsModal({
         contentClassName={styles.content}
         bodyClassName={styles.dialogBody}
       >
-        <aside className={styles.rail} aria-label={c.title}>
+        <div className={styles.splitLayout} data-testid="settings-modal-layout">
+          <aside className={styles.rail} aria-label={c.title}>
           <button
             type="button"
             className={styles.accountHeaderBtn}
@@ -1488,6 +1489,7 @@ export function AppSettingsModal({
               </>
             )}
           </ScrollArea>
+        </div>
         </div>
       </DialogContent>
     </Dialog>

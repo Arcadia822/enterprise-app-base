@@ -2,6 +2,8 @@ import { randomBytes } from 'node:crypto';
 import type {
   AuthUserIdentity,
   AuthorizeUrlParams,
+  LocalizedPersonaLabel,
+  MockPersonaRoleTone,
   MockPersonaSummary,
   OrgChangeEvent,
   OrgDepartmentDelta,
@@ -292,6 +294,9 @@ export interface MockPersonaOverride {
   readonly departmentId?: string;
   readonly departmentName?: string;
   readonly ancestorDeptIds?: readonly string[];
+  readonly role?: string;
+  readonly roleLabel?: LocalizedPersonaLabel;
+  readonly roleTone?: MockPersonaRoleTone;
   readonly scopeSummary?: string;
   readonly allowDetailDrilldown?: boolean;
 }
@@ -537,12 +542,38 @@ function resolveCustomizedPersonas(
       override?.allowDetailDrilldown !== undefined
         ? override.allowDetailDrilldown
         : base.summary.allowDetailDrilldown;
+    const role = nonEmptyString(override?.role) ?? base.summary.role;
+    const rawRoleLabel = override?.roleLabel ?? base.summary.roleLabel;
+    let roleLabel: LocalizedPersonaLabel | undefined;
+    if (typeof rawRoleLabel === 'string') {
+      roleLabel = nonEmptyString(rawRoleLabel);
+    } else if (rawRoleLabel && typeof rawRoleLabel === 'object') {
+      const zh = nonEmptyString(rawRoleLabel.zh) ?? '';
+      const en = nonEmptyString(rawRoleLabel.en) ?? '';
+      if (zh || en) {
+        roleLabel = { zh: zh || en, en: en || zh };
+      }
+    }
+    const VALID_ROLE_TONES = new Set<MockPersonaRoleTone>([
+      'neutral',
+      'info',
+      'warning',
+      'danger',
+      'success',
+      'accent',
+    ]);
+    const candidateTone = override?.roleTone ?? base.summary.roleTone;
+    const roleTone =
+      candidateTone && VALID_ROLE_TONES.has(candidateTone) ? candidateTone : undefined;
 
     const summary: MockPersonaSummary = {
       ...base.summary,
       displayName,
       ...(avatarUrl !== undefined ? { avatarUrl } : {}),
       departmentId,
+      ...(role !== undefined ? { role } : {}),
+      ...(roleLabel !== undefined ? { roleLabel } : {}),
+      ...(roleTone !== undefined ? { roleTone } : {}),
       ...(allowDetailDrilldown !== undefined ? { allowDetailDrilldown } : {}),
       ...(scopeSummary !== undefined ? { scopeSummary } : {}),
     };

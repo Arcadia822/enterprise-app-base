@@ -49,3 +49,18 @@ export {
   ImageCompare,
   type ImageCompareProps,
 } from '@local-bi/ui-kit/arc/image-compare';
+export {
+  DateRangePicker,
+  ALL_TIME_DATE_RANGE_PRESETS,
+  DEFAULT_DATE_RANGE_PRESETS,
+  computeDateRangePreset,
+  formatDateRangeDisplay,
+  inferMatchingPreset,
+  isValidIsoDate,
+  normalizeDateRange,
+  type DateRangeLabels,
+  type DateRangePickerProps,
+  type DateRangePreset,
+  type DateRangePresetId,
+  type DateRangeValue,
+} from '@local-bi/ui-kit/arc/date-range-picker';

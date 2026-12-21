@@ -208,7 +208,7 @@ describe('CBI-138: Enterprise App Base upgrades', () => {
     );
   });
 
-  test('3. AppLoginPage mock mode shows ONLY avatar + name with zero role/dept/synthetic badges or default disclaimer', () => {
+  test('3. AppLoginPage mock mode shows avatar + name + clean role badge with zero dept/synthetic badges or default disclaimer', () => {
     const plugin = makePlugin();
     const mockProviders: AuthProvidersResponse = {
       ok: true,
@@ -251,10 +251,10 @@ describe('CBI-138: Enterprise App Base upgrades', () => {
     assert.match(html, /Morgan Lee/);
     assert.match(html, /\/avatars\/synth-analyst\.svg/);
     assert.match(html, /\/avatars\/synth-admin\.svg/);
+    assert.match(html, /data-testid="login-persona-role-synth-admin"[^>]*>管理员</);
+    assert.match(html, /data-testid="login-persona-role-synth-analyst"[^>]*>成员</);
     assert.doesNotMatch(html, /dept_analytics/, 'Mock login must not display departmentId');
     assert.doesNotMatch(html, /dept_platform/, 'Mock login must not display departmentId');
-    assert.doesNotMatch(html, /管理员/, 'Mock login must not display role tag');
-    assert.doesNotMatch(html, /成员/, 'Mock login must not display role tag');
     assert.doesNotMatch(html, /合成测试身份/, 'Mock login must not display synthetic jargon');
     assert.doesNotMatch(html, /Synthetic/, 'Mock login must not display Synthetic badge');
     assert.doesNotMatch(html, /技术说明：基于内部引擎/, 'Login page must not display technical disclaimer');

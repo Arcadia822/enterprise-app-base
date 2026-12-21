@@ -15,6 +15,7 @@ export * from './arc/input/index.ts';
 export * from './arc/textarea/index.ts';
 export * from './arc/select/index.ts';
 export * from './arc/date-picker/index.ts';
+export * from './arc/date-range-picker/index.ts';
 export * from './arc/form-layout/index.ts';
 export * from './arc/field-badges/index.ts';
 export * from './arc/blocks/agent-routines/agent-routines-data.ts';
