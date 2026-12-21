@@ -26,7 +26,7 @@
 .close { flex: 0 0 auto; margin-block: calc((var(--text-lg) * var(--leading-body) - 2rem) / 2); display: grid; place-items: center; width: 2rem; height: 2rem; border: 1px solid var(--border); border-radius: var(--radius-control); background: color-mix(in oklab, var(--surface-muted) 50%, transparent); color: var(--text-secondary); cursor: pointer; transition: background-color var(--duration-fast) var(--ease-standard), color var(--duration-fast) var(--ease-standard), transform var(--duration-spring) var(--ease-spring); }
 @media (hover: hover) and (pointer: fine) { .close:hover { background: var(--surface-muted); color: var(--foreground); } }
 .close:active { transform: scale(.96); transition: background-color var(--duration-fast) var(--ease-standard), color var(--duration-fast) var(--ease-standard), transform var(--duration-instant) var(--ease-standard); }
-.body { flex: 1 1 auto; min-height: 0; overflow-y: auto; scrollbar-width: none; padding: var(--space-6); font-size: var(--text-sm); line-height: var(--leading-body); }
+.body { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: none; padding: var(--space-6); font-size: var(--text-sm); line-height: var(--leading-body); }
 .body::-webkit-scrollbar { display: none; }
 .content[data-flush="true"] .body { display: flex; flex-direction: column; overflow: hidden; padding: 0; }
 .footer { flex: none; display: flex; align-items: center; justify-content: flex-end; gap: var(--space-2); padding: var(--space-4) var(--space-6); border-top: 1px solid var(--border); background: var(--surface-raised); }

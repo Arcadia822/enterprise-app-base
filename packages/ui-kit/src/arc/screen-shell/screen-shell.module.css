@@ -278,7 +278,7 @@ button.search { cursor: pointer; }
 .panel[data-sheet] { position: absolute; z-index: var(--z-drawer, 35); top: 8px; right: 8px; bottom: 8px; display: flex; width: min(380px, calc(100% - 16px)); height: auto; flex-direction: column; border: 1px solid var(--ss-line); border-radius: calc(var(--radius-control) - 2px); background: var(--ss-main); box-shadow: var(--shadow-floating); visibility: hidden; transform: translateX(calc(100% + 16px)); transition: transform var(--duration-standard) var(--ease-standard), visibility 0s linear var(--duration-standard); }
 .root[data-panel-sheet] .panel[data-sheet] { visibility: visible; transform: none; transition: transform var(--duration-standard) var(--ease-enter), visibility 0s; }
 .panel[data-sheet] .panelScrollWrap { width: 100%; flex: 1; min-height: 0; }
-.panel[data-sheet] .panelInner { width: 100%; flex: 1; min-height: 0; }
+.panel[data-sheet] .panelInner { width: 100%; flex: 1; min-height: 0; overscroll-behavior: contain; }
 .panelSheetTop { position: absolute; z-index: 2; top: 10px; right: 10px; }
 
 /* The scrim matches the workspace-sidebar drawer backdrop. */

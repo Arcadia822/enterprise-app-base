@@ -12,14 +12,40 @@
   flex: 1 1 auto;
 }
 
-/* Native scrolling with platform scrollbars suppressed; ghost ScrollThumb renders on top. */
+.root[data-bi-panel="true"] {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-panel);
+  background: var(--surface);
+}
+
+/* Native scrolling with platform scrollbars suppressed; ghost ScrollThumb renders on top.
+ * Non-modal ScrollAreas default to overscroll-behavior: auto so wheel/trackpad scrolling chains
+ * naturally to the outer page at top/bottom boundaries instead of trapping the viewport. */
 .viewport {
   min-width: 0;
   min-height: 0;
   flex: 1 1 auto;
-  overscroll-behavior: contain;
+  overscroll-behavior: auto;
   scrollbar-width: none;
   -webkit-overflow-scrolling: touch;
+}
+
+.root[data-overscroll="contain"] > .viewport {
+  overscroll-behavior: contain;
+}
+
+.root[data-overscroll="none"] > .viewport {
+  overscroll-behavior: none;
+}
+
+/* Overlay defense-in-depth: ScrollAreas rendered inside modal dialogs, drawers/sheets, or
+ * floating popovers/menus ALWAYS trap overscroll so background page scrolling never leaks. */
+:global([role="dialog"]) .root:not([data-overscroll="none"]) > .viewport,
+:global([aria-modal="true"]) .root:not([data-overscroll="none"]) > .viewport,
+:global([data-radix-popper-content-wrapper]) .root:not([data-overscroll="none"]) > .viewport,
+:global([data-sheet]) .root:not([data-overscroll="none"]) > .viewport,
+:global([data-overlay-scroll-trap="true"]) .root:not([data-overscroll="none"]) > .viewport {
+  overscroll-behavior: contain;
 }
 
 .viewport::-webkit-scrollbar {
@@ -43,19 +69,20 @@
   overflow: auto;
 }
 
-/* Ghost floating scroll thumb: zero track chrome, hidden at rest, fades in on hover/scroll. */
+/* Ghost floating scroll thumb: zero track chrome, hidden at rest, peeks in on scrollable panel
+ * hover and elevates to full opacity during scroll or direct pointer drag. */
 .thumb {
   position: absolute;
   z-index: 10;
   border-radius: var(--radius-pill);
-  background: color-mix(in oklab, var(--foreground) 22%, transparent);
+  background: color-mix(in oklab, var(--foreground) 24%, transparent);
   opacity: 0;
   pointer-events: none;
   touch-action: none;
   will-change: transform, opacity;
   transition:
-    opacity 150ms var(--ease-standard),
-    background-color 150ms var(--ease-standard);
+    opacity var(--duration-fast, 150ms) var(--ease-standard),
+    background-color var(--duration-fast, 150ms) var(--ease-standard);
 }
 
 .thumb[data-axis="vertical"] {
@@ -76,12 +103,46 @@
 }
 
 .thumb[data-dragging="true"] {
-  background: color-mix(in oklab, var(--foreground) 38%, transparent);
+  background: color-mix(in oklab, var(--accent) 52%, var(--foreground));
 }
 
 @media (hover: hover) and (pointer: fine) {
+  .root[data-scrollable="true"]:hover > .thumb,
+  :global([data-bi-panel]:not([data-bi-panel="false"])):hover .root[data-scrollable="true"] > .thumb,
+  :global(.bi-panel-surface):hover .root[data-scrollable="true"] > .thumb,
+  :global([data-surface="card"]):hover .root[data-scrollable="true"] > .thumb {
+    opacity: 0.72;
+    pointer-events: auto;
+    background: color-mix(in oklab, var(--accent) 34%, color-mix(in oklab, var(--foreground) 34%, transparent));
+  }
+
+  .root[data-scrollable="true"]:hover > .thumb[data-visible="true"],
   .thumb:hover {
-    background: color-mix(in oklab, var(--foreground) 38%, transparent);
+    opacity: 1;
+    background: color-mix(in oklab, var(--accent) 48%, var(--foreground));
+  }
+}
+
+:global(:root[data-contrast="high"]) .thumb {
+  background: color-mix(in oklab, var(--foreground) 58%, transparent);
+}
+
+:global(:root[data-contrast="high"]) .thumb[data-dragging="true"] {
+  background: var(--foreground);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  :global(:root[data-contrast="high"]) .root[data-scrollable="true"]:hover > .thumb,
+  :global(:root[data-contrast="high"] [data-bi-panel]:not([data-bi-panel="false"])):hover .root[data-scrollable="true"] > .thumb,
+  :global(:root[data-contrast="high"] .bi-panel-surface):hover .root[data-scrollable="true"] > .thumb,
+  :global(:root[data-contrast="high"] [data-surface="card"]):hover .root[data-scrollable="true"] > .thumb {
+    opacity: 0.9;
+    background: color-mix(in oklab, var(--foreground) 72%, transparent);
+  }
+
+  :global(:root[data-contrast="high"]) .thumb:hover {
+    opacity: 1;
+    background: var(--foreground);
   }
 }
 
@@ -89,4 +150,8 @@
   .thumb {
     transition: none;
   }
+}
+
+:global(:root[data-reduce-motion="true"]) .thumb {
+  transition: none;
 }

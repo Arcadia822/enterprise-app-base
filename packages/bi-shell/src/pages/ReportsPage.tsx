@@ -1001,7 +1001,7 @@ export function AppReportsPage({
           </Button>
         </header>
 
-        <ScrollArea axis="vertical" className={styles.fullscreenScroll}>
+        <ScrollArea axis="vertical" overscroll="contain" className={styles.fullscreenScroll}>
           <article className={styles.fullscreenContent}>
             <div className={styles.fullscreenDocHeader}>
               <h1 className={styles.fullscreenDocTitle}>

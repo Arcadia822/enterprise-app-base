@@ -375,14 +375,14 @@ export function TemplateOverviewPage({ runtime, navigate }: TemplateOverviewPage
     <div className={styles.pageStack} data-testid="template-overview-page">
       <div className={styles.kpiGrid}>
         {(plugin.sampleSummary ?? []).map((item) => (
-          <div key={item.id} className={styles.kpiTile} data-tone={item.tone ?? 'neutral'}>
+          <div key={item.id} className={styles.kpiTile} data-bi-panel="true" data-tone={item.tone ?? 'neutral'}>
             <div className={styles.kpiLabel}>{item.label[locale]}</div>
             <div className={styles.kpiValue}>{item.value}</div>
           </div>
         ))}
       </div>
 
-      <section className={styles.card}>
+      <section className={styles.card} data-bi-panel="true">
         <p className={styles.mutedText}>{copy.overviewIntro}</p>
         <div className={styles.actionRow} style={{ marginTop: '12px' }}>
           <Button type="button" variant="primary" size="sm" onClick={() => navigate('/records')}>
@@ -1202,7 +1202,7 @@ export function TemplateAnalyticsPage({ runtime }: TemplateAnalyticsPageProps) {
 
   return (
     <div className={styles.pageStack} data-testid="template-analytics-page">
-      <section className={styles.card}>
+      <section className={styles.card} data-bi-panel="true">
         <div className={styles.toolbarRow}>
           <label className={styles.fieldGroup}>
             <span>{copy.deptLabel}</span>
@@ -1233,7 +1233,7 @@ export function TemplateAnalyticsPage({ runtime }: TemplateAnalyticsPageProps) {
         </div>
       </section>
 
-      <section className={styles.card}>
+      <section className={styles.card} data-bi-panel="true">
         <h3 className={styles.cardTitle}>{copy.queryPreviewTitle}</h3>
         {compiledQueries.error ? (
           <div className={styles.errorBanner}>{compiledQueries.error}</div>

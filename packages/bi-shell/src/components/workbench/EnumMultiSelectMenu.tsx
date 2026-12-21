@@ -117,6 +117,7 @@ export function EnumMultiSelectMenu({
       ) : (
         <ScrollArea
           axis="vertical"
+          overscroll="contain"
           className={[styles.menuScroll, scrollClassName].filter(Boolean).join(' ')}
         >
           <div

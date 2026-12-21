@@ -541,7 +541,7 @@ export function DisplayMenu({
                 </button>
               )}
             </div>
-            <ScrollArea axis="vertical" className={styles.columnsScroll}>
+            <ScrollArea axis="vertical" overscroll="contain" className={styles.columnsScroll}>
               <ul
                 role="group"
                 aria-label={labels.fields}
@@ -965,6 +965,7 @@ export function DisplayMenu({
                               </span>
                               <ScrollArea
                                 axis="vertical"
+                                overscroll="contain"
                                 className={styles.settingsListScroll}
                               >
                                 <ul
@@ -1089,6 +1090,7 @@ export function DisplayMenu({
                             </span>
                             <ScrollArea
                               axis="vertical"
+                              overscroll="contain"
                               className={styles.settingsListScroll}
                             >
                               <ul

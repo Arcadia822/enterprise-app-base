@@ -14,6 +14,7 @@
     "./arc/foundation.css": "./src/arc/foundation.css",
     "./arc/blocks": "./src/arc/blocks/index.ts",
     "./arc/scroll-area": "./src/arc/scroll-area/index.ts",
+    "./arc/panel-surface": "./src/arc/panel-surface/index.ts",
     "./arc/date-range-picker": "./src/arc/date-range-picker/index.ts",
     "./arc/date-range-picker/utils": "./src/arc/date-range-picker/date-range-utils.ts",
     "./arc/localized-timestamp": "./src/arc/localized-timestamp/index.ts",

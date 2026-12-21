@@ -869,7 +869,7 @@ function DefaultSampleOverview() {
     <div className={styles.defaultOverview} data-testid="app-shell-default-overview">
       <div className={styles.summaryGrid}>
         {(plugin.sampleSummary ?? []).map((item) => (
-          <div key={item.id} className={styles.statTile} data-tone={item.tone ?? 'neutral'}>
+          <div key={item.id} className={styles.statTile} data-bi-panel="true" data-tone={item.tone ?? 'neutral'}>
             <span className={styles.statLabel}>{item.label[locale]}</span>
             <span className={styles.statValue}>{item.value}</span>
           </div>

@@ -126,6 +126,7 @@
   background: var(--surface-raised);
   color: var(--foreground);
   box-shadow: var(--shadow-floating);
+  overscroll-behavior: contain;
 }
 
 .calendarPanel {

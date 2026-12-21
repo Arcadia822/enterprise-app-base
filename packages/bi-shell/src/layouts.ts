@@ -50,6 +50,16 @@ export {
   type ImageCompareProps,
 } from '@local-bi/ui-kit/arc/image-compare';
 export {
+  BI_PANEL_ATTR,
+  BI_PANEL_SURFACE_CLASS,
+  DashboardPanel,
+  PanelSurface,
+  type DashboardPanelProps,
+  type PanelSurfacePadding,
+  type PanelSurfaceProps,
+  type PanelSurfaceTag,
+} from '@local-bi/ui-kit/arc/panel-surface';
+export {
   DateRangePicker,
   ALL_TIME_DATE_RANGE_PRESETS,
   DEFAULT_DATE_RANGE_PRESETS,

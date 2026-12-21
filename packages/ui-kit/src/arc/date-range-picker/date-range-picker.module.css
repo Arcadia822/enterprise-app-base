@@ -373,6 +373,7 @@
     flex-direction: column;
     max-height: 82vh;
     overflow-y: auto;
+    overscroll-behavior: contain;
     scrollbar-width: none;
   }
 

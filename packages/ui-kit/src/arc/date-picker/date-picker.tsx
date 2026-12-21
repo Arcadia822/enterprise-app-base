@@ -846,7 +846,7 @@ export function DateTimePicker({
               <span>{`${pad2(draftHour)}:${pad2(draftMinute)}`}</span>
             </div>
             <div className={styles.timeLists}>
-              <ScrollArea axis="vertical" className={styles.timeScroll}>
+              <ScrollArea axis="vertical" overscroll="contain" className={styles.timeScroll}>
                 <div
                   className={styles.timeList}
                   role="listbox"
@@ -875,7 +875,7 @@ export function DateTimePicker({
                   })}
                 </div>
               </ScrollArea>
-              <ScrollArea axis="vertical" className={styles.timeScroll}>
+              <ScrollArea axis="vertical" overscroll="contain" className={styles.timeScroll}>
                 <div
                   className={styles.timeList}
                   role="listbox"

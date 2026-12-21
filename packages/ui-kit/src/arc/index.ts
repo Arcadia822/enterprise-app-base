@@ -8,6 +8,7 @@ export * from "./horizontal-bar-chart/index.ts";
 export * from "./saved-view-tabs/index.ts";
 export * from "./localized-timestamp/index.ts";
 export * from "./scroll-area/index.ts";
+export * from "./panel-surface/index.ts";
 export * from "./lightbox-gallery/index.ts";
 export * from "./image-compare/index.ts";
 export * from "./input/index.ts";

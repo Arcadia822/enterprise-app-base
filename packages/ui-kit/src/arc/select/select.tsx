@@ -287,7 +287,7 @@ export const Select = forwardRef<HTMLButtonElement, SelectProps>(function Select
       data-state="open"
       {...{ [FLOATING_LAYER_ATTR]: "true" }}
     >
-      <ScrollArea axis="vertical" className={styles.scrollArea}>
+      <ScrollArea axis="vertical" overscroll="contain" className={styles.scrollArea}>
         <div className={styles.viewport}>
           {options.map((option, optIndex) => {
             const selected = option.value === currentValue;

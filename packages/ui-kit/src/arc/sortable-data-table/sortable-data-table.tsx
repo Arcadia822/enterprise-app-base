@@ -329,7 +329,7 @@ export function SortableDataTable<T extends Record<string, unknown>>({ rows, col
     next.focus();
   }
 
-  return <div className={styles.wrapper} onKeyDown={onKeyDown}>
+  return <div className={styles.wrapper} data-bi-panel="auto-nested" onKeyDown={onKeyDown}>
     <div className={styles.scrollerWrap}>
       <div ref={scrollerRef} className={styles.scroller}>
         {band ? <span className={styles.band} style={{ left: band.left, width: band.width }} aria-hidden="true" /> : null}

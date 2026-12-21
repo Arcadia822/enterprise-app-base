@@ -386,7 +386,7 @@ function ThemeCatalogDropdown<T extends string>({
         sideOffset={6}
         className={styles.dropdownPopover}
       >
-        <ScrollArea axis="vertical" className={styles.dropdownScroll}>
+        <ScrollArea axis="vertical" overscroll="contain" className={styles.dropdownScroll}>
           <div
             className={styles.dropdownList}
             role="listbox"
@@ -973,6 +973,7 @@ export function AppSettingsModal({
 
           <ScrollArea
             axis="vertical"
+            overscroll="contain"
             className={styles.railScroll}
             viewportClassName={styles.railScrollViewport}
           >
@@ -1058,6 +1059,7 @@ export function AppSettingsModal({
 
           <ScrollArea
             axis="vertical"
+            overscroll="contain"
             className={styles.panelScroll}
             viewportClassName={styles.panelBody}
           >
@@ -1113,7 +1115,7 @@ export function AppSettingsModal({
                           data-testid="settings-timezone-search"
                         />
                       </div>
-                      <ScrollArea axis="vertical" className={styles.dropdownScroll}>
+                      <ScrollArea axis="vertical" overscroll="contain" className={styles.dropdownScroll}>
                         {filteredTimezones.length === 0 ? (
                           <div
                             className={styles.timezoneEmpty}

@@ -2384,6 +2384,12 @@
   --control-fill: var(--control-on);
 
   --shadow-resting: none;
+  --panel-hover-border: var(--foreground);
+  --panel-hover-ring: var(--hc-border);
+  --panel-hover-shadow: 0 0 0 1px var(--hc-border);
+  --panel-scroll-hover-border: var(--foreground);
+  --panel-scroll-hover-ring: var(--foreground);
+  --panel-scroll-hover-shadow: 0 0 0 2px var(--foreground);
 }
 
 :root[data-palette][data-theme="dark"][data-contrast="high"],
@@ -2414,6 +2420,12 @@
   --control-fill: var(--control-on);
 
   --shadow-resting: none;
+  --panel-hover-border: var(--foreground);
+  --panel-hover-ring: var(--hc-border);
+  --panel-hover-shadow: 0 0 0 1px var(--hc-border);
+  --panel-scroll-hover-border: var(--foreground);
+  --panel-scroll-hover-ring: var(--foreground);
+  --panel-scroll-hover-shadow: 0 0 0 2px var(--foreground);
 }
 
 @supports (color: oklch(from red min(l, 0.34) min(c, 0.055) h)) {

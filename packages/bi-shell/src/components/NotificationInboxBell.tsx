@@ -144,7 +144,7 @@ export function NotificationInboxBell({
           ) : null}
         </div>
 
-        <ScrollArea axis="vertical" className={styles.listScroll}>
+        <ScrollArea axis="vertical" overscroll="contain" className={styles.listScroll}>
           {notifications.loading && items.length === 0 ? (
             <div className={styles.emptyState} role="status">
               {isZh ? '正在加载通知…' : 'Loading notifications…'}

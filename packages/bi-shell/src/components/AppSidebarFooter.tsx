@@ -371,6 +371,7 @@ export function AppSidebarFooter({
           >
             <ScrollArea
               axis="vertical"
+              overscroll="contain"
               className={styles.menuScroll}
               viewportClassName={styles.menuScrollViewport}
             >
