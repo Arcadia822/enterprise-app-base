@@ -131,13 +131,18 @@ function formatFallbackRoleCode(code: string, locale: Locale): string {
 }
 
 export function resolvePersonaRoleBadge(
-  persona: Partial<Pick<MockPersonaSummary, 'role' | 'roleLabel' | 'roleTone' | 'roles'>>,
+  persona: Partial<Pick<MockPersonaSummary, 'role' | 'roleLabel' | 'roleTone' | 'roles'>> | null | undefined,
   locale: Locale,
 ): ResolvedPersonaRoleBadge | null {
-  const roles = Array.isArray(persona.roles) ? persona.roles : [];
+  if (!persona || typeof persona !== 'object') {
+    return null;
+  }
+  const cleanRoles = Array.isArray(persona.roles)
+    ? persona.roles.map(sanitizePersonaRoleText).filter(Boolean)
+    : [];
   const cleanRole = sanitizePersonaRoleText(persona.role);
-  const isAdmin =
-    roles.includes('platform_admin') || cleanRole.toLowerCase() === 'platform_admin';
+  const hasPlatformAdmin = cleanRoles.some((r) => r.toLowerCase() === 'platform_admin');
+  const isAdmin = hasPlatformAdmin || cleanRole.toLowerCase() === 'platform_admin';
   const defaultTone: MockPersonaRoleTone = isAdmin ? 'accent' : 'neutral';
   const tone: MockPersonaRoleTone =
     typeof persona.roleTone === 'string' &&
@@ -166,12 +171,12 @@ export function resolvePersonaRoleBadge(
     }
   }
 
-  if (roles.includes('platform_admin')) {
+  if (hasPlatformAdmin) {
     return { label: locale === 'zh' ? '管理员' : 'Admin', tone };
   }
 
-  for (const roleItem of roles) {
-    const label = formatFallbackRoleCode(String(roleItem ?? ''), locale);
+  for (const roleItem of cleanRoles) {
+    const label = formatFallbackRoleCode(roleItem, locale);
     if (label) {
       return { label, tone };
     }

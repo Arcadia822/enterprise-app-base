@@ -13,14 +13,31 @@ import type {
   MockPersonaSummary,
   PlatformRole,
 } from '@local-bi/contracts';
-import {
+import type { ActivityFeedItem } from '../src/shell.ts';
+
+// Guard @radix-ui/react-use-layout-effect module initialization so importing shell/layouts
+// does not permanently cache a no-op useLayoutEffect before sibling Portal DOM tests run.
+const hadDocumentBeforeImport = 'document' in globalThis;
+if (!hadDocumentBeforeImport) {
+  (globalThis as Record<string, unknown>).document = {};
+}
+const [layoutsMod, shellMod] = await Promise.all([
+  import('../src/layouts.ts'),
+  import('../src/shell.ts'),
+]);
+if (!hadDocumentBeforeImport) {
+  delete (globalThis as Record<string, unknown>).document;
+}
+
+const {
   ALL_TIME_DATE_RANGE_PRESETS,
   DEFAULT_DATE_RANGE_PRESETS,
-  DateRangePicker as ShellLayoutsDateRangePicker,
+  DateRangePicker: ShellLayoutsDateRangePicker,
   computeDateRangePreset,
   inferMatchingPreset,
-} from '../src/layouts.ts';
-import {
+} = layoutsMod;
+
+const {
   ActivitiesPage,
   AppActivitiesPage,
   AppLoginPage,
@@ -36,8 +53,7 @@ import {
   resolveSafeActivityHref,
   resolveSafeActivityRoute,
   serializeShellRouteDateRangeParams,
-  type ActivityFeedItem,
-} from '../src/shell.ts';
+} = shellMod;
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '../../..');
@@ -455,6 +471,23 @@ describe('BASE-WORKORDER-7ITEMS: Shared Base capabilities and SettingsModal two-
       { label: '巡检员', tone: 'neutral' },
     );
     assert.equal(resolvePersonaRoleBadge({}, 'zh'), null);
+    assert.equal(resolvePersonaRoleBadge(null, 'zh'), null);
+    // Malformed non-string roles elements must never coerce to "[Object Object]" or throw on null-prototype objects
+    assert.equal(
+      resolvePersonaRoleBadge(
+        { roles: [{}, Object.create(null)] as unknown as readonly PlatformRole[] },
+        'zh',
+      ),
+      null,
+    );
+    // Case-insensitive platform_admin role gets accent tone
+    assert.deepEqual(
+      resolvePersonaRoleBadge(
+        { roles: ['PLATFORM_ADMIN'] as unknown as readonly PlatformRole[] },
+        'en',
+      ),
+      { label: 'Admin', tone: 'accent' },
+    );
 
     const mockProviders: AuthProvidersResponse = {
       ok: true,
@@ -528,8 +561,11 @@ describe('BASE-WORKORDER-7ITEMS: Shared Base capabilities and SettingsModal two-
     assert.equal(resolveSafeActivityHref('/bad\npath'), null);
 
     assert.equal(resolveSafeActivityRoute('/work-orders/wo-1?tab=photos'), '/work-orders/wo-1?tab=photos');
+    assert.equal(resolveSafeActivityRoute('work-orders'), '/work-orders');
+    assert.equal(resolveSafeActivityRoute('work-orders/wo-1?tab=photos'), '/work-orders/wo-1?tab=photos');
     assert.equal(resolveSafeActivityRoute('   '), null);
     assert.equal(resolveSafeActivityRoute('//evil.example/path'), null);
+    assert.equal(resolveSafeActivityRoute('https://evil.example/path'), null);
     assert.equal(resolveSafeActivityRoute('javascript:alert(1)'), null);
 
     // Controlled selectedId={null} must keep detail empty & first row tabbable (tabIndex=0)
@@ -848,10 +884,15 @@ describe('BASE-WORKORDER-7ITEMS: Shared Base capabilities and SettingsModal two-
     documentObj.head = makeEl('head');
     documentObj.body = makeEl('body');
     const container = makeEl('div');
+    class FakeElementBase {}
+    class FakeHTMLElement extends FakeElementBase {}
+    class FakeSVGElement extends FakeElementBase {}
     const windowObj = {
       location: { href: 'http://127.0.0.1/activities', origin: 'http://127.0.0.1', pathname: '/activities', search: '', hash: '' },
       HTMLIFrameElement: class HTMLIFrameElement {},
-      Element: class Element {},
+      Element: FakeElementBase,
+      HTMLElement: FakeHTMLElement,
+      SVGElement: FakeSVGElement,
       Node: class Node {},
       document: documentObj,
       matchMedia: () => ({
@@ -873,6 +914,8 @@ describe('BASE-WORKORDER-7ITEMS: Shared Base capabilities and SettingsModal two-
     setGlobal('IS_REACT_ACT_ENVIRONMENT', true);
     setGlobal('window', windowObj);
     setGlobal('document', documentObj);
+    setGlobal('HTMLElement', FakeHTMLElement);
+    setGlobal('SVGElement', FakeSVGElement);
     setGlobal(
       'ResizeObserver',
       class ResizeObserver {
@@ -947,19 +990,52 @@ describe('BASE-WORKORDER-7ITEMS: Shared Base capabilities and SettingsModal two-
       });
       assert.deepEqual(navigated, ['/orders/u2']);
 
-      // Keyboard navigation (Home / End / ArrowUp / ArrowDown) works cleanly inside listbox
+      // Keyboard navigation (Home / End / ArrowUp / ArrowDown) follows grouped visual order and focused option even under controlled selectedId={null}
       const listbox = findByTestId(container, 'app-activities-page-list');
       assert.ok(listbox, 'Expected listbox element');
       act(() => {
         (
           findReactProps(listbox)?.onKeyDown as
-            | ((ev: { key: string; preventDefault: () => void }) => void)
+            | ((ev: { key: string; target?: unknown; preventDefault: () => void }) => void)
             | undefined
         )?.({ key: 'Home', preventDefault() {} });
       });
       const detailAfterHome = findByTestId(container, 'app-activities-page-detail');
       assert.ok(detailAfterHome);
       assert.match(collectText(detailAfterHome), /未读动态一/);
+
+      // Non-contiguous date order [d1, d2, d1] groups visually as [g1, g3, g2]; ArrowDown from focused g1 under controlled selectedId={null} must select g3 (not g2 or trapped at g1!)
+      const selectedVisual: string[] = [];
+      const nonContiguousItems: readonly ActivityFeedItem[] = [
+        { id: 'g1', title: '组一首条', timestamp: '2026-12-21T08:00:00Z', read: false },
+        { id: 'g2', title: '组二条', timestamp: '2026-12-20T08:00:00Z', read: false },
+        { id: 'g3', title: '组一次条', timestamp: '2026-12-21T09:00:00Z', read: false },
+      ];
+      act(() => {
+        root!.render(
+          React.createElement(AppActivitiesPage, {
+            locale: 'zh',
+            items: nonContiguousItems,
+            selectedId: null,
+            onSelectItem: (item) => selectedVisual.push(item.id),
+          }),
+        );
+      });
+      const groupedListbox = findByTestId(container, 'app-activities-page-list');
+      const g1Btn = findByTestId(container, 'app-activities-page-item-g1');
+      assert.ok(groupedListbox && g1Btn);
+      act(() => {
+        (
+          findReactProps(groupedListbox)?.onKeyDown as
+            | ((ev: { key: string; target: unknown; preventDefault: () => void }) => void)
+            | undefined
+        )?.({ key: 'ArrowDown', target: g1Btn, preventDefault() {} });
+      });
+      assert.deepEqual(
+        selectedVisual,
+        ['g3'],
+        'ArrowDown from focused row g1 under controlled selectedId={null} must advance to next visual grouped item g3',
+      );
     } finally {
       if (root) {
         act(() => {

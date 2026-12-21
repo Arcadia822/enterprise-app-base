@@ -62,7 +62,6 @@
   justify-content: space-between;
   gap: var(--space-2);
   padding: 8px var(--space-3);
-  border-bottom: 1px solid var(--border-subtle);
   background: var(--surface);
 }
 

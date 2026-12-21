@@ -103,7 +103,12 @@ const WEEKDAYS_EN = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'] as const;
 const MONTHS_EN = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'] as const;
 
 export function resolveSafeActivityRoute(rawRoute: string | undefined): string | null {
-  return normalizeSafeRelativeUrl(rawRoute);
+  if (!rawRoute || typeof rawRoute !== 'string') return null;
+  const trimmed = rawRoute.trim();
+  // eslint-disable-next-line no-control-regex
+  if (!trimmed || /[\u0000-\u001f\u007f\\]/.test(trimmed)) return null;
+  if (trimmed.startsWith('//') || /^[^/?#]*:/.test(trimmed)) return null;
+  return normalizeSafeRelativeUrl(trimmed.startsWith('/') ? trimmed : `/${trimmed}`);
 }
 
 export function resolveSafeActivityHref(rawHref: string | undefined): {
@@ -389,29 +394,34 @@ export function AppActivitiesPage({
     return groups;
   }, [filteredItems, timeZone]);
 
+  const visualItems = useMemo(
+    () => groupedItems.flatMap((group) => group.items),
+    [groupedItems],
+  );
+
   const selectedItem = useMemo(() => {
-    if (filteredItems.length === 0) return null;
+    if (visualItems.length === 0) return null;
     if (selectedIdProp !== undefined) {
       if (selectedIdProp === null) return null;
-      return filteredItems.find((item) => item.id === selectedIdProp) ?? null;
+      return visualItems.find((item) => item.id === selectedIdProp) ?? null;
     }
     if (internalSelectedId) {
-      const exact = filteredItems.find((item) => item.id === internalSelectedId);
+      const exact = visualItems.find((item) => item.id === internalSelectedId);
       if (exact) return exact;
     }
-    return filteredItems[0] ?? null;
-  }, [filteredItems, internalSelectedId, selectedIdProp]);
+    return visualItems[0] ?? null;
+  }, [internalSelectedId, selectedIdProp, visualItems]);
 
   useEffect(() => {
     if (selectedIdProp !== undefined) return;
-    if (filteredItems.length === 0) {
+    if (visualItems.length === 0) {
       if (internalSelectedId !== null) setInternalSelectedId(null);
       return;
     }
-    if (!internalSelectedId || !filteredItems.some((item) => item.id === internalSelectedId)) {
-      setInternalSelectedId(filteredItems[0]!.id);
+    if (!internalSelectedId || !visualItems.some((item) => item.id === internalSelectedId)) {
+      setInternalSelectedId(visualItems[0]!.id);
     }
-  }, [filteredItems, internalSelectedId, selectedIdProp]);
+  }, [internalSelectedId, selectedIdProp, visualItems]);
 
   useEffect(() => {
     if (!unreadOnly && retainedInUnreadId !== null) {
@@ -496,29 +506,35 @@ export function AppActivitiesPage({
       ) {
         return;
       }
-      if (filteredItems.length === 0) return;
+      if (visualItems.length === 0) return;
       event.preventDefault();
-      const currentIdx = selectedItem
-        ? filteredItems.findIndex((item) => item.id === selectedItem.id)
-        : -1;
+      const focusedIdx = visualItems.findIndex(
+        (item) => rowRefs.current.get(item.id) === event.target,
+      );
+      const currentIdx =
+        focusedIdx >= 0
+          ? focusedIdx
+          : selectedItem
+            ? visualItems.findIndex((item) => item.id === selectedItem.id)
+            : -1;
       let nextIdx = 0;
       if (event.key === 'Home') {
         nextIdx = 0;
       } else if (event.key === 'End') {
-        nextIdx = filteredItems.length - 1;
+        nextIdx = visualItems.length - 1;
       } else if (event.key === 'ArrowDown') {
-        nextIdx = currentIdx < 0 ? 0 : Math.min(filteredItems.length - 1, currentIdx + 1);
+        nextIdx = currentIdx < 0 ? 0 : Math.min(visualItems.length - 1, currentIdx + 1);
       } else {
         nextIdx = currentIdx <= 0 ? 0 : currentIdx - 1;
       }
-      const nextItem = filteredItems[nextIdx];
+      const nextItem = visualItems[nextIdx];
       if (!nextItem) return;
       handleSelectRow(nextItem);
       const node = rowRefs.current.get(nextItem.id);
       node?.focus?.();
       node?.scrollIntoView?.({ block: 'nearest' });
     },
-    [filteredItems, handleSelectRow, selectedItem],
+    [handleSelectRow, selectedItem, visualItems],
   );
 
   const hasActiveFilter = activeCategory !== 'all' || unreadOnly;
@@ -687,7 +703,7 @@ export function AppActivitiesPage({
 
             {group.items.map((item) => {
               const selected = selectedItem?.id === item.id;
-              const isFocusableRow = selectedItem ? selected : item.id === filteredItems[0]?.id;
+              const isFocusableRow = selectedItem ? selected : item.id === visualItems[0]?.id;
               const unread = !isItemRead(item);
               const badges = (item.badges ?? []).slice(0, 2);
               const summaryLine = item.summary ?? item.description ?? '';
