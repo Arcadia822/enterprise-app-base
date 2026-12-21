@@ -1,0 +1,38 @@
+# Declarative K3s Traefik HA override via native HelmChartConfig.
+# Spreads 3 Traefik replicas 1-1-1 across 3 K3s nodes without deadlocking
+# RollingUpdate surge pods (preferred podAntiAffinity + maxSkew=1 topologySpreadConstraints)
+# and enables a PodDisruptionBudget keeping at least 1 replica available during drains.
+apiVersion: helm.cattle.io/v1
+kind: HelmChartConfig
+metadata:
+  name: traefik
+  namespace: kube-system
+  labels:
+    app.kubernetes.io/name: traefik
+    app.kubernetes.io/component: ingress-controller
+    app.kubernetes.io/part-of: cluster-ha
+spec:
+  valuesContent: |-
+    deployment:
+      replicas: 3
+    podDisruptionBudget:
+      enabled: true
+      minAvailable: 1
+    affinity:
+      podAntiAffinity:
+        preferredDuringSchedulingIgnoredDuringExecution:
+          - weight: 100
+            podAffinityTerm:
+              labelSelector:
+                matchLabels:
+                  app.kubernetes.io/name: traefik
+                  app.kubernetes.io/instance: traefik-kube-system
+              topologyKey: kubernetes.io/hostname
+    topologySpreadConstraints:
+      - maxSkew: 1
+        topologyKey: kubernetes.io/hostname
+        whenUnsatisfiable: DoNotSchedule
+        labelSelector:
+          matchLabels:
+            app.kubernetes.io/name: traefik
+            app.kubernetes.io/instance: traefik-kube-system

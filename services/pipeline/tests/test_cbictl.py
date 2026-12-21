@@ -94,6 +94,10 @@ def _make_stub_kubectl(
     pod_digest_web: str = SAMPLE_DIGEST_WEB,
     include_standby_pod: bool = False,
     include_postgres_pod: bool = False,
+    include_cnpg_pods: bool = False,
+    cnpg_only_replicas: bool = False,
+    cnpg_clusters: list[dict[str, Any]] | None = None,
+    kube_system_ha: dict[str, list[int]] | None = None,
 ) -> tuple[Path, Path]:
     """Create a hermetic stub kubectl that records all invocations, staged kustomizations, & stdin."""
     log_file = td / "kubectl-invocations.jsonl"
@@ -112,6 +116,10 @@ def _make_stub_kubectl(
                 "pod_digest_web": pod_digest_web,
                 "include_standby_pod": include_standby_pod,
                 "include_postgres_pod": include_postgres_pod,
+                "include_cnpg_pods": include_cnpg_pods,
+                "cnpg_only_replicas": cnpg_only_replicas,
+                "cnpg_clusters": cnpg_clusters,
+                "kube_system_ha": kube_system_ha,
             }
         ),
         encoding="utf-8",
@@ -170,6 +178,18 @@ if cmd == "get":
         print(json.dumps({{"metadata": {{"name": target}}, "spec": {{"selector": sel}}}}))
         sys.exit(0)
     if sub == "deployment":
+        if ns == "kube-system":
+            ks_ha = state.get("kube_system_ha")
+            if ks_ha is None or target not in ks_ha:
+                print(f'Error from server (NotFound): deployments.apps "{{target}}" not found', file=sys.stderr)
+                sys.exit(1)
+            desired, ready = ks_ha[target]
+            print(json.dumps({{
+                "metadata": {{"name": target, "namespace": "kube-system"}},
+                "spec": {{"replicas": desired}},
+                "status": {{"readyReplicas": ready, "availableReplicas": ready}},
+            }}))
+            sys.exit(0)
         print(json.dumps({{
             "metadata": {{"name": target, "namespace": ns}},
             "spec": {{
@@ -181,6 +201,13 @@ if cmd == "get":
             }},
             "status": {{"readyReplicas": 2, "availableReplicas": 2}}
         }}))
+        sys.exit(0)
+    if sub == "clusters.postgresql.cnpg.io":
+        cnpg_clusters = state.get("cnpg_clusters")
+        if cnpg_clusters is None:
+            print('error: the server doesn\\'t have a resource type "clusters.postgresql.cnpg.io"', file=sys.stderr)
+            sys.exit(1)
+        print(json.dumps({{"items": cnpg_clusters}}))
         sys.exit(0)
     if sub == "deployments":
         if ns == "status":
@@ -278,6 +305,31 @@ if cmd == "get":
                 "metadata": {{"name": "app-base-postgres-0", "labels": {{"app.kubernetes.io/component": "postgres"}}}},
                 "status": {{"phase": "Running", "containerStatuses": [{{"name": "postgres", "ready": True, "image": "postgres:16-alpine", "imageID": "docker-pullable://postgres:16-alpine@" + {SAMPLE_DIGEST_API!r}}}]}}
             }})
+        if state.get("include_cnpg_pods"):
+            roles = [("app-base-pg-1", "replica"), ("app-base-pg-2", "replica" if state.get("cnpg_only_replicas") else "primary"), ("app-base-pg-3", "replica")]
+            for cname, crole in roles:
+                pod_list.append({{
+                    "metadata": {{
+                        "name": cname,
+                        "labels": {{
+                            "cnpg.io/cluster": "app-base-pg",
+                            "cnpg.io/instanceName": cname,
+                            "cnpg.io/instanceRole": crole,
+                            "role": crole,
+                        }},
+                    }},
+                    "status": {{
+                        "phase": "Running",
+                        "containerStatuses": [
+                            {{
+                                "name": "postgres",
+                                "ready": True,
+                                "image": "ghcr.io/cloudnative-pg/postgresql:16.16-minimal-bookworm",
+                                "imageID": "docker-pullable://ghcr.io/cloudnative-pg/postgresql@sha256:" + "c" * 64,
+                            }},
+                        ],
+                    }},
+                }})
         print(json.dumps({{"items": pod_list}}))
         sys.exit(0)
 
@@ -630,6 +682,7 @@ class _MockOpsHttpServer:
 
     def __init__(self, *, api_health_404: bool = False, registry_digests: dict[str, str] | None = None) -> None:
         self.api_health_404 = api_health_404
+        self.seen_hosts: list[str] = []
         self.registry_digests = registry_digests or {
             "app-base/api": SAMPLE_DIGEST_API,
             "app-base/web": SAMPLE_DIGEST_WEB,
@@ -651,6 +704,9 @@ class _MockOpsHttpServer:
                 self.end_headers()
 
             def do_GET(self) -> None:
+                host_hdr = self.headers.get("Host")
+                if host_hdr:
+                    outer.seen_hosts.append(host_hdr)
                 if self.path == "/api/health":
                     if outer.api_health_404:
                         self.send_response(404)
@@ -1294,9 +1350,12 @@ class TestCbictlAndOpsDeliverables(unittest.TestCase):
             pg_backup_pvc = next(p for p in pvcs if p["metadata"]["name"] == "app-base-pg-backups")
             expected_pvc_size = "5Gi" if overlay_name == "preview" else "20Gi"
             self.assertEqual(pg_backup_pvc["spec"]["resources"]["requests"]["storage"], expected_pvc_size)
-            ing_paths = {p["path"] for p in ingresses[0]["spec"]["rules"][0]["http"]["paths"]}
+            ing_path_entries = {p["path"]: p for p in ingresses[0]["spec"]["rules"][0]["http"]["paths"]}
             for required_path in ("/api", "/mcp", "/agent-guide", "/slices", "/healthz", "/readyz", "/"):
-                self.assertIn(required_path, ing_paths)
+                self.assertIn(required_path, ing_path_entries)
+            # Wave D Traefik v3 priority tie fix: /readyz and /healthz MUST use pathType: Prefix
+            self.assertEqual(ing_path_entries["/readyz"]["pathType"], "Prefix")
+            self.assertEqual(ing_path_entries["/healthz"]["pathType"], "Prefix")
 
             for pdb in pdbs:
                 self.assertEqual(pdb["metadata"]["namespace"], expected_ns)
@@ -1393,7 +1452,74 @@ class TestCbictlAndOpsDeliverables(unittest.TestCase):
         report_push_cj = next(c for c in etl_cjs if c["metadata"]["name"] == "app-base-report-push")
         self.assertIs(report_push_cj["spec"].get("suspend"), True)
 
-        # 6) Addendum #2: validate deploy/k8s/base/db-migrate-job.yaml (app-base-db-admin + app-base-pg-backups + pg_dump initContainer)
+        # 6) Validate deploy/k8s/cluster-ha/ bundle and deploy/k8s/components/cnpg-postgres/ component via kubectl kustomize
+        cluster_ha_docs = _load_yaml_docs(
+            subprocess.check_output(["kubectl", "kustomize", str(K8S_ROOT / "cluster-ha")], text=True, timeout=30)
+        )
+        hcc = next(d for d in cluster_ha_docs if d.get("kind") == "HelmChartConfig")
+        self.assertEqual(hcc["apiVersion"], "helm.cattle.io/v1")
+        self.assertEqual(hcc["metadata"]["name"], "traefik")
+        self.assertEqual(hcc["metadata"]["namespace"], "kube-system")
+        traefik_vals = _load_yaml_docs(hcc["spec"]["valuesContent"])[0]
+        self.assertEqual(traefik_vals["deployment"]["replicas"], 3)
+        self.assertIs(traefik_vals["podDisruptionBudget"]["enabled"], True)
+        self.assertEqual(traefik_vals["podDisruptionBudget"]["minAvailable"], 1)
+        self.assertEqual(traefik_vals["topologySpreadConstraints"][0]["maxSkew"], 1)
+        self.assertEqual(traefik_vals["topologySpreadConstraints"][0]["topologyKey"], "kubernetes.io/hostname")
+        self.assertEqual(traefik_vals["topologySpreadConstraints"][0]["whenUnsatisfiable"], "DoNotSchedule")
+        self.assertIn("preferredDuringSchedulingIgnoredDuringExecution", traefik_vals["affinity"]["podAntiAffinity"])
+
+        coredns_pdb = next(d for d in cluster_ha_docs if d.get("kind") == "PodDisruptionBudget")
+        self.assertEqual(coredns_pdb["metadata"]["name"], "coredns-pdb")
+        self.assertEqual(coredns_pdb["metadata"]["namespace"], "kube-system")
+        self.assertEqual(coredns_pdb["spec"]["minAvailable"], 1)
+        self.assertEqual(coredns_pdb["spec"]["selector"]["matchLabels"]["k8s-app"], "kube-dns")
+
+        # Validate opt-in CNPG 3-instance HA component enabled on top of prod overlay
+        with tempfile.TemporaryDirectory() as cnpg_td:
+            stage_k8s = Path(cnpg_td) / "k8s"
+            shutil.copytree(K8S_ROOT, stage_k8s)
+            test_overlay = stage_k8s / "overlays" / "prod-cnpg-test"
+            test_overlay.mkdir()
+            (test_overlay / "kustomization.yaml").write_text(
+                "apiVersion: kustomize.config.k8s.io/v1beta1\n"
+                "kind: Kustomization\n"
+                "namespace: bi-prod\n"
+                "resources:\n"
+                "  - ../prod\n"
+                "components:\n"
+                "  - ../../components/cnpg-postgres\n",
+                encoding="utf-8",
+            )
+            cnpg_docs = _load_yaml_docs(
+                subprocess.check_output(["kubectl", "kustomize", str(test_overlay)], text=True, timeout=30)
+            )
+            cnpg_clusters = [d for d in cnpg_docs if d.get("apiVersion") == "postgresql.cnpg.io/v1" and d.get("kind") == "Cluster"]
+            self.assertEqual(len(cnpg_clusters), 1)
+            c_spec = cnpg_clusters[0]["spec"]
+            self.assertEqual(cnpg_clusters[0]["metadata"]["name"], "app-base-pg")
+            self.assertEqual(cnpg_clusters[0]["metadata"]["namespace"], "bi-prod")
+            self.assertEqual(c_spec["instances"], 3)
+            self.assertEqual(c_spec["imageName"], "ghcr.io/cloudnative-pg/postgresql:16.16-minimal-bookworm")
+            self.assertEqual(c_spec["storage"]["size"], "20Gi")
+            self.assertEqual(c_spec["storage"]["storageClass"], "local-path")
+            self.assertIs(c_spec["affinity"]["enablePodAntiAffinity"], True)
+            self.assertEqual(c_spec["affinity"]["topologyKey"], "kubernetes.io/hostname")
+            self.assertEqual(c_spec["affinity"]["podAntiAffinityType"], "required")
+            self.assertEqual(c_spec["postgresql"]["synchronous"]["method"], "any")
+            self.assertEqual(c_spec["postgresql"]["synchronous"]["number"], 1)
+            self.assertEqual(c_spec["postgresql"]["synchronous"]["dataDurability"], "preferred")
+            self.assertEqual(c_spec["primaryUpdateStrategy"], "unsupervised")
+            self.assertIs(c_spec["enableSuperuserAccess"], True)
+            self.assertIs(c_spec["enablePDB"], True)
+            # CNPG manages its own primary/replica PDBs — ensure no manual conflicting PG PDB exists
+            pg_pdbs = [
+                d for d in cnpg_docs
+                if d.get("kind") == "PodDisruptionBudget" and "pg" in str(d.get("metadata", {}).get("name", ""))
+            ]
+            self.assertEqual(pg_pdbs, [])
+
+        # 7) Addendum #2: validate deploy/k8s/base/db-migrate-job.yaml (app-base-db-admin + app-base-pg-backups + pg_dump initContainer)
         db_job_docs = _load_yaml_docs((K8S_ROOT / "base" / "db-migrate-job.yaml").read_text(encoding="utf-8"))
         self.assertEqual(len(db_job_docs), 1)
         db_job = db_job_docs[0]
@@ -1452,6 +1578,8 @@ class TestCbictlAndOpsDeliverables(unittest.TestCase):
             "deploy/k8s/overlays/preview-blue-green",
             "deploy/k8s/overlays/prod-blue-green",
             "deploy/k8s/components/blue-green",
+            "deploy/k8s/components/cnpg-postgres",
+            "deploy/k8s/cluster-ha",
             "deploy/k8s/namespaces/status",
             "deploy/k8s/namespaces/bi-etl",
         ):
@@ -1469,8 +1597,11 @@ class TestCbictlAndOpsDeliverables(unittest.TestCase):
             for flag in ("--component", "--registry", "--tag", "--builder", "--platform", "--manifest-out", "--dry-run", "--yes", "--reason"):
                 self.assertIn(flag, build_help)
             verify_help = self._run_cli(["help", "verify"], home=home).stdout
-            for flag in ("--expected-digest", "--build-manifest", "--harbor-verify", "--harbor-registry", "--harbor-project-id"):
+            for flag in ("--expected-digest", "--build-manifest", "--harbor-verify", "--harbor-registry", "--harbor-project-id", "--resolve-ip", "--ca-file"):
                 self.assertIn(flag, verify_help)
+            status_help = self._run_cli(["help", "status"], home=home).stdout
+            for flag in ("--resolve-ip", "--ca-file"):
+                self.assertIn(flag, status_help)
             db_rb_help = self._run_cli(["help", "db", "rollback"], home=home).stdout
             for flag in ("--backup-id", "--confirm-data-loss", "--yes", "--reason"):
                 self.assertIn(flag, db_rb_help)
@@ -2129,6 +2260,284 @@ class TestCbictlAndOpsDeliverables(unittest.TestCase):
                 home=home,
             )
             self.assertEqual(b_bad.returncode, 2)
+
+    def test_15_cnpg_primary_discovery_cluster_ha_verify_and_resolve_ip(self) -> None:
+        with _MockOpsHttpServer() as srv, tempfile.TemporaryDirectory() as raw_td:
+            td = Path(raw_td)
+            home = td / "cbictl-home"
+            reg_host = f"127.0.0.1:{srv.port}"
+
+            # 1) CNPG primary pod discovery (cnpg.io/instanceRole=primary + `-c postgres`) & -rw service support
+            kc = td / "kubeconfig.yaml"
+            kc.write_text("apiVersion: v1\nkind: Config\n", encoding="utf-8")
+            cnpg_secret = "cnpg@admin@secret77"
+            prod_env_file = td / "prod-cnpg.env.k8s"
+            prod_env_file.write_text(
+                "\n".join(
+                    [
+                        f"CBI_KUBECONFIG={kc}",
+                        "CBI_CONTEXT=k3s-app-base",
+                        "CBI_NAMESPACE=bi-prod",
+                        f"CBI_REGISTRY={reg_host}",
+                        "CBI_REPLICAS=3",
+                        f"CBI_APP_BASE_URL=http://bi-resolve-test.example.internal:{srv.port}",
+                        f"CBI_API_BASE_URL=http://bi-resolve-test.example.internal:{srv.port}",
+                        f"CBI_STATUSPAGE_URL=http://status-resolve-test.example.internal:{srv.port}",
+                        f"CBI_VICTORIAMETRICS_URL={srv.base_url}",
+                        f"CONTROL_PLANE_ADMIN_PG_URL=postgres://bi_migrator:{cnpg_secret}@app-base-pg-rw.bi-prod.svc.cluster.local:5432/app_base",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                self._run_cli(["env", "create", "--env", "prod", "--file", str(prod_env_file)], home=home).returncode,
+                0,
+            )
+
+            healthy_cnpg = [
+                {
+                    "metadata": {"name": "app-base-pg", "namespace": "bi-prod"},
+                    "spec": {
+                        "instances": 3,
+                        "imageName": "ghcr.io/cloudnative-pg/postgresql:16.16-minimal-bookworm",
+                    },
+                    "status": {
+                        "instances": 3,
+                        "readyInstances": 3,
+                        "currentPrimary": "app-base-pg-2",
+                        "phase": "Cluster in healthy state",
+                    },
+                }
+            ]
+            stub_kubectl, klog = _make_stub_kubectl(
+                td,
+                pod_image_api=f"{reg_host}/app-base/api:prod-abc",
+                pod_digest_api=SAMPLE_DIGEST_API,
+                pod_image_web=f"{reg_host}/app-base/web:prod-abc",
+                pod_digest_web=SAMPLE_DIGEST_WEB,
+                include_postgres_pod=True,
+                include_cnpg_pods=True,
+                cnpg_clusters=healthy_cnpg,
+                kube_system_ha={"traefik": [3, 3], "coredns": [3, 3]},
+            )
+
+            # db status discovers CNPG primary (app-base-pg-2, NOT replica app-base-pg-1) and uses `-c postgres`
+            db_st = self._run_cli(
+                ["--env", "prod", "db", "status", "--json"],
+                home=home,
+                extra_env={"CBICTL_KUBECTL_BIN": str(stub_kubectl)},
+            )
+            self.assertEqual(db_st.returncode, 0, db_st.stderr)
+            db_st_obj = json.loads(db_st.stdout)
+            self.assertTrue(db_st_obj["in_cluster_psql"])
+            self.assertEqual(db_st_obj["pg_pod"], "app-base-pg-2")
+            self.assertEqual(db_st_obj["pg_container"], "postgres")
+            self.assertNotIn(cnpg_secret, db_st.stdout)
+
+            kcalls = [json.loads(l) for l in klog.read_text(encoding="utf-8").splitlines()]
+            exec_call = next(c for c in kcalls if "exec" in c["argv"])
+            c_idx = exec_call["argv"].index("-c")
+            self.assertEqual(exec_call["argv"][c_idx + 1], "postgres")
+            self.assertIn("app-base-pg-2", exec_call["argv"])
+            self.assertNotIn("app-base-pg-1", exec_call["argv"])
+            self.assertIn("app-base-pg-rw.bi-prod.svc.cluster.local", exec_call["argv"])
+            self.assertNotIn(cnpg_secret, " ".join(exec_call["argv"]))
+
+            # db backup + db rollback on CNPG primary also target app-base-pg-2 with `-c postgres`
+            klog.unlink(missing_ok=True)
+            bk_res = self._run_cli(
+                ["--env", "prod", "db", "backup", "--backup-id", "pg-prod-cnpg-1", "--yes", "--reason", "cnpg pre-cutover", "--json"],
+                home=home,
+                extra_env={"CBICTL_KUBECTL_BIN": str(stub_kubectl)},
+            )
+            self.assertEqual(bk_res.returncode, 0, bk_res.stderr)
+            bk_calls = [json.loads(l) for l in klog.read_text(encoding="utf-8").splitlines()]
+            dump_exec = next(c for c in bk_calls if "exec" in c["argv"] and "cbictl-pg-dump" in c["argv"])
+            self.assertEqual(dump_exec["argv"][dump_exec["argv"].index("-c") + 1], "postgres")
+            self.assertIn("app-base-pg-2", dump_exec["argv"])
+
+            klog.unlink(missing_ok=True)
+            rb_res = self._run_cli(
+                [
+                    "--env", "prod", "db", "rollback",
+                    "--backup-id", "pg-prod-cnpg-1",
+                    "--confirm-data-loss", "--yes", "--reason", "cnpg restore drill", "--json",
+                ],
+                home=home,
+                extra_env={"CBICTL_KUBECTL_BIN": str(stub_kubectl)},
+            )
+            self.assertEqual(rb_res.returncode, 0, rb_res.stderr)
+            rb_calls = [json.loads(l) for l in klog.read_text(encoding="utf-8").splitlines()]
+            restore_exec = next(c for c in rb_calls if "exec" in c["argv"] and "cbictl-pg-restore" in c["argv"])
+            self.assertEqual(restore_exec["argv"][restore_exec["argv"].index("-c") + 1], "postgres")
+            self.assertIn("app-base-pg-2", restore_exec["argv"])
+
+            # 2) Fail-closed when ONLY CNPG replicas exist (primary unavailable)
+            td_no_primary = td / "cnpg_no_primary"
+            td_no_primary.mkdir()
+            no_primary_kubectl, _ = _make_stub_kubectl(
+                td_no_primary,
+                include_cnpg_pods=True,
+                cnpg_only_replicas=True,
+                include_postgres_pod=False,
+            )
+            st_no_primary = self._run_cli(
+                ["--env", "prod", "db", "status", "--json"],
+                home=home,
+                extra_env={"CBICTL_KUBECTL_BIN": str(no_primary_kubectl)},
+            )
+            self.assertEqual(st_no_primary.returncode, 1)
+            self.assertIn("primary", st_no_primary.stderr.lower())
+
+            # 3) verify excludes CNPG + legacy Postgres pods from app-workload digest parity,
+            #    inspects CNPG Cluster CRD + kube-system Traefik/CoreDNS HA, AND supports --resolve-ip!
+            bm = td / "prod-build.json"
+            bm.write_text(
+                json.dumps(
+                    {
+                        "components": [
+                            {"component": "api", "digest": SAMPLE_DIGEST_API},
+                            {"component": "web", "digest": SAMPLE_DIGEST_WEB},
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            # Invalid --resolve-ip must fail closed (exit 2)
+            bad_ip = self._run_cli(
+                ["--env", "prod", "verify", "--resolve-ip", "not-an-ip", "--json"],
+                home=home,
+                extra_env={"CBICTL_KUBECTL_BIN": str(stub_kubectl)},
+            )
+            self.assertEqual(bad_ip.returncode, 2)
+
+            # Valid --resolve-ip 127.0.0.1 connects directly to loopback while preserving Host header!
+            srv.seen_hosts.clear()
+            ver_ok = self._run_cli(
+                ["--env", "prod", "verify", "--build-manifest", str(bm), "--resolve-ip", "127.0.0.1", "--json"],
+                home=home,
+                extra_env={"CBICTL_KUBECTL_BIN": str(stub_kubectl)},
+            )
+            self.assertEqual(ver_ok.returncode, 0, ver_ok.stdout + ver_ok.stderr)
+            ver_obj = json.loads(ver_ok.stdout)
+            self.assertTrue(ver_obj["ok"])
+            self.assertEqual(ver_obj["resolve_ip"], "127.0.0.1")
+            self.assertEqual(ver_obj["excluded_db_pod_count"], 4)  # 3 CNPG pods + 1 legacy postgres pod
+            self.assertTrue(ver_obj["database"]["crd_present"])
+            self.assertEqual(ver_obj["database"]["clusters"][0]["current_primary"], "app-base-pg-2")
+            self.assertEqual(ver_obj["database"]["clusters"][0]["ready_instances"], 3)
+            self.assertTrue(ver_obj["cluster_ha"]["traefik"]["ha_ready"])
+            self.assertTrue(ver_obj["cluster_ha"]["coredns"]["ha_ready"])
+            check_names = {c["name"] for c in ver_obj["checks"]}
+            self.assertIn("cnpg_cluster:app-base-pg", check_names)
+            self.assertFalse(any("app-base-pg-" in n or "postgres-0" in n for n in check_names))
+            self.assertTrue(any(h.startswith("bi-resolve-test.example.internal") for h in srv.seen_hosts))
+            self.assertTrue(any(h.startswith("status-resolve-test.example.internal") for h in srv.seen_hosts))
+
+            # Also verify CBI_INGRESS_RESOLVE_IP env var works on both status and verify
+            st_env_ip = self._run_cli(
+                ["--env", "prod", "status", "--json"],
+                home=home,
+                extra_env={"CBICTL_KUBECTL_BIN": str(stub_kubectl), "CBI_INGRESS_RESOLVE_IP": "127.0.0.1"},
+            )
+            self.assertEqual(st_env_ip.returncode, 0, st_env_ip.stderr)
+            st_env_obj = json.loads(st_env_ip.stdout)
+            self.assertTrue(st_env_obj["healthy"])
+            self.assertEqual(st_env_obj["resolve_ip"], "127.0.0.1")
+            self.assertTrue(st_env_obj["observability"]["statuspage"]["reachable"])
+            self.assertEqual(st_env_obj["database"]["clusters"][0]["current_primary"], "app-base-pg-2")
+            self.assertEqual(st_env_obj["cluster_ha"]["traefik"]["ready"], 3)
+            self.assertEqual(st_env_obj["cluster_ha"]["coredns"]["ready"], 3)
+
+            # Human-readable status output renders CNPG Database & Cluster HA sections cleanly
+            st_human = self._run_cli(
+                ["--env", "prod", "status", "--resolve-ip", "127.0.0.1"],
+                home=home,
+                extra_env={"CBICTL_KUBECTL_BIN": str(stub_kubectl)},
+            )
+            self.assertEqual(st_human.returncode, 0, st_human.stderr)
+            self.assertIn("CNPG Database:", st_human.stdout)
+            self.assertIn("app-base-pg-2", st_human.stdout)
+            self.assertIn("Cluster HA (kube-system):", st_human.stdout)
+
+            # 4) Degraded CNPG cluster fails verify (exit 1) and marks status unhealthy
+            td_deg = td / "cnpg_degraded"
+            td_deg.mkdir()
+            degraded_kubectl, _ = _make_stub_kubectl(
+                td_deg,
+                pod_image_api=f"{reg_host}/app-base/api:prod-abc",
+                pod_digest_api=SAMPLE_DIGEST_API,
+                pod_image_web=f"{reg_host}/app-base/web:prod-abc",
+                pod_digest_web=SAMPLE_DIGEST_WEB,
+                include_cnpg_pods=True,
+                cnpg_clusters=[
+                    {
+                        "metadata": {"name": "app-base-pg", "namespace": "bi-prod"},
+                        "spec": {"instances": 3},
+                        "status": {
+                            "instances": 3,
+                            "readyInstances": 1,
+                            "currentPrimary": "app-base-pg-2",
+                            "phase": "Not enough instances",
+                        },
+                    }
+                ],
+                kube_system_ha={"traefik": [1, 1], "coredns": [1, 1]},
+            )
+            ver_deg = self._run_cli(
+                ["--env", "prod", "verify", "--build-manifest", str(bm), "--resolve-ip", "127.0.0.1", "--json"],
+                home=home,
+                extra_env={"CBICTL_KUBECTL_BIN": str(degraded_kubectl)},
+            )
+            self.assertEqual(ver_deg.returncode, 1)
+            deg_obj = json.loads(ver_deg.stdout)
+            cnpg_chk = next(c for c in deg_obj["checks"] if c["name"] == "cnpg_cluster:app-base-pg")
+            self.assertFalse(cnpg_chk["ok"])
+            self.assertFalse(deg_obj["cluster_ha"]["traefik"]["ha_ready"])
+            st_deg = self._run_cli(
+                ["--env", "prod", "status", "--resolve-ip", "127.0.0.1", "--json"],
+                home=home,
+                extra_env={"CBICTL_KUBECTL_BIN": str(degraded_kubectl)},
+            )
+            self.assertFalse(json.loads(st_deg.stdout)["healthy"])
+
+            # 5) _collect_live_image_digests excludes CNPG and legacy Postgres pods
+            sys.path.insert(0, str(REPO_ROOT / "scripts" / "cbictl-lib"))
+            from k8s import _collect_live_image_digests
+
+            os.environ["CBICTL_KUBECTL_BIN"] = str(stub_kubectl)
+            try:
+                live_imgs = _collect_live_image_digests(
+                    {"kubeconfig": str(kc), "context": "k3s-app-base", "namespace": "bi-prod"},
+                    "bi-prod",
+                )
+            finally:
+                os.environ.pop("CBICTL_KUBECTL_BIN", None)
+            self.assertEqual({i["component"] for i in live_imgs}, {"api", "web"})
+
+            # 6) Graceful skip when CNPG CRD is absent (e.g. preview without CNPG)
+            td_no_crd = td / "no_cnpg_crd"
+            td_no_crd.mkdir()
+            no_crd_kubectl, _ = _make_stub_kubectl(
+                td_no_crd,
+                pod_image_api=f"{reg_host}/app-base/api:prod-abc",
+                pod_digest_api=SAMPLE_DIGEST_API,
+                pod_image_web=f"{reg_host}/app-base/web:prod-abc",
+                pod_digest_web=SAMPLE_DIGEST_WEB,
+                include_postgres_pod=True,
+                cnpg_clusters=None,
+            )
+            ver_no_crd = self._run_cli(
+                ["--env", "prod", "verify", "--build-manifest", str(bm), "--resolve-ip", "127.0.0.1", "--json"],
+                home=home,
+                extra_env={"CBICTL_KUBECTL_BIN": str(no_crd_kubectl)},
+            )
+            self.assertEqual(ver_no_crd.returncode, 0, ver_no_crd.stdout + ver_no_crd.stderr)
+            no_crd_obj = json.loads(ver_no_crd.stdout)
+            self.assertFalse(no_crd_obj["database"]["crd_present"])
+            self.assertEqual(no_crd_obj["database"]["clusters"], [])
+            self.assertEqual(no_crd_obj["excluded_db_pod_count"], 1)
 
 
 if __name__ == "__main__":

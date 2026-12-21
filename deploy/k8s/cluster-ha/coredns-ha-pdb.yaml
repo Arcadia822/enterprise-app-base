@@ -1,0 +1,18 @@
+# PodDisruptionBudget protecting kube-system/coredns during node maintenance or drains.
+# K3s's built-in coredns.yaml omits spec.replicas and already configures hostname
+# topologySpreadConstraints (maxSkew: 1). Pair this PDB with 3 CoreDNS replicas:
+#   kubectl -n kube-system scale deployment/coredns --replicas=3
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: coredns-pdb
+  namespace: kube-system
+  labels:
+    app.kubernetes.io/name: coredns
+    app.kubernetes.io/component: dns
+    app.kubernetes.io/part-of: cluster-ha
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      k8s-app: kube-dns

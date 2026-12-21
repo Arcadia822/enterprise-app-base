@@ -36,14 +36,14 @@ spec:
                 port:
                   name: http
           - path: /healthz
-            pathType: Exact
+            pathType: Prefix
             backend:
               service:
                 name: app-base-api
                 port:
                   name: http
           - path: /readyz
-            pathType: Exact
+            pathType: Prefix
             backend:
               service:
                 name: app-base-api

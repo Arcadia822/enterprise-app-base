@@ -1,0 +1,58 @@
+# Reusable 3-instance CloudNativePG (CNPG) HA PostgreSQL cluster (v1.31 CRD schema).
+#
+# Key invariants:
+# - Uses CNPG native PodDisruptionBudgets (`enablePDB: true`) so no conflicting
+#   manual PDB is created.
+# - Uses `spec.postgresql.synchronous` (`method: any`, `number: 1`, `dataDurability: preferred`),
+#   providing RPO=0 synchronous replication under healthy 3-node operation while
+#   avoiding write stalls if a single node fails.
+# - Uses `local-path` WaitForFirstConsumer PVCs with required hostname anti-affinity
+#   so the 3 instances stay pinned 1-1-1 across 3 K3s nodes.
+# - Downstream overlays should patch `metadata.name`, `spec.imageName` (internal
+#   registry mirror), and `spec.bootstrap.initdb` as needed.
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: app-base-pg
+  labels:
+    app.kubernetes.io/name: app-base-pg
+    app.kubernetes.io/component: postgres
+    app.kubernetes.io/part-of: app-base
+spec:
+  instances: 3
+  imageName: ghcr.io/cloudnative-pg/postgresql:16.16-minimal-bookworm
+  imagePullPolicy: IfNotPresent
+  primaryUpdateStrategy: unsupervised
+  enableSuperuserAccess: true
+  enablePDB: true
+  storage:
+    size: 20Gi
+    storageClass: local-path
+  affinity:
+    enablePodAntiAffinity: true
+    topologyKey: kubernetes.io/hostname
+    podAntiAffinityType: required
+  bootstrap:
+    initdb:
+      database: app_base
+      owner: app_base
+      encoding: UTF8
+      dataChecksums: true
+  postgresql:
+    synchronous:
+      method: any
+      number: 1
+      dataDurability: preferred
+    parameters:
+      max_connections: "200"
+      shared_buffers: "256MB"
+      effective_cache_size: "1GB"
+      work_mem: "8MB"
+      log_min_duration_statement: "1000"
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      cpu: "2"
+      memory: 2Gi

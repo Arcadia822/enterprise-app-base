@@ -1,0 +1,10 @@
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+
+# Opt-in 3-instance CloudNativePG (CNPG) HA PostgreSQL component.
+# Requires the CNPG operator (v1.31.0+) to be installed in the cluster.
+# Enable in a Kustomize overlay via:
+#   components:
+#     - ../../components/cnpg-postgres
+resources:
+  - cluster.yaml

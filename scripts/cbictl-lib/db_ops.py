@@ -220,17 +220,60 @@ def _should_use_in_cluster_pg(
     return _is_cluster_ip_pg_host(libpq_env["PGHOST"])
 
 
+def _extract_cnpg_cluster_hint(pg_host: str | None) -> str | None:
+    if not pg_host:
+        return None
+    first_label = pg_host.strip().lower().split(".", 1)[0]
+    for suffix in ("-rw", "-ro", "-r"):
+        if first_label.endswith(suffix) and len(first_label) > len(suffix):
+            return first_label[: -len(suffix)]
+    return None
+
+
+def _pick_postgres_container(pod: dict[str, Any], *, is_cnpg: bool) -> str | None:
+    names: list[str] = []
+    for st in (pod.get("status") or {}).get("containerStatuses") or []:
+        if isinstance(st, dict) and st.get("name"):
+            names.append(str(st["name"]))
+    for c in ((pod.get("spec") or {}).get("containers") or []):
+        if isinstance(c, dict) and c.get("name"):
+            names.append(str(c["name"]))
+    if "postgres" in names:
+        return "postgres"
+    return "postgres" if is_cnpg else None
+
+
+def _build_kubectl_exec_cmd(
+    profile: dict[str, Any],
+    namespace: str,
+    pod_name: str,
+    container_name: str | None,
+    shell_args: list[str],
+) -> list[str]:
+    cmd = [*kubectl_base_args(profile, namespace), "exec", "-i"]
+    if container_name:
+        cmd.extend(["-c", container_name])
+    cmd.extend([pod_name, "--", *shell_args])
+    return cmd
+
+
 def _discover_postgres_pod(
     profile: dict[str, Any],
     *,
     pg_pod: str | None = None,
+    pg_container: str | None = None,
+    pg_host: str | None = None,
     known_secrets: Iterable[str] = (),
-) -> str:
+) -> tuple[str, str | None]:
+    """Discover the active CNPG primary pod (preferred, container='postgres') or legacy Postgres StatefulSet pod."""
     explicit = (pg_pod or os.environ.get("CBICTL_PG_POD") or "").strip()
+    explicit_container = (pg_container or os.environ.get("CBICTL_PG_CONTAINER") or "").strip() or None
+    if explicit_container and not POD_NAME_RE.fullmatch(explicit_container):
+        raise SafetyGuardError(f"非法 PostgreSQL 容器名称: {explicit_container!r}")
     if explicit:
         if not POD_NAME_RE.fullmatch(explicit):
             raise SafetyGuardError(f"非法 --pg-pod 名称: {explicit!r}")
-        return explicit
+        return explicit, explicit_container
 
     namespace = str(profile["namespace"])
     pods_raw = run_kubectl_json(
@@ -240,7 +283,10 @@ def _discover_postgres_pod(
         allow_not_found=True,
         known_secrets=known_secrets,
     )
-    candidates: list[tuple[int, str]] = []
+    cluster_hint = _extract_cnpg_cluster_hint(pg_host)
+    candidates: list[tuple[int, int, str, str | None]] = []
+    saw_cnpg_non_primary = False
+
     for item in (pods_raw or {}).get("items") or []:
         if not isinstance(item, dict):
             continue
@@ -248,26 +294,50 @@ def _discover_postgres_pod(
         name = str(meta.get("name") or "")
         labels = meta.get("labels") or {}
         status = item.get("status") or {}
-        if status.get("phase") != "Running":
+        if status.get("phase") != "Running" or not POD_NAME_RE.fullmatch(name):
             continue
-        is_pg = (
-            labels.get("app.kubernetes.io/component") == "postgres"
+        if labels.get("cnpg.io/jobRole"):
+            continue
+        statuses = status.get("containerStatuses") or []
+        is_ready = bool(statuses) and all(bool(s.get("ready")) for s in statuses)
+
+        cnpg_cluster = str(labels.get("cnpg.io/cluster") or "").strip()
+        if cnpg_cluster:
+            role = str(labels.get("cnpg.io/instanceRole") or labels.get("role") or "").strip().lower()
+            if role != "primary":
+                saw_cnpg_non_primary = True
+                continue
+            rank = 0 if (cluster_hint and cnpg_cluster.lower() == cluster_hint) else 1
+            container = explicit_container or _pick_postgres_container(item, is_cnpg=True)
+            candidates.append((rank, 0 if is_ready else 1, name, container))
+            continue
+
+        comp = str(labels.get("app.kubernetes.io/component") or "").lower()
+        if comp == "db-migrate" or "db-migrate" in name.lower():
+            continue
+        is_legacy_pg = (
+            comp == "postgres"
             or labels.get("app") == "postgres"
             or "postgres" in str(labels.get("app.kubernetes.io/name") or "").lower()
             or "postgres" in name.lower()
         )
-        if not is_pg or not POD_NAME_RE.fullmatch(name):
+        if not is_legacy_pg:
             continue
-        statuses = status.get("containerStatuses") or []
-        is_ready = bool(statuses) and all(bool(s.get("ready")) for s in statuses)
-        candidates.append((0 if is_ready else 1, name))
+        container = explicit_container or _pick_postgres_container(item, is_cnpg=False)
+        candidates.append((2, 0 if is_ready else 1, name, container))
 
     if not candidates:
+        if saw_cnpg_non_primary:
+            raise OperationalError(
+                f"命名空间 {namespace} 中仅发现 CNPG replica Pod，未找到运行中的 CNPG primary Pod "
+                f"(cnpg.io/instanceRole=primary; 可通过 --pg-pod 显式指定)"
+            )
         raise OperationalError(
-            f"命名空间 {namespace} 中未找到运行中的 PostgreSQL Pod (可通过 --pg-pod 或 CBICTL_PG_POD 显式指定)"
+            f"命名空间 {namespace} 中未找到运行中的 PostgreSQL / CNPG primary Pod "
+            f"(可通过 --pg-pod 或 CBICTL_PG_POD 显式指定)"
         )
-    candidates.sort()
-    return candidates[0][1]
+    candidates.sort(key=lambda entry: (entry[0], entry[1], entry[2]))
+    return candidates[0][2], candidates[0][3]
 
 
 def _run_psql(
@@ -280,6 +350,7 @@ def _run_psql(
     timeout: int = 120,
     in_cluster_psql: bool | None = None,
     pg_pod: str | None = None,
+    pg_container: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     libpq_env, dbname = parse_pg_url_to_libpq_env(pg_url)
     use_in_cluster = profile is not None and _should_use_in_cluster_pg(
@@ -290,27 +361,34 @@ def _run_psql(
 
     if use_in_cluster:
         assert profile is not None
-        pod_name = _discover_postgres_pod(profile, pg_pod=pg_pod, known_secrets=known_secrets)
+        pod_name, container_name = _discover_postgres_pod(
+            profile,
+            pg_pod=pg_pod,
+            pg_container=pg_container,
+            pg_host=libpq_env["PGHOST"],
+            known_secrets=known_secrets,
+        )
         namespace = str(profile["namespace"])
         extra_flags = ["-t", "-A", "-F", "|"] if tuples_only else []
-        cmd = [
-            *kubectl_base_args(profile, namespace),
-            "exec",
-            "-i",
+        cmd = _build_kubectl_exec_cmd(
+            profile,
+            namespace,
             pod_name,
-            "--",
-            "sh",
-            "-eu",
-            "-c",
-            _IN_CLUSTER_PSQL_SH,
-            "cbictl-psql",
-            libpq_env["PGHOST"],
-            libpq_env["PGPORT"],
-            libpq_env.get("PGUSER", ""),
-            dbname,
-            libpq_env.get("PGSSLMODE", ""),
-            *extra_flags,
-        ]
+            container_name,
+            [
+                "sh",
+                "-eu",
+                "-c",
+                _IN_CLUSTER_PSQL_SH,
+                "cbictl-psql",
+                libpq_env["PGHOST"],
+                libpq_env["PGPORT"],
+                libpq_env.get("PGUSER", ""),
+                dbname,
+                libpq_env.get("PGSSLMODE", ""),
+                *extra_flags,
+            ],
+        )
         stdin_payload = f"{libpq_env.get('PGPASSWORD', '')}\n{sql}"
         try:
             proc = subprocess.run(
@@ -359,6 +437,7 @@ def _fetch_applied_migrations(
     known_secrets: Iterable[str],
     in_cluster_psql: bool | None = None,
     pg_pod: str | None = None,
+    pg_container: str | None = None,
 ) -> dict[str, str]:
     """Read version -> checksum from control.schema_migrations."""
     query = (
@@ -372,6 +451,7 @@ def _fetch_applied_migrations(
         tuples_only=True,
         in_cluster_psql=in_cluster_psql,
         pg_pod=pg_pod,
+        pg_container=pg_container,
     )
     applied: dict[str, str] = {}
     for line in proc.stdout.splitlines():
@@ -418,6 +498,16 @@ def run_db_status(
         in_cluster_psql=in_cluster_psql,
         explicit_bin_env="CBICTL_PSQL_BIN",
     )
+    resolved_pg_pod: str | None = None
+    resolved_pg_container: str | None = None
+    if used_in_cluster:
+        libpq_env, _ = parse_pg_url_to_libpq_env(pg_url)
+        resolved_pg_pod, resolved_pg_container = _discover_postgres_pod(
+            profile,
+            pg_pod=pg_pod,
+            pg_host=libpq_env["PGHOST"],
+            known_secrets=known_secrets,
+        )
 
     repo_migrations = load_repo_migrations(repo_root)
     applied = _fetch_applied_migrations(
@@ -425,7 +515,8 @@ def run_db_status(
         profile=profile,
         known_secrets=known_secrets,
         in_cluster_psql=in_cluster_psql,
-        pg_pod=pg_pod,
+        pg_pod=resolved_pg_pod or pg_pod,
+        pg_container=resolved_pg_container,
     )
 
     checksum_mismatches: list[dict[str, str]] = []
@@ -479,6 +570,8 @@ def run_db_status(
         "backup_pvc": DB_BACKUP_PVC_NAME,
         "runtime_auto_migrate": False,
         "in_cluster_psql": used_in_cluster,
+        **({"pg_pod": resolved_pg_pod} if resolved_pg_pod else {}),
+        **({"pg_container": resolved_pg_container} if resolved_pg_container else {}),
         "current_schema_version": current_schema,
         "target_schema_version": _latest_version_by_scope(repo_migrations, "control"),
         "current_domain_schema_version": current_domain_schema,
@@ -583,25 +676,31 @@ def run_db_backup(
     )
 
     if use_in_cluster:
-        pod_name = _discover_postgres_pod(profile, pg_pod=pg_pod, known_secrets=known_secrets)
+        pod_name, container_name = _discover_postgres_pod(
+            profile,
+            pg_pod=pg_pod,
+            pg_host=libpq_env["PGHOST"],
+            known_secrets=known_secrets,
+        )
         namespace = str(profile["namespace"])
-        cmd = [
-            *kubectl_base_args(profile, namespace),
-            "exec",
-            "-i",
+        cmd = _build_kubectl_exec_cmd(
+            profile,
+            namespace,
             pod_name,
-            "--",
-            "sh",
-            "-eu",
-            "-c",
-            _IN_CLUSTER_PG_DUMP_SH,
-            "cbictl-pg-dump",
-            libpq_env["PGHOST"],
-            libpq_env["PGPORT"],
-            libpq_env.get("PGUSER", ""),
-            dbname,
-            libpq_env.get("PGSSLMODE", ""),
-        ]
+            container_name,
+            [
+                "sh",
+                "-eu",
+                "-c",
+                _IN_CLUSTER_PG_DUMP_SH,
+                "cbictl-pg-dump",
+                libpq_env["PGHOST"],
+                libpq_env["PGPORT"],
+                libpq_env.get("PGUSER", ""),
+                dbname,
+                libpq_env.get("PGSSLMODE", ""),
+            ],
+        )
         try:
             bproc = subprocess.run(
                 cmd,
@@ -935,25 +1034,31 @@ def run_db_rollback(
     )
 
     if use_in_cluster:
-        pod_name = _discover_postgres_pod(profile, pg_pod=pg_pod, known_secrets=known_secrets)
+        pod_name, container_name = _discover_postgres_pod(
+            profile,
+            pg_pod=pg_pod,
+            pg_host=libpq_env["PGHOST"],
+            known_secrets=known_secrets,
+        )
         namespace = str(profile["namespace"])
-        cmd = [
-            *kubectl_base_args(profile, namespace),
-            "exec",
-            "-i",
+        cmd = _build_kubectl_exec_cmd(
+            profile,
+            namespace,
             pod_name,
-            "--",
-            "sh",
-            "-eu",
-            "-c",
-            _IN_CLUSTER_PG_RESTORE_SH,
-            "cbictl-pg-restore",
-            libpq_env["PGHOST"],
-            libpq_env["PGPORT"],
-            libpq_env.get("PGUSER", ""),
-            dbname,
-            libpq_env.get("PGSSLMODE", ""),
-        ]
+            container_name,
+            [
+                "sh",
+                "-eu",
+                "-c",
+                _IN_CLUSTER_PG_RESTORE_SH,
+                "cbictl-pg-restore",
+                libpq_env["PGHOST"],
+                libpq_env["PGPORT"],
+                libpq_env.get("PGUSER", ""),
+                dbname,
+                libpq_env.get("PGSSLMODE", ""),
+            ],
+        )
         stdin_bytes = f"{libpq_env.get('PGPASSWORD', '')}\n".encode("utf-8") + dump_path.read_bytes()
         try:
             rproc = subprocess.run(cmd, input=stdin_bytes, capture_output=True, timeout=600, check=False)

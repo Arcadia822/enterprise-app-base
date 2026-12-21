@@ -305,14 +305,20 @@ def build_parser() -> argparse.ArgumentParser:
     # status
     status_p = sub.add_parser(
         "status",
-        help="只读巡检 K3s 副本/槽位/Ingress/ETL/StatusPage 与 VictoriaMetrics/GlitchTip 健康",
+        help="只读巡检 K3s 副本/槽位/CNPG/Cluster-HA/Ingress/ETL/StatusPage 与 VictoriaMetrics/GlitchTip 健康",
     )
     _add_shared_flags(status_p, suppress_defaults=True)
+    status_p.add_argument(
+        "--resolve-ip",
+        default="",
+        help="可选覆盖 Ingress 域名解析 IP (也可通过 CBI_INGRESS_RESOLVE_IP 配置, 无需修改 /etc/hosts)",
+    )
+    status_p.add_argument("--ca-file", default="", help="可选自定义 CA 证书路径")
 
     # verify
     verify_p = sub.add_parser(
         "verify",
-        help="端到端只读校验 (/api/health, /api/status, Web, StatusPage 与私有仓库镜像摘要一致性)",
+        help="端到端只读校验 (/api/health, /api/status, Web, StatusPage, CNPG 与私有仓库镜像摘要一致性)",
     )
     _add_shared_flags(verify_p, suppress_defaults=True)
     verify_p.add_argument(
@@ -330,6 +336,11 @@ def build_parser() -> argparse.ArgumentParser:
     verify_p.add_argument("--harbor-verify", action="store_true", help="同时通过 Registry v2 API 校验公司 Harbor 摘要一致")
     verify_p.add_argument("--harbor-registry", default=HARBOR_DEFAULT_REGISTRY, help=f"Harbor 地址 (默认 {HARBOR_DEFAULT_REGISTRY})")
     verify_p.add_argument("--harbor-project-id", type=int, default=HARBOR_DEFAULT_PROJECT_ID, help=f"Harbor 项目 ID (默认 {HARBOR_DEFAULT_PROJECT_ID})")
+    verify_p.add_argument(
+        "--resolve-ip",
+        default="",
+        help="可选覆盖 Ingress 域名解析 IP (也可通过 CBI_INGRESS_RESOLVE_IP 配置, 无需修改 /etc/hosts)",
+    )
     verify_p.add_argument("--ca-file", default="", help="可选自定义 CA 证书路径")
 
     return p
@@ -382,6 +393,23 @@ def _format_human(command: str, data: Any) -> str:
             for ing in data["ingresses"]:
                 paths = ", ".join(p.get("path", "/") for p in ing.get("paths") or [])
                 lines.append(f"  - {ing.get('name')}: host={ing.get('host')} tls={ing.get('tls')} paths=[{paths}]")
+        db_clusters = (data.get("database") or {}).get("clusters") or []
+        if db_clusters:
+            lines.append("\nCNPG Database:")
+            for c in db_clusters:
+                lines.append(
+                    f"  - {c.get('name')}: {c.get('ready_instances')}/{c.get('instances')} ready "
+                    f"(primary={c.get('current_primary')}, phase={c.get('phase')})"
+                )
+        cluster_ha = data.get("cluster_ha") or {}
+        if any((cluster_ha.get(k) or {}).get("present") for k in ("traefik", "coredns")):
+            lines.append("\nCluster HA (kube-system):")
+            for k in ("traefik", "coredns"):
+                info = cluster_ha.get(k) or {}
+                if info.get("present"):
+                    lines.append(
+                        f"  - {k:<8}: {info.get('ready')}/{info.get('desired')} ready (ha_ready={info.get('ha_ready')})"
+                    )
         obs = data.get("observability") or {}
         lines.append("\nObservability:")
         vm = obs.get("victoriametrics") or {}
@@ -719,7 +747,11 @@ def main(argv: list[str] | None = None) -> int:
             env_name = validate_env_name(args.env)
             profile = load_profile(home, env_name)
             active_secrets.extend(extract_known_secrets(dict(profile.get("env_vars") or {})))
-            result = run_status(profile)
+            result = run_status(
+                profile,
+                resolve_ip=args.resolve_ip or None,
+                ca_file=args.ca_file,
+            )
             _emit("status", result, as_json=as_json)
             return EXIT_OK
 
@@ -736,6 +768,7 @@ def main(argv: list[str] | None = None) -> int:
                 harbor_registry=args.harbor_registry,
                 harbor_project_id=args.harbor_project_id,
                 ca_file=args.ca_file,
+                resolve_ip=args.resolve_ip or None,
             )
             _emit("verify", result, as_json=as_json)
             return EXIT_OK if result.get("ok") else EXIT_OP_ERROR

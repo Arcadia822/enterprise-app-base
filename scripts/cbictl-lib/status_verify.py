@@ -11,7 +11,11 @@ from typing import Any
 
 from k8s import (
     DIGEST_IN_IMAGE_RE,
+    OperationalError,
     detect_active_slot,
+    is_database_pod,
+    open_http_request,
+    resolve_ingress_ip,
     run_kubectl_json,
 )
 from profile import (
@@ -32,13 +36,15 @@ def _http_probe(
     method: str = "GET",
     timeout: float = 5.0,
     headers: dict[str, str] | None = None,
+    resolve_ip: str | None = None,
+    ca_file: str = "",
 ) -> dict[str, Any]:
     req_headers = {"Accept": "application/json, text/html;q=0.9, */*;q=0.8"}
     if headers:
         req_headers.update(headers)
     req = urllib.request.Request(url, method=method, headers=req_headers)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with open_http_request(req, timeout=timeout, resolve_ip=resolve_ip, ca_file=ca_file) as resp:
             raw = resp.read(65536).decode("utf-8", errors="replace") if method != "HEAD" else ""
             body_json: dict[str, Any] | None = None
             if raw.strip().startswith("{"):
@@ -183,13 +189,18 @@ def _probe_glitchtip(profile: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _probe_statuspage(statuspage_url: str | None) -> dict[str, Any]:
+def _probe_statuspage(
+    statuspage_url: str | None,
+    *,
+    resolve_ip: str | None = None,
+    ca_file: str = "",
+) -> dict[str, Any]:
     if not statuspage_url:
         return {"configured": False, "reachable": False, "http_status": None, "url": None}
     base = statuspage_url.rstrip("/")
-    res = _http_probe(f"{base}/healthz")
+    res = _http_probe(f"{base}/healthz", resolve_ip=resolve_ip, ca_file=ca_file)
     if not res["ok"] and res["http_status"] == 404:
-        res = _http_probe(f"{base}/")
+        res = _http_probe(f"{base}/", resolve_ip=resolve_ip, ca_file=ca_file)
     return {
         "configured": True,
         "reachable": res["ok"],
@@ -199,13 +210,104 @@ def _probe_statuspage(statuspage_url: str | None) -> dict[str, Any]:
     }
 
 
-def run_status(profile: dict[str, Any]) -> dict[str, Any]:
-    """Read-only cluster, ingress, ETL, StatusPage, VictoriaMetrics, and GlitchTip inspection."""
+def _inspect_cnpg_clusters(
+    profile: dict[str, Any],
+    namespace: str,
+    known_secrets: list[str],
+) -> dict[str, Any]:
+    """Inspect CNPG clusters.postgresql.cnpg.io in namespace; gracefully skip if CRD is absent."""
+    try:
+        raw = run_kubectl_json(
+            profile,
+            ["get", "clusters.postgresql.cnpg.io"],
+            namespace=namespace,
+            allow_not_found=True,
+            allow_missing_crd=True,
+            known_secrets=known_secrets,
+        )
+    except OperationalError as exc:
+        return {"crd_present": False, "clusters": [], "error": str(exc)}
+
+    if raw is None:
+        return {"crd_present": False, "clusters": []}
+
+    clusters: list[dict[str, Any]] = []
+    for item in raw.get("items") or []:
+        if not isinstance(item, dict):
+            continue
+        meta = item.get("metadata") or {}
+        spec = item.get("spec") or {}
+        status = item.get("status") or {}
+        desired = int(spec.get("instances") or status.get("instances") or 0)
+        ready = int(status.get("readyInstances") or 0)
+        current_primary = status.get("currentPrimary") or None
+        phase = str(status.get("phase") or "").strip() or None
+        phase_ok = phase is None or "healthy" in phase.lower()
+        healthy = desired > 0 and ready >= desired and bool(current_primary) and phase_ok
+        clusters.append(
+            {
+                "name": meta.get("name"),
+                "namespace": meta.get("namespace") or namespace,
+                "instances": desired,
+                "ready_instances": ready,
+                "current_primary": current_primary,
+                "phase": phase,
+                "image": spec.get("imageName"),
+                "healthy": healthy,
+            }
+        )
+    return {"crd_present": True, "clusters": clusters}
+
+
+def _inspect_cluster_ha(
+    profile: dict[str, Any],
+    known_secrets: list[str],
+) -> dict[str, Any]:
+    """Inspect kube-system Traefik & CoreDNS HA replica counts (gracefully degraded if inaccessible)."""
+    summary: dict[str, Any] = {}
+    for name in ("traefik", "coredns"):
+        try:
+            dep = run_kubectl_json(
+                profile,
+                ["get", "deployment", name],
+                namespace="kube-system",
+                allow_not_found=True,
+                known_secrets=known_secrets,
+            )
+        except OperationalError as exc:
+            summary[name] = {"present": False, "desired": 0, "ready": 0, "available": 0, "ha_ready": False, "error": str(exc)}
+            continue
+        if not dep or not isinstance(dep, dict):
+            summary[name] = {"present": False, "desired": 0, "ready": 0, "available": 0, "ha_ready": False}
+            continue
+        spec = dep.get("spec") or {}
+        status = dep.get("status") or {}
+        desired = int(spec.get("replicas") or 0)
+        ready = int(status.get("readyReplicas") or 0)
+        available = int(status.get("availableReplicas") or 0)
+        summary[name] = {
+            "present": True,
+            "desired": desired,
+            "ready": ready,
+            "available": available,
+            "ha_ready": desired >= 2 and ready >= desired,
+        }
+    return summary
+
+
+def run_status(
+    profile: dict[str, Any],
+    *,
+    resolve_ip: str | None = None,
+    ca_file: str = "",
+) -> dict[str, Any]:
+    """Read-only cluster, ingress, CNPG, cluster-HA, ETL, StatusPage, VictoriaMetrics, and GlitchTip inspection."""
     env_vars: dict[str, str] = dict(profile.get("env_vars") or {})
     known_secrets = extract_known_secrets(env_vars)
     namespace = str(profile["namespace"])
     etl_ns = str(profile.get("etl_namespace") or DEFAULT_ETL_NAMESPACE)
     status_ns = str(profile.get("status_namespace") or DEFAULT_STATUS_NAMESPACE)
+    effective_resolve_ip = resolve_ingress_ip(profile, resolve_ip)
 
     deps_raw = run_kubectl_json(
         profile, ["get", "deployments"], namespace=namespace, allow_not_found=True, known_secrets=known_secrets
@@ -251,7 +353,13 @@ def run_status(profile: dict[str, Any]) -> dict[str, Any]:
 
     vm_health = _probe_victoriametrics(profile.get("victoriametrics_url"))
     glitchtip_health = _probe_glitchtip(profile)
-    statuspage_health = _probe_statuspage(profile.get("statuspage_url"))
+    statuspage_health = _probe_statuspage(
+        profile.get("statuspage_url"),
+        resolve_ip=effective_resolve_ip,
+        ca_file=ca_file,
+    )
+    cnpg_info = _inspect_cnpg_clusters(profile, namespace, known_secrets)
+    cluster_ha = _inspect_cluster_ha(profile, known_secrets)
 
     # In Blue/Green mode, evaluate primary health on active-slot workloads (standby slot may be scaled down).
     standby_workloads: list[dict[str, Any]] = []
@@ -277,16 +385,22 @@ def run_status(profile: dict[str, Any]) -> dict[str, Any]:
             for w in workloads
         )
 
+    cnpg_clusters = cnpg_info.get("clusters") or []
+    all_cnpg_healthy = all(bool(c.get("healthy")) for c in cnpg_clusters)
+
     payload = {
         "env": profile["env"],
         "namespace": namespace,
         "context": profile["context"],
         "registry": profile.get("registry", DEFAULT_REGISTRY),
         "active_slot": active_slot,
+        **({"resolve_ip": effective_resolve_ip} if effective_resolve_ip else {}),
         "pods": {"ready": ready_pods, "total": total_pods},
         "workloads": workloads,
         **({"standby_workloads": standby_workloads} if standby_workloads else {}),
         "ingresses": ingresses,
+        "database": cnpg_info,
+        "cluster_ha": cluster_ha,
         "etl_namespace": {"namespace": etl_ns, "cronjobs": etl_jobs},
         "status_namespace": {"namespace": status_ns, "workloads": status_workloads},
         "observability": {
@@ -294,7 +408,7 @@ def run_status(profile: dict[str, Any]) -> dict[str, Any]:
             "glitchtip": glitchtip_health,
             "statuspage": statuspage_health,
         },
-        "healthy": all_workloads_ready,
+        "healthy": all_workloads_ready and all_cnpg_healthy,
     }
     return redact_mapping(payload, known_secrets)
 
@@ -379,8 +493,9 @@ def run_verify(
     harbor_registry: str = "registry.example.internal/app-base",
     harbor_project_id: int = 1,
     ca_file: str = "",
+    resolve_ip: str | None = None,
 ) -> dict[str, Any]:
-    """End-to-end health probe (/api/health, /api/status, web, StatusPage) + private registry digest parity."""
+    """End-to-end health probe (/api/health, /api/status, web, StatusPage), CNPG health, & private registry digest parity."""
     env_vars: dict[str, str] = dict(profile.get("env_vars") or {})
     known_secrets = extract_known_secrets(env_vars)
     namespace = str(profile["namespace"])
@@ -388,15 +503,24 @@ def run_verify(
     api_base = (profile.get("api_base_url") or profile.get("app_base_url") or "").rstrip("/")
     web_base = (profile.get("app_base_url") or "").rstrip("/")
     statuspage_base = (profile.get("statuspage_url") or "").rstrip("/")
+    effective_resolve_ip = resolve_ingress_ip(profile, resolve_ip)
 
     checks: list[dict[str, Any]] = []
 
     # 1. API health (/api/health with /healthz fallback) + /api/status
     if api_base:
-        api_health = _http_probe(f"{api_base}/api/health")
+        api_health = _http_probe(
+            f"{api_base}/api/health",
+            resolve_ip=effective_resolve_ip,
+            ca_file=ca_file,
+        )
         health_endpoint = "/api/health"
         if not api_health["ok"] and api_health["http_status"] == 404:
-            api_health = _http_probe(f"{api_base}/healthz")
+            api_health = _http_probe(
+                f"{api_base}/healthz",
+                resolve_ip=effective_resolve_ip,
+                ca_file=ca_file,
+            )
             health_endpoint = "/healthz"
         checks.append(
             {
@@ -408,7 +532,11 @@ def run_verify(
             }
         )
 
-        api_status = _http_probe(f"{api_base}/api/status")
+        api_status = _http_probe(
+            f"{api_base}/api/status",
+            resolve_ip=effective_resolve_ip,
+            ca_file=ca_file,
+        )
         status_json = api_status.get("body_json") or {}
         status_ok = api_status["ok"] and (
             status_json.get("ok") is True or status_json.get("status") == "ok" or bool(status_json.get("overallStatus"))
@@ -429,7 +557,11 @@ def run_verify(
 
     # 2. Web readiness
     if web_base:
-        web_res = _http_probe(f"{web_base}/")
+        web_res = _http_probe(
+            f"{web_base}/",
+            resolve_ip=effective_resolve_ip,
+            ca_file=ca_file,
+        )
         checks.append(
             {
                 "name": "web_readiness",
@@ -444,7 +576,11 @@ def run_verify(
 
     # 3. StatusPage availability
     if statuspage_base:
-        sp_probe = _probe_statuspage(statuspage_base)
+        sp_probe = _probe_statuspage(
+            statuspage_base,
+            resolve_ip=effective_resolve_ip,
+            ca_file=ca_file,
+        )
         checks.append(
             {
                 "name": "statuspage_availability",
@@ -456,7 +592,28 @@ def run_verify(
     else:
         checks.append({"name": "statuspage_availability", "ok": False, "error": "CBI_STATUSPAGE_URL 未配置"})
 
-    # 4. Slot consistency & private registry digest parity against active-slot deployed pods
+    # 4. Optional CNPG Cluster CRD health (gracefully skipped when CNPG CRD or Cluster is absent) & Cluster HA visibility
+    cnpg_info = _inspect_cnpg_clusters(profile, namespace, known_secrets)
+    cluster_ha = _inspect_cluster_ha(profile, known_secrets)
+    for cluster in cnpg_info.get("clusters") or []:
+        c_ok = bool(cluster.get("healthy"))
+        c_entry: dict[str, Any] = {
+            "name": f"cnpg_cluster:{cluster.get('name')}",
+            "ok": c_ok,
+            "instances": cluster.get("instances"),
+            "ready_instances": cluster.get("ready_instances"),
+            "current_primary": cluster.get("current_primary"),
+            "phase": cluster.get("phase"),
+        }
+        if not c_ok:
+            c_entry["error"] = (
+                f"CNPG cluster {cluster.get('name')} 未就绪: "
+                f"ready={cluster.get('ready_instances')}/{cluster.get('instances')}, "
+                f"primary={cluster.get('current_primary')}, phase={cluster.get('phase')}"
+            )
+        checks.append(c_entry)
+
+    # 5. Slot consistency & private registry digest parity against active-slot application workload pods ONLY
     active_slot = detect_active_slot(profile, known_secrets=known_secrets)
     if active_slot.startswith("split:"):
         checks.append(
@@ -474,11 +631,13 @@ def run_verify(
         profile, ["get", "pods"], namespace=namespace, allow_not_found=True, known_secrets=known_secrets
     ) or {}
     all_pods = [p for p in (pods_raw.get("items") or []) if isinstance(p, dict)]
+    db_pods = [p for p in all_pods if is_database_pod(p)]
+    app_pods = [p for p in all_pods if not is_database_pod(p)]
 
-    # In Blue/Green mode, verify ONLY active-slot pods (standby slot keeps previous digest for instant rollback).
+    # In Blue/Green mode, verify ONLY active-slot app pods (standby slot keeps previous digest for instant rollback).
     if active_slot in ("blue", "green"):
         slotted_pods = [
-            p for p in all_pods if ((p.get("metadata") or {}).get("labels") or {}).get("app.kubernetes.io/slot") in ("blue", "green")
+            p for p in app_pods if ((p.get("metadata") or {}).get("labels") or {}).get("app.kubernetes.io/slot") in ("blue", "green")
         ]
         if slotted_pods:
             pod_items = [
@@ -486,9 +645,9 @@ def run_verify(
                 if ((p.get("metadata") or {}).get("labels") or {}).get("app.kubernetes.io/slot") == active_slot
             ]
         else:
-            pod_items = all_pods
+            pod_items = app_pods
     else:
-        pod_items = all_pods
+        pod_items = app_pods
 
     digest_checks: list[dict[str, Any]] = []
     if not pod_items:
@@ -578,6 +737,10 @@ def run_verify(
         "namespace": namespace,
         "active_slot": active_slot,
         "registry": registry,
+        **({"resolve_ip": effective_resolve_ip} if effective_resolve_ip else {}),
+        "excluded_db_pod_count": len(db_pods),
+        "database": cnpg_info,
+        "cluster_ha": cluster_ha,
         "ok": all_ok,
         "checks": checks,
     }

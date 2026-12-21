@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import http.client
+import ipaddress
 import json
 import os
 import re
 import shutil
+import socket
+import ssl
 import subprocess
 import tempfile
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any, Iterable
@@ -26,6 +31,7 @@ from receipts import build_deployment_receipt, detect_git_sha, write_deployment_
 from redact import extract_known_secrets, is_sensitive_key, redact_text
 
 WORKLOAD_DEPLOYMENTS = ("app-base-api", "app-base-web")
+APP_WORKLOAD_COMPONENTS = frozenset({"api", "web", "status-page", "pipeline"})
 COMPONENT_DEPLOYMENT_MAP = {
     "api": "app-base-api",
     "web": "app-base-web",
@@ -129,6 +135,170 @@ def run_kubectl(
     return proc
 
 
+def is_database_pod(pod: dict[str, Any]) -> bool:
+    """Return True for CloudNativePG pods (instances/jobs) or legacy PostgreSQL/migration pods."""
+    meta = pod.get("metadata") or {}
+    name = str(meta.get("name") or "")
+    labels = meta.get("labels") or {}
+    if labels.get("cnpg.io/cluster") or labels.get("cnpg.io/jobRole"):
+        return True
+    comp = str(labels.get("app.kubernetes.io/component") or "").lower()
+    app_name = str(labels.get("app.kubernetes.io/name") or "").lower()
+    legacy_app = str(labels.get("app") or "").lower()
+    if comp in ("postgres", "postgresql", "database", "db", "db-migrate"):
+        return True
+    if legacy_app == "postgres" or legacy_app.endswith("-postgres"):
+        return True
+    if app_name == "postgres" or app_name.endswith("-postgres") or app_name.endswith("-db-migrate"):
+        return True
+    if name.endswith("-postgres-0") or "-postgres-" in name:
+        return True
+    return False
+
+
+def validate_resolve_ip(resolve_ip: str | None) -> str | None:
+    """Validate an optional IPv4/IPv6 literal used to override Ingress DNS resolution."""
+    if resolve_ip is None:
+        return None
+    clean = resolve_ip.strip()
+    if not clean:
+        return None
+    try:
+        return str(ipaddress.ip_address(clean))
+    except ValueError as exc:
+        raise SafetyGuardError(f"非法 --resolve-ip / CBI_INGRESS_RESOLVE_IP 地址: {resolve_ip!r}") from exc
+
+
+def resolve_ingress_ip(profile: dict[str, Any], cli_resolve_ip: str | None = None) -> str | None:
+    """Resolve effective Ingress IP override: CLI flag > CBI_INGRESS_RESOLVE_IP env > profile env_vars."""
+    raw = (
+        (cli_resolve_ip or "").strip()
+        or os.environ.get("CBI_INGRESS_RESOLVE_IP", "").strip()
+        or str((profile.get("env_vars") or {}).get("CBI_INGRESS_RESOLVE_IP") or "").strip()
+    )
+    return validate_resolve_ip(raw)
+
+
+def _is_ip_literal(host: str | None) -> bool:
+    if not host:
+        return False
+    try:
+        ipaddress.ip_address(host.strip("[]"))
+        return True
+    except ValueError:
+        return False
+
+
+class _ResolvedHTTPConnection(http.client.HTTPConnection):
+    def __init__(
+        self,
+        host: str,
+        port: int | None = None,
+        *,
+        resolve_ip: str,
+        timeout: float = 5.0,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(host, port=port, timeout=timeout, **kwargs)
+        self._resolve_ip = resolve_ip
+
+    def connect(self) -> None:
+        self.sock = socket.create_connection((self._resolve_ip, self.port), self.timeout, self.source_address)
+        if self._tunnel_host:
+            self._tunnel()
+
+
+class _ResolvedHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(
+        self,
+        host: str,
+        port: int | None = None,
+        *,
+        resolve_ip: str,
+        timeout: float = 5.0,
+        context: ssl.SSLContext | None = None,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(host, port=port, timeout=timeout, context=context, **kwargs)
+        self._resolve_ip = resolve_ip
+
+    def connect(self) -> None:
+        raw_sock = socket.create_connection((self._resolve_ip, self.port), self.timeout, self.source_address)
+        if self._tunnel_host:
+            self.sock = raw_sock
+            self._tunnel()
+            server_hostname = self._tunnel_host
+        else:
+            server_hostname = self.host
+        self.sock = self._context.wrap_socket(raw_sock, server_hostname=server_hostname)
+
+
+class _ResolvedHTTPHandler(urllib.request.HTTPHandler):
+    def __init__(self, resolve_ip: str) -> None:
+        super().__init__()
+        self._resolve_ip = resolve_ip
+
+    def http_open(self, req: urllib.request.Request) -> Any:
+        rip = self._resolve_ip
+        return self.do_open(
+            lambda host, **kw: _ResolvedHTTPConnection(host, resolve_ip=rip, **kw),
+            req,
+        )
+
+
+class _ResolvedHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self, resolve_ip: str, context: ssl.SSLContext | None = None) -> None:
+        super().__init__(context=context)
+        self._resolve_ip = resolve_ip
+
+    def https_open(self, req: urllib.request.Request) -> Any:
+        rip = self._resolve_ip
+        ctx = self._context
+        return self.do_open(
+            lambda host, **kw: _ResolvedHTTPSConnection(
+                host,
+                resolve_ip=rip,
+                context=kw.pop("context", ctx),
+                **kw,
+            ),
+            req,
+        )
+
+
+def open_http_request(
+    req: urllib.request.Request,
+    *,
+    timeout: float = 5.0,
+    resolve_ip: str | None = None,
+    ca_file: str = "",
+) -> Any:
+    """Open an HTTP(S) request, optionally connecting directly to resolve_ip while preserving Host & TLS SNI."""
+    valid_ip = validate_resolve_ip(resolve_ip)
+    ssl_ctx: ssl.SSLContext | None = None
+    if ca_file and ca_file.strip():
+        ca_path = reject_symlinks(Path(ca_file.strip()))
+        if not ca_path.is_file():
+            raise SafetyGuardError(f"CA 证书文件不存在: {ca_path}")
+        ssl_ctx = ssl.create_default_context(cafile=str(ca_path))
+
+    parsed = urllib.parse.urlsplit(req.full_url)
+    use_resolved = bool(valid_ip) and not _is_ip_literal(parsed.hostname)
+    if use_resolved:
+        assert valid_ip is not None
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            _ResolvedHTTPHandler(valid_ip),
+            _ResolvedHTTPSHandler(valid_ip, context=ssl_ctx),
+        )
+        return opener.open(req, timeout=timeout)
+
+    if ssl_ctx is not None:
+        opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=ssl_ctx))
+        return opener.open(req, timeout=timeout)
+
+    return urllib.request.urlopen(req, timeout=timeout)
+
+
 def run_kubectl_json(
     profile: dict[str, Any],
     subargs: list[str],
@@ -136,6 +306,7 @@ def run_kubectl_json(
     namespace: str | None = None,
     timeout: int = 30,
     allow_not_found: bool = False,
+    allow_missing_crd: bool = False,
     known_secrets: Iterable[str] = (),
 ) -> dict[str, Any] | None:
     proc = run_kubectl(
@@ -149,6 +320,14 @@ def run_kubectl_json(
     if proc.returncode != 0:
         stderr_lower = proc.stderr.lower()
         if allow_not_found and ("notfound" in stderr_lower or "not found" in stderr_lower):
+            return None
+        if allow_missing_crd and (
+            "doesn't have a resource type" in stderr_lower
+            or "no matches for kind" in stderr_lower
+            or "the server could not find the requested resource" in stderr_lower
+            or "notfound" in stderr_lower
+            or "not found" in stderr_lower
+        ):
             return None
         err = redact_text(proc.stderr.strip() or proc.stdout.strip(), known_secrets)
         raise OperationalError(f"kubectl {' '.join(subargs[:3])} 失败 (exit {proc.returncode}): {err}")
@@ -435,10 +614,15 @@ def _load_latest_deployment_receipt(home: Path, env_name: str, scope: str = "app
     return None
 
 
-def _probe_http_simple(url: str, timeout: float = 5.0) -> dict[str, Any]:
+def _probe_http_simple(
+    url: str,
+    timeout: float = 5.0,
+    *,
+    resolve_ip: str | None = None,
+) -> dict[str, Any]:
     req = urllib.request.Request(url, method="GET", headers={"Accept": "application/json"})
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with open_http_request(req, timeout=timeout, resolve_ip=resolve_ip) as resp:
             return {"url": url, "ok": 200 <= resp.status < 300, "http_status": resp.status}
     except urllib.error.HTTPError as exc:
         return {"url": url, "ok": False, "http_status": exc.code, "error": f"HTTP {exc.code}"}
@@ -463,6 +647,8 @@ def _collect_live_image_digests(
     found: dict[str, dict[str, Any]] = {}
     for item in (pods or {}).get("items", []):
         if not isinstance(item, dict):
+            continue
+        if is_database_pod(item):
             continue
         labels = (item.get("metadata") or {}).get("labels") or {}
         if active_slot in ("blue", "green"):
@@ -1142,7 +1328,10 @@ def execute_rollout_action(
         if scope == "app":
             api_base = (profile.get("api_base_url") or "").rstrip("/")
             if api_base:
-                probe = _probe_http_simple(f"{api_base}/readyz")
+                probe = _probe_http_simple(
+                    f"{api_base}/readyz",
+                    resolve_ip=resolve_ingress_ip(profile),
+                )
                 post_checks.append({"name": "http_readyz", **probe})
                 if not probe["ok"]:
                     raise OperationalError(f"发布后 /readyz 探测失败: {probe}")
