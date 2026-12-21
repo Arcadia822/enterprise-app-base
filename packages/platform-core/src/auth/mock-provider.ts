@@ -542,14 +542,20 @@ function resolveCustomizedPersonas(
       override?.allowDetailDrilldown !== undefined
         ? override.allowDetailDrilldown
         : base.summary.allowDetailDrilldown;
-    const role = nonEmptyString(override?.role) ?? base.summary.role;
+    const sanitizeRoleText = (value: unknown): string | undefined => {
+      if (typeof value !== 'string') return undefined;
+      // eslint-disable-next-line no-control-regex
+      const cleaned = value.replace(/[\u0000-\u001f\u007f]/g, '').trim();
+      return cleaned.length > 0 ? cleaned : undefined;
+    };
+    const role = sanitizeRoleText(override?.role) ?? sanitizeRoleText(base.summary.role);
     const rawRoleLabel = override?.roleLabel ?? base.summary.roleLabel;
     let roleLabel: LocalizedPersonaLabel | undefined;
     if (typeof rawRoleLabel === 'string') {
-      roleLabel = nonEmptyString(rawRoleLabel);
+      roleLabel = sanitizeRoleText(rawRoleLabel);
     } else if (rawRoleLabel && typeof rawRoleLabel === 'object') {
-      const zh = nonEmptyString(rawRoleLabel.zh) ?? '';
-      const en = nonEmptyString(rawRoleLabel.en) ?? '';
+      const zh = sanitizeRoleText(rawRoleLabel.zh) ?? '';
+      const en = sanitizeRoleText(rawRoleLabel.en) ?? '';
       if (zh || en) {
         roleLabel = { zh: zh || en, en: en || zh };
       }

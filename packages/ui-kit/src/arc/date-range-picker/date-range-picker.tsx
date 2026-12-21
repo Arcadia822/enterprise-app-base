@@ -79,6 +79,8 @@ export interface DateRangePickerProps {
   clearable?: boolean;
   /** Optional callback fired when the user clicks Reset/Clear (in addition to `onChange`). */
   onClear?: () => void;
+  /** Optional initial popover open state (primarily for deterministic stories and tests). Default false. */
+  defaultOpen?: boolean;
   weekStartsOn?: 0 | 1;
   locale?: string;
   labels?: DateRangeLabels;
@@ -199,6 +201,7 @@ export function DateRangePicker({
   showCustomInputs = false,
   clearable = false,
   onClear,
+  defaultOpen = false,
   weekStartsOn = 1,
   locale = "en-US",
   labels,
@@ -240,7 +243,7 @@ export function DateRangePicker({
     [baseLabels, isZh, labels, weekStartsOn],
   );
 
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(defaultOpen);
   const [draftStart, setDraftStart] = useState<string | null>(null);
   const [hoverDate, setHoverDate] = useState<string | null>(null);
   const [customStartInput, setCustomStartInput] = useState<string>(() =>
@@ -276,10 +279,16 @@ export function DateRangePicker({
 
   const resolvedActivePreset = useMemo(() => {
     if (activePreset !== undefined) return activePreset;
-    if (!effectiveReferenceDate && !presets.includes("all")) return "custom" as const;
+    if (!effectiveReferenceDate) {
+      return !isValidIsoDate(value.startDate) &&
+        !isValidIsoDate(value.endDate) &&
+        presets.includes("all")
+        ? ("all" as const)
+        : ("custom" as const);
+    }
     return inferMatchingPreset(
       value,
-      effectiveReferenceDate || toLocalIsoDate(new Date()),
+      effectiveReferenceDate,
       presets,
       minDate,
       maxDate,
@@ -371,6 +380,8 @@ export function DateRangePicker({
       if (draftStart === null) {
         setDraftStart(iso);
         setHoverDate(iso);
+        setCustomStartInput(iso);
+        setCustomEndInput("");
         return;
       }
       const nextRange = normalizeDateRange(
@@ -378,6 +389,8 @@ export function DateRangePicker({
         minDate,
         maxDate,
       );
+      setCustomStartInput(nextRange.startDate);
+      setCustomEndInput(nextRange.endDate);
       onChange(nextRange, "custom");
       setDraftStart(null);
       setHoverDate(null);
@@ -722,7 +735,13 @@ export function DateRangePicker({
               })}
             </div>
 
-            {draftStart !== null || showCustomInputs || (clearable && hasValidValue) ? (
+            {draftStart !== null ||
+            showCustomInputs ||
+            (clearable &&
+              (hasValidValue ||
+                draftStart !== null ||
+                isValidIsoDate(value.startDate) ||
+                isValidIsoDate(value.endDate))) ? (
               <div className={styles.footerBar} data-testid={`${testId}-footer`}>
                 {draftStart !== null ? (
                   <div className={styles.footerHint} aria-live="polite">
@@ -747,6 +766,14 @@ export function DateRangePicker({
                         min={minDate}
                         max={maxDate}
                         onChange={(e) => setCustomStartInput(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            if (canApplyCustomInputs) {
+                              handleApplyCustomInputs();
+                            }
+                          }
+                        }}
                       />
                     </label>
                     <span className={styles.customInputSep} aria-hidden="true">
@@ -765,6 +792,14 @@ export function DateRangePicker({
                         min={minDate}
                         max={maxDate}
                         onChange={(e) => setCustomEndInput(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            if (canApplyCustomInputs) {
+                              handleApplyCustomInputs();
+                            }
+                          }
+                        }}
                       />
                     </label>
                     <Button
@@ -780,7 +815,11 @@ export function DateRangePicker({
                   </div>
                 ) : null}
 
-                {clearable && hasValidValue ? (
+                {clearable &&
+                (hasValidValue ||
+                  draftStart !== null ||
+                  isValidIsoDate(value.startDate) ||
+                  isValidIsoDate(value.endDate)) ? (
                   <div className={styles.footerActions}>
                     <Button
                       type="button"

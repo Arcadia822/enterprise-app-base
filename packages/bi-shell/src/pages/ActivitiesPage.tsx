@@ -16,8 +16,11 @@ import { Avatar } from '@local-bi/ui-kit/arc/avatar/avatar.tsx';
 import { Badge, type BadgeTone } from '@local-bi/ui-kit/arc/badge/badge.tsx';
 import { Button } from '@local-bi/ui-kit/arc/button/button.tsx';
 import { EmptyState } from '@local-bi/ui-kit/arc/empty-state/empty-state.tsx';
+import { useTimezone } from '@local-bi/ui-kit/arc/localized-timestamp';
 import { NavTabs, type NavTabItem } from '@local-bi/ui-kit/arc/nav-tabs';
+import { formatTimestampInTimezone, parseTimestampDate } from '@local-bi/ui-kit/timezone';
 import { InboxListItem, InboxPageLayout } from '../components/workbench/ShellPageLayouts.tsx';
+import { normalizeSafeRelativeUrl } from '../routing/route-state.ts';
 import styles from './ActivitiesPage.module.css';
 
 export type ActivityTone = 'info' | 'warning' | 'danger' | 'success' | 'neutral';
@@ -40,7 +43,7 @@ export interface ActivityFeedItem {
   readonly description?: string;
   /** ISO timestamp (e.g. '2026-12-21T08:30:00Z') or display time label. */
   readonly timestamp: string;
-  /** Optional YYYY-MM-DD date grouping key; derived from ISO `timestamp` when omitted. */
+  /** Optional YYYY-MM-DD date grouping key; derived from `timestamp` in the active timezone when omitted. */
   readonly dateKey?: string;
   readonly read?: boolean;
   readonly tone?: ActivityTone;
@@ -68,7 +71,7 @@ export interface AppActivitiesPageProps {
   readonly loading?: boolean;
   readonly error?: string | null;
   readonly onRetry?: () => void;
-  /** Explicit category options; auto-derived from `items` when omitted. */
+  /** Explicit category options; auto-derived from `items` when omitted (pass `[]` to hide category tabs). */
   readonly categories?: readonly ActivityCategoryFilterOption[];
   /** Controlled active category (`'all'` shows every category). */
   readonly activeCategory?: string;
@@ -76,14 +79,14 @@ export interface AppActivitiesPageProps {
   /** Controlled unread-only toggle. */
   readonly unreadOnly?: boolean;
   readonly onUnreadOnlyChange?: (next: boolean) => void;
-  /** Controlled selected activity item ID. */
+  /** Controlled selected activity item ID (`null` clears selection explicitly). */
   readonly selectedId?: string | null;
   readonly onSelectItem?: (item: ActivityFeedItem) => void;
   /** Called when an unread item is marked read (on selection or explicit button click). */
   readonly onMarkRead?: (id: string) => void | Promise<void>;
   /** Called when clicking "全部标为已读" / "Mark all read". */
   readonly onMarkAllRead?: () => void | Promise<void>;
-  /** Navigation handler for `item.route` or safe relative `item.href`. */
+  /** Navigation handler for sanitized `item.route` or safe relative `item.href`. */
   readonly onNavigate?: (routeOrPath: string, item: ActivityFeedItem) => void;
   /** Optional custom detail renderer for domain-specific previews. */
   readonly renderDetail?: (item: ActivityFeedItem) => ReactNode;
@@ -93,10 +96,15 @@ export interface AppActivitiesPageProps {
   readonly testId?: string;
 }
 
+const ISO_DATE_ONLY_RE = /^\d{4}-\d{2}-\d{2}$/;
 const ISO_DATE_PREFIX_RE = /^(\d{4}-\d{2}-\d{2})/;
 const WEEKDAYS_ZH = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'] as const;
 const WEEKDAYS_EN = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'] as const;
 const MONTHS_EN = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'] as const;
+
+export function resolveSafeActivityRoute(rawRoute: string | undefined): string | null {
+  return normalizeSafeRelativeUrl(rawRoute);
+}
 
 export function resolveSafeActivityHref(rawHref: string | undefined): {
   readonly kind: 'relative' | 'external';
@@ -106,12 +114,18 @@ export function resolveSafeActivityHref(rawHref: string | undefined): {
   const trimmed = rawHref.trim();
   // eslint-disable-next-line no-control-regex
   if (!trimmed || /[\u0000-\u001f\u007f\\]/.test(trimmed)) return null;
-  if (trimmed.startsWith('/') && !trimmed.startsWith('//')) {
-    return { kind: 'relative', url: trimmed };
+  if (trimmed.startsWith('/')) {
+    const safeRelative = normalizeSafeRelativeUrl(trimmed);
+    return safeRelative ? { kind: 'relative', url: safeRelative } : null;
   }
   try {
     const parsed = new URL(trimmed);
-    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+    if (
+      (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+      parsed.hostname.length > 0 &&
+      !parsed.username &&
+      !parsed.password
+    ) {
       return { kind: 'external', url: parsed.toString() };
     }
   } catch {
@@ -120,21 +134,21 @@ export function resolveSafeActivityHref(rawHref: string | undefined): {
   return null;
 }
 
-function extractDateKey(item: ActivityFeedItem): string {
+function extractDateKey(item: ActivityFeedItem, timeZone: string): string {
   if (item.dateKey && ISO_DATE_PREFIX_RE.test(item.dateKey.trim())) {
     return item.dateKey.trim().slice(0, 10);
   }
-  const match = ISO_DATE_PREFIX_RE.exec(item.timestamp.trim());
+  const trimmed = item.timestamp.trim();
+  if (ISO_DATE_ONLY_RE.test(trimmed)) {
+    return trimmed;
+  }
+  const parsed = parseTimestampDate(trimmed);
+  if (parsed) {
+    return formatTimestampInTimezone(parsed, { timeZone, variant: 'date' });
+  }
+  const match = ISO_DATE_PREFIX_RE.exec(trimmed);
   if (match?.[1]) {
     return match[1];
-  }
-  const parsed = Date.parse(item.timestamp);
-  if (!Number.isNaN(parsed)) {
-    const d = new Date(parsed);
-    const y = d.getFullYear();
-    const m = String(d.getMonth() + 1).padStart(2, '0');
-    const day = String(d.getDate()).padStart(2, '0');
-    return `${y}-${m}-${day}`;
   }
   return 'recent';
 }
@@ -157,39 +171,30 @@ function formatDateGroupHeading(dateKey: string, locale: Locale): string {
   return wdLabel ? `${monthLabel} ${day} · ${wdLabel}` : `${monthLabel} ${day}`;
 }
 
-function formatCompactTime(rawTimestamp: string): string {
+function formatCompactTime(rawTimestamp: string, timeZone: string): string {
   const trimmed = rawTimestamp.trim();
   if (!trimmed) return '';
-  const timeMatch = /T(\d{2}:\d{2})/.exec(trimmed);
-  if (timeMatch?.[1]) {
-    return timeMatch[1];
+  if (ISO_DATE_ONLY_RE.test(trimmed)) {
+    return `${trimmed.slice(5, 7)}/${trimmed.slice(8, 10)}`;
   }
-  const dateMatch = ISO_DATE_PREFIX_RE.exec(trimmed);
-  if (dateMatch?.[1]) {
-    return `${dateMatch[1].slice(5, 7)}/${dateMatch[1].slice(8, 10)}`;
+  const parsed = parseTimestampDate(trimmed);
+  if (parsed) {
+    return formatTimestampInTimezone(parsed, { timeZone, variant: 'time' });
   }
   return trimmed;
 }
 
-function formatFullTimestamp(rawTimestamp: string, locale: Locale): string {
+function formatFullTimestamp(rawTimestamp: string, timeZone: string): string {
   const trimmed = rawTimestamp.trim();
   if (!trimmed) return '—';
-  const parsed = Date.parse(trimmed);
-  if (Number.isNaN(parsed)) {
+  if (ISO_DATE_ONLY_RE.test(trimmed)) {
     return trimmed;
   }
-  try {
-    return new Intl.DateTimeFormat(locale === 'zh' ? 'zh-CN' : 'en-US', {
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-      hour: '2-digit',
-      minute: '2-digit',
-      hour12: false,
-    }).format(new Date(parsed));
-  } catch {
+  const parsed = parseTimestampDate(trimmed);
+  if (!parsed) {
     return trimmed;
   }
+  return formatTimestampInTimezone(parsed, { timeZone, variant: 'datetime' });
 }
 
 function toBadgeTone(tone?: ActivityTone): BadgeTone {
@@ -254,6 +259,7 @@ export function AppActivitiesPage({
   testId = 'app-activities-page',
 }: AppActivitiesPageProps) {
   const isZh = locale === 'zh';
+  const { timeZone } = useTimezone();
 
   const [internalCategory, setInternalCategory] = useState<string>('all');
   const [internalUnreadOnly, setInternalUnreadOnly] = useState<boolean>(false);
@@ -261,6 +267,9 @@ export function AppActivitiesPage({
     () => items[0]?.id ?? null,
   );
   const [localReadIds, setLocalReadIds] = useState<ReadonlySet<string>>(() => new Set());
+  // Retain the actively viewed item while `unreadOnly` is enabled so marking it read on selection
+  // does not immediately evict it from the list or snap the detail pane away before the user reads it.
+  const [retainedInUnreadId, setRetainedInUnreadId] = useState<string | null>(null);
   const rowRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
 
   const activeCategory = activeCategoryProp ?? internalCategory;
@@ -268,6 +277,7 @@ export function AppActivitiesPage({
 
   const setActiveCategory = useCallback(
     (next: string) => {
+      setRetainedInUnreadId(null);
       if (activeCategoryProp === undefined) {
         setInternalCategory(next);
       }
@@ -278,6 +288,7 @@ export function AppActivitiesPage({
 
   const setUnreadOnly = useCallback(
     (next: boolean) => {
+      setRetainedInUnreadId(null);
       if (unreadOnlyProp === undefined) {
         setInternalUnreadOnly(next);
       }
@@ -297,13 +308,21 @@ export function AppActivitiesPage({
   );
 
   const resolvedCategories = useMemo<readonly ActivityCategoryFilterOption[]>(() => {
-    if (categories && categories.length > 0) {
-      return categories;
+    if (categories !== undefined) {
+      const seen = new Set<string>();
+      const out: ActivityCategoryFilterOption[] = [];
+      for (const cat of categories) {
+        const cleanId = cat.id.trim();
+        if (!cleanId || cleanId === 'all' || seen.has(cleanId)) continue;
+        seen.add(cleanId);
+        out.push({ ...cat, id: cleanId });
+      }
+      return out;
     }
     const counts = new Map<string, { label: string; count: number }>();
     for (const item of items) {
       const catId = (item.categoryId ?? item.categoryLabel ?? '').trim();
-      if (!catId) continue;
+      if (!catId || catId === 'all') continue;
       const existing = counts.get(catId);
       if (existing) {
         existing.count += 1;
@@ -341,24 +360,24 @@ export function AppActivitiesPage({
 
   const filteredItems = useMemo(() => {
     return items.filter((item) => {
-      if (unreadOnly && isItemRead(item)) {
-        return false;
-      }
       if (activeCategory !== 'all') {
         const itemCat = (item.categoryId ?? item.categoryLabel ?? '').trim();
         if (itemCat !== activeCategory) {
           return false;
         }
       }
+      if (unreadOnly && isItemRead(item) && item.id !== retainedInUnreadId) {
+        return false;
+      }
       return true;
     });
-  }, [activeCategory, isItemRead, items, unreadOnly]);
+  }, [activeCategory, isItemRead, items, retainedInUnreadId, unreadOnly]);
 
   const groupedItems = useMemo(() => {
     const groups: Array<{ readonly dateKey: string; readonly items: ActivityFeedItem[] }> = [];
     const byKey = new Map<string, ActivityFeedItem[]>();
     for (const item of filteredItems) {
-      const key = extractDateKey(item);
+      const key = extractDateKey(item, timeZone);
       let bucket = byKey.get(key);
       if (!bucket) {
         bucket = [];
@@ -368,17 +387,20 @@ export function AppActivitiesPage({
       bucket.push(item);
     }
     return groups;
-  }, [filteredItems]);
+  }, [filteredItems, timeZone]);
 
-  const effectiveSelectedId = selectedIdProp !== undefined ? selectedIdProp : internalSelectedId;
   const selectedItem = useMemo(() => {
     if (filteredItems.length === 0) return null;
-    if (effectiveSelectedId) {
-      const exact = filteredItems.find((item) => item.id === effectiveSelectedId);
+    if (selectedIdProp !== undefined) {
+      if (selectedIdProp === null) return null;
+      return filteredItems.find((item) => item.id === selectedIdProp) ?? null;
+    }
+    if (internalSelectedId) {
+      const exact = filteredItems.find((item) => item.id === internalSelectedId);
       if (exact) return exact;
     }
     return filteredItems[0] ?? null;
-  }, [effectiveSelectedId, filteredItems]);
+  }, [filteredItems, internalSelectedId, selectedIdProp]);
 
   useEffect(() => {
     if (selectedIdProp !== undefined) return;
@@ -391,9 +413,18 @@ export function AppActivitiesPage({
     }
   }, [filteredItems, internalSelectedId, selectedIdProp]);
 
+  useEffect(() => {
+    if (!unreadOnly && retainedInUnreadId !== null) {
+      setRetainedInUnreadId(null);
+    }
+  }, [retainedInUnreadId, unreadOnly]);
+
   const handleMarkItemRead = useCallback(
     (item: ActivityFeedItem) => {
       if (isItemRead(item)) return;
+      if (unreadOnly) {
+        setRetainedInUnreadId(item.id);
+      }
       if (!onMarkRead) {
         setLocalReadIds((prev) => {
           const next = new Set(prev);
@@ -404,11 +435,12 @@ export function AppActivitiesPage({
         void onMarkRead(item.id);
       }
     },
-    [isItemRead, onMarkRead],
+    [isItemRead, onMarkRead, unreadOnly],
   );
 
   const handleMarkAllRead = useCallback(() => {
     if (unreadCount === 0) return;
+    setRetainedInUnreadId(null);
     if (!onMarkAllRead) {
       setLocalReadIds((prev) => {
         const next = new Set(prev);
@@ -424,19 +456,23 @@ export function AppActivitiesPage({
 
   const handleSelectRow = useCallback(
     (item: ActivityFeedItem) => {
+      if (unreadOnly) {
+        setRetainedInUnreadId(item.id);
+      }
       if (selectedIdProp === undefined) {
         setInternalSelectedId(item.id);
       }
       onSelectItem?.(item);
       handleMarkItemRead(item);
     },
-    [handleMarkItemRead, onSelectItem, selectedIdProp],
+    [handleMarkItemRead, onSelectItem, selectedIdProp, unreadOnly],
   );
 
   const handleOpenLink = useCallback(
     (item: ActivityFeedItem) => {
-      if (item.route) {
-        onNavigate?.(item.route, item);
+      const safeRoute = resolveSafeActivityRoute(item.route);
+      if (safeRoute) {
+        onNavigate?.(safeRoute, item);
         return;
       }
       const safeHref = resolveSafeActivityHref(item.href);
@@ -452,20 +488,29 @@ export function AppActivitiesPage({
 
   const handleListKeyDown = useCallback(
     (event: KeyboardEvent<HTMLDivElement>) => {
-      if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
+      if (
+        event.key !== 'ArrowDown' &&
+        event.key !== 'ArrowUp' &&
+        event.key !== 'Home' &&
+        event.key !== 'End'
+      ) {
+        return;
+      }
       if (filteredItems.length === 0) return;
       event.preventDefault();
       const currentIdx = selectedItem
         ? filteredItems.findIndex((item) => item.id === selectedItem.id)
         : -1;
-      const nextIdx =
-        event.key === 'ArrowDown'
-          ? currentIdx < 0
-            ? 0
-            : Math.min(filteredItems.length - 1, currentIdx + 1)
-          : currentIdx <= 0
-            ? 0
-            : currentIdx - 1;
+      let nextIdx = 0;
+      if (event.key === 'Home') {
+        nextIdx = 0;
+      } else if (event.key === 'End') {
+        nextIdx = filteredItems.length - 1;
+      } else if (event.key === 'ArrowDown') {
+        nextIdx = currentIdx < 0 ? 0 : Math.min(filteredItems.length - 1, currentIdx + 1);
+      } else {
+        nextIdx = currentIdx <= 0 ? 0 : currentIdx - 1;
+      }
       const nextItem = filteredItems[nextIdx];
       if (!nextItem) return;
       handleSelectRow(nextItem);
@@ -624,101 +669,113 @@ export function AppActivitiesPage({
       data-testid={`${testId}-list`}
       onKeyDown={handleListKeyDown}
     >
-      {groupedItems.map((group) => (
-        <div key={group.dateKey} className={styles.dateGroup} role="presentation">
-          <div className={styles.dateHeader} role="presentation">
-            <span>{formatDateGroupHeading(group.dateKey, locale)}</span>
-            <span className={styles.dateCount}>
-              {isZh ? `${group.items.length} 条` : String(group.items.length)}
-            </span>
-          </div>
+      {groupedItems.map((group) => {
+        const heading = formatDateGroupHeading(group.dateKey, locale);
+        return (
+          <div
+            key={group.dateKey}
+            className={styles.dateGroup}
+            role="group"
+            aria-label={heading}
+          >
+            <div className={styles.dateHeader} aria-hidden="true">
+              <span>{heading}</span>
+              <span className={styles.dateCount}>
+                {isZh ? `${group.items.length} 条` : String(group.items.length)}
+              </span>
+            </div>
 
-          {group.items.map((item) => {
-            const selected = selectedItem?.id === item.id;
-            const unread = !isItemRead(item);
-            const badges = (item.badges ?? []).slice(0, 2);
-            const summaryLine = item.summary ?? item.description ?? '';
+            {group.items.map((item) => {
+              const selected = selectedItem?.id === item.id;
+              const isFocusableRow = selectedItem ? selected : item.id === filteredItems[0]?.id;
+              const unread = !isItemRead(item);
+              const badges = (item.badges ?? []).slice(0, 2);
+              const summaryLine = item.summary ?? item.description ?? '';
 
-            return (
-              <InboxListItem
-                key={item.id}
-                ref={(node) => {
-                  if (node) rowRefs.current.set(item.id, node);
-                  else rowRefs.current.delete(item.id);
-                }}
-                role="option"
-                aria-selected={selected}
-                tabIndex={selected ? 0 : -1}
-                selected={selected}
-                data-unread={unread ? 'true' : 'false'}
-                data-tone={item.tone ?? 'neutral'}
-                data-testid={`${testId}-item-${item.id}`}
-                className={styles.feedRow}
-                onClick={() => handleSelectRow(item)}
-              >
-                {item.actorName ? (
-                  <Avatar
-                    name={item.actorName}
-                    src={item.actorAvatarUrl}
-                    size="sm"
-                    className={styles.rowAvatar}
-                  />
-                ) : (
-                  <span
-                    className={styles.rowIconBadge}
-                    data-tone={item.tone ?? 'neutral'}
-                    aria-hidden="true"
-                  >
-                    {item.icon ?? <ActivityToneGlyph tone={item.tone} />}
-                  </span>
-                )}
-
-                <div className={styles.rowBody}>
-                  <div className={styles.rowTop}>
-                    <span className={styles.rowTitle}>{item.title}</span>
-                    <span className={styles.rowRight}>
-                      <span className={styles.rowTime}>{formatCompactTime(item.timestamp)}</span>
-                      {unread ? (
-                        <span
-                          className={styles.unreadDot}
-                          data-testid={`${testId}-unread-dot-${item.id}`}
-                          aria-hidden="true"
-                        />
-                      ) : null}
+              return (
+                <InboxListItem
+                  key={item.id}
+                  ref={(node) => {
+                    if (node) rowRefs.current.set(item.id, node);
+                    else rowRefs.current.delete(item.id);
+                  }}
+                  role="option"
+                  aria-selected={selected}
+                  tabIndex={isFocusableRow ? 0 : -1}
+                  selected={selected}
+                  data-unread={unread ? 'true' : 'false'}
+                  data-tone={item.tone ?? 'neutral'}
+                  data-testid={`${testId}-item-${item.id}`}
+                  className={styles.feedRow}
+                  onClick={() => handleSelectRow(item)}
+                >
+                  {item.actorName ? (
+                    <Avatar
+                      name={item.actorName}
+                      src={item.actorAvatarUrl}
+                      size="sm"
+                      className={styles.rowAvatar}
+                    />
+                  ) : (
+                    <span
+                      className={styles.rowIconBadge}
+                      data-tone={item.tone ?? 'neutral'}
+                      aria-hidden="true"
+                    >
+                      {item.icon ?? <ActivityToneGlyph tone={item.tone} />}
                     </span>
-                  </div>
+                  )}
 
-                  <div className={styles.rowBottom}>
-                    <span className={styles.rowSummary}>
-                      {summaryLine || (item.actorName ? item.actorName : item.categoryLabel ?? '')}
-                    </span>
-                    {badges.length > 0 || item.categoryLabel ? (
-                      <span className={styles.rowBadges}>
-                        {badges.length > 0 ? (
-                          badges.map((badge, idx) => (
-                            <Badge key={`${badge.label}-${idx}`} size="sm" tone={toBadgeTone(badge.tone)}>
-                              {badge.label}
-                            </Badge>
-                          ))
-                        ) : item.categoryLabel ? (
-                          <Badge size="sm" tone={toBadgeTone(item.tone)}>
-                            {item.categoryLabel}
-                          </Badge>
+                  <div className={styles.rowBody}>
+                    <div className={styles.rowTop}>
+                      <span className={styles.rowTitle}>{item.title}</span>
+                      <span className={styles.rowRight}>
+                        <span className={styles.rowTime}>
+                          {formatCompactTime(item.timestamp, timeZone)}
+                        </span>
+                        {unread ? (
+                          <span
+                            className={styles.unreadDot}
+                            data-testid={`${testId}-unread-dot-${item.id}`}
+                            aria-hidden="true"
+                          />
                         ) : null}
                       </span>
-                    ) : null}
+                    </div>
+
+                    <div className={styles.rowBottom}>
+                      <span className={styles.rowSummary}>
+                        {summaryLine || (item.actorName ? item.actorName : item.categoryLabel ?? '')}
+                      </span>
+                      {badges.length > 0 || item.categoryLabel ? (
+                        <span className={styles.rowBadges}>
+                          {badges.length > 0 ? (
+                            badges.map((badge, idx) => (
+                              <Badge key={`${badge.label}-${idx}`} size="sm" tone={toBadgeTone(badge.tone)}>
+                                {badge.label}
+                              </Badge>
+                            ))
+                          ) : item.categoryLabel ? (
+                            <Badge size="sm" tone={toBadgeTone(item.tone)}>
+                              {item.categoryLabel}
+                            </Badge>
+                          ) : null}
+                        </span>
+                      ) : null}
+                    </div>
                   </div>
-                </div>
-              </InboxListItem>
-            );
-          })}
-        </div>
-      ))}
+                </InboxListItem>
+              );
+            })}
+          </div>
+        );
+      })}
     </div>
   );
 
   const selectedSafeLink = selectedItem
-    ? selectedItem.route || resolveSafeActivityHref(selectedItem.href) !== null
+    ? resolveSafeActivityRoute(selectedItem.route) !== null ||
+      resolveSafeActivityHref(selectedItem.href) !== null
     : false;
   const selectedUnread = selectedItem ? !isItemRead(selectedItem) : false;
 
@@ -755,7 +812,7 @@ export function AppActivitiesPage({
 
           <p className={styles.detailMeta}>
             {[
-              formatFullTimestamp(selectedItem.timestamp, locale),
+              formatFullTimestamp(selectedItem.timestamp, timeZone),
               selectedItem.actorName,
             ]
               .filter(Boolean)
@@ -800,7 +857,7 @@ export function AppActivitiesPage({
       <dl className={styles.propertySheet}>
         <dt className={styles.propertyTerm}>{isZh ? '时间' : 'Timestamp'}</dt>
         <dd className={styles.propertyVal}>
-          {formatFullTimestamp(selectedItem.timestamp, locale)}
+          {formatFullTimestamp(selectedItem.timestamp, timeZone)}
         </dd>
 
         {selectedItem.actorName ? (

@@ -45,6 +45,23 @@ describe('MockIdentityProvider pre-login persona role badge propagation', () => 
     assert.equal(viewer.roleTone, 'warning');
   });
 
+  test('strips control characters and rejects invalid roleTone values', () => {
+    const provider = createMockIdentityProvider({
+      mockUsers: [
+        {
+          personaId: 'synth-admin',
+          role: 'admin\u0000\n',
+          roleLabel: '系统\u0007管理员',
+          roleTone: 'invalid-tone' as unknown as 'accent',
+        },
+      ],
+    });
+    const admin = provider.listSyntheticPersonas!().find((p) => p.personaId === 'synth-admin')!;
+    assert.equal(admin.role, 'admin');
+    assert.equal(admin.roleLabel, '系统管理员');
+    assert.equal(admin.roleTone, undefined);
+  });
+
   test('remains 100% backward compatible when role metadata overrides are omitted', () => {
     const provider = createMockIdentityProvider();
     const personas = provider.listSyntheticPersonas!();

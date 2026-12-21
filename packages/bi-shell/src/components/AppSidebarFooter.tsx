@@ -23,6 +23,7 @@ import {
   PopoverTrigger,
 } from '@local-bi/ui-kit/arc/popover/popover.tsx';
 import { ScrollArea } from '@local-bi/ui-kit/arc/scroll-area';
+import { useOptionalScreenShell } from '@local-bi/ui-kit/arc/screen-shell/screen-shell.tsx';
 import { Tooltip } from '@local-bi/ui-kit/arc/tooltip/tooltip.tsx';
 import type { Appearance } from '@local-bi/ui-kit/theme/factory-themes';
 import { AgentAccessDialog } from './AgentAccessDialog.tsx';
@@ -185,7 +186,6 @@ export function AppSidebarFooterCollapsed({
             className={styles.permissionsCollapsedBtn}
             onClick={onOpenPermissions}
             aria-label={permissionsLabel}
-            title={permissionsLabel}
             data-testid="sidebar-permissions-nav-collapsed"
             data-active={permissionsActive ? 'true' : undefined}
             aria-current={permissionsActive ? 'page' : undefined}
@@ -263,6 +263,7 @@ export function AppSidebarFooter({
   const [langMenuOpen, setLangMenuOpen] = useState(false);
   const [agentOpen, setAgentOpen] = useState(false);
   const [avatarError, setAvatarError] = useState(false);
+  const screenShell = useOptionalScreenShell();
 
   useEffect(() => {
     setAvatarError(false);
@@ -310,7 +311,12 @@ export function AppSidebarFooter({
             data-testid="sidebar-permissions-nav"
             data-active={permissionsActive ? 'true' : undefined}
             aria-current={permissionsActive ? 'page' : undefined}
-            onClick={onOpenPermissions}
+            onClick={() => {
+              if (screenShell?.compact) {
+                screenShell.closeSidebar();
+              }
+              onOpenPermissions();
+            }}
           >
             <ShieldCheck
               size={15}
@@ -510,7 +516,12 @@ export function AppSidebarFooter({
                     locale={locale}
                     statusPageUrl={statusPageUrl}
                     onOpenStatus={onOpenStatus}
-                    onAfterSelect={() => setMenuOpen(false)}
+                    onAfterSelect={() => {
+                      setMenuOpen(false);
+                      if (screenShell?.compact) {
+                        screenShell.closeSidebar();
+                      }
+                    }}
                   />
                 </>
               )}

@@ -1,5 +1,5 @@
 import {
-  DEFAULT_DATE_RANGE_PRESETS,
+  ALL_TIME_DATE_RANGE_PRESETS,
   isValidIsoDate,
   normalizeDateRange,
   type DateRangePresetId,
@@ -402,7 +402,7 @@ export function decodeShellFilterConditionsParam(
 export function isValidShellRouteDatePreset(
   raw: string | null | undefined,
 ): raw is DateRangePresetId {
-  return Boolean(raw && (DEFAULT_DATE_RANGE_PRESETS as readonly string[]).includes(raw));
+  return Boolean(raw && (ALL_TIME_DATE_RANGE_PRESETS as readonly string[]).includes(raw));
 }
 
 export interface ParsedShellRouteDateRange {

@@ -3,7 +3,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import React from 'react';
+import React, { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
 import { renderToStaticMarkup } from 'react-dom/server';
 import type {
   AuthProvidersResponse,
@@ -27,9 +28,14 @@ import {
   AppShellHost,
   AppSidebarFooter,
   AppSidebarFooterCollapsed,
+  TIMEZONE_STORAGE_KEY,
   createDomainStorage,
+  isValidShellRouteDatePreset,
+  parseShellRouteDateRangeParams,
   resolvePersonaRoleBadge,
   resolveSafeActivityHref,
+  resolveSafeActivityRoute,
+  serializeShellRouteDateRangeParams,
   type ActivityFeedItem,
 } from '../src/shell.ts';
 
@@ -333,6 +339,33 @@ describe('BASE-WORKORDER-7ITEMS: Shared Base capabilities and SettingsModal two-
       }),
     );
     assert.doesNotMatch(disabledPermsHtml, /sidebar-permissions-nav/);
+
+    // Deduplication: plugins that already declare id='permissions' in navigation.items must NOT render a duplicate fixed slot
+    const legacyPermsNavPlugin: BiDomainPlugin = {
+      ...makeTestPlugin(),
+      navigation: {
+        defaultRoute: 'overview',
+        items: [
+          { id: 'overview', menuCode: 'overview', label: { zh: '工作台', en: 'Overview' }, order: 1 },
+          { id: 'permissions', menuCode: 'permissions', label: { zh: '权限管理', en: 'Permissions' }, order: 2 },
+        ],
+      },
+    };
+    const legacyPermsHtml = renderToStaticMarkup(
+      React.createElement(AppShellHost, {
+        plugin: legacyPermsNavPlugin,
+        runtime: makeRuntime(legacyPermsNavPlugin, {
+          locale: 'zh',
+          roles: ['platform_admin'],
+          authEnabled: true,
+        }),
+      }),
+    );
+    assert.match(legacyPermsHtml, /sidebar-nav-permissions/);
+    assert.doesNotMatch(legacyPermsHtml, /sidebar-permissions-nav/);
+
+    // Collapsed permissions button must not stack native title attribute over <Tooltip>
+    assert.doesNotMatch(adminCollapsedHtml, /title="Permissions"/);
   });
 
   test('3. Item #1: LoginPage displays pre-login persona role badges with bilingual roleLabel, tone, and graceful fallbacks', () => {
@@ -398,6 +431,31 @@ describe('BASE-WORKORDER-7ITEMS: Shared Base capabilities and SettingsModal two-
       tone: 'neutral',
     });
 
+    // Defensive handling for malformed/partial JSON from /api/auth/providers
+    assert.deepEqual(
+      resolvePersonaRoleBadge(
+        {
+          roleLabel: null as unknown as string,
+          role: 'OPS_INSPECTOR',
+          roleTone: 'not-a-valid-tone' as unknown as 'info',
+          roles: undefined as unknown as readonly PlatformRole[],
+        },
+        'zh',
+      ),
+      { label: 'Ops Inspector', tone: 'neutral' },
+    );
+    assert.deepEqual(
+      resolvePersonaRoleBadge(
+        {
+          roleLabel: { zh: '巡检员\u0007' } as unknown as { zh: string; en: string },
+          roles: ['platform_user'],
+        },
+        'en',
+      ),
+      { label: '巡检员', tone: 'neutral' },
+    );
+    assert.equal(resolvePersonaRoleBadge({}, 'zh'), null);
+
     const mockProviders: AuthProvidersResponse = {
       ok: true,
       activeProvider: 'mock',
@@ -454,7 +512,7 @@ describe('BASE-WORKORDER-7ITEMS: Shared Base capabilities and SettingsModal two-
   test('4. Item #4: AppActivitiesPage renders Base timeline, filters, unread controls, detail jump, and AppShell renders zero bell when unconfigured', () => {
     assert.equal(AppActivitiesPage, ActivitiesPage);
 
-    // URL sanitization checks
+    // URL & route sanitization checks
     assert.deepEqual(resolveSafeActivityHref('/work-orders/wo-1'), {
       kind: 'relative',
       url: '/work-orders/wo-1',
@@ -463,9 +521,80 @@ describe('BASE-WORKORDER-7ITEMS: Shared Base capabilities and SettingsModal two-
       kind: 'external',
       url: 'https://example.com/item/1',
     });
+    assert.equal(resolveSafeActivityHref('https://user:pass@evil.example/path'), null);
+    assert.equal(resolveSafeActivityHref('https://trusted.com@evil.example/path'), null);
     assert.equal(resolveSafeActivityHref('javascript:alert(1)'), null);
     assert.equal(resolveSafeActivityHref('//evil.example/path'), null);
     assert.equal(resolveSafeActivityHref('/bad\npath'), null);
+
+    assert.equal(resolveSafeActivityRoute('/work-orders/wo-1?tab=photos'), '/work-orders/wo-1?tab=photos');
+    assert.equal(resolveSafeActivityRoute('   '), null);
+    assert.equal(resolveSafeActivityRoute('//evil.example/path'), null);
+    assert.equal(resolveSafeActivityRoute('javascript:alert(1)'), null);
+
+    // Controlled selectedId={null} must keep detail empty & first row tabbable (tabIndex=0)
+    const controlledNullHtml = renderToStaticMarkup(
+      React.createElement(AppActivitiesPage, {
+        locale: 'zh',
+        items: SAMPLE_ACTIVITIES,
+        selectedId: null,
+        categories: [
+          { id: 'all', label: '重复全部' },
+          { id: 'approval', label: '待验收', count: 1 },
+        ],
+      }),
+    );
+    assert.match(controlledNullHtml, /data-testid="app-activities-page-detail-empty"/);
+    assert.match(controlledNullHtml, /role="group" aria-label="/);
+    assert.match(
+      controlledNullHtml,
+      /role="option"[^>]*tabindex="0"[^>]*data-testid="app-activities-page-item-act-1"/i,
+    );
+
+    // Explicit categories={[]} hides category NavTabs
+    const noCatHtml = renderToStaticMarkup(
+      React.createElement(AppActivitiesPage, {
+        locale: 'zh',
+        items: SAMPLE_ACTIVITIES,
+        categories: [],
+      }),
+    );
+    assert.doesNotMatch(noCatHtml, /app-activities-page-cat-all/);
+
+    // Timezone consistency: standalone defaults to UTC consistently across list & detail; inside AppShellHost honors active TimezoneProvider
+    const tzDefaultHtml = renderToStaticMarkup(
+      React.createElement(AppActivitiesPage, {
+        locale: 'zh',
+        items: SAMPLE_ACTIVITIES,
+      }),
+    );
+    assert.match(tzDefaultHtml, />09:15</);
+    assert.match(tzDefaultHtml, /2026-12-21 09:15/);
+
+    // Explicit Asia/Shanghai timezone via AppShellHost / TimezoneProvider shifts BOTH list and detail identically (+8h -> 17:15)
+    const shanghaiPlugin = makeTestPlugin({ defaultRoute: 'activities' });
+    const shanghaiStore = new Map<string, string>([[TIMEZONE_STORAGE_KEY, 'Asia/Shanghai']]);
+    const shanghaiRuntime: BiShellRuntimeContext = {
+      ...makeRuntime(shanghaiPlugin, { locale: 'zh' }),
+      storage: {
+        get: (key) => shanghaiStore.get(key) ?? null,
+        set: (key, val) => {
+          shanghaiStore.set(key, val);
+        },
+        remove: (key) => {
+          shanghaiStore.delete(key);
+        },
+      },
+    };
+    const tzShanghaiHtml = renderToStaticMarkup(
+      React.createElement(AppShellHost, {
+        plugin: shanghaiPlugin,
+        runtime: shanghaiRuntime,
+      }),
+    );
+    assert.match(tzShanghaiHtml, />17:15</);
+    assert.match(tzShanghaiHtml, /2026-12-21 17:15/);
+    assert.doesNotMatch(tzShanghaiHtml, />09:15</);
 
     // AppShell without notifications renders ZERO bell button
     const plugin = makeTestPlugin({ defaultRoute: 'activities' });
@@ -567,5 +696,280 @@ describe('BASE-WORKORDER-7ITEMS: Shared Base capabilities and SettingsModal two-
     );
     assert.match(customRangeHtml, /data-active-preset="custom"/);
     assert.match(customRangeHtml, /2026-11-01 ~ 2026-11-15/);
+
+    // URL route-state round-trip for ?datePreset=all
+    assert.equal(isValidShellRouteDatePreset('all'), true);
+    const serializedAll = serializeShellRouteDateRangeParams({
+      isCustomized: true,
+      preset: 'all',
+      range: { startDate: '', endDate: '' },
+    });
+    assert.equal(serializedAll.datePreset, 'all');
+    const parsedAll = parseShellRouteDateRangeParams(
+      new URLSearchParams(`datePreset=${serializedAll.datePreset}`),
+    );
+    assert.deepEqual(parsedAll, { preset: 'all' });
+  });
+
+  test('6. Item #4 interactive DOM: unreadOnly retains active clicked item for reading/deep-link without snapping back or flashing empty', () => {
+    const g = globalThis as Record<string, unknown>;
+    const savedGlobals = new Map<string, unknown>();
+    const setGlobal = (k: string, v: unknown) => {
+      if (!savedGlobals.has(k)) savedGlobals.set(k, k in g ? g[k] : undefined);
+      g[k] = v;
+    };
+
+    const listenersByEl = new WeakMap<object, Map<string, Array<(ev: unknown) => void>>>();
+    const documentObj: Record<string, unknown> = {
+      nodeType: 9,
+      defaultView: null,
+      activeElement: null,
+      visibilityState: 'visible',
+      documentElement: null,
+      head: null,
+      body: null,
+      createElement: (tag: string) => makeEl(tag),
+      createElementNS: (_ns: string, tag: string) => makeEl(tag),
+      createTextNode: (text: string) => ({
+        nodeType: 3,
+        ownerDocument: documentObj,
+        textContent: text,
+        data: text,
+        parentNode: null,
+      }),
+      createComment: (text: string) => ({
+        nodeType: 8,
+        ownerDocument: documentObj,
+        textContent: text,
+        data: text,
+        parentNode: null,
+      }),
+      addEventListener() {},
+      removeEventListener() {},
+    };
+    function makeEl(tag: string): Record<string, unknown> {
+      const el: Record<string, unknown> = {
+        nodeType: 1,
+        ownerDocument: documentObj,
+        tagName: tag.toUpperCase(),
+        children: [] as Record<string, unknown>[],
+        parentNode: null,
+        style: {},
+        attributes: new Map<string, string>(),
+        appendChild(child: Record<string, unknown>) {
+          child.parentNode = el;
+          (el.children as Record<string, unknown>[]).push(child);
+          return child;
+        },
+        insertBefore(child: Record<string, unknown>, ref: Record<string, unknown> | null) {
+          child.parentNode = el;
+          const arr = el.children as Record<string, unknown>[];
+          const idx = ref ? arr.indexOf(ref) : -1;
+          if (idx >= 0) arr.splice(idx, 0, child);
+          else arr.push(child);
+          return child;
+        },
+        removeChild(child: Record<string, unknown>) {
+          const arr = el.children as Record<string, unknown>[];
+          const idx = arr.indexOf(child);
+          if (idx >= 0) arr.splice(idx, 1);
+          child.parentNode = null;
+          return child;
+        },
+        setAttribute(name: string, val: string) {
+          (el.attributes as Map<string, string>).set(name, String(val));
+        },
+        setAttributeNS(_ns: string | null, name: string, val: string) {
+          (el.attributes as Map<string, string>).set(name, String(val));
+        },
+        getAttribute(name: string) {
+          return (el.attributes as Map<string, string>).get(name) ?? null;
+        },
+        removeAttribute(name: string) {
+          (el.attributes as Map<string, string>).delete(name);
+        },
+        removeAttributeNS(_ns: string | null, name: string) {
+          (el.attributes as Map<string, string>).delete(name);
+        },
+        getBoundingClientRect() {
+          return { top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0, x: 0, y: 0 };
+        },
+        addEventListener(type: string, fn: (ev: unknown) => void) {
+          let map = listenersByEl.get(el);
+          if (!map) {
+            map = new Map();
+            listenersByEl.set(el, map);
+          }
+          const arr = map.get(type) ?? [];
+          arr.push(fn);
+          map.set(type, arr);
+        },
+        removeEventListener(type: string, fn: (ev: unknown) => void) {
+          const arr = listenersByEl.get(el)?.get(type);
+          if (!arr) return;
+          const idx = arr.indexOf(fn);
+          if (idx >= 0) arr.splice(idx, 1);
+        },
+        focus() {},
+        scrollIntoView() {},
+      };
+      return el;
+    }
+    const findByTestId = (node: Record<string, unknown>, id: string): Record<string, unknown> | null => {
+      const attrs = node.attributes as Map<string, string> | undefined;
+      if (attrs?.get('data-testid') === id) return node;
+      const children = (node.children as Record<string, unknown>[] | undefined) ?? [];
+      for (const child of children) {
+        if (child.nodeType === 1) {
+          const hit = findByTestId(child, id);
+          if (hit) return hit;
+        }
+      }
+      return null;
+    };
+    const collectText = (node: Record<string, unknown>): string => {
+      if (node.nodeType === 3) return String(node.textContent ?? '');
+      const children = (node.children as Record<string, unknown>[] | undefined) ?? [];
+      if (children.length === 0 && typeof node.textContent === 'string') {
+        return node.textContent;
+      }
+      return children.map((c) => collectText(c)).join('');
+    };
+    const findReactProps = (node: Record<string, unknown>): Record<string, unknown> | null => {
+      for (const key of Object.keys(node)) {
+        if (key.startsWith('__reactProps$')) {
+          return node[key] as Record<string, unknown>;
+        }
+      }
+      return null;
+    };
+
+    documentObj.documentElement = makeEl('html');
+    documentObj.head = makeEl('head');
+    documentObj.body = makeEl('body');
+    const container = makeEl('div');
+    const windowObj = {
+      location: { href: 'http://127.0.0.1/activities', origin: 'http://127.0.0.1', pathname: '/activities', search: '', hash: '' },
+      HTMLIFrameElement: class HTMLIFrameElement {},
+      Element: class Element {},
+      Node: class Node {},
+      document: documentObj,
+      matchMedia: () => ({
+        matches: false,
+        addEventListener() {},
+        removeEventListener() {},
+        addListener() {},
+        removeListener() {},
+      }),
+      requestAnimationFrame: (cb: () => void) => {
+        cb();
+        return 1;
+      },
+      cancelAnimationFrame() {},
+      addEventListener() {},
+      removeEventListener() {},
+    };
+    documentObj.defaultView = windowObj;
+    setGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    setGlobal('window', windowObj);
+    setGlobal('document', documentObj);
+    setGlobal(
+      'ResizeObserver',
+      class ResizeObserver {
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+      },
+    );
+    setGlobal(
+      'MutationObserver',
+      class MutationObserver {
+        observe() {}
+        disconnect() {}
+      },
+    );
+
+    const unreadItems: readonly ActivityFeedItem[] = [
+      {
+        id: 'u1',
+        title: '未读动态一',
+        summary: '第一条摘要',
+        timestamp: '2026-12-21T08:00:00Z',
+        read: false,
+        route: '/orders/u1',
+      },
+      {
+        id: 'u2',
+        title: '未读动态二',
+        summary: '第二条摘要',
+        timestamp: '2026-12-21T09:00:00Z',
+        read: false,
+        route: '/orders/u2',
+      },
+    ];
+    const navigated: string[] = [];
+
+    let root: Root | null = null;
+    try {
+      root = createRoot(container as unknown as Element);
+      act(() => {
+        root!.render(
+          React.createElement(AppActivitiesPage, {
+            locale: 'zh',
+            items: unreadItems,
+            onNavigate: (target) => navigated.push(target),
+          }),
+        );
+      });
+
+      // Enable unread-only filter
+      const unreadToggle = findByTestId(container, 'app-activities-page-unread-filter');
+      assert.ok(unreadToggle, 'Expected unread-only toggle button');
+      act(() => {
+        (findReactProps(unreadToggle)?.onClick as (() => void) | undefined)?.();
+      });
+
+      // Click second unread item: must mark u2 read AND retain u2 in detail pane (not snap back to u1!)
+      const item2Btn = findByTestId(container, 'app-activities-page-item-u2');
+      assert.ok(item2Btn, 'Expected second unread row u2');
+      act(() => {
+        (findReactProps(item2Btn)?.onClick as (() => void) | undefined)?.();
+      });
+
+      const detailPane = findByTestId(container, 'app-activities-page-detail');
+      assert.ok(detailPane, 'Detail pane must stay visible after clicking unread item in unreadOnly mode');
+      assert.match(collectText(detailPane), /未读动态二/, 'Detail pane must display clicked unread item u2 without snapping back to u1');
+
+      const deepLinkBtn = findByTestId(container, 'app-activities-page-deep-link-btn');
+      assert.ok(deepLinkBtn, 'Deep-link button must remain clickable for retained item u2');
+      act(() => {
+        (findReactProps(deepLinkBtn)?.onClick as (() => void) | undefined)?.();
+      });
+      assert.deepEqual(navigated, ['/orders/u2']);
+
+      // Keyboard navigation (Home / End / ArrowUp / ArrowDown) works cleanly inside listbox
+      const listbox = findByTestId(container, 'app-activities-page-list');
+      assert.ok(listbox, 'Expected listbox element');
+      act(() => {
+        (
+          findReactProps(listbox)?.onKeyDown as
+            | ((ev: { key: string; preventDefault: () => void }) => void)
+            | undefined
+        )?.({ key: 'Home', preventDefault() {} });
+      });
+      const detailAfterHome = findByTestId(container, 'app-activities-page-detail');
+      assert.ok(detailAfterHome);
+      assert.match(collectText(detailAfterHome), /未读动态一/);
+    } finally {
+      if (root) {
+        act(() => {
+          root!.unmount();
+        });
+      }
+      for (const [k, prev] of savedGlobals.entries()) {
+        if (prev === undefined) delete g[k];
+        else g[k] = prev;
+      }
+    }
   });
 });

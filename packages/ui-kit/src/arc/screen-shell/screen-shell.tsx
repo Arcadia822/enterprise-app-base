@@ -339,6 +339,11 @@ export function useScreenShell(): ScreenShellContextValue {
   return value;
 }
 
+/** Optional variant returning null when rendered outside <ScreenShell> (e.g. standalone footer tests). */
+export function useOptionalScreenShell(): ScreenShellContextValue | null {
+  return useContext(ShellContext);
+}
+
 /* ------------------------------------------------------------------------------------------------
  * Small exported parts
  * ---------------------------------------------------------------------------------------------- */

@@ -503,8 +503,9 @@ function DefaultAppShellFrame({
   const brandMarkSeed = resolveBrandName(plugin.brand.name, plugin.brand.defaultLocale);
   const privacyMaskEnabled = shell?.features?.privacyMask === true;
   const effectivePrivacyMask = privacyMaskEnabled ? Boolean(runtime.privacyMask) : false;
+  const hasNavPermissions = plugin.navigation.items.some((item) => item.id === 'permissions');
   const permissionsEntryEnabled =
-    !permissionsLoading && shell?.features?.permissions !== false && isAdmin;
+    !hasNavPermissions && !permissionsLoading && shell?.features?.permissions !== false && isAdmin;
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -582,7 +583,6 @@ function DefaultAppShellFrame({
     [isZh, visibleFavorites],
   );
 
-  const hasNavPermissions = plugin.navigation.items.some((item) => item.id === 'permissions');
   const pageTitle = hideFavoriteAction
     ? brandName
     : routeId === 'permissions' && !hasNavPermissions
