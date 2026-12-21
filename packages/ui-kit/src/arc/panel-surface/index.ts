@@ -4,6 +4,7 @@ export {
   DashboardPanel,
   PanelSurface,
   type DashboardPanelProps,
+  type PanelSurfaceElementMap,
   type PanelSurfacePadding,
   type PanelSurfaceProps,
   type PanelSurfaceTag,

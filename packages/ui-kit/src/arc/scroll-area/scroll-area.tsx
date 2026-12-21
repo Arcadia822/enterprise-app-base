@@ -85,12 +85,25 @@ export const ScrollArea = React.forwardRef<HTMLDivElement, ScrollAreaProps>(func
   const isScrollableY = (axis === "vertical" || axis === "both") && overflowState.y;
   const isScrollableX = (axis === "horizontal" || axis === "both") && overflowState.x;
   const isScrollable = isScrollableY || isScrollableX;
-  const isScrollActive = activeAxes.y || activeAxes.x;
+  const isScrollActive =
+    ((axis === "vertical" || axis === "both") && activeAxes.y) ||
+    ((axis === "horizontal" || axis === "both") && activeAxes.x);
+
+  const restAttrs = rest as Record<string, unknown>;
+  const explicitPanelAttr = restAttrs["data-bi-panel"];
+  const resolvedPanelAttr =
+    explicitPanelAttr !== undefined
+      ? (explicitPanelAttr as string | undefined)
+      : surface === "panel"
+        ? "true"
+        : undefined;
+  const isPanelSurface = surface === "panel" && resolvedPanelAttr !== "false";
 
   return (
     <div
+      {...rest}
       ref={forwardedRef}
-      className={[styles.root, surface === "panel" ? "bi-panel-surface" : undefined, className]
+      className={[styles.root, isPanelSurface ? "bi-panel-surface" : undefined, className]
         .filter(Boolean)
         .join(" ")}
       data-scroll-area=""
@@ -100,8 +113,7 @@ export const ScrollArea = React.forwardRef<HTMLDivElement, ScrollAreaProps>(func
       data-scrollable-y={isScrollableY ? "true" : "false"}
       data-scrollable-x={isScrollableX ? "true" : "false"}
       data-scroll-focus={isScrollActive ? "true" : undefined}
-      data-bi-panel={surface === "panel" ? "true" : undefined}
-      {...rest}
+      data-bi-panel={resolvedPanelAttr}
     >
       <div
         ref={internalViewportRef}

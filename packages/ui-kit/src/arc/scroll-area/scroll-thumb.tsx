@@ -261,6 +261,7 @@ export function ScrollThumb({
     return (
       <>
         <SingleAxisThumb
+          key="vertical"
           scroller={scroller}
           axis="vertical"
           className={className}
@@ -268,6 +269,7 @@ export function ScrollThumb({
           onActivityChange={onActivityChange}
         />
         <SingleAxisThumb
+          key="horizontal"
           scroller={scroller}
           axis="horizontal"
           className={className}
@@ -279,6 +281,7 @@ export function ScrollThumb({
   }
   return (
     <SingleAxisThumb
+      key={axis}
       scroller={scroller}
       axis={axis}
       className={className}

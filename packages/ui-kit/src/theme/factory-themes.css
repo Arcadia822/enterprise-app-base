@@ -2316,6 +2316,12 @@
   --border-subtle: color-mix(in oklab, var(--foreground) 11%, var(--panel));
   --border-strong: color-mix(in oklab, var(--foreground) 29%, var(--panel));
   --surface-border: var(--border);
+  --panel-hover-border: color-mix(in oklab, var(--accent) 36%, var(--border-strong));
+  --panel-hover-ring: color-mix(in oklab, var(--accent) 16%, transparent);
+  --panel-hover-shadow: 0 0 0 1px var(--panel-hover-ring), var(--shadow-raised);
+  --panel-scroll-hover-border: color-mix(in oklab, var(--accent) 52%, var(--border-strong));
+  --panel-scroll-hover-ring: color-mix(in oklab, var(--accent) 24%, transparent);
+  --panel-scroll-hover-shadow: 0 0 0 2px var(--panel-scroll-hover-ring), var(--shadow-raised);
 
   /* Rich high-contrast semantic tones tuned specifically for dark card surfaces */
   --tone-teal: oklch(0.8 0.145 180);

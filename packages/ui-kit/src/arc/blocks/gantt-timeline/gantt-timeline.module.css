@@ -373,7 +373,7 @@
 
 /* Popovers portal to the body, outside the shell's variables, so these use global tokens only. */
 .picker.picker, .ownerPop.ownerPop { min-width: 0; max-width: calc(100vw - 24px); border-radius: calc(var(--radius-control) - 2px); padding: 4px; font-family: var(--font-body); font-size: var(--text-sm); letter-spacing: var(--tracking-body); line-height: var(--leading-body); }
-.pickerList { max-height: 320px; overflow-y: auto; outline: none; scrollbar-width: none; }
+.pickerList { max-height: 320px; overflow-y: auto; overscroll-behavior: contain; outline: none; scrollbar-width: none; }
 .pickerList::-webkit-scrollbar { display: none; }
 .pickerOption { display: flex; min-height: 32px; align-items: center; gap: 8px; border-radius: calc(var(--radius-control) - 6px); padding: 0 8px; color: var(--foreground); cursor: pointer; }
 .pickerOption[data-active] { background: var(--surface-muted); }
