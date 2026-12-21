@@ -339,12 +339,13 @@ describe('BASE-PANEL-HOVER-SCROLL: Scroll chaining & unified Base dashboard pane
     const optOutPanelScrollHtml = renderToStaticMarkup(
       React.createElement(
         ScrollArea,
-        { axis: 'vertical', surface: 'panel', 'data-bi-panel': 'false' } as React.ComponentProps<
+        { axis: 'vertical', surface: 'panel', 'data-bi-panel': false } as unknown as React.ComponentProps<
           typeof ScrollArea
         >,
         React.createElement('div', null, 'Opt-out panel scroll'),
       ),
     );
+    assert.match(optOutPanelScrollHtml, /data-scroll-surface="panel"/);
     assert.match(optOutPanelScrollHtml, /data-bi-panel="false"/);
     assert.doesNotMatch(optOutPanelScrollHtml, /bi-panel-surface/);
   });
@@ -368,12 +369,13 @@ describe('BASE-PANEL-HOVER-SCROLL: Scroll chaining & unified Base dashboard pane
     const noneIdx = css.indexOf('.root[data-overscroll="none"] > .viewport');
     assert.ok(horizIdx > 0 && containIdx > horizIdx && noneIdx > containIdx);
 
-    // Overlay defense-in-depth rules include alertdialog and floating-layer
+    // Overlay defense-in-depth rules include alertdialog and both arc/generic floating-layer attrs
     for (const overlaySelector of [
       ':global([role="dialog"])',
       ':global([role="alertdialog"])',
       ':global([aria-modal="true"])',
       ':global([data-radix-popper-content-wrapper])',
+      ':global([data-arc-floating-layer="true"])',
       ':global([data-floating-layer="true"])',
       ':global([data-sheet])',
       ':global([data-overlay-scroll-trap="true"])',
@@ -582,6 +584,7 @@ describe('BASE-PANEL-HOVER-SCROLL: Scroll chaining & unified Base dashboard pane
     for (const token of [
       '--panel-hover-border',
       '--panel-hover-ring',
+      '--panel-hover-elevation',
       '--panel-hover-shadow',
       '--panel-scroll-hover-border',
       '--panel-scroll-hover-ring',
@@ -590,6 +593,17 @@ describe('BASE-PANEL-HOVER-SCROLL: Scroll chaining & unified Base dashboard pane
     ]) {
       assert.ok(foundationCss.includes(`${token}:`), `foundation.css must define ${token}`);
     }
+
+    // Hover & focus rules evaluate var(--panel-hover-ring) / var(--panel-scroll-hover-ring) directly
+    // so semantic [data-tone] and per-panel ring overrides take effect on box-shadow
+    assert.ok(
+      foundationCss.includes('box-shadow: 0 0 0 1px var(--panel-hover-ring), var(--panel-hover-elevation);'),
+    );
+    assert.ok(
+      foundationCss.includes(
+        'box-shadow: 0 0 0 2px var(--panel-scroll-hover-ring), var(--panel-hover-elevation);',
+      ),
+    );
 
     // Opt-out :not([data-bi-panel="false"]) sits OUTSIDE :is(...) so [data-surface="card"][data-bi-panel="false"] opts out cleanly
     const canonicalSelector =
@@ -613,6 +627,10 @@ describe('BASE-PANEL-HOVER-SCROLL: Scroll chaining & unified Base dashboard pane
     assert.match(
       factoryThemesCss,
       /:root\[data-palette="midnight"\]:not\(\[data-theme="light"\]\)\s*\{[^}]*--panel-hover-border:/,
+    );
+    assert.ok(
+      factoryThemesCss.includes(':root[data-palette="midnight"]:not([data-theme="light"])[data-contrast="high"]'),
+      'factory-themes.css must preserve high-contrast panel tokens for standalone midnight palette',
     );
     assert.match(foundationCss, /:root\[data-contrast="high"\]\s*\{[^}]*--panel-hover-border:/);
     assert.match(factoryThemesCss, /:root\[data-theme="light"\]\[data-contrast="high"\][^{]*\{[^}]*--panel-hover-border:/);
@@ -709,5 +727,57 @@ describe('BASE-PANEL-HOVER-SCROLL: Scroll chaining & unified Base dashboard pane
     });
     assert.equal(scrollRoot.getAttribute('data-scrollable'), 'false');
     assert.equal(scrollRoot.getAttribute('data-scrollable-y'), 'false');
+
+    // Dual-axis (axis="both") with ONLY vertical overflow: scrolling must not set active state on non-overflowing
+    // horizontal axis, and shrinking vertical overflow must immediately clear data-scroll-focus & thumb data-visible.
+    viewportEl.clientHeight = 160;
+    viewportEl.scrollHeight = 420;
+    viewportEl.clientWidth = 300;
+    viewportEl.scrollWidth = 300;
+    act(() => {
+      root.render(
+        React.createElement(
+          ScrollArea,
+          { axis: 'both', viewportRef: captureViewport },
+          React.createElement('div', null, 'Dual-axis content'),
+        ),
+      );
+      harness.triggerResize();
+    });
+    assert.equal(scrollRoot.getAttribute('data-scrollable-y'), 'true');
+    assert.equal(scrollRoot.getAttribute('data-scrollable-x'), 'false');
+
+    viewportEl.scrollTop = 40;
+    act(() => {
+      viewportEl.dispatchSimpleEvent('scroll');
+    });
+    assert.equal(scrollRoot.getAttribute('data-scroll-focus'), 'true');
+
+    // Shrink vertical content -> data-scroll-focus clears immediately (not kept alive by horizontal listener)
+    viewportEl.scrollHeight = 160;
+    act(() => {
+      harness.triggerResize();
+    });
+    assert.equal(scrollRoot.getAttribute('data-scrollable'), 'false');
+    assert.equal(
+      scrollRoot.getAttribute('data-scroll-focus'),
+      null,
+      'Non-overflowing horizontal thumb must not keep data-scroll-focus alive when vertical shrinks',
+    );
+
+    // Regrow vertical content -> remounted thumb starts hidden (data-visible is not stale from prior scroll)
+    viewportEl.scrollHeight = 420;
+    act(() => {
+      harness.triggerResize();
+    });
+    const thumbEl = scrollRoot.children.find(
+      (child) => child instanceof FakeDomElement && child.hasAttribute('data-scroll-thumb'),
+    ) as FakeDomElement | undefined;
+    assert.ok(thumbEl, 'Vertical scroll thumb must remount when content regrows');
+    assert.equal(
+      thumbEl.getAttribute('data-visible'),
+      null,
+      'Remounted thumb after shrink->regrow must not retain stale data-visible="true"',
+    );
   });
 });

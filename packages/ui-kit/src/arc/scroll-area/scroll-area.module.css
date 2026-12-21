@@ -12,7 +12,7 @@
   flex: 1 1 auto;
 }
 
-.root[data-bi-panel="true"] {
+.root[data-scroll-surface="panel"] {
   border: 1px solid var(--border);
   border-radius: var(--radius-panel);
   background: var(--surface);
@@ -52,6 +52,7 @@
 :global([role="alertdialog"]) .root:not([data-overscroll="none"]) > .viewport,
 :global([aria-modal="true"]) .root:not([data-overscroll="none"]) > .viewport,
 :global([data-radix-popper-content-wrapper]) .root:not([data-overscroll="none"]) > .viewport,
+:global([data-arc-floating-layer="true"]) .root:not([data-overscroll="none"]) > .viewport,
 :global([data-floating-layer="true"]) .root:not([data-overscroll="none"]) > .viewport,
 :global([data-sheet]) .root:not([data-overscroll="none"]) > .viewport,
 :global([data-overlay-scroll-trap="true"]) .root:not([data-overscroll="none"]) > .viewport {

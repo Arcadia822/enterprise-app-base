@@ -93,7 +93,7 @@ export const ScrollArea = React.forwardRef<HTMLDivElement, ScrollAreaProps>(func
   const explicitPanelAttr = restAttrs["data-bi-panel"];
   const resolvedPanelAttr =
     explicitPanelAttr !== undefined
-      ? (explicitPanelAttr as string | undefined)
+      ? String(explicitPanelAttr)
       : surface === "panel"
         ? "true"
         : undefined;
@@ -107,6 +107,7 @@ export const ScrollArea = React.forwardRef<HTMLDivElement, ScrollAreaProps>(func
         .filter(Boolean)
         .join(" ")}
       data-scroll-area=""
+      data-scroll-surface={surface}
       data-axis={axis}
       data-overscroll={overscroll}
       data-scrollable={isScrollable ? "true" : "false"}

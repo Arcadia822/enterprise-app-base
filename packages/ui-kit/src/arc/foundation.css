@@ -61,10 +61,11 @@
   /* Unified dashboard panel hover & active-scroll emphasis tokens (zero layout shift). */
   --panel-hover-border: color-mix(in oklab, var(--accent) 30%, var(--border-strong));
   --panel-hover-ring: color-mix(in oklab, var(--accent) 11%, transparent);
-  --panel-hover-shadow: 0 0 0 1px var(--panel-hover-ring), var(--shadow-raised);
+  --panel-hover-elevation: var(--shadow-raised);
+  --panel-hover-shadow: 0 0 0 1px var(--panel-hover-ring), var(--panel-hover-elevation);
   --panel-scroll-hover-border: color-mix(in oklab, var(--accent) 44%, var(--border-strong));
   --panel-scroll-hover-ring: color-mix(in oklab, var(--accent) 18%, transparent);
-  --panel-scroll-hover-shadow: 0 0 0 2px var(--panel-scroll-hover-ring), var(--shadow-raised);
+  --panel-scroll-hover-shadow: 0 0 0 2px var(--panel-scroll-hover-ring), var(--panel-hover-elevation);
   --panel-transition:
     border-color var(--duration-fast) var(--ease-standard),
     box-shadow var(--duration-fast) var(--ease-standard),
@@ -173,10 +174,11 @@
   --shadow-floating: 0 18px 48px -6px oklch(0% 0 0 / .58), 0 4px 14px oklch(0% 0 0 / .36);
   --panel-hover-border: color-mix(in oklab, var(--accent) 36%, var(--border-strong));
   --panel-hover-ring: color-mix(in oklab, var(--accent) 16%, transparent);
-  --panel-hover-shadow: 0 0 0 1px var(--panel-hover-ring), var(--shadow-raised);
+  --panel-hover-elevation: var(--shadow-raised);
+  --panel-hover-shadow: 0 0 0 1px var(--panel-hover-ring), var(--panel-hover-elevation);
   --panel-scroll-hover-border: color-mix(in oklab, var(--accent) 52%, var(--border-strong));
   --panel-scroll-hover-ring: color-mix(in oklab, var(--accent) 24%, transparent);
-  --panel-scroll-hover-shadow: 0 0 0 2px var(--panel-scroll-hover-ring), var(--shadow-raised);
+  --panel-scroll-hover-shadow: 0 0 0 2px var(--panel-scroll-hover-ring), var(--panel-hover-elevation);
   --scrim: oklch(5% 0 0 / 68%);
   --arc-gradient-from: oklch(38% .05 300);
   --arc-gradient-to: oklch(40% .045 60);
@@ -255,7 +257,7 @@
 @media (hover: hover) and (pointer: fine) {
   :is([data-bi-panel], .bi-panel-surface, [data-surface="card"]):not([data-bi-panel="false"]):hover {
     border-color: var(--panel-hover-border);
-    box-shadow: var(--panel-hover-shadow);
+    box-shadow: 0 0 0 1px var(--panel-hover-ring), var(--panel-hover-elevation);
   }
 
   /* Clearer emphasis when hovering a panel that contains active scroll overflow so the user
@@ -265,7 +267,7 @@
       :has([data-scroll-area][data-scrollable="true"])
     ):hover {
     border-color: var(--panel-scroll-hover-border);
-    box-shadow: var(--panel-scroll-hover-shadow);
+    box-shadow: 0 0 0 2px var(--panel-scroll-hover-ring), var(--panel-hover-elevation);
   }
 }
 
@@ -276,7 +278,7 @@
     :has(:focus-visible)
   ) {
   border-color: var(--panel-hover-border);
-  box-shadow: var(--panel-hover-shadow);
+  box-shadow: 0 0 0 1px var(--panel-hover-ring), var(--panel-hover-elevation);
 }
 
 :is([data-bi-panel], .bi-panel-surface, [data-surface="card"]):not([data-bi-panel="false"]):is(
@@ -284,7 +286,7 @@
     :has([data-scroll-area][data-scrollable="true"])
   ):is(:focus-visible, :has(:focus-visible)) {
   border-color: var(--panel-scroll-hover-border);
-  box-shadow: var(--panel-scroll-hover-shadow);
+  box-shadow: 0 0 0 2px var(--panel-scroll-hover-ring), var(--panel-hover-elevation);
 }
 
 /* Prevent double hover/focus chrome when an auto-nested panel primitive (e.g. SortableDataTable)
@@ -312,6 +314,7 @@
 :root[data-contrast="high"] {
   --panel-hover-border: var(--foreground);
   --panel-hover-ring: var(--foreground);
+  --panel-hover-elevation: 0 0 0 0 transparent;
   --panel-hover-shadow: 0 0 0 1px var(--foreground);
   --panel-scroll-hover-border: var(--foreground);
   --panel-scroll-hover-ring: var(--foreground);

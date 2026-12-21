@@ -68,6 +68,8 @@ function PanelSurfaceInner<T extends PanelSurfaceTag = "section">(
   );
 }
 
+PanelSurfaceInner.displayName = "PanelSurface";
+
 export const PanelSurface = React.forwardRef(PanelSurfaceInner) as <
   T extends PanelSurfaceTag = "section",
 >(

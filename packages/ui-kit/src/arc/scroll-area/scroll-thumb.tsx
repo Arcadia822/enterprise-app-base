@@ -74,12 +74,17 @@ function SingleAxisThumb({
     if (lastOverflowRef.current !== nextOverflowing) {
       lastOverflowRef.current = nextOverflowing;
       onOverflowChangeRef.current?.(axis, nextOverflowing);
-      if (!nextOverflowing) {
-        notifyActive(false);
-      }
+    }
+    if (!nextOverflowing) {
+      clearTimeout(idleTimer.current);
+      dragRef.current = null;
+      setDragging(false);
+      setVisible(false);
+      notifyActive(false);
+      return;
     }
     const marker = thumbRef.current;
-    if (!marker || !nextOverflowing || viewportSize <= EDGE_INSET_PX * 2) return;
+    if (!marker || viewportSize <= EDGE_INSET_PX * 2) return;
     const trackLength = viewportSize - EDGE_INSET_PX * 2;
     const length = Math.min(
       trackLength,
@@ -124,6 +129,7 @@ function SingleAxisThumb({
 
     const onScroll = () => {
       paint();
+      if (!lastOverflowRef.current) return;
       setVisible(true);
       notifyActive(true);
       hideLater();
@@ -257,9 +263,9 @@ export function ScrollThumb({
   onOverflowChange,
   onActivityChange,
 }: ScrollThumbProps) {
-  if (axis === "both") {
-    return (
-      <>
+  return (
+    <>
+      {axis !== "horizontal" ? (
         <SingleAxisThumb
           key="vertical"
           scroller={scroller}
@@ -268,6 +274,8 @@ export function ScrollThumb({
           onOverflowChange={onOverflowChange}
           onActivityChange={onActivityChange}
         />
+      ) : null}
+      {axis !== "vertical" ? (
         <SingleAxisThumb
           key="horizontal"
           scroller={scroller}
@@ -276,18 +284,8 @@ export function ScrollThumb({
           onOverflowChange={onOverflowChange}
           onActivityChange={onActivityChange}
         />
-      </>
-    );
-  }
-  return (
-    <SingleAxisThumb
-      key={axis}
-      scroller={scroller}
-      axis={axis}
-      className={className}
-      onOverflowChange={onOverflowChange}
-      onActivityChange={onActivityChange}
-    />
+      ) : null}
+    </>
   );
 }
 
