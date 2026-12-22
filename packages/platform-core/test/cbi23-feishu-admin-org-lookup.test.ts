@@ -602,6 +602,8 @@ describe('@local-bi/platform-core CBI-23 Feishu Admin Emails & Org-Tree Reverse 
         },
       });
 
+      // Prewarm the org-tree cache: login hydrates from a warm cache but never crawls it.
+      await provider.getOrgTreeMemberIndex!();
       const session = await provider.exchangeAuthCodeForSession!(
         'code_hyd',
         'http://localhost:3000/api/auth/feishu/callback',
@@ -987,10 +989,15 @@ describe('@local-bi/platform-core CBI-23 Feishu Admin Emails & Org-Tree Reverse 
       'code_401',
       'http://localhost:3000/api/auth/feishu/callback',
     );
+    // Contact v3 401 degradation: login completes with base identity and does NOT crawl org tree.
+    assert.equal(session401.user.departmentId, 'dept_root');
+    assert.equal(session401.user.email, undefined);
+    assert.equal(orgTreeAuthHeader, null);
+    const index401 = await tokenRefreshProvider.getOrgTreeMemberIndex!();
     assert.equal(tokenCounter, 2);
     assert.equal(orgTreeAuthHeader, 'Bearer t_fresh_2');
-    assert.equal(session401.user.departmentId, 'feishu_dept:od_tree_ok');
-    assert.equal(session401.user.email, '401@example.com');
+    assert.equal(index401.get('ou_401_tree')?.primaryDeptId, 'feishu_dept:od_tree_ok');
+    assert.equal(index401.get('ou_401_tree')?.email, '401@example.com');
 
     let buildSeq = 0;
     let releaseBuildA!: () => void;

@@ -332,6 +332,7 @@ describe('@local-bi/platform-core Feishu Real Profile Sync (CBI-18)', () => {
       appId: 'cli_deg_401',
       appSecret: 'sec_deg_401',
       redirectUri: 'http://localhost:3000/api/auth/feishu/callback',
+      orgTreeBackgroundPrewarm: false,
       fetchImpl: async (input) => {
         const parsed = new URL(typeof input === 'string' ? input : input.toString());
         if (parsed.pathname === '/open-apis/authen/v2/oauth/token') {
@@ -376,13 +377,15 @@ describe('@local-bi/platform-core Feishu Real Profile Sync (CBI-18)', () => {
       'http://localhost:3000/api/auth/feishu/callback',
     );
     assert.equal(first401.departmentId, 'dept_root');
-    assert.equal(tenantFetchCount, 2);
+    // 401 clears the cached tenant token, but login no longer crawls the org tree synchronously.
+    assert.equal(tenantFetchCount, 1);
 
     const secondRecovered = await clearCacheProvider.exchangeAuthCode!(
       'c2',
       'http://localhost:3000/api/auth/feishu/callback',
     );
     assert.equal(tenantFetchCount, 2);
+    assert.equal(userLookupAttempt, 2);
     assert.equal(secondRecovered.departmentId, 'feishu_dept:od_recovered');
     assert.equal(secondRecovered.departmentName, undefined);
     assert.deepEqual(secondRecovered.ancestorDeptIds, ['dept_root', 'feishu_dept:od_recovered']);

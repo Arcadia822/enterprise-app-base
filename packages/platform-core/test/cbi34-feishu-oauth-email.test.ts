@@ -180,6 +180,7 @@ describe('@local-bi/platform-core CBI-34 Feishu OAuth Scope & Email Extraction',
       readonly userInfo: Record<string, unknown>;
       readonly contactUser: Record<string, unknown>;
       readonly orgTreeMember?: Record<string, unknown>;
+      readonly warmOrgTree?: boolean;
       readonly expectedEmail: string;
     }[] = [
       {
@@ -264,6 +265,7 @@ describe('@local-bi/platform-core CBI-34 Feishu OAuth Scope & Email Extraction',
           email: 'tree.personal@example.com',
           enterprise_email: 'tree.ent@corp.example',
         },
+        warmOrgTree: true,
         expectedEmail: 'tree.personal@example.com',
       },
     ];
@@ -287,7 +289,7 @@ describe('@local-bi/platform-core CBI-34 Feishu OAuth Scope & Email Extraction',
         appSecret: config.feishu!.appSecret,
         redirectUri: config.feishu!.redirectUri,
         oauthScopes: config.feishu!.oauthScopes,
-        orgTreeCacheTtlMs: 0,
+        orgTreeCacheTtlMs: 60_000,
         fetchImpl: async (input) => {
           const parsed = new URL(typeof input === 'string' ? input : input.toString());
           if (parsed.pathname === '/open-apis/authen/v2/oauth/token') {
@@ -345,6 +347,10 @@ describe('@local-bi/platform-core CBI-34 Feishu OAuth Scope & Email Extraction',
         },
       });
 
+      if (scenario.warmOrgTree) {
+        // Login only reads a warm org-tree cache (O(1)); it never triggers a crawl itself.
+        await provider.getOrgTreeMemberIndex!();
+      }
       const directExchange = await provider.exchangeAuthCodeForSession!(
         'code_direct',
         'http://localhost:3000/api/auth/feishu/callback',

@@ -43,6 +43,10 @@ import {
   type ClientAuthProviderHook,
   type ClientSilentAuthContext,
 } from './auth/client-auth-hooks.ts';
+import {
+  clearAuthRedirectPending,
+  markAuthRedirectPending,
+} from './auth/auth-pending-redirect.ts';
 import { DomainPluginProvider } from './domain-context.tsx';
 import { createDomainStorage } from './storage.ts';
 
@@ -392,6 +396,32 @@ function formatNotice(
           code: 'login_not_allowed',
         };
       }
+      if (
+        lower === 'login_incomplete' ||
+        lower === 'callback_replayed' ||
+        lower === 'invalid_oauth_state'
+      ) {
+        return {
+          kind: 'auth_error',
+          tone: 'warning',
+          text:
+            locale === 'zh'
+              ? '登录请求已失效或已完成。如已登录请直接进入工作台，否则请重新点击登录。'
+              : 'This sign-in request expired or was already completed. If you are signed in, open the workspace; otherwise please sign in again.',
+          code: 'login_incomplete',
+        };
+      }
+      if (lower === 'sso_unavailable') {
+        return {
+          kind: 'auth_error',
+          tone: 'warning',
+          text:
+            locale === 'zh'
+              ? '登录服务暂时不可用，请稍后重试。'
+              : 'Sign-in service is temporarily unavailable. Please try again shortly.',
+          code: 'sso_unavailable',
+        };
+      }
       for (const hook of hooks) {
         const formatted = hook.formatNotice?.(notice.code, locale);
         if (formatted) {
@@ -682,6 +712,7 @@ export function BiShellApp({ plugin, auth }: BiShellAppProps) {
         storage.remove(REMEMBERED_ACCOUNT_STORAGE_KEY);
       }
       if (mountedRef.current) {
+        clearAuthRedirectPending();
         authPhaseRef.current = 'unauthenticated';
         setCurrentUser(null);
         setCurrentSession(null);
@@ -702,6 +733,7 @@ export function BiShellApp({ plugin, auth }: BiShellAppProps) {
       if (isCancelled?.()) {
         return;
       }
+      clearAuthRedirectPending();
       abortActiveSession('Login not allowed');
       storage.remove(REMEMBERED_ACCOUNT_STORAGE_KEY);
       if (mountedRef.current) {
@@ -735,6 +767,7 @@ export function BiShellApp({ plugin, auth }: BiShellAppProps) {
     sessionAbortControllerRef.current = new AbortController();
     protectedDataBlockedRef.current = false;
     purgeBroadcastedRef.current = false;
+    clearAuthRedirectPending();
     authPhaseRef.current = 'authenticated';
     setCurrentUser(data.user);
     setCurrentSession(data.session);
@@ -787,6 +820,7 @@ export function BiShellApp({ plugin, auth }: BiShellAppProps) {
     ): Promise<boolean> => {
       setLoadingProviders(false);
       setProvidersLoadFailed(false);
+      clearAuthRedirectPending();
 
       if (sessionOutcome.accessToken) {
         singleFlightRefresherRef.current?.refresher.reset();
@@ -959,6 +993,7 @@ export function BiShellApp({ plugin, auth }: BiShellAppProps) {
     }
 
     if (!isStale()) {
+      clearAuthRedirectPending();
       abortActiveSession('Session unauthenticated');
       authPhaseRef.current = 'unauthenticated';
       setCurrentUser(null);
@@ -1351,6 +1386,9 @@ export function BiShellApp({ plugin, auth }: BiShellAppProps) {
     (opts?: BiShellLoginOptions) => {
       const provider =
         opts?.provider ?? providers?.activeProvider ?? currentSession?.providerId ?? 'oidc';
+      if (provider !== 'mock') {
+        markAuthRedirectPending();
+      }
       for (const hook of resolveActiveClientAuthHooks()) {
         if (hook.providerId === provider) {
           hook.onBeforeManualLogin?.();
@@ -1390,6 +1428,7 @@ export function BiShellApp({ plugin, auth }: BiShellAppProps) {
     }
     setSigningOut(true);
     const tokenToRevoke = accessTokenRef.current;
+    clearAuthRedirectPending();
     abortActiveSession('Session signed out');
     if (mountedRef.current) {
       authPhaseRef.current = 'unauthenticated';

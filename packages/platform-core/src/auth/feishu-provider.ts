@@ -24,6 +24,12 @@ const DEFAULT_UPSTREAM_EXPIRES_IN_SEC = 7200;
 const DEFAULT_TENANT_TOKEN_RENEWAL_SKEW_MS = 120_000;
 const DEFAULT_ORG_TREE_CACHE_TTL_MS = 15 * 60 * 1000;
 const DEFAULT_ORG_TREE_CONCURRENCY = 6;
+const DEFAULT_HTTP_TIMEOUT_MS = 6_000;
+const DEFAULT_CONTACT_ENRICHMENT_TIMEOUT_MS = 3_000;
+const DEFAULT_DEPARTMENT_CACHE_TTL_MS = 5 * 60 * 1000;
+const ORG_TREE_PREWARM_MIN_INTERVAL_MS = 60_000;
+const ORG_TREE_PREWARM_DEFER_MS = 25;
+const MAX_DEPARTMENT_CACHE_ENTRIES = 2000;
 const CONTACT_PAGE_SIZE = 50;
 const MAX_PAGINATION_PAGES = 1000;
 const MAX_DEPT_CHAIN_DEPTH = 16;
@@ -72,6 +78,10 @@ export interface FeishuProviderConfig {
   readonly tokenRenewalSkewMs?: number;
   readonly orgTreeCacheTtlMs?: number;
   readonly orgTreeConcurrency?: number;
+  readonly httpTimeoutMs?: number;
+  readonly contactEnrichmentTimeoutMs?: number;
+  readonly departmentCacheTtlMs?: number;
+  readonly orgTreeBackgroundPrewarm?: boolean;
   readonly personEmailFallbackMap?: Readonly<Record<string, string>>;
   readonly isSynthetic?: boolean;
   readonly nowMs?: () => number;
@@ -573,9 +583,85 @@ export function createFeishuIdentityProvider(config: FeishuProviderConfig): Feis
     typeof config.orgTreeConcurrency === 'number' && Number.isFinite(config.orgTreeConcurrency)
       ? Math.max(1, Math.trunc(config.orgTreeConcurrency))
       : DEFAULT_ORG_TREE_CONCURRENCY;
+  const httpTimeoutMs =
+    typeof config.httpTimeoutMs === 'number' &&
+    Number.isFinite(config.httpTimeoutMs) &&
+    config.httpTimeoutMs > 0
+      ? Math.trunc(config.httpTimeoutMs)
+      : DEFAULT_HTTP_TIMEOUT_MS;
+  const contactEnrichmentTimeoutMs =
+    typeof config.contactEnrichmentTimeoutMs === 'number' &&
+    Number.isFinite(config.contactEnrichmentTimeoutMs) &&
+    config.contactEnrichmentTimeoutMs > 0
+      ? Math.trunc(config.contactEnrichmentTimeoutMs)
+      : DEFAULT_CONTACT_ENRICHMENT_TIMEOUT_MS;
+  const departmentCacheTtlMs =
+    typeof config.departmentCacheTtlMs === 'number' &&
+    Number.isFinite(config.departmentCacheTtlMs) &&
+    config.departmentCacheTtlMs >= 0
+      ? Math.trunc(config.departmentCacheTtlMs)
+      : DEFAULT_DEPARTMENT_CACHE_TTL_MS;
+  const orgTreeBackgroundPrewarm = config.orgTreeBackgroundPrewarm !== false;
   const syntheticStubMode = config.isSynthetic === true;
   const nowMs = config.nowMs ?? (() => Date.now());
   const inFlightRefreshes = new Map<string, Promise<UpstreamTokenRecord>>();
+
+  interface CachedDepartmentNode {
+    readonly item: FeishuDepartmentItem;
+    readonly expiresAtMs: number;
+  }
+  const departmentCache = new Map<string, CachedDepartmentNode>();
+  let lastOrgTreePrewarmAtMs = 0;
+
+  async function feishuFetch(
+    url: string,
+    init: RequestInit,
+    timeoutMs: number = httpTimeoutMs,
+    externalSignal?: AbortSignal,
+  ): Promise<Response> {
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const onExternalAbort = () => {
+      if (!controller.signal.aborted) {
+        controller.abort(externalSignal?.reason ?? new Error('Feishu request aborted'));
+      }
+    };
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        onExternalAbort();
+      } else {
+        externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+      }
+    }
+    if (!controller.signal.aborted) {
+      timer = setTimeout(() => {
+        if (!controller.signal.aborted) {
+          controller.abort(new Error('Feishu request timed out'));
+        }
+      }, Math.max(1, timeoutMs));
+    }
+    try {
+      const abortPromise = new Promise<never>((_resolve, reject) => {
+        const rejectOnAbort = () => {
+          reject(controller.signal.reason ?? new Error('Feishu request aborted'));
+        };
+        if (controller.signal.aborted) {
+          rejectOnAbort();
+        } else {
+          controller.signal.addEventListener('abort', rejectOnAbort, { once: true });
+        }
+      });
+      return await Promise.race([
+        fetchImpl(url, { ...init, signal: controller.signal }),
+        abortPromise,
+      ]);
+    } finally {
+      clearTimeout(timer);
+      if (externalSignal) {
+        externalSignal.removeEventListener('abort', onExternalAbort);
+      }
+    }
+  }
   let cachedTenantToken: CachedTenantToken | null = null;
   let inFlightTenantToken: Promise<string> | null = null;
   let cachedAppToken: CachedTenantToken | null = null;
@@ -592,6 +678,27 @@ export function createFeishuIdentityProvider(config: FeishuProviderConfig): Feis
   let inFlightOrgTreeIndex: Promise<CachedOrgTreeIndex> | null = null;
   let inFlightSyncDepartments: Promise<readonly OrgDepartmentNode[]> | null = null;
   let orgTreeBuildGeneration = 0;
+
+  function scheduleOrgTreePrewarm(): void {
+    if (!orgTreeBackgroundPrewarm || orgTreeCacheTtlMs <= 0) {
+      return;
+    }
+    const currentMs = nowMs();
+    if (cachedOrgTreeIndex !== null && currentMs < cachedOrgTreeIndex.expiresAtMs) {
+      return;
+    }
+    if (inFlightOrgTreeIndex) {
+      return;
+    }
+    if (currentMs - lastOrgTreePrewarmAtMs < ORG_TREE_PREWARM_MIN_INTERVAL_MS) {
+      return;
+    }
+    lastOrgTreePrewarmAtMs = currentMs;
+    const timer = setTimeout(() => {
+      void getOrBuildOrgTreeIndex().catch(() => undefined);
+    }, ORG_TREE_PREWARM_DEFER_MS);
+    timer.unref?.();
+  }
 
   function isConfiguredAdmin(identity: {
     readonly externalSubjectId?: string;
@@ -646,13 +753,17 @@ export function createFeishuIdentityProvider(config: FeishuProviderConfig): Feis
       tokenBody.code_verifier = codeVerifier;
     }
 
-    const tokenResponse = await fetchImpl(`${openApiBaseUrl}/open-apis/authen/v2/oauth/token`, {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json; charset=utf-8',
+    const tokenResponse = await feishuFetch(
+      `${openApiBaseUrl}/open-apis/authen/v2/oauth/token`,
+      {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json; charset=utf-8',
+        },
+        body: JSON.stringify(tokenBody),
       },
-      body: JSON.stringify(tokenBody),
-    });
+      httpTimeoutMs,
+    );
 
     if (!tokenResponse.ok) {
       if (tokenResponse.status === 400 || tokenResponse.status === 401) {
@@ -675,17 +786,21 @@ export function createFeishuIdentityProvider(config: FeishuProviderConfig): Feis
     code: string,
   ): Promise<{ readonly accessToken: string; readonly refreshToken?: string; readonly expiresInSec: number }> {
     const attempt = async (appAccessToken: string) => {
-      const tokenResponse = await fetchImpl(`${openApiBaseUrl}/open-apis/authen/v1/oidc/access_token`, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json; charset=utf-8',
-          authorization: `Bearer ${appAccessToken}`,
+      const tokenResponse = await feishuFetch(
+        `${openApiBaseUrl}/open-apis/authen/v1/oidc/access_token`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json; charset=utf-8',
+            authorization: `Bearer ${appAccessToken}`,
+          },
+          body: JSON.stringify({
+            grant_type: 'authorization_code',
+            code,
+          }),
         },
-        body: JSON.stringify({
-          grant_type: 'authorization_code',
-          code,
-        }),
-      });
+        httpTimeoutMs,
+      );
       return tokenResponse;
     };
 
@@ -750,41 +865,76 @@ export function createFeishuIdentityProvider(config: FeishuProviderConfig): Feis
       throw new FeishuAuthCodeRejectedError('Feishu authorization code is required');
     }
 
+    const timing = options?.timing;
+    const recordStage = (stage: string, startedAtMs: number): void => {
+      if (!timing) {
+        return;
+      }
+      timing.record(stage, Math.max(0, nowMs() - startedAtMs));
+    };
+
     let parsedTokens: {
       readonly accessToken: string;
       readonly refreshToken?: string;
       readonly expiresInSec: number;
     };
-    if (options?.flow === 'requestAuthCode') {
-      parsedTokens = await exchangeTokenV1Oidc(code);
-    } else {
-      try {
-        parsedTokens = await exchangeTokenV2(code, redirectUri, codeVerifier);
-      } catch (v2Error) {
-        if (!options?.allowOidcFallback || !(v2Error instanceof FeishuAuthCodeRejectedError)) {
-          throw v2Error;
-        }
+    const tokenExchangeStartedAt = nowMs();
+    try {
+      if (options?.flow === 'requestAuthCode') {
         parsedTokens = await exchangeTokenV1Oidc(code);
+      } else {
+        try {
+          parsedTokens = await exchangeTokenV2(code, redirectUri, codeVerifier);
+        } catch (v2Error) {
+          if (!options?.allowOidcFallback || !(v2Error instanceof FeishuAuthCodeRejectedError)) {
+            throw v2Error;
+          }
+          parsedTokens = await exchangeTokenV1Oidc(code);
+        }
       }
+    } finally {
+      recordStage('feishu_token_exchange', tokenExchangeStartedAt);
     }
 
-    const userInfoResponse = await fetchImpl(`${openApiBaseUrl}/open-apis/authen/v1/user_info`, {
-      method: 'GET',
-      headers: {
-        authorization: `Bearer ${parsedTokens.accessToken}`,
-      },
-    });
+    // Prefetch the tenant token concurrently with user_info so best-effort Contact v3
+    // enrichment does not pay a second serial cold-token round trip.
+    const tenantTokenStartedAt = nowMs();
+    const tenantTokenPromise = getTenantAccessToken()
+      .then((token) => {
+        recordStage('feishu_tenant_token', tenantTokenStartedAt);
+        return token;
+      })
+      .catch(() => {
+        recordStage('feishu_tenant_token', tenantTokenStartedAt);
+        return undefined;
+      });
 
-    if (!userInfoResponse.ok) {
-      throw new Error(`Feishu user_info request failed with HTTP ${userInfoResponse.status}`);
+    const userInfoStartedAt = nowMs();
+    let profile: FeishuUserInfoApiResponse['data'];
+    try {
+      const userInfoResponse = await feishuFetch(
+        `${openApiBaseUrl}/open-apis/authen/v1/user_info`,
+        {
+          method: 'GET',
+          headers: {
+            authorization: `Bearer ${parsedTokens.accessToken}`,
+          },
+        },
+        httpTimeoutMs,
+      );
+
+      if (!userInfoResponse.ok) {
+        throw new Error(`Feishu user_info request failed with HTTP ${userInfoResponse.status}`);
+      }
+
+      const rawUserInfo = (await userInfoResponse.json()) as FeishuUserInfoApiResponse;
+      if (rawUserInfo.code !== undefined && rawUserInfo.code !== 0) {
+        throw new Error('Feishu user_info returned non-zero status');
+      }
+      profile = rawUserInfo.data;
+    } finally {
+      recordStage('feishu_user_info', userInfoStartedAt);
     }
-
-    const rawUserInfo = (await userInfoResponse.json()) as FeishuUserInfoApiResponse;
-    if (rawUserInfo.code !== undefined && rawUserInfo.code !== 0) {
-      throw new Error('Feishu user_info returned non-zero status');
-    }
-
-    const profile = rawUserInfo.data;
     const subjectId = selectFeishuSubjectId(profile, userIdType);
     if (!subjectId) {
       throw new Error('Feishu user_info missing subject identifier');
@@ -802,61 +952,87 @@ export function createFeishuIdentityProvider(config: FeishuProviderConfig): Feis
     let contactUserId: string | undefined;
     let contactEnterpriseEmail: string | undefined;
     let contactEmail: string | undefined;
-    let contactDeptRequestsMade = 0;
     let orgTreeEntry: FeishuOrgMemberIndexEntry | undefined;
 
+    const contactStartedAt = nowMs();
     try {
-      const tenantToken = await getTenantAccessToken();
-      const verifyUserIdType = resolveVerifyUserIdType(subjectId, userIdType);
-      const userUrl = new URL(
-        `${openApiBaseUrl}/open-apis/contact/v3/users/${encodeURIComponent(subjectId)}`,
-      );
-      userUrl.searchParams.set('user_id_type', verifyUserIdType);
-      userUrl.searchParams.set('department_id_type', 'open_department_id');
-
-      const userResp = await fetchContactJsonFaultTolerant<FeishuSingleUserApiResponse>(
-        `${userUrl.pathname}${userUrl.search}`,
-        tenantToken,
-      );
-      const contactUser = userResp?.data?.user ?? userResp?.data;
-      const hasContactPayload =
-        isPlainRecord(contactUser) &&
-        (isPlainRecord(userResp?.data?.user) ||
-          selectFeishuSubjectId(contactUser, userIdType) !== undefined ||
-          Array.isArray(contactUser.department_ids) ||
-          nonEmptyString(contactUser.enterprise_email) !== undefined ||
-          nonEmptyString(contactUser.email) !== undefined ||
-          selectContactAvatarUrl(contactUser.avatar) !== undefined);
-
-      if (isPlainRecord(contactUser) && hasContactPayload) {
-        contactUnionId = nonEmptyString(contactUser.union_id);
-        contactOpenId = nonEmptyString(contactUser.open_id);
-        contactUserId = nonEmptyString(contactUser.user_id);
-        contactEnterpriseEmail = nonEmptyString(contactUser.enterprise_email);
-        contactEmail = nonEmptyString(contactUser.email);
-
-        email =
-          contactEmail ??
-          nonEmptyString(profile?.email) ??
-          contactEnterpriseEmail ??
-          nonEmptyString(profile?.enterprise_email);
-
-        if (!avatarUrl) {
-          avatarUrl = selectContactAvatarUrl(contactUser.avatar);
-        }
-
-        const rawPrimaryDeptId = Array.isArray(contactUser.department_ids)
-          ? contactUser.department_ids.map((id) => nonEmptyString(id)).find((id) => id !== undefined)
-          : undefined;
-        if (rawPrimaryDeptId && rawPrimaryDeptId !== '0') {
-          const resolvedDept = await resolveDepartmentChainFaultTolerant(
-            rawPrimaryDeptId,
-            tenantToken,
+      const tenantToken = await tenantTokenPromise;
+      if (tenantToken) {
+        const contactController = new AbortController();
+        const contactTimer = setTimeout(() => {
+          if (!contactController.signal.aborted) {
+            contactController.abort(new Error('Feishu contact enrichment exceeded budget'));
+          }
+        }, contactEnrichmentTimeoutMs);
+        try {
+          const verifyUserIdType = resolveVerifyUserIdType(subjectId, userIdType);
+          const userUrl = new URL(
+            `${openApiBaseUrl}/open-apis/contact/v3/users/${encodeURIComponent(subjectId)}`,
           );
-          departmentId = resolvedDept.departmentId;
-          departmentName = resolvedDept.departmentName;
-          ancestorDeptIds = resolvedDept.ancestorDeptIds;
-          contactDeptRequestsMade = resolvedDept.deptRequestsMade;
+          userUrl.searchParams.set('user_id_type', verifyUserIdType);
+          userUrl.searchParams.set('department_id_type', 'open_department_id');
+
+          const contactUserStartedAt = nowMs();
+          let userResp: FeishuSingleUserApiResponse | null;
+          try {
+            userResp = await fetchContactJsonFaultTolerant<FeishuSingleUserApiResponse>(
+              `${userUrl.pathname}${userUrl.search}`,
+              tenantToken,
+              { timeoutMs: httpTimeoutMs, signal: contactController.signal },
+            );
+          } finally {
+            recordStage('feishu_contact_user', contactUserStartedAt);
+          }
+          const contactUser = userResp?.data?.user ?? userResp?.data;
+          const hasContactPayload =
+            isPlainRecord(contactUser) &&
+            (isPlainRecord(userResp?.data?.user) ||
+              selectFeishuSubjectId(contactUser, userIdType) !== undefined ||
+              Array.isArray(contactUser.department_ids) ||
+              nonEmptyString(contactUser.enterprise_email) !== undefined ||
+              nonEmptyString(contactUser.email) !== undefined ||
+              selectContactAvatarUrl(contactUser.avatar) !== undefined);
+
+          if (isPlainRecord(contactUser) && hasContactPayload) {
+            contactUnionId = nonEmptyString(contactUser.union_id);
+            contactOpenId = nonEmptyString(contactUser.open_id);
+            contactUserId = nonEmptyString(contactUser.user_id);
+            contactEnterpriseEmail = nonEmptyString(contactUser.enterprise_email);
+            contactEmail = nonEmptyString(contactUser.email);
+
+            email =
+              contactEmail ??
+              nonEmptyString(profile?.email) ??
+              contactEnterpriseEmail ??
+              nonEmptyString(profile?.enterprise_email);
+
+            if (!avatarUrl) {
+              avatarUrl = selectContactAvatarUrl(contactUser.avatar);
+            }
+
+            const rawPrimaryDeptId = Array.isArray(contactUser.department_ids)
+              ? contactUser.department_ids
+                  .map((id) => nonEmptyString(id))
+                  .find((id) => id !== undefined)
+              : undefined;
+            if (rawPrimaryDeptId && rawPrimaryDeptId !== '0') {
+              const deptStartedAt = nowMs();
+              try {
+                const resolvedDept = await resolveDepartmentChainFaultTolerant(
+                  rawPrimaryDeptId,
+                  tenantToken,
+                  { timeoutMs: httpTimeoutMs, signal: contactController.signal },
+                );
+                departmentId = resolvedDept.departmentId;
+                departmentName = resolvedDept.departmentName;
+                ancestorDeptIds = resolvedDept.ancestorDeptIds;
+              } finally {
+                recordStage('feishu_dept_chain', deptStartedAt);
+              }
+            }
+          }
+        } finally {
+          clearTimeout(contactTimer);
         }
       }
 
@@ -864,14 +1040,16 @@ export function createFeishuIdentityProvider(config: FeishuProviderConfig): Feis
         orgTreeCacheTtlMs > 0 &&
         cachedOrgTreeIndex !== null &&
         nowMs() < cachedOrgTreeIndex.expiresAtMs;
-      const shouldQueryOrgTree =
-        departmentId === ROOT_DEPT_ID ||
-        !departmentName ||
-        (!email && (contactDeptRequestsMade < MAX_DEPT_CHAIN_DEPTH || hasWarmOrgTreeCache));
+      const shouldLookupWarmOrgTree =
+        hasWarmOrgTreeCache &&
+        cachedOrgTreeIndex !== null &&
+        (departmentId === ROOT_DEPT_ID || !departmentName || !email);
 
-      if (shouldQueryOrgTree) {
-        const indexCache = await getOrBuildOrgTreeIndex();
-        orgTreeEntry = lookupOrgTreeEntry(indexCache, [
+      // Never crawl the full org tree on the login hot path. Warm-cache lookups are O(1);
+      // cold or expired caches are warmed asynchronously after login (scheduleOrgTreePrewarm).
+      if (shouldLookupWarmOrgTree && cachedOrgTreeIndex !== null) {
+        const warmLookupStartedAt = nowMs();
+        orgTreeEntry = lookupOrgTreeEntry(cachedOrgTreeIndex, [
           profile?.open_id,
           contactOpenId,
           profile?.union_id,
@@ -906,9 +1084,13 @@ export function createFeishuIdentityProvider(config: FeishuProviderConfig): Feis
             avatarUrl = orgTreeEntry.avatarUrl;
           }
         }
+        recordStage('feishu_warm_org_tree_lookup', warmLookupStartedAt);
       }
     } catch {
       // Contact v3 enrichment is best-effort; never block login when directory lookup fails.
+    } finally {
+      recordStage('feishu_contact_enrichment', contactStartedAt);
+      scheduleOrgTreePrewarm();
     }
 
     const immutableFallbackEmail = !email
@@ -1021,18 +1203,22 @@ export function createFeishuIdentityProvider(config: FeishuProviderConfig): Feis
 
     let tokenResponse: Response;
     try {
-      tokenResponse = await fetchImpl(`${openApiBaseUrl}/open-apis/authen/v2/oauth/token`, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json; charset=utf-8',
+      tokenResponse = await feishuFetch(
+        `${openApiBaseUrl}/open-apis/authen/v2/oauth/token`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json; charset=utf-8',
+          },
+          body: JSON.stringify({
+            grant_type: 'refresh_token',
+            client_id: appId,
+            client_secret: appSecret,
+            refresh_token: refreshToken,
+          }),
         },
-        body: JSON.stringify({
-          grant_type: 'refresh_token',
-          client_id: appId,
-          client_secret: appSecret,
-          refresh_token: refreshToken,
-        }),
-      });
+        httpTimeoutMs,
+      );
     } catch {
       sessionStore.revokeSession(sessionId);
       throw new Error('Upstream refresh request failed');
@@ -1099,16 +1285,20 @@ export function createFeishuIdentityProvider(config: FeishuProviderConfig): Feis
   async function fetchNewAppAccessToken(): Promise<string> {
     let response: Response;
     try {
-      response = await fetchImpl(`${openApiBaseUrl}/open-apis/auth/v3/app_access_token/internal`, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json; charset=utf-8',
+      response = await feishuFetch(
+        `${openApiBaseUrl}/open-apis/auth/v3/app_access_token/internal`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json; charset=utf-8',
+          },
+          body: JSON.stringify({
+            app_id: appId,
+            app_secret: appSecret,
+          }),
         },
-        body: JSON.stringify({
-          app_id: appId,
-          app_secret: appSecret,
-        }),
-      });
+        httpTimeoutMs,
+      );
     } catch {
       throw new Error('Feishu app access token request failed');
     }
@@ -1168,16 +1358,20 @@ export function createFeishuIdentityProvider(config: FeishuProviderConfig): Feis
   async function fetchNewTenantAccessToken(): Promise<string> {
     let response: Response;
     try {
-      response = await fetchImpl(`${openApiBaseUrl}/open-apis/auth/v3/tenant_access_token/internal`, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json; charset=utf-8',
+      response = await feishuFetch(
+        `${openApiBaseUrl}/open-apis/auth/v3/tenant_access_token/internal`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json; charset=utf-8',
+          },
+          body: JSON.stringify({
+            app_id: appId,
+            app_secret: appSecret,
+          }),
         },
-        body: JSON.stringify({
-          app_id: appId,
-          app_secret: appSecret,
-        }),
-      });
+        httpTimeoutMs,
+      );
     } catch {
       throw new Error('Feishu tenant access token request failed');
     }
@@ -1237,15 +1431,21 @@ export function createFeishuIdentityProvider(config: FeishuProviderConfig): Feis
   async function fetchContactJsonFaultTolerant<TResponse extends { readonly code?: number }>(
     path: string,
     tenantToken: string,
+    options?: { readonly timeoutMs?: number; readonly signal?: AbortSignal },
   ): Promise<TResponse | null> {
     let response: Response;
     try {
-      response = await fetchImpl(`${openApiBaseUrl}${path}`, {
-        method: 'GET',
-        headers: {
-          authorization: `Bearer ${tenantToken}`,
+      response = await feishuFetch(
+        `${openApiBaseUrl}${path}`,
+        {
+          method: 'GET',
+          headers: {
+            authorization: `Bearer ${tenantToken}`,
+          },
         },
-      });
+        options?.timeoutMs ?? httpTimeoutMs,
+        options?.signal,
+      );
     } catch {
       return null;
     }
@@ -1279,6 +1479,7 @@ export function createFeishuIdentityProvider(config: FeishuProviderConfig): Feis
   async function resolveDepartmentChainFaultTolerant(
     rawPrimaryDeptId: string,
     tenantToken: string,
+    options?: { readonly timeoutMs?: number; readonly signal?: AbortSignal },
   ): Promise<{
     readonly departmentId: string;
     readonly departmentName?: string;
@@ -1298,19 +1499,52 @@ export function createFeishuIdentityProvider(config: FeishuProviderConfig): Feis
       }
       visited.add(currRawId);
 
-      const url = new URL(
-        `${openApiBaseUrl}/open-apis/contact/v3/departments/${encodeURIComponent(currRawId)}`,
-      );
-      url.searchParams.set('department_id_type', 'open_department_id');
+      let deptItem: FeishuDepartmentItem | undefined;
+      const cachedDept = departmentCache.get(currRawId);
+      if (cachedDept) {
+        if (nowMs() < cachedDept.expiresAtMs) {
+          deptItem = cachedDept.item;
+        } else {
+          departmentCache.delete(currRawId);
+        }
+      }
+      if (!deptItem) {
+        const url = new URL(
+          `${openApiBaseUrl}/open-apis/contact/v3/departments/${encodeURIComponent(currRawId)}`,
+        );
+        url.searchParams.set('department_id_type', 'open_department_id');
 
-      deptRequestsMade += 1;
-      const payload = await fetchContactJsonFaultTolerant<FeishuSingleDepartmentApiResponse>(
-        `${url.pathname}${url.search}`,
-        tenantToken,
-      );
-      const deptItem = payload?.data?.department ?? payload?.data;
+        deptRequestsMade += 1;
+        const payload = await fetchContactJsonFaultTolerant<FeishuSingleDepartmentApiResponse>(
+          `${url.pathname}${url.search}`,
+          tenantToken,
+          options,
+        );
+        const fetchedDept = payload?.data?.department ?? payload?.data;
+        if (
+          isPlainRecord(fetchedDept) &&
+          (nonEmptyString(fetchedDept.name) ||
+            nonEmptyString(fetchedDept.open_department_id) ||
+            nonEmptyString(fetchedDept.department_id) ||
+            nonEmptyString(fetchedDept.parent_department_id))
+        ) {
+          deptItem = fetchedDept as FeishuDepartmentItem;
+          if (departmentCacheTtlMs > 0) {
+            if (departmentCache.size >= MAX_DEPARTMENT_CACHE_ENTRIES) {
+              const oldestKey = departmentCache.keys().next().value;
+              if (oldestKey !== undefined) {
+                departmentCache.delete(oldestKey);
+              }
+            }
+            departmentCache.set(currRawId, {
+              item: deptItem,
+              expiresAtMs: nowMs() + departmentCacheTtlMs,
+            });
+          }
+        }
+      }
       if (
-        !isPlainRecord(deptItem) ||
+        !deptItem ||
         (!nonEmptyString(deptItem.name) &&
           !nonEmptyString(deptItem.open_department_id) &&
           !nonEmptyString(deptItem.department_id) &&
@@ -1352,6 +1586,7 @@ export function createFeishuIdentityProvider(config: FeishuProviderConfig): Feis
 
   async function fetchContactPagesFaultTolerant<TItem>(
     buildPath: (pageToken?: string) => string,
+    options?: { readonly timeoutMs?: number; readonly signal?: AbortSignal },
   ): Promise<{ readonly ok: boolean; readonly items: readonly TItem[] }> {
     const collected: TItem[] = [];
     const seenTokens = new Set<string>();
@@ -1368,12 +1603,17 @@ export function createFeishuIdentityProvider(config: FeishuProviderConfig): Feis
 
       let response: Response;
       try {
-        response = await fetchImpl(`${openApiBaseUrl}${path}`, {
-          method: 'GET',
-          headers: {
-            authorization: `Bearer ${token}`,
+        response = await feishuFetch(
+          `${openApiBaseUrl}${path}`,
+          {
+            method: 'GET',
+            headers: {
+              authorization: `Bearer ${token}`,
+            },
           },
-        });
+          options?.timeoutMs ?? httpTimeoutMs,
+          options?.signal,
+        );
       } catch {
         return { ok: false, items: collected };
       }
@@ -1801,12 +2041,16 @@ export function createFeishuIdentityProvider(config: FeishuProviderConfig): Feis
 
       let response: Response;
       try {
-        response = await fetchImpl(`${openApiBaseUrl}${path}`, {
-          method: 'GET',
-          headers: {
-            authorization: `Bearer ${token}`,
+        response = await feishuFetch(
+          `${openApiBaseUrl}${path}`,
+          {
+            method: 'GET',
+            headers: {
+              authorization: `Bearer ${token}`,
+            },
           },
-        });
+          httpTimeoutMs,
+        );
       } catch {
         throw new Error('Feishu Contact v3 API request failed');
       }
@@ -2326,12 +2570,16 @@ export function createFeishuIdentityProvider(config: FeishuProviderConfig): Feis
 
     let response: Response;
     try {
-      response = await fetchImpl(url.toString(), {
-        method: 'GET',
-        headers: {
-          authorization: `Bearer ${token}`,
+      response = await feishuFetch(
+        url.toString(),
+        {
+          method: 'GET',
+          headers: {
+            authorization: `Bearer ${token}`,
+          },
         },
-      });
+        httpTimeoutMs,
+      );
     } catch {
       throw new Error('Feishu verifyUserActive request failed');
     }

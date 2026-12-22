@@ -21,6 +21,7 @@ import {
   getRegisteredClientAuthHooks,
   type ClientAuthProviderHook,
 } from '../auth/client-auth-hooks.ts';
+import { markAuthRedirectPending } from '../auth/auth-pending-redirect.ts';
 import type { RememberedAccountProfile } from '../auth/remembered-account.ts';
 import { resolveConfiguredStatusPageUrl } from '../components/AppSidebarFooter.tsx';
 import styles from './LoginPage.module.css';
@@ -342,7 +343,14 @@ export function AppLoginPage({
   const backToRememberedLabel =
     copy?.backToRemembered ?? (isZh ? '返回已记住账号' : 'Back to remembered account');
   const ssoRedirectingLabel =
-    copy?.ssoRedirecting ?? (isZh ? '正在跳转至单点登录…' : 'Redirecting to SSO…');
+    copy?.ssoRedirecting ??
+    (isZh
+      ? activeProvider === 'feishu'
+        ? '正在跳转至飞书授权页…'
+        : '正在跳转至单点登录…'
+      : activeProvider === 'feishu'
+        ? 'Redirecting to Feishu sign-in…'
+        : 'Redirecting to SSO…');
   const statusPageLabel = copy?.statusPageLabel ?? (isZh ? '服务状态' : 'System Status');
   const builtWithLabel =
     copy?.builtWithLabel ?? plugin.shell?.builtWithLabel?.[locale] ?? null;
@@ -431,6 +439,9 @@ export function AppLoginPage({
       }
     }
 
+    if (loginOptions.provider !== 'mock') {
+      markAuthRedirectPending();
+    }
     onLoginWithProvider(loginOptions);
   };
 
@@ -781,12 +792,17 @@ export function AppLoginPage({
                         className={`${styles.fullBtn} ${styles.ssoBtn}`}
                         data-testid="login-primary-sso-btn"
                         disabled={busy || !canSubmitMock}
+                        loading={ssoPhase === 'redirecting'}
                         onClick={() => {
                           void handleLoginTrigger();
                         }}
                       >
                         <ProviderIcon providerId={activeProvider} size={16} />
-                        <span>{resolvePrimarySsoButtonLabel()}</span>
+                        <span>
+                          {ssoPhase === 'redirecting'
+                            ? ssoRedirectingLabel
+                            : resolvePrimarySsoButtonLabel()}
+                        </span>
                       </Button>
                     )}
 

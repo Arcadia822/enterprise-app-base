@@ -190,7 +190,7 @@ describe('@local-bi/platform-core SSO & Session Security', () => {
     });
   });
 
-  test('Mock OAuth PKCE loop, cookie/JWT auth, single-use callback, and post-logout rejection', async () => {
+  test('Mock OAuth PKCE loop, cookie/JWT auth, single-use state with idempotent replay, and post-logout rejection', async () => {
     const config = resolveAuthConfigFromEnv({
       AUTH_PROVIDER: 'mock',
       AUTH_SESSION_SECRET: TEST_SECRET,
@@ -233,13 +233,23 @@ describe('@local-bi/platform-core SSO & Session Security', () => {
       const clearedTxHeader = callbackCookies.find((c) => c.startsWith('bi_oauth_tx='));
       assert.ok(clearedTxHeader?.includes('Max-Age=0'));
 
+      // Repeated click / duplicate callback for the exact same state + bind cookie replays the
+      // completed response idempotently instead of surfacing a raw INVALID_OAUTH_STATE page.
       const replayRes = await fetch(authorizeLocation, {
         redirect: 'manual',
         headers: { cookie: txCookie },
       });
-      assert.equal(replayRes.status, 400);
-      const replayBody = (await replayRes.json()) as { code: string };
-      assert.equal(replayBody.code, 'INVALID_OAUTH_STATE');
+      assert.equal(replayRes.status, 302);
+      assert.equal(replayRes.headers.get('location'), '/analytics?tab=overview');
+      assert.equal(extractCookiePair(replayRes.headers.getSetCookie(), 'bi_sid'), sidCookie);
+
+      // State remains single-use: a mismatched bind cookie can never consume or replay it.
+      const wrongBindRes = await fetch(authorizeLocation, {
+        redirect: 'manual',
+        headers: { cookie: 'bi_oauth_tx=wrong_bind_token' },
+      });
+      assert.equal(wrongBindRes.status, 400);
+      assert.equal(((await wrongBindRes.json()) as { code: string }).code, 'INVALID_OAUTH_STATE');
 
       const sessionRes = await fetch(`${baseUrl}/api/auth/session`, {
         headers: { cookie: sidCookie },

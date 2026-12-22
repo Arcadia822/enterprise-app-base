@@ -1,4 +1,5 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { hasAuthRedirectPending } from './auth/auth-pending-redirect.ts';
 import { Eye, EyeOff, LayoutGrid, Loader2, ShieldAlert, Star } from 'lucide-react';
 import { MotionConfig } from 'motion/react';
 import {
@@ -1139,9 +1140,13 @@ function AppShellRouterView() {
           />
           <span>
             {runtime.authPhase === 'checking'
-              ? isZh
-                ? '正在验证登录状态...'
-                : 'Verifying session...'
+              ? hasAuthRedirectPending()
+                ? isZh
+                  ? '正在完成登录，请稍候…'
+                  : 'Completing sign-in, please wait…'
+                : isZh
+                  ? '正在验证登录状态...'
+                  : 'Verifying session...'
               : isZh
                 ? '正在进入工作台...'
                 : 'Redirecting to workbench...'}

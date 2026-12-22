@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+import type { IncomingMessage, ServerResponse } from 'node:http';
 import {
   type AccountSessionItem,
   type AccountSessionKind,
@@ -13,6 +15,7 @@ import {
   FeishuH5LoginFlow,
   EffectivePermissionsResponse,
   HeartbeatResponse,
+  type ErrorCode,
 } from '@local-bi/contracts';
 
 import {
@@ -91,6 +94,109 @@ import {
   nonEmptyDirectoryString,
 } from '../sanitizers.ts';
 import type { PlatformRouteRequest } from './types.ts';
+
+interface RedirectCallbackOutcome {
+  readonly kind: 'redirect';
+  readonly statusCode: number;
+  readonly location: string;
+  readonly setCookies: readonly string[];
+  readonly headers?: Record<string, string | string[]>;
+  readonly replayable?: boolean;
+}
+
+interface ErrorCallbackOutcome {
+  readonly kind: 'error';
+  readonly statusCode: number;
+  readonly code: ErrorCode;
+  readonly message: string;
+  readonly action?: 'PURGE_LOCAL_CACHE' | 'REAUTHENTICATE' | 'RELOAD_POLICY';
+  readonly headers?: Record<string, string | string[]>;
+}
+
+type CallbackOutcome = RedirectCallbackOutcome | ErrorCallbackOutcome;
+
+interface CachedReplayOutcome {
+  readonly outcome: RedirectCallbackOutcome;
+  readonly expiresAtMs: number;
+}
+
+interface CallbackRouteState {
+  readonly inFlight: Map<string, Promise<CallbackOutcome>>;
+  readonly completed: Map<string, CachedReplayOutcome>;
+}
+
+const callbackRouteStates = new WeakMap<object, CallbackRouteState>();
+const CALLBACK_REPLAY_TTL_MS = 60_000;
+const CALLBACK_REPLAY_MAX_ENTRIES = 256;
+
+function getCallbackRouteState(rt: object): CallbackRouteState {
+  let state = callbackRouteStates.get(rt);
+  if (!state) {
+    state = { inFlight: new Map(), completed: new Map() };
+    callbackRouteStates.set(rt, state);
+  }
+  return state;
+}
+
+function pruneCompletedCallbacks(state: CallbackRouteState, currentMs: number): void {
+  for (const [key, cached] of state.completed) {
+    if (cached.expiresAtMs <= currentMs) {
+      state.completed.delete(key);
+    }
+  }
+  while (state.completed.size >= CALLBACK_REPLAY_MAX_ENTRIES) {
+    const oldestKey = state.completed.keys().next().value;
+    if (oldestKey === undefined) {
+      break;
+    }
+    state.completed.delete(oldestKey);
+  }
+}
+
+function rememberCompletedCallback(
+  state: CallbackRouteState,
+  key: string,
+  outcome: RedirectCallbackOutcome,
+  currentMs: number,
+): void {
+  pruneCompletedCallbacks(state, currentMs);
+  state.completed.set(key, {
+    outcome,
+    expiresAtMs: currentMs + CALLBACK_REPLAY_TTL_MS,
+  });
+  while (state.completed.size > CALLBACK_REPLAY_MAX_ENTRIES) {
+    const oldestKey = state.completed.keys().next().value;
+    if (oldestKey === undefined) {
+      break;
+    }
+    state.completed.delete(oldestKey);
+  }
+}
+
+function writeCallbackOutcome(res: ServerResponse, outcome: CallbackOutcome): void {
+  if (outcome.kind === 'redirect') {
+    const headers: Record<string, string | string[]> = {
+      location: outcome.location,
+      'cache-control': 'no-store',
+      ...(outcome.headers ?? {}),
+    };
+    if (outcome.setCookies.length === 1) {
+      headers['set-cookie'] = outcome.setCookies[0]!;
+    } else if (outcome.setCookies.length > 1) {
+      headers['set-cookie'] = [...outcome.setCookies];
+    }
+    res.writeHead(outcome.statusCode, headers);
+    res.end();
+    return;
+  }
+  sendError(res, outcome.statusCode, outcome.code, outcome.message, outcome.action, outcome.headers);
+}
+
+function isBrowserHtmlNavigation(req: IncomingMessage): boolean {
+  const raw = req.headers.accept;
+  const accept = Array.isArray(raw) ? raw.join(',') : raw;
+  return typeof accept === 'string' && accept.toLowerCase().includes('text/html');
+}
 
 export async function handleAuthSessionRoutes(input: PlatformRouteRequest): Promise<boolean> {
   const { rt, req, res, method, path, parsedUrl } = input;
@@ -634,7 +740,8 @@ export async function handleAuthSessionRoutes(input: PlatformRouteRequest): Prom
         return;
       }
 
-      const clearTxHeader = { 'set-cookie': buildClearOauthTxCookie() };
+      const clearTxCookie = buildClearOauthTxCookie();
+      const clearTxHeader = { 'set-cookie': clearTxCookie };
       if (!ensureProviderActive(res, targetProvider, activeProviderId, clearTxHeader, mockLoginAllowed)) {
         return;
       }
@@ -644,162 +751,374 @@ export async function handleAuthSessionRoutes(input: PlatformRouteRequest): Prom
       const state = parsedUrl.searchParams.get('state') ?? '';
       const errorParam = parsedUrl.searchParams.get('error');
 
-      if (errorParam !== null) {
+      const executeCallback = async (): Promise<CallbackOutcome> => {
+        const callbackStartedAt = nowMs();
+        const stageRecords: Array<readonly [string, number]> = [];
+        let timingEmitted = false;
+        const recordStage = (stage: string, startedAtMs: number): void => {
+          stageRecords.push([stage, Math.max(0, nowMs() - startedAtMs)]);
+        };
+        const formatMs = (ms: number): string =>
+          Number.isFinite(ms) ? Math.max(0, ms).toFixed(1) : '0.0';
+        const buildHeaders = (
+          base?: Record<string, string | string[]>,
+        ): Record<string, string | string[]> => {
+          const totalMs = Math.max(0, nowMs() - callbackStartedAt);
+          const serverTiming = [...stageRecords, ['total', totalMs] as const]
+            .map(([stage, ms]) => `${stage};dur=${formatMs(ms)}`)
+            .join(', ');
+          return { ...(base ?? {}), 'server-timing': serverTiming };
+        };
+        const emitTiming = (outcomeLabel: string): void => {
+          if (timingEmitted) {
+            return;
+          }
+          timingEmitted = true;
+          const totalMs = Math.max(0, nowMs() - callbackStartedAt);
+          const stagesMs: Record<string, number> = {};
+          for (const [stage, ms] of stageRecords) {
+            stagesMs[stage] = Number(formatMs(ms));
+          }
+          console.info(
+            JSON.stringify({
+              event: 'auth_callback_timing',
+              provider: targetProvider,
+              outcome: outcomeLabel,
+              stagesMs,
+              totalMs: Number(formatMs(totalMs)),
+            }),
+          );
+        };
+        const errorOutcome = (
+          statusCode: number,
+          code: ErrorCode,
+          message: string,
+          action?: 'PURGE_LOCAL_CACHE' | 'REAUTHENTICATE' | 'RELOAD_POLICY',
+        ): CallbackOutcome => ({
+          kind: 'error',
+          statusCode,
+          code,
+          message,
+          ...(action ? { action } : {}),
+          headers: buildHeaders(clearTxHeader),
+        });
+        const invalidStateOutcome = async (
+          reason: 'invalid_oauth_state' | 'missing_oauth_params',
+        ): Promise<CallbackOutcome> => {
+          emitTiming(reason);
+          if (isBrowserHtmlNavigation(req)) {
+            let hasActiveSession = false;
+            if (parseCookieHeader(req.headers.cookie)[sessionCookieName]) {
+              try {
+                const authed = await authenticateWithControlPlane(req);
+                hasActiveSession = authed.auth.ok && !isGuestSession(authed.auth.session);
+              } catch {
+                hasActiveSession = false;
+              }
+            }
+            return {
+              kind: 'redirect',
+              statusCode: 302,
+              location: hasActiveSession ? '/' : '/login?auth_error=login_incomplete',
+              setCookies: [clearTxCookie],
+              headers: buildHeaders(),
+            };
+          }
+          return {
+            kind: 'error',
+            statusCode: 400,
+            code: 'INVALID_OAUTH_STATE',
+            message:
+              reason === 'missing_oauth_params'
+                ? 'Missing OAuth callback parameters'
+                : 'Invalid or expired OAuth state',
+            headers: buildHeaders(clearTxHeader),
+          };
+        };
+        const browserFriendlyRedirect = (
+          location: string,
+          outcomeLabel: string,
+        ): CallbackOutcome => {
+          emitTiming(outcomeLabel);
+          return {
+            kind: 'redirect',
+            statusCode: 302,
+            location,
+            setCookies: [clearTxCookie],
+            headers: buildHeaders(),
+          };
+        };
+
+        if (errorParam !== null) {
+          const txStartedAt = nowMs();
+          const tx = await oauthStore.consume(state, bindToken, nowMs());
+          recordStage('oauth_state', txStartedAt);
+          if (!tx || tx.providerId !== targetProvider) {
+            return await invalidStateOutcome('invalid_oauth_state');
+          }
+          const safeError = errorParam.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 64) || 'oauth_error';
+          emitTiming('oauth_error');
+          return {
+            kind: 'redirect',
+            statusCode: 302,
+            location: `/?auth_error=${encodeURIComponent(safeError)}`,
+            setCookies: [clearTxCookie],
+            headers: buildHeaders(),
+          };
+        }
+
+        const code = parsedUrl.searchParams.get('code') ?? '';
+        if (!code || !state || !bindToken) {
+          return await invalidStateOutcome('missing_oauth_params');
+        }
+
+        const txStartedAt = nowMs();
         const tx = await oauthStore.consume(state, bindToken, nowMs());
+        recordStage('oauth_state', txStartedAt);
         if (!tx || tx.providerId !== targetProvider) {
-          sendError(res, 400, 'INVALID_OAUTH_STATE', 'Invalid or expired OAuth state', undefined, clearTxHeader);
-          return;
-        }
-        const safeError = errorParam.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 64) || 'oauth_error';
-        res.writeHead(302, {
-          location: `/?auth_error=${encodeURIComponent(safeError)}`,
-          'set-cookie': buildClearOauthTxCookie(),
-          'cache-control': 'no-store',
-        });
-        res.end();
-        return;
-      }
-
-      const code = parsedUrl.searchParams.get('code') ?? '';
-      if (!code || !state || !bindToken) {
-        sendError(res, 400, 'INVALID_OAUTH_STATE', 'Missing OAuth callback parameters', undefined, clearTxHeader);
-        return;
-      }
-
-      const tx = await oauthStore.consume(state, bindToken, nowMs());
-      if (!tx || tx.providerId !== targetProvider) {
-        sendError(res, 400, 'INVALID_OAUTH_STATE', 'Invalid or expired OAuth state', undefined, clearTxHeader);
-        return;
-      }
-
-      try {
-        const exchangeOptions: AuthCodeExchangeOptions | undefined =
-          tx.nonce !== undefined ? { expectedNonce: tx.nonce } : undefined;
-        const exchangeResult =
-          typeof provider.exchangeAuthCodeForSession === 'function'
-            ? await provider.exchangeAuthCodeForSession(
-                code,
-                tx.redirectUri,
-                tx.codeVerifier,
-                exchangeOptions,
-              )
-            : provider.exchangeAuthCode
-              ? { user: await provider.exchangeAuthCode(code, tx.redirectUri, tx.codeVerifier) }
-              : null;
-
-        if (!exchangeResult) {
-          sendError(res, 503, 'AUTH_PROVIDER_UNAVAILABLE', 'Identity provider cannot exchange code', undefined, clearTxHeader);
-          return;
+          return await invalidStateOutcome('invalid_oauth_state');
         }
 
-        const epochState = await syncControlPlaneEpoch();
-        const resolvedIdentity = orgSyncService.resolveEffectiveIdentity(exchangeResult.user);
-        if (!resolvedIdentity.allowed) {
-          sendError(
-            res,
-            403,
-            'SESSION_REVOKED',
-            'User account is inactive in organization directory',
-            'PURGE_LOCAL_CACHE',
-            clearTxHeader,
-          );
-          return;
-        }
-
-        const enforcementConfig = await loadLoginEnforcementConfig();
-        const resolvedLoginAdmin = await resolveIdentityWithRbacAdmin(resolvedIdentity.identity, {
-          preloadedConfig: enforcementConfig,
-        });
-        if (epochState.killSwitchActive && !resolvedLoginAdmin.isAdmin) {
-          sendError(
-            res,
-            403,
-            'KILL_SWITCH_ACTIVE',
-            'Emergency kill-switch is active; non-admin login is temporarily disabled',
-            'PURGE_LOCAL_CACHE',
-            clearTxHeader,
-          );
-          return;
-        }
-
-        if (enforcementConfig && !checkLoginAllowedForUser(resolvedIdentity.identity, enforcementConfig)) {
-          await auditLogger.logEvent({
-            actorUserId: resolvedIdentity.identity.userId,
-            eventAction: 'LOGIN_ALLOWLIST_DENIED',
-            channel: 'WEB',
-            resourceKind: 'auth_login_allowlist',
-            permHash: null,
-            decision: 'DENY',
-            detail: {
-              providerId: tx.providerId,
-              reason: 'excluded_by_login_allowlist',
+        try {
+          const exchangeStartedAt = nowMs();
+          const exchangeOptions: AuthCodeExchangeOptions = {
+            ...(tx.nonce !== undefined ? { expectedNonce: tx.nonce } : {}),
+            timing: {
+              record: (stage: string, durationMs: number) => {
+                stageRecords.push([stage, Math.max(0, durationMs)]);
+              },
             },
+          };
+          const exchangeResult =
+            typeof provider.exchangeAuthCodeForSession === 'function'
+              ? await provider.exchangeAuthCodeForSession(
+                  code,
+                  tx.redirectUri,
+                  tx.codeVerifier,
+                  exchangeOptions,
+                )
+              : provider.exchangeAuthCode
+                ? { user: await provider.exchangeAuthCode(code, tx.redirectUri, tx.codeVerifier) }
+                : null;
+          recordStage('identity_exchange', exchangeStartedAt);
+
+          if (!exchangeResult) {
+            emitTiming('provider_unavailable');
+            return errorOutcome(
+              503,
+              'AUTH_PROVIDER_UNAVAILABLE',
+              'Identity provider cannot exchange code',
+            );
+          }
+
+          const epochStartedAt = nowMs();
+          const epochState = await syncControlPlaneEpoch();
+          recordStage('control_plane_epoch', epochStartedAt);
+
+          const orgStartedAt = nowMs();
+          const resolvedIdentity = orgSyncService.resolveEffectiveIdentity(exchangeResult.user);
+          recordStage('org_resolve', orgStartedAt);
+          if (!resolvedIdentity.allowed) {
+            emitTiming('org_user_inactive');
+            return errorOutcome(
+              403,
+              'SESSION_REVOKED',
+              'User account is inactive in organization directory',
+              'PURGE_LOCAL_CACHE',
+            );
+          }
+
+          const enforcementStartedAt = nowMs();
+          const enforcementConfig = await loadLoginEnforcementConfig();
+          recordStage('enforcement_config', enforcementStartedAt);
+
+          const rbacStartedAt = nowMs();
+          const resolvedLoginAdmin = await resolveIdentityWithRbacAdmin(resolvedIdentity.identity, {
+            preloadedConfig: enforcementConfig,
           });
-          const frontendOrigin = resolveFrontendOriginFromCallback(req, tx.redirectUri);
-          res.writeHead(302, {
-            location: `${frontendOrigin}/login?auth_error=login_not_allowed`,
-            'set-cookie': buildClearOauthTxCookie(),
-            'cache-control': 'no-store',
+          recordStage('rbac_resolve', rbacStartedAt);
+          if (epochState.killSwitchActive && !resolvedLoginAdmin.isAdmin) {
+            emitTiming('kill_switch_active');
+            return errorOutcome(
+              403,
+              'KILL_SWITCH_ACTIVE',
+              'Emergency kill-switch is active; non-admin login is temporarily disabled',
+              'PURGE_LOCAL_CACHE',
+            );
+          }
+
+          const allowlistStartedAt = nowMs();
+          const allowlistAllowed =
+            !enforcementConfig ||
+            checkLoginAllowedForUser(resolvedIdentity.identity, enforcementConfig);
+          recordStage('allowlist_check', allowlistStartedAt);
+          if (!allowlistAllowed) {
+            await auditLogger.logEvent({
+              actorUserId: resolvedIdentity.identity.userId,
+              eventAction: 'LOGIN_ALLOWLIST_DENIED',
+              channel: 'WEB',
+              resourceKind: 'auth_login_allowlist',
+              permHash: null,
+              decision: 'DENY',
+              detail: {
+                providerId: tx.providerId,
+                reason: 'excluded_by_login_allowlist',
+              },
+            });
+            emitTiming('login_not_allowed');
+            const frontendOrigin = resolveFrontendOriginFromCallback(req, tx.redirectUri);
+            return {
+              kind: 'redirect',
+              statusCode: 302,
+              location: `${frontendOrigin}/login?auth_error=login_not_allowed`,
+              setCookies: [clearTxCookie],
+              headers: buildHeaders(),
+            };
+          }
+
+          const currentTimeMs = nowMs();
+          const enrichStartedAt = nowMs();
+          const enrichedCallbackIdentity =
+            tx.providerId === 'feishu'
+              ? await enrichOrgUserFeishuUserIdOnLogin(
+                  resolvedIdentity.identity,
+                  exchangeResult.user,
+                )
+              : resolvedIdentity.identity;
+          recordStage('identity_enrich', enrichStartedAt);
+
+          const sessionStartedAt = nowMs();
+          const session = sessionStore.createSession({
+            providerId: tx.providerId,
+            user: enrichedCallbackIdentity,
+            ttlMs: authConfig.sessionTtlSeconds * 1000,
+            nowMs: currentTimeMs,
           });
-          res.end();
-          return;
-        }
+          recordBrowserSessionLabel(session.sessionId, req.headers['user-agent']);
 
-        const currentTimeMs = nowMs();
-        const enrichedCallbackIdentity =
-          tx.providerId === 'feishu'
-            ? await enrichOrgUserFeishuUserIdOnLogin(
-                resolvedIdentity.identity,
-                exchangeResult.user,
-              )
-            : resolvedIdentity.identity;
-        const session = sessionStore.createSession({
-          providerId: tx.providerId,
-          user: enrichedCallbackIdentity,
-          ttlMs: authConfig.sessionTtlSeconds * 1000,
-          nowMs: currentTimeMs,
-        });
-        recordBrowserSessionLabel(session.sessionId, req.headers['user-agent']);
+          if (exchangeResult.upstreamTokens) {
+            sessionStore.setUpstreamTokens(session.sessionId, {
+              ...exchangeResult.upstreamTokens,
+              tokenVersion: 1,
+            });
+          }
+          recordStage('session_create', sessionStartedAt);
 
-        if (exchangeResult.upstreamTokens) {
-          sessionStore.setUpstreamTokens(session.sessionId, {
-            ...exchangeResult.upstreamTokens,
-            tokenVersion: 1,
-          });
-        }
+          const persistStartedAt = nowMs();
+          await sessionBridge?.flush();
+          recordStage('session_persist', persistStartedAt);
 
-        await sessionBridge?.flush();
-
-        res.writeHead(302, {
-          location: sanitizeReturnTo(tx.returnTo),
-          'set-cookie': [buildSessionSetCookie(session.sessionId), buildClearOauthTxCookie()],
-          'cache-control': 'no-store',
-        });
-        res.end();
-      } catch (err) {
-        if (
-          err instanceof OidcAuthError &&
-          (err.code === 'OIDC_TOKEN_INVALID' || err.code === 'OIDC_AUTH_CODE_REJECTED')
-        ) {
-          sendError(
-            res,
-            401,
-            'AUTH_REQUIRED',
-            'Identity provider token or authorization code rejected',
-            undefined,
-            clearTxHeader,
+          emitTiming('success');
+          return {
+            kind: 'redirect',
+            statusCode: 302,
+            location: sanitizeReturnTo(tx.returnTo),
+            setCookies: [buildSessionSetCookie(session.sessionId), clearTxCookie],
+            headers: buildHeaders(),
+            replayable: true,
+          };
+        } catch (err) {
+          if (
+            err instanceof OidcAuthError &&
+            (err.code === 'OIDC_TOKEN_INVALID' || err.code === 'OIDC_AUTH_CODE_REJECTED')
+          ) {
+            if (isBrowserHtmlNavigation(req)) {
+              const frontendOrigin = resolveFrontendOriginFromCallback(req, tx.redirectUri);
+              return browserFriendlyRedirect(
+                `${frontendOrigin}/login?auth_error=login_incomplete`,
+                'code_rejected',
+              );
+            }
+            emitTiming('code_rejected');
+            return errorOutcome(
+              401,
+              'AUTH_REQUIRED',
+              'Identity provider token or authorization code rejected',
+            );
+          }
+          if (err instanceof FeishuAuthCodeRejectedError) {
+            if (isBrowserHtmlNavigation(req)) {
+              const frontendOrigin = resolveFrontendOriginFromCallback(req, tx.redirectUri);
+              return browserFriendlyRedirect(
+                `${frontendOrigin}/login?auth_error=login_incomplete`,
+                'code_rejected',
+              );
+            }
+            emitTiming('code_rejected');
+            return errorOutcome(
+              503,
+              'AUTH_PROVIDER_UNAVAILABLE',
+              'Identity provider authentication failed',
+            );
+          }
+          if (isBrowserHtmlNavigation(req)) {
+            const frontendOrigin = resolveFrontendOriginFromCallback(req, tx.redirectUri);
+            return browserFriendlyRedirect(
+              `${frontendOrigin}/login?auth_error=sso_unavailable`,
+              'upstream_error',
+            );
+          }
+          emitTiming('upstream_error');
+          return errorOutcome(
+            503,
+            'AUTH_PROVIDER_UNAVAILABLE',
+            'Identity provider authentication failed',
           );
+        }
+      };
+
+      // Same-replica idempotency: coalesce concurrent duplicate callbacks and short-TTL
+      // replay of the exact completed response for the same state + bind cookie. OAuth state
+      // remains single-use (consumed by oauthStore before any exchange).
+      const replayKey =
+        state && bindToken
+          ? createHash('sha256').update(`${state}\n${bindToken}`).digest('hex')
+          : '';
+      const callbackState = getCallbackRouteState(rt);
+      if (replayKey) {
+        const inFlight = callbackState.inFlight.get(replayKey);
+        if (inFlight) {
+          writeCallbackOutcome(res, await inFlight);
           return;
         }
-        sendError(
-          res,
-          503,
-          'AUTH_PROVIDER_UNAVAILABLE',
-          'Identity provider authentication failed',
-          undefined,
-          clearTxHeader,
-        );
+        const cached = callbackState.completed.get(replayKey);
+        if (cached) {
+          if (cached.expiresAtMs > nowMs()) {
+            writeCallbackOutcome(res, cached.outcome);
+            return;
+          }
+          callbackState.completed.delete(replayKey);
+        }
       }
+      let settleInFlight: ((outcome: CallbackOutcome) => void) | undefined;
+      const inFlightPromise = replayKey
+        ? new Promise<CallbackOutcome>((resolve) => {
+            settleInFlight = resolve;
+          })
+        : undefined;
+      if (replayKey && inFlightPromise) {
+        callbackState.inFlight.set(replayKey, inFlightPromise);
+      }
+      let outcome: CallbackOutcome;
+      try {
+        outcome = await executeCallback();
+      } catch {
+        outcome = {
+          kind: 'error',
+          statusCode: 503,
+          code: 'AUTH_PROVIDER_UNAVAILABLE',
+          message: 'Identity provider authentication failed',
+          headers: clearTxHeader,
+        };
+      }
+      if (replayKey && outcome.kind === 'redirect' && outcome.replayable) {
+        rememberCompletedCallback(callbackState, replayKey, outcome, nowMs());
+      }
+      settleInFlight?.(outcome);
+      if (replayKey) {
+        callbackState.inFlight.delete(replayKey);
+      }
+      writeCallbackOutcome(res, outcome);
       return;
     }
 

@@ -6,10 +6,15 @@ export interface AuthExchangeResult {
   readonly upstreamTokens?: Omit<UpstreamTokenRecord, 'tokenVersion'>;
 }
 
+export interface AuthStageTimingRecorder {
+  record(stage: string, durationMs: number): void;
+}
+
 export interface AuthCodeExchangeOptions {
   readonly flow?: FeishuH5LoginFlow;
   readonly allowOidcFallback?: boolean;
   readonly expectedNonce?: string;
+  readonly timing?: AuthStageTimingRecorder;
 }
 
 export interface ServerIdentityOrgProvider extends IdentityOrgProvider {

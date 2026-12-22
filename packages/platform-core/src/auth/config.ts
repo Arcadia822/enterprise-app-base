@@ -41,6 +41,9 @@ export interface FeishuAuthRuntimeConfig {
   readonly eventEncryptKey?: string;
   readonly eventVerificationToken?: string;
   readonly eventMaxTimestampSkewSec?: number;
+  readonly httpTimeoutMs?: number;
+  readonly contactEnrichmentTimeoutMs?: number;
+  readonly orgTreeBackgroundPrewarm?: boolean;
 }
 
 export interface OrgSyncRuntimeConfig {
@@ -614,6 +617,21 @@ export function resolveAuthConfigFromEnv(
         adminSubjectIds,
         adminEmails,
         userIdType: parseFeishuUserIdType(env.FEISHU_USER_ID_TYPE),
+        httpTimeoutMs: parsePositiveInt(
+          env.FEISHU_HTTP_TIMEOUT_MS,
+          6000,
+          'FEISHU_HTTP_TIMEOUT_MS',
+        ),
+        contactEnrichmentTimeoutMs: parsePositiveInt(
+          env.FEISHU_CONTACT_ENRICHMENT_TIMEOUT_MS,
+          3000,
+          'FEISHU_CONTACT_ENRICHMENT_TIMEOUT_MS',
+        ),
+        orgTreeBackgroundPrewarm:
+          parseOptionalBooleanFlag(
+            env.FEISHU_ORG_TREE_BACKGROUND_PREWARM,
+            'FEISHU_ORG_TREE_BACKGROUND_PREWARM',
+          ) ?? true,
         ...(env.FEISHU_EVENT_ENCRYPT_KEY?.trim()
           ? { eventEncryptKey: env.FEISHU_EVENT_ENCRYPT_KEY.trim() }
           : {}),
