@@ -8,6 +8,7 @@ import {
   InMemoryOrgDirectoryStore,
   createFeishuIdentityProvider,
   createPlatformServer,
+  hashOAuthBindToken,
   InMemoryControlPlaneStore,
   resolveAuthConfigFromEnv,
 } from '../src/index.ts';
@@ -174,6 +175,7 @@ async function withFeishuServer(
     readonly fetchImpl?: typeof fetch;
     readonly orgStore?: InMemoryOrgDirectoryStore;
     readonly controlPlane?: InMemoryControlPlaneStore;
+    readonly nowMs?: () => number;
   },
   fn: (
     baseUrl: string,
@@ -201,7 +203,11 @@ async function withFeishuServer(
   const server = createPlatformServer({
     domainExtension: SAMPLE_EXTENSION,
     lakeRoot,
-    auth: { config, provider },
+    auth: {
+      config,
+      provider,
+      ...(options.nowMs ? { nowMs: options.nowMs } : {}),
+    },
     controlPlane: { store: controlPlane },
     ...(options.orgStore ? { orgSync: { store: options.orgStore } } : {}),
   });
@@ -370,6 +376,99 @@ describe('Feishu OAuth callback hot-path performance', () => {
       /timed out/i,
     );
     assert.ok(Date.now() - tokenStartedAt < 350);
+
+    const userInfoProvider = createFeishuIdentityProvider({
+      appId: 'cli_perf_userinfo_timeout',
+      appSecret: 'sec_perf_userinfo_timeout',
+      redirectUri: 'http://localhost:3000/api/auth/feishu/callback',
+      httpTimeoutMs: 60,
+      orgTreeBackgroundPrewarm: false,
+      fetchImpl: createBaseFeishuFetch({
+        userInfoHandler: () => new Promise<Response>(() => {}),
+      }),
+    });
+    const userInfoStartedAt = Date.now();
+    await assert.rejects(
+      () =>
+        userInfoProvider.exchangeAuthCodeForSession(
+          'code_userinfo_timeout',
+          'http://localhost:3000/api/auth/feishu/callback',
+        ),
+      /timed out/i,
+    );
+    assert.ok(Date.now() - userInfoStartedAt < 350);
+
+    const stalledBodyProvider = createFeishuIdentityProvider({
+      appId: 'cli_perf_body_timeout',
+      appSecret: 'sec_perf_body_timeout',
+      redirectUri: 'http://localhost:3000/api/auth/feishu/callback',
+      httpTimeoutMs: 60,
+      orgTreeBackgroundPrewarm: false,
+      fetchImpl: createBaseFeishuFetch({
+        tokenHandler: () =>
+          Promise.resolve(
+            new Response(
+              new ReadableStream({
+                start() {
+                  // Headers sent, body never completes.
+                },
+              }),
+              { status: 200, headers: { 'content-type': 'application/json' } },
+            ),
+          ),
+      }),
+    });
+    const stalledBodyStartedAt = Date.now();
+    await assert.rejects(
+      () =>
+        stalledBodyProvider.exchangeAuthCodeForSession(
+          'code_body_timeout',
+          'http://localhost:3000/api/auth/feishu/callback',
+        ),
+      /timed out/i,
+    );
+    assert.ok(Date.now() - stalledBodyStartedAt < 350);
+
+    let resolveTenant: ((response: Response) => void) | undefined;
+    const tenantProvider = createFeishuIdentityProvider({
+      appId: 'cli_perf_tenant_budget',
+      appSecret: 'sec_perf_tenant_budget',
+      redirectUri: 'http://localhost:3000/api/auth/feishu/callback',
+      contactEnrichmentTimeoutMs: 60,
+      httpTimeoutMs: 400,
+      orgTreeBackgroundPrewarm: false,
+      fetchImpl: async (input) => {
+        const parsed = new URL(typeof input === 'string' ? input : input.toString());
+        if (parsed.pathname === '/open-apis/authen/v2/oauth/token') {
+          return jsonResponse({ code: 0, access_token: 'u_at_tenant_budget', expires_in: 3600 });
+        }
+        if (parsed.pathname === '/open-apis/authen/v1/user_info') {
+          return jsonResponse({
+            code: 0,
+            data: { union_id: 'on_tenant_budget', name: 'Tenant Budget' },
+          });
+        }
+        if (parsed.pathname === '/open-apis/auth/v3/tenant_access_token/internal') {
+          return await new Promise<Response>((resolve) => {
+            resolveTenant = resolve;
+          });
+        }
+        throw new Error(`Unexpected URL: ${parsed.pathname}`);
+      },
+    });
+    const tenantBudgetStartedAt = Date.now();
+    const tenantBudgetResult = await tenantProvider.exchangeAuthCodeForSession(
+      'code_tenant_budget',
+      'http://localhost:3000/api/auth/feishu/callback',
+    );
+    const tenantBudgetElapsed = Date.now() - tenantBudgetStartedAt;
+    resolveTenant?.(jsonResponse({ code: 0, tenant_access_token: 't_late', expire: 7200 }));
+    assert.ok(
+      tenantBudgetElapsed < 350,
+      `Contact budget must include tenant-token wait, got ${tenantBudgetElapsed}ms`,
+    );
+    assert.equal(tenantBudgetResult.user.departmentId, 'dept_root');
+    assert.equal(tenantBudgetResult.user.displayName, 'Tenant Budget');
   });
 
   test('tenant token fetch overlaps user_info instead of serializing after it', async () => {
@@ -736,7 +835,7 @@ describe('Feishu OAuth callback hot-path performance', () => {
           assert.equal(wrongCookieBrowser.status, 302);
           assert.equal(
             wrongCookieBrowser.headers.get('location'),
-            '/login?auth_error=login_incomplete',
+            'http://localhost:3000/login?auth_error=login_incomplete',
           );
 
           // A repeated click after a valid login lands the browser in the workspace, not on a raw error.
@@ -751,7 +850,7 @@ describe('Feishu OAuth callback hot-path performance', () => {
             },
           );
           assert.equal(repeatedWithSession.status, 302);
-          assert.equal(repeatedWithSession.headers.get('location'), '/');
+          assert.equal(repeatedWithSession.headers.get('location'), 'http://localhost:3000/');
 
           const sessions = await controlPlane.listActiveSessions();
           const userSessions = sessions.filter((s) => s.user.userId === 'feishu:on_perf_route');
@@ -759,6 +858,168 @@ describe('Feishu OAuth callback hot-path performance', () => {
         } finally {
           console.info = originalInfo;
         }
+      },
+    );
+  });
+
+  test('background prewarm does not cache a partially failed org tree for the full TTL', async () => {
+    let memberFail = true;
+    let memberGateEnteredResolve!: () => void;
+    const memberGateEntered = new Promise<void>((resolve) => {
+      memberGateEnteredResolve = resolve;
+    });
+    let releaseMemberGate!: () => void;
+    const memberGate = new Promise<void>((resolve) => {
+      releaseMemberGate = resolve;
+    });
+    let memberCalls = 0;
+    const fetchImpl: typeof fetch = async (input) => {
+      const parsed = new URL(typeof input === 'string' ? input : input.toString());
+      if (parsed.pathname === '/open-apis/authen/v2/oauth/token') {
+        return jsonResponse({ code: 0, access_token: 'u_at_partial', expires_in: 3600 });
+      }
+      if (parsed.pathname === '/open-apis/authen/v1/user_info') {
+        return jsonResponse({
+          code: 0,
+          data: { union_id: 'on_partial', open_id: 'ou_partial', name: 'Partial', email: 'partial@example.com' },
+        });
+      }
+      if (parsed.pathname === '/open-apis/auth/v3/tenant_access_token/internal') {
+        return jsonResponse({ code: 0, tenant_access_token: 't_partial', expire: 7200 });
+      }
+      if (parsed.pathname.startsWith('/open-apis/contact/v3/users/find_by_department')) {
+        memberCalls += 1;
+        if (parsed.searchParams.get('department_id') === 'od_l1') {
+          if (memberFail) {
+            memberGateEnteredResolve();
+            await memberGate;
+            return jsonResponse({ code: 500 }, 500);
+          }
+          return jsonResponse({
+            code: 0,
+            data: {
+              has_more: false,
+              items: [{ open_id: 'ou_partial', union_id: 'on_partial', name: 'Partial Member' }],
+            },
+          });
+        }
+        return jsonResponse({ code: 0, data: { has_more: false, items: [] } });
+      }
+      if (parsed.pathname.startsWith('/open-apis/contact/v3/users/')) {
+        return jsonResponse({
+          code: 0,
+          data: {
+            user: {
+              union_id: 'on_partial',
+              open_id: 'ou_partial',
+              email: 'partial@example.com',
+              department_ids: ['od_l1'],
+            },
+          },
+        });
+      }
+      if (parsed.pathname.endsWith('/children')) {
+        if (parsed.pathname === '/open-apis/contact/v3/departments/0/children') {
+          return jsonResponse({
+            code: 0,
+            data: { has_more: false, items: [{ open_department_id: 'od_l1', name: 'Engineering' }] },
+          });
+        }
+        return jsonResponse({ code: 0, data: { has_more: false, items: [] } });
+      }
+      if (parsed.pathname.startsWith('/open-apis/contact/v3/departments/')) {
+        return jsonResponse({
+          code: 0,
+          data: { department: { open_department_id: 'od_l1', parent_department_id: '0', name: 'Engineering' } },
+        });
+      }
+      throw new Error(`Unexpected URL: ${parsed.pathname}`);
+    };
+    const provider = createFeishuIdentityProvider({
+      appId: 'cli_perf_partial',
+      appSecret: 'sec_perf_partial',
+      redirectUri: 'http://localhost:3000/api/auth/feishu/callback',
+      fetchImpl,
+      orgTreeCacheTtlMs: 60_000,
+      orgTreeBackgroundPrewarm: true,
+    });
+    await provider.exchangeAuthCodeForSession(
+      'code_partial',
+      'http://localhost:3000/api/auth/feishu/callback',
+    );
+    await Promise.race([
+      memberGateEntered,
+      new Promise<never>((_resolve, reject) =>
+        setTimeout(() => reject(new Error('Background org-tree prewarm never reached member fetch')), 1000),
+      ),
+    ]);
+    releaseMemberGate();
+    // Join the in-flight background prewarm: partial results must not be cached.
+    const partial = await provider.getOrgTreeMemberIndex!();
+    assert.equal(partial.has('ou_partial'), false);
+    memberFail = false;
+    const recovered = await provider.getOrgTreeMemberIndex!();
+    assert.equal(memberCalls >= 3, true);
+    assert.equal(recovered.get('ou_partial')?.primaryDeptId, 'feishu_dept:od_l1');
+  });
+
+  test('replay window expires and OAuth state stays single-use in the control plane', async () => {
+    let clockMs = 5_000_000;
+    const fetchImpl: typeof fetch = createBaseFeishuFetch({
+      contactUser: {
+        union_id: 'on_replay_ttl',
+        open_id: 'ou_replay_ttl',
+        email: 'replay.ttl@example.com',
+        department_ids: ['od_l1'],
+      },
+      userInfo: {
+        union_id: 'on_replay_ttl',
+        open_id: 'ou_replay_ttl',
+        name: 'Replay TTL',
+        email: 'replay.ttl@example.com',
+      },
+    });
+    await withFeishuServer(
+      {
+        fetchImpl,
+        providerConfig: { orgTreeBackgroundPrewarm: false },
+        nowMs: () => clockMs,
+      },
+      async (baseUrl, { controlPlane }) => {
+        const loginRes = await fetch(`${baseUrl}/api/auth/feishu/login?returnTo=/`, {
+          redirect: 'manual',
+        });
+        const state = new URL(loginRes.headers.get('location') ?? '').searchParams.get('state') ?? '';
+        const txCookie = extractCookiePair(loginRes.headers.getSetCookie(), 'bi_oauth_tx');
+        const bindToken = txCookie.slice('bi_oauth_tx='.length);
+        const callbackUrl = `${baseUrl}/api/auth/feishu/callback?code=ttl_code&state=${encodeURIComponent(state)}`;
+        const first = await fetch(callbackUrl, {
+          redirect: 'manual',
+          headers: { cookie: txCookie, accept: 'text/html' },
+        });
+        assert.equal(first.status, 302);
+        assert.equal(
+          await controlPlane.consumeOAuthTransaction(
+            state,
+            hashOAuthBindToken(bindToken),
+            clockMs,
+          ),
+          null,
+        );
+        clockMs += 60_001;
+        const expiredReplay = await fetch(callbackUrl, {
+          redirect: 'manual',
+          headers: { cookie: txCookie, accept: 'text/html' },
+        });
+        assert.equal(expiredReplay.status, 302);
+        assert.equal(
+          expiredReplay.headers.get('location'),
+          'http://localhost:3000/login?auth_error=login_incomplete',
+        );
+        assert.equal(
+          expiredReplay.headers.getSetCookie().some((c) => c.startsWith('bi_sid=') && !c.includes('Max-Age=0')),
+          false,
+        );
       },
     );
   });

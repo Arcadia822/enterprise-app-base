@@ -55,6 +55,7 @@ import {
 } from '../../auth/data-source-expression.ts';
 import type {
   AuthCodeExchangeOptions,
+  AuthExchangeResult,
   ServerIdentityOrgProvider,
 } from '../../auth/provider-types.ts';
 import {
@@ -760,6 +761,15 @@ export async function handleAuthSessionRoutes(input: PlatformRouteRequest): Prom
         };
         const formatMs = (ms: number): string =>
           Number.isFinite(ms) ? Math.max(0, ms).toFixed(1) : '0.0';
+        const resolveBrowserFrontendOrigin = (fallbackRedirectUri?: string): string =>
+          resolveFrontendOriginFromCallback(
+            req,
+            fallbackRedirectUri ??
+              authConfig.feishu?.redirectUri ??
+              authConfig.oidc?.redirectUri ??
+              authConfig.allowedOrigins[0] ??
+              '',
+          );
         const buildHeaders = (
           base?: Record<string, string | string[]>,
         ): Record<string, string | string[]> => {
@@ -816,10 +826,13 @@ export async function handleAuthSessionRoutes(input: PlatformRouteRequest): Prom
                 hasActiveSession = false;
               }
             }
+            const frontendOrigin = resolveBrowserFrontendOrigin();
             return {
               kind: 'redirect',
               statusCode: 302,
-              location: hasActiveSession ? '/' : '/login?auth_error=login_incomplete',
+              location: hasActiveSession
+                ? `${frontendOrigin}/`
+                : `${frontendOrigin}/login?auth_error=login_incomplete`,
               setCookies: [clearTxCookie],
               headers: buildHeaders(),
             };
@@ -889,18 +902,28 @@ export async function handleAuthSessionRoutes(input: PlatformRouteRequest): Prom
               },
             },
           };
-          const exchangeResult =
-            typeof provider.exchangeAuthCodeForSession === 'function'
-              ? await provider.exchangeAuthCodeForSession(
-                  code,
-                  tx.redirectUri,
-                  tx.codeVerifier,
-                  exchangeOptions,
-                )
-              : provider.exchangeAuthCode
-                ? { user: await provider.exchangeAuthCode(code, tx.redirectUri, tx.codeVerifier) }
-                : null;
-          recordStage('identity_exchange', exchangeStartedAt);
+          const exchangePromise = (async (): Promise<AuthExchangeResult | null> => {
+            if (typeof provider.exchangeAuthCodeForSession === 'function') {
+              return provider.exchangeAuthCodeForSession(
+                code,
+                tx.redirectUri,
+                tx.codeVerifier,
+                exchangeOptions,
+              );
+            }
+            if (provider.exchangeAuthCode) {
+              return {
+                user: await provider.exchangeAuthCode(code, tx.redirectUri, tx.codeVerifier),
+              };
+            }
+            return null;
+          })();
+          let exchangeResult: AuthExchangeResult | null;
+          try {
+            exchangeResult = await exchangePromise;
+          } finally {
+            recordStage('identity_exchange', exchangeStartedAt);
+          }
 
           if (!exchangeResult) {
             emitTiming('provider_unavailable');
@@ -1072,7 +1095,9 @@ export async function handleAuthSessionRoutes(input: PlatformRouteRequest): Prom
       // remains single-use (consumed by oauthStore before any exchange).
       const replayKey =
         state && bindToken
-          ? createHash('sha256').update(`${state}\n${bindToken}`).digest('hex')
+          ? createHash('sha256')
+              .update(`${targetProvider}\n${state}\n${bindToken}`)
+              .digest('hex')
           : '';
       const callbackState = getCallbackRouteState(rt);
       if (replayKey) {

@@ -651,16 +651,47 @@ export function createFeishuIdentityProvider(config: FeishuProviderConfig): Feis
           controller.signal.addEventListener('abort', rejectOnAbort, { once: true });
         }
       });
-      return await Promise.race([
+      const response = await Promise.race([
         fetchImpl(url, { ...init, signal: controller.signal }),
         abortPromise,
       ]);
+      // Keep the timeout active through body reads so a stalled response body cannot hang login.
+      const bodyText = await Promise.race([response.text(), abortPromise]);
+      const status = response.status;
+      const body = status === 204 || status === 205 || status === 304 ? null : bodyText;
+      return new Response(body, {
+        status,
+        statusText: response.statusText,
+        headers: new Headers(response.headers),
+      });
     } finally {
       clearTimeout(timer);
       if (externalSignal) {
         externalSignal.removeEventListener('abort', onExternalAbort);
       }
     }
+  }
+
+  function waitWithSignal<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+    if (signal.aborted) {
+      return Promise.reject(signal.reason ?? new Error('Feishu request aborted'));
+    }
+    return new Promise<T>((resolve, reject) => {
+      const onAbort = () => {
+        reject(signal.reason ?? new Error('Feishu request aborted'));
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      promise.then(
+        (value) => {
+          signal.removeEventListener('abort', onAbort);
+          resolve(value);
+        },
+        (error) => {
+          signal.removeEventListener('abort', onAbort);
+          reject(error);
+        },
+      );
+    });
   }
   let cachedTenantToken: CachedTenantToken | null = null;
   let inFlightTenantToken: Promise<string> | null = null;
@@ -695,7 +726,7 @@ export function createFeishuIdentityProvider(config: FeishuProviderConfig): Feis
     }
     lastOrgTreePrewarmAtMs = currentMs;
     const timer = setTimeout(() => {
-      void getOrBuildOrgTreeIndex().catch(() => undefined);
+      void getOrBuildOrgTreeIndex({ background: true }).catch(() => undefined);
     }, ORG_TREE_PREWARM_DEFER_MS);
     timer.unref?.();
   }
@@ -955,16 +986,16 @@ export function createFeishuIdentityProvider(config: FeishuProviderConfig): Feis
     let orgTreeEntry: FeishuOrgMemberIndexEntry | undefined;
 
     const contactStartedAt = nowMs();
+    const contactController = new AbortController();
+    const contactTimer = setTimeout(() => {
+      if (!contactController.signal.aborted) {
+        contactController.abort(new Error('Feishu contact enrichment exceeded budget'));
+      }
+    }, contactEnrichmentTimeoutMs);
     try {
-      const tenantToken = await tenantTokenPromise;
-      if (tenantToken) {
-        const contactController = new AbortController();
-        const contactTimer = setTimeout(() => {
-          if (!contactController.signal.aborted) {
-            contactController.abort(new Error('Feishu contact enrichment exceeded budget'));
-          }
-        }, contactEnrichmentTimeoutMs);
-        try {
+      try {
+        const tenantToken = await waitWithSignal(tenantTokenPromise, contactController.signal);
+        if (tenantToken) {
           const verifyUserIdType = resolveVerifyUserIdType(subjectId, userIdType);
           const userUrl = new URL(
             `${openApiBaseUrl}/open-apis/contact/v3/users/${encodeURIComponent(subjectId)}`,
@@ -1031,9 +1062,9 @@ export function createFeishuIdentityProvider(config: FeishuProviderConfig): Feis
               }
             }
           }
-        } finally {
-          clearTimeout(contactTimer);
         }
+      } catch {
+        // Contact v3 enrichment is best-effort; never block login when directory lookup fails.
       }
 
       const hasWarmOrgTreeCache =
@@ -1087,8 +1118,9 @@ export function createFeishuIdentityProvider(config: FeishuProviderConfig): Feis
         recordStage('feishu_warm_org_tree_lookup', warmLookupStartedAt);
       }
     } catch {
-      // Contact v3 enrichment is best-effort; never block login when directory lookup fails.
+      // Warm-cache hydration is best-effort; never block login.
     } finally {
+      clearTimeout(contactTimer);
       recordStage('feishu_contact_enrichment', contactStartedAt);
       scheduleOrgTreePrewarm();
     }
@@ -1677,8 +1709,9 @@ export function createFeishuIdentityProvider(config: FeishuProviderConfig): Feis
     return undefined;
   }
 
-  async function buildOrgTreeIndex(): Promise<CachedOrgTreeIndex> {
+  async function buildOrgTreeIndex(allowPartialCache: boolean): Promise<CachedOrgTreeIndex> {
     const buildGen = ++orgTreeBuildGeneration;
+    let hadPartialFailure = false;
 
     interface DiscoveredDeptNode {
       readonly rawId: string;
@@ -1708,16 +1741,19 @@ export function createFeishuIdentityProvider(config: FeishuProviderConfig): Feis
       });
 
     const rootResult = await fetchChildrenOf('0');
-    if (!rootResult.ok && rootResult.items.length === 0) {
-      if (cachedOrgTreeIndex !== null) {
-        return cachedOrgTreeIndex;
+    if (!rootResult.ok) {
+      if (rootResult.items.length === 0) {
+        if (cachedOrgTreeIndex !== null) {
+          return cachedOrgTreeIndex;
+        }
+        return {
+          byPrimaryId: new Map(),
+          byUnionId: new Map(),
+          byUserId: new Map(),
+          expiresAtMs: 0,
+        };
       }
-      return {
-        byPrimaryId: new Map(),
-        byUnionId: new Map(),
-        byUserId: new Map(),
-        expiresAtMs: 0,
-      };
+      hadPartialFailure = true;
     }
 
     const visitedDeptRawIds = new Set<string>(['0']);
@@ -1776,8 +1812,11 @@ export function createFeishuIdentityProvider(config: FeishuProviderConfig): Feis
       const nextLayer: DiscoveredDeptNode[] = [];
       await runWithConcurrency(currentLayer, orgTreeConcurrency, async (parentNode) => {
         const res = await fetchChildrenOf(parentNode.rawId);
-        if (!res.ok && res.items.length === 0) {
-          return;
+        if (!res.ok) {
+          hadPartialFailure = true;
+          if (res.items.length === 0) {
+            return;
+          }
         }
         for (const item of res.items) {
           const child = appendChildDept(item, parentNode);
@@ -1818,8 +1857,11 @@ export function createFeishuIdentityProvider(config: FeishuProviderConfig): Feis
           return `${url.pathname}${url.search}`;
         },
       );
-      if (!membersResult.ok && membersResult.items.length === 0) {
-        return;
+      if (!membersResult.ok) {
+        hadPartialFailure = true;
+        if (membersResult.items.length === 0) {
+          return;
+        }
       }
       successfulMemberDepts += 1;
 
@@ -1992,7 +2034,11 @@ export function createFeishuIdentityProvider(config: FeishuProviderConfig): Feis
       byUserId,
       expiresAtMs: orgTreeCacheTtlMs > 0 ? nowMs() + orgTreeCacheTtlMs : 0,
     };
-    if (orgTreeCacheTtlMs > 0 && buildGen === orgTreeBuildGeneration) {
+    if (
+      orgTreeCacheTtlMs > 0 &&
+      buildGen === orgTreeBuildGeneration &&
+      (allowPartialCache || !hadPartialFailure)
+    ) {
       cachedOrgTreeIndex = built;
     }
     return built;
@@ -2000,6 +2046,7 @@ export function createFeishuIdentityProvider(config: FeishuProviderConfig): Feis
 
   async function getOrBuildOrgTreeIndex(options?: {
     readonly forceRefresh?: boolean;
+    readonly background?: boolean;
   }): Promise<CachedOrgTreeIndex> {
     const forceRefresh = Boolean(options?.forceRefresh);
     if (
@@ -2014,7 +2061,7 @@ export function createFeishuIdentityProvider(config: FeishuProviderConfig): Feis
       return inFlightOrgTreeIndex;
     }
 
-    const promise = buildOrgTreeIndex().finally(() => {
+    const promise = buildOrgTreeIndex(!options?.background).finally(() => {
       if (inFlightOrgTreeIndex === promise) {
         inFlightOrgTreeIndex = null;
       }
