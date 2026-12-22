@@ -288,4 +288,38 @@ describe('deploy K8s ConfigMaps and Dockerfiles contract (CARBON-S2-005)', () =>
       }
     }
   });
+
+  test('API image and K8s manifests keep writable lake dir for uid 10001 and read-only root filesystem compatibility', () => {
+    const apiDockerfile = readFileSync(join(REPO_ROOT, 'deploy/docker/Dockerfile.api'), 'utf8');
+    assert.match(
+      apiDockerfile,
+      /RUN install -d -o 10001 -g 10001 -m 0755 \/app\/\.local-lake && chown 10001:10001 \/app/,
+      'Dockerfile.api must make /app and /app/.local-lake owned by uid/gid 10001',
+    );
+    assert.match(apiDockerfile, /LAKE_ROOT=\/app\/\.local-lake/);
+    assert.match(apiDockerfile, /USER 10001:10001/);
+
+    const baseConfig = parseSimpleConfigMapData(
+      readFileSync(join(REPO_ROOT, 'deploy/k8s/base/configmap.yaml'), 'utf8'),
+    );
+    assert.equal(baseConfig.CONTROL_PLANE_DRIVER, 'postgres');
+    assert.equal(baseConfig.LAKE_ROOT, '/app/.local-lake');
+
+    const apiDeployment = readFileSync(
+      join(REPO_ROOT, 'deploy/k8s/base/api-deployment.yaml'),
+      'utf8',
+    );
+    assert.match(apiDeployment, /readOnlyRootFilesystem:\s*true/);
+    assert.match(apiDeployment, /mountPath:\s*\/app\/\.local-lake/);
+    assert.match(apiDeployment, /mountPath:\s*\/tmp/);
+    assert.match(apiDeployment, /name:\s*local-lake/);
+    assert.match(apiDeployment, /emptyDir:/);
+
+    const blueGreenApi = readFileSync(
+      join(REPO_ROOT, 'deploy/k8s/components/blue-green/api-blue-green.yaml'),
+      'utf8',
+    );
+    assert.equal((blueGreenApi.match(/mountPath: \/app\/\.local-lake/g) ?? []).length, 2);
+    assert.equal((blueGreenApi.match(/readOnlyRootFilesystem: true/g) ?? []).length, 2);
+  });
 });

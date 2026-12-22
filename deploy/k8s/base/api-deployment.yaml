@@ -77,6 +77,11 @@ spec:
                   name: app-base-secrets
                   key: GLITCHTIP_DSN
                   optional: true
+          volumeMounts:
+            - name: local-lake
+              mountPath: /app/.local-lake
+            - name: tmp
+              mountPath: /tmp
           readinessProbe:
             httpGet:
               path: /readyz
@@ -110,7 +115,14 @@ spec:
               memory: 1536Mi
           securityContext:
             allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: false
+            readOnlyRootFilesystem: true
             capabilities:
               drop:
                 - ALL
+      volumes:
+        - name: local-lake
+          emptyDir:
+            sizeLimit: 256Mi
+        - name: tmp
+          emptyDir:
+            sizeLimit: 128Mi

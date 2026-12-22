@@ -412,10 +412,17 @@ export function createPlatformServerRuntime(options: PlatformServerOptions) {
   ]);
   const mockLoginAllowed = activeProviderId === 'mock' && authConfig.allowMockLogin !== false;
 
-  const orgSnapshotPath =
-    options.orgSync?.snapshotPath ??
-    authConfig.orgSync.snapshotPath ??
-    join(lakeRoot, '_platform', 'org-directory.json');
+  const explicitOrgSnapshotPath =
+    options.orgSync?.snapshotPath ?? authConfig.orgSync.snapshotPath;
+  // When the control plane is PostgreSQL-backed, ControlPlaneOrgDirectoryBridge persists
+  // org departments/users/cursors directly to PostgreSQL. The local lake snapshot file is
+  // only a legacy local-file bootstrap/cache and must NOT be written by default in PG mode
+  // (container /app is often read-only/non-writable for non-root; writing there would fail
+  // background reconciliation with EACCES). Explicit snapshotPath overrides remain honored.
+  const controlPlaneIsPostgres = authConfig.controlPlane.driver === 'postgres';
+  const orgSnapshotPath: string | undefined =
+    explicitOrgSnapshotPath ??
+    (controlPlaneIsPostgres ? undefined : join(lakeRoot, '_platform', 'org-directory.json'));
 
   const orgStore: OrgDirectoryStore =
     options.orgSync?.store ?? new ControlPlaneOrgDirectoryBridge(controlPlaneStore);
@@ -423,6 +430,7 @@ export function createPlatformServerRuntime(options: PlatformServerOptions) {
     orgStore instanceof ControlPlaneOrgDirectoryBridge ? orgStore : null;
 
   if (
+    orgSnapshotPath !== undefined &&
     !options.orgSync?.store &&
     !orgBridge &&
     orgStore.listDepartments().length === 0 &&
@@ -3328,7 +3336,7 @@ export function createPlatformServerRuntime(options: PlatformServerOptions) {
         }
         if (orgBridge) {
           await orgBridge.hydrate();
-          if (!options.orgSync?.store) {
+          if (!options.orgSync?.store && orgSnapshotPath !== undefined) {
             try {
               const diskSnapshot = orgBridge.loadSnapshot(orgSnapshotPath);
               if (diskSnapshot) {

@@ -15,6 +15,7 @@ data:
   COOKIE_SECURE: "true"
   CONTROL_PLANE_DRIVER: "postgres"
   CONTROL_PLANE_AUTO_MIGRATE: "false"
+  LAKE_ROOT: "/app/.local-lake"
   OBJECT_STORAGE_DRIVER: "tos"
   OBJECT_STORAGE_ENDPOINT: "https://s3.example.internal"
   OBJECT_STORAGE_REGION: "cn-beijing"

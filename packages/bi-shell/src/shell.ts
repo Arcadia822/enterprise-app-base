@@ -12,6 +12,8 @@ export * from './components/AgentAccessDialog.tsx';
 export * from './components/NotificationInboxBell.tsx';
 export * from './components/SettingsModal.tsx';
 export * from './components/AppSidebarFooter.tsx';
+export * from './components/ErrorBoundary.tsx';
+export * from './errors/chunk-recovery.ts';
 export * from './pages/ActivitiesPage.tsx';
 export * from './pages/LoginPage.tsx';
 export * from './pages/DeviceVerifyPage.tsx';

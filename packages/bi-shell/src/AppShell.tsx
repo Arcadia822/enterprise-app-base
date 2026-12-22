@@ -26,6 +26,7 @@ import { Tooltip } from '@local-bi/ui-kit/arc/tooltip/tooltip.tsx';
 import { AppShellProvider, useAppShell, useAppShellHeaderConfig } from './AppShellContext.tsx';
 import { NotificationInboxBell } from './components/NotificationInboxBell.tsx';
 import { AppSettingsModal } from './components/SettingsModal.tsx';
+import { ErrorBoundary } from './components/ErrorBoundary.tsx';
 import {
   AppSidebarFooter,
   AppSidebarFooterCollapsed,
@@ -1325,8 +1326,21 @@ function AppShellRouterView() {
         }) as ReactNode)
       : undefined;
 
+  const guardedPageContent = (
+    <ErrorBoundary
+      key={routeId}
+      variant="route"
+      locale={locale}
+      defaultLocale={plugin.brand.defaultLocale}
+      storagePrefix={plugin.storagePrefix}
+      resetKey={routeId}
+    >
+      {pageContent}
+    </ErrorBoundary>
+  );
+
   const workspaceNode = shell?.renderWorkspaceShell ? (
-    (shell.renderWorkspaceShell({ runtime, children: pageContent }) as ReactNode)
+    (shell.renderWorkspaceShell({ runtime, children: guardedPageContent }) as ReactNode)
   ) : (
     <DefaultAppShellFrame
       fullBleed={routeFullBleed}
@@ -1338,7 +1352,7 @@ function AppShellRouterView() {
       hideFavoriteAction={showNoPageAccessState || waitingPermissionsGate || blockedByPermissions}
       mobileBottomNav={mobileBottomNavNode}
     >
-      {pageContent}
+      {guardedPageContent}
     </DefaultAppShellFrame>
   );
 

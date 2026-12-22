@@ -32,12 +32,17 @@ RUN groupadd -r -g 10001 app && useradd -r -u 10001 -g app app
 
 COPY --from=deps --chown=10001:10001 /app /app
 COPY --chown=10001:10001 deploy/docker/api-entrypoint.mjs /app/deploy/docker/api-entrypoint.mjs
+# COPY --chown=10001:10001 /app /app copies contents into the root-owned WORKDIR /app;
+# ensure /app and the default local lake directory are writable by uid 10001 for
+# non-root / read-only-root-filesystem compatible runtime behaviour.
+RUN install -d -o 10001 -g 10001 -m 0755 /app/.local-lake && chown 10001:10001 /app
 
 USER 10001:10001
 ENV NODE_ENV=production \
     API_PORT=3001 \
     API_INTERNAL_PORT=13001 \
-    BI_ACTIVE_DOMAIN=template-demo
+    BI_ACTIVE_DOMAIN=template-demo \
+    LAKE_ROOT=/app/.local-lake
 
 EXPOSE 3001
 HEALTHCHECK --interval=15s --timeout=3s --start-period=10s --retries=3 \

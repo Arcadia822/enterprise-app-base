@@ -4,7 +4,12 @@ import '@fontsource-variable/inter';
 import '@fontsource-variable/geist';
 import '@local-bi/app-shell/shell.css';
 import { registerDefaultDuckDbBundles } from '@local-bi/analytics-core';
-import { AppShell } from '@local-bi/app-shell/shell';
+import {
+  AppShell,
+  ErrorBoundary,
+  createRootErrorHandlers,
+  installChunkRecovery,
+} from '@local-bi/app-shell/shell';
 import { activeDomainId, resolveDomainPlugin } from './domain-registry.ts';
 import { LOCAL_DUCKDB_BUNDLES } from './duckdb-bundles.ts';
 
@@ -35,6 +40,8 @@ const feishuH5Sso =
       }
     : undefined;
 
+installChunkRecovery({ reason: 'vite:preloadError' });
+
 const authConfig =
   heartbeatIntervalMs !== undefined || feishuH5Sso !== undefined
     ? {
@@ -43,8 +50,15 @@ const authConfig =
       }
     : undefined;
 
-createRoot(document.getElementById('root')!).render(
+const root = createRoot(document.getElementById('root')!, createRootErrorHandlers());
+root.render(
   <StrictMode>
-    <AppShell plugin={plugin} auth={authConfig} />
+    <ErrorBoundary
+      variant="root"
+      defaultLocale={plugin.brand.defaultLocale}
+      storagePrefix={plugin.storagePrefix}
+    >
+      <AppShell plugin={plugin} auth={authConfig} />
+    </ErrorBoundary>
   </StrictMode>,
 );

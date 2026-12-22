@@ -1322,6 +1322,9 @@ class TestCbictlAndOpsDeliverables(unittest.TestCase):
         self.assertIn("pnpm install --frozen-lockfile", api_df)
         self.assertIn("apps/web/package.json", api_df)
         self.assertIn("api-entrypoint.mjs", api_df)
+        # Non-root writable lake dir (fixes EACCES mkdir '/app/.local-lake' in API pods)
+        self.assertIn("LAKE_ROOT=/app/.local-lake", api_df)
+        self.assertIn("chown 10001:10001 /app", api_df)
         pipeline_df = (DOCKER_ROOT / "Dockerfile.pipeline").read_text(encoding="utf-8")
         self.assertIn("psycopg[binary]", pipeline_df)
         self.assertIn("oven/bun", pipeline_df)
@@ -1344,6 +1347,31 @@ class TestCbictlAndOpsDeliverables(unittest.TestCase):
         for yf in yaml_files:
             docs = _load_yaml_docs(yf.read_text(encoding="utf-8"))
             self.assertTrue(docs, f"{yf} rendered empty YAML")
+
+        base_cm = _load_yaml_docs((K8S_ROOT / "base" / "configmap.yaml").read_text(encoding="utf-8"))[0]
+        self.assertEqual(base_cm["data"]["LAKE_ROOT"], "/app/.local-lake")
+        api_dep = _load_yaml_docs((K8S_ROOT / "base" / "api-deployment.yaml").read_text(encoding="utf-8"))[0]
+        api_pod_spec = api_dep["spec"]["template"]["spec"]
+        api_container = api_pod_spec["containers"][0]
+        self.assertTrue(api_container["securityContext"]["readOnlyRootFilesystem"])
+        mount_paths = {m["mountPath"] for m in api_container["volumeMounts"]}
+        self.assertIn("/app/.local-lake", mount_paths)
+        self.assertIn("/tmp", mount_paths)
+        volume_names = {v["name"] for v in api_pod_spec["volumes"]}
+        self.assertIn("local-lake", volume_names)
+        self.assertIn("tmp", volume_names)
+        bg_api_docs = _load_yaml_docs(
+            (K8S_ROOT / "components" / "blue-green" / "api-blue-green.yaml").read_text(encoding="utf-8")
+        )
+        for doc in bg_api_docs:
+            bg_pod_spec = doc["spec"]["template"]["spec"]
+            bg_container = bg_pod_spec["containers"][0]
+            self.assertTrue(bg_container["securityContext"]["readOnlyRootFilesystem"])
+            self.assertIn(
+                "/app/.local-lake",
+                {m["mountPath"] for m in bg_container["volumeMounts"]},
+            )
+            self.assertIn("local-lake", {v["name"] for v in bg_pod_spec["volumes"]})
 
         if not shutil.which("kubectl"):
             return
