@@ -69,12 +69,6 @@
   color: var(--foreground);
 }
 
-.subtitle {
-  margin: 0;
-  font-size: var(--text-xs);
-  color: var(--text-secondary);
-}
-
 .unifiedBody {
   display: flex;
   flex-direction: column;

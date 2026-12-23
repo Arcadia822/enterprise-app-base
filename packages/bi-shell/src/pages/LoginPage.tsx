@@ -210,7 +210,6 @@ function readUrlAllowlistError(): boolean {
 
 export interface LoginPageCopy {
   readonly title?: string;
-  readonly subtitle?: string;
   readonly ssoButton?: string;
   readonly ssoRedirecting?: string;
   readonly continueAsPrefix?: string;
@@ -557,7 +556,6 @@ export function AppLoginPage({
         <header className={styles.brandHeader}>
           {brandLogo ?? <ScreenShellMark name={brandMarkSeed} size={32} />}
           <h1 className={styles.title}>{title}</h1>
-          {copy?.subtitle ? <p className={styles.subtitle}>{copy.subtitle}</p> : null}
         </header>
 
         <div className={styles.unifiedBody}>
