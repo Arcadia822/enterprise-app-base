@@ -10,10 +10,18 @@ import {
   createRootErrorHandlers,
   installChunkRecovery,
 } from '@local-bi/app-shell/shell';
+import { setShellBasePath } from '@local-bi/bi-shell/shell';
 import { activeDomainId, resolveDomainPlugin } from './domain-registry.ts';
 import { LOCAL_DUCKDB_BUNDLES } from './duckdb-bundles.ts';
 
 registerDefaultDuckDbBundles(LOCAL_DUCKDB_BUNDLES);
+
+const runtimeBasePath = (() => {
+  if (typeof window === 'undefined') return '';
+  const match = /^(\/preview\/[^/]+)(?:\/|$)/.exec(window.location.pathname || '');
+  return match?.[1] ?? '';
+})();
+setShellBasePath(runtimeBasePath);
 
 const activeDomain =
   (typeof import.meta.env.VITE_BI_DOMAIN === 'string'
@@ -43,8 +51,9 @@ const feishuH5Sso =
 installChunkRecovery({ reason: 'vite:preloadError' });
 
 const authConfig =
-  heartbeatIntervalMs !== undefined || feishuH5Sso !== undefined
+  heartbeatIntervalMs !== undefined || feishuH5Sso !== undefined || runtimeBasePath
     ? {
+        ...(runtimeBasePath ? { apiBaseUrl: runtimeBasePath } : {}),
         ...(heartbeatIntervalMs !== undefined ? { heartbeatIntervalMs } : {}),
         ...(feishuH5Sso !== undefined ? { feishuH5Sso } : {}),
       }

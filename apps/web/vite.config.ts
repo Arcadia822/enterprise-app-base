@@ -421,6 +421,7 @@ export function resolveVendorChunk(id: string): string | undefined {
 }
 
 export default defineConfig({
+  base: process.env.VITE_BASE_PATH?.trim() || './',
   plugins: [createActiveDomainPlugin(), react()],
   optimizeDeps: {
     include: ['@duckdb/duckdb-wasm > apache-arrow'],

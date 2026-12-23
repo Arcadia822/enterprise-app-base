@@ -114,8 +114,23 @@ export function mergeAppRouteHistoryState<TRouteId extends string = string>(
   });
 }
 
+let shellBasePath = '';
+
+export function setShellBasePath(basePath: string | null | undefined): void {
+  const raw = (basePath ?? '').trim().replace(/\/+$/, '');
+  shellBasePath = raw && raw !== '/' ? (raw.startsWith('/') ? raw : `/${raw}`) : '';
+}
+
+export function getShellBasePath(): string {
+  return shellBasePath;
+}
+
 export function normalizeShellPath(pathname: string): string {
-  const clean = pathname.replace(/\/+$/, '');
+  let path = pathname || '/';
+  if (shellBasePath && (path === shellBasePath || path.startsWith(`${shellBasePath}/`))) {
+    path = path.slice(shellBasePath.length) || '/';
+  }
+  const clean = path.replace(/\/+$/, '');
   return clean || '/';
 }
 
@@ -253,10 +268,11 @@ export function navigateShellHistory(
     return false;
   }
   const current = `${normalizeShellPath(window.location?.pathname ?? '/')}${window.location?.search ?? ''}`;
+  const historyUrl = shellBasePath ? `${shellBasePath}${safeUrl === '/' ? '/' : safeUrl}` : safeUrl;
   if (options?.replace || current === safeUrl) {
-    window.history.replaceState(options?.state ?? null, '', safeUrl);
+    window.history.replaceState(options?.state ?? null, '', historyUrl);
   } else {
-    window.history.pushState(options?.state ?? null, '', safeUrl);
+    window.history.pushState(options?.state ?? null, '', historyUrl);
   }
   window.dispatchEvent(new Event(SHELL_NAVIGATE_EVENT));
   return true;

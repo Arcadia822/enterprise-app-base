@@ -20,6 +20,7 @@ import {
   createCrossTabPurgeChannel,
 } from '@local-bi/analytics-core';
 import { AppShellHost } from './AppShell.tsx';
+import { getShellBasePath, normalizeShellPath } from './routing/route-state.ts';
 import {
   DEFAULT_PRESERVED_LOCAL_KEYS,
   REMEMBERED_ACCOUNT_STORAGE_KEY,
@@ -177,7 +178,7 @@ function isCurrentPathPublicStatus(): boolean {
   if (typeof window === 'undefined' || !window.location?.pathname) {
     return false;
   }
-  return window.location.pathname.replace(/\/+$/, '') === '/status';
+  return normalizeShellPath(window.location.pathname) === '/status';
 }
 
 function readInitialAuthError(): NoticeState | null {
@@ -749,7 +750,12 @@ export function BiShellApp({ plugin, auth }: BiShellAppProps) {
       }
       await clearAllCaches({ preserveRememberedAccount: false });
       if (typeof window !== 'undefined' && window.history?.replaceState) {
-        window.history.replaceState(null, '', '/login?auth_error=login_not_allowed');
+        const base = getShellBasePath();
+        window.history.replaceState(
+          null,
+          '',
+          `${base}/login?auth_error=login_not_allowed`,
+        );
         window.dispatchEvent(new Event('workbench:navigate'));
       }
     },
