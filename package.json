@@ -8,7 +8,7 @@
     "dev:api": "pnpm --filter @local-bi/api start",
     "build": "pnpm run build:web",
     "typecheck": "pnpm run typecheck:workspace",
-    "preview": "pnpm --filter @local-bi/web preview",
+    "preview": "node scripts/preview.mjs",
     "typecheck:workspace": "pnpm --filter \"@local-bi/*\" typecheck",
     "build:web": "pnpm --filter @local-bi/web build",
     "build:status-page": "pnpm --filter @local-bi/status-page build",
@@ -19,7 +19,8 @@
     "lint:scrollbars": "node scripts/check-standard-scrollbars.mjs",
     "audit:cleanliness": "node scripts/audit-base-cleanliness.mjs",
     "check:boundaries": "python3 scripts/check-no-prod-leakage.py && bun scripts/verify-domain-spi.mjs && pnpm run lint:scrollbars && pnpm run audit:cleanliness",
-    "verify:foundation": "pnpm run typecheck:workspace && pnpm run test:ts && pnpm run test:py && pnpm run check:boundaries && VITE_BI_DOMAIN=template-demo pnpm run build:web && pnpm run build:status-page"
+    "verify:foundation": "pnpm run typecheck:workspace && pnpm run test:ts && pnpm run test:py && pnpm run check:boundaries && VITE_BI_DOMAIN=template-demo pnpm run build:web && pnpm run build:status-page",
+    "preview:web": "pnpm --filter @local-bi/web preview"
   },
   "devDependencies": {
     "@types/node": "^22.15.0",

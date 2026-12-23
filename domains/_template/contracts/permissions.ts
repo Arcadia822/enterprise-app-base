@@ -9,6 +9,7 @@ import type {
 } from '@local-bi/contracts';
 import {
   DEFAULT_DATA_SOURCE_ACTIONS,
+  DEFAULT_FALLBACK_ROLE_ID,
   ORG_TREE_MATCH_MODES,
   PAGE_ORG_DYNAMIC_MODES,
 } from '@local-bi/contracts';
@@ -325,4 +326,74 @@ export const TEMPLATE_PERMISSIONS_CATALOG: DomainPermissionsCatalog = {
   variables: TEMPLATE_PERMISSION_VARIABLES,
   dataSources: TEMPLATE_PERMISSION_DATA_SOURCES,
   dataSourceUserAttributes: TEMPLATE_PERMISSION_USER_ATTRIBUTES,
+  // Out-of-box demo policy: any member who logs in with the built-in default role can
+  // open the three template pages and read rows in their own org subtree. Administrators
+  // can override this later in the Permissions page.
+  defaultPolicy: {
+    schemaVersion: 3,
+    revision: 1,
+    updatedAt: '2026-12-23T00:00:00.000Z',
+    updatedBy: 'system',
+    loginAllowlist: {
+      mode: 'allowlist',
+      allowedUserIds: [],
+      allowedEmails: [],
+      allowedDeptIds: [],
+    },
+    rules: [
+      {
+        id: 'rule-template-demo-member',
+        name: '示例成员默认权限',
+        description: '默认成员可访问示例总览、工单台账与查询预览，并查看本组织树或分配给自己的工单',
+        enabled: true,
+        scope: {
+          combinator: 'and',
+          conditions: [
+            {
+              dimension: 'role',
+              operator: 'in',
+              values: [DEFAULT_FALLBACK_ROLE_ID],
+            },
+          ],
+        },
+        pageConfigs: { overview: {}, records: {}, analytics: {} },
+        dataSourcePolicies: {
+          work_items: {
+            enabled: true,
+            actions: ['read'],
+            recordScope: {
+              kind: 'conditions',
+              conditionGroup: {
+                combinator: 'or',
+                conditions: [
+                  {
+                    field: 'org_unit',
+                    operator: 'org_self_and_descendants',
+                    orgTreeMode: 'self_and_descendants',
+                    valueSource: {
+                      kind: 'current_user_org',
+                      orgTreeMode: 'self_and_descendants',
+                    },
+                  },
+                  {
+                    field: 'assignee_id',
+                    operator: 'is_current_user',
+                  },
+                ],
+              },
+            },
+          },
+        },
+        createdAt: '2026-12-23T00:00:00.000Z',
+        updatedAt: '2026-12-23T00:00:00.000Z',
+      },
+    ],
+    pagePolicies: {
+      defaultPolicy: {
+        allowedPages: [],
+        variables: { mode: 'manual', allowUnfilteredAll: false, manualValues: [] },
+      },
+    },
+    dataSourcePolicies: { defaultRules: {} },
+  },
 };

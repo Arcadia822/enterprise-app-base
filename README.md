@@ -74,7 +74,7 @@ pnpm run build:status-page
 
 - **V3 Policy Authorization**: Native V3 PDP evaluates page access, row-level filters (generic SQL & JS RLS compiler supporting string, number, boolean, date, array, and org-tree operators), column masks, and action permissions out of the box, with optional Cerbos PDP delegation (`CERBOS_MODE=http`).
 - **Writable Domain Routes**: Domains register typed read/write HTTP handlers via `ApiDomainExtension.registerRoutes` backed by `EntityTripleStore` (`PgTripleStore` via `APP_DOMAIN_DATABASE_URL` or automatic `MemoryTripleStore` fallback), automatically protected by session auth, CSRF origin validation, audit logging, and V3 action + row-level guards.
-- **MCP Server & Bridge**: Every domain can expose read-only or write-scoped MCP tools over Streamable HTTP (`POST /mcp`) with OAuth Device Flow authentication and human-readable setup instructions at `/agent-guide`. Local stdio MCP hosts connect through `packages/mcp-bridge` (`bi-mcp-bridge`).
+- **MCP Server & Bridge**: Every domain can expose read-only or write-scoped MCP tools over Streamable HTTP (`POST /mcp`) with OAuth Device Flow authentication and human-readable setup instructions at `/agent-guide/mcp.md`. Local stdio MCP hosts connect through `packages/mcp-bridge` (`bi-mcp-bridge`).
 
 ## Universal PostgreSQL Triple-Store (Zero-DDL Domain CRUD)
 
