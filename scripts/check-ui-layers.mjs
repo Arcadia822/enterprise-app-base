@@ -85,6 +85,10 @@ const UI_KIT_FORBIDDEN_REL_PREFIXES = [
 const PUBLIC_ARC_MULTI_SEGMENT_EXPORTS = new Set([
   '@local-bi/ui-kit/arc/date-range-picker/utils',
   '@local-bi/ui-kit/arc/blocks/agent-routines',
+  '@local-bi/ui-kit/arc/blocks/ai-chat',
+  '@local-bi/ui-kit/arc/blocks/month-calendar',
+  '@local-bi/ui-kit/arc/blocks/revenue-globe',
+  '@local-bi/ui-kit/arc/blocks/uptime-status',
 ]);
 
 const RAW_CODE_EXT_REGEX = /\.[mc]?[jt]sx?$/i;

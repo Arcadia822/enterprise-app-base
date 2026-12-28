@@ -1,0 +1,1 @@
+export { AiMascot, AiMascotSvg, MASCOT_STATUSES, MASCOT_STATUS_LABEL, default, type AiMascotProps, type AiMascotSvgProps, type MascotStatus, type MascotSvgExtraProps, type MascotTone } from './ai-mascot.tsx';
