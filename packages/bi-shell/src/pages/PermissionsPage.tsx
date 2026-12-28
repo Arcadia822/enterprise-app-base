@@ -42,13 +42,13 @@ import {
   type SimulatedEffectivePermissions,
   type UserRoleAssignmentsMap,
 } from '@local-bi/contracts';
-import { Badge } from '@local-bi/ui-kit/arc/badge/badge.tsx';
-import { Button } from '@local-bi/ui-kit/arc/button/button.tsx';
-import { EmptyState } from '@local-bi/ui-kit/arc/empty-state/empty-state.tsx';
+import { Badge } from '@local-bi/ui-kit/arc/badge';
+import { Button } from '@local-bi/ui-kit/arc/button';
+import { EmptyState } from '@local-bi/ui-kit/arc/empty-state';
 import { IconButton } from '@local-bi/ui-kit/arc/icon-button';
 import { ScrollArea } from '@local-bi/ui-kit/arc/scroll-area';
-import { Switch } from '@local-bi/ui-kit/arc/switch/switch.tsx';
-import { useToastStack } from '@local-bi/ui-kit/arc/toast-stack/toast-stack.tsx';
+import { Switch } from '@local-bi/ui-kit/arc/switch';
+import { useToastStack } from '@local-bi/ui-kit/arc/toast-stack';
 import {
   useAppShellHeader,
   useOptionalAppShell,

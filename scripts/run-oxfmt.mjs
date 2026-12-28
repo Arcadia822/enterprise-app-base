@@ -24,6 +24,8 @@ const REPO_ROOT = path.resolve(__dirname, '..');
 const PROTECTED_SHARED_SRC_ROOTS = [
   'packages/contracts/src',
   'packages/logs/src',
+  'packages/notifications/src',
+  'packages/i18n/src',
   'packages/platform-core/src',
   'packages/analytics-core/src',
   'packages/mcp-bridge/src',
@@ -36,7 +38,7 @@ const PROTECTED_SHARED_SRC_ROOTS = [
 ];
 
 const PROTECTED_SHARED_SRC_RE =
-  /^(?:packages\/(?:contracts|logs|platform-core|analytics-core|mcp-bridge|ui-kit|bi-shell|app-shell)|apps\/(?:api|web|status-page))\/src(?:\/|$)/;
+  /^(?:packages\/(?:contracts|logs|notifications|i18n|platform-core|analytics-core|mcp-bridge|ui-kit|bi-shell|app-shell)|apps\/(?:api|web|status-page))\/src(?:\/|$)/;
 
 const GLOB_META_RE = /[*?[\]{}]/;
 

@@ -259,13 +259,6 @@ const LEGACY_UI_DEEP_IMPORT_ENTRIES = Object.freeze({
     '@local-bi/ui-kit/arc/button/button.tsx',
     '@local-bi/ui-kit/arc/screen-shell/screen-shell.tsx',
   ],
-  'packages/bi-shell/src/pages/PermissionsPage.tsx': [
-    '@local-bi/ui-kit/arc/badge/badge.tsx',
-    '@local-bi/ui-kit/arc/button/button.tsx',
-    '@local-bi/ui-kit/arc/empty-state/empty-state.tsx',
-    '@local-bi/ui-kit/arc/switch/switch.tsx',
-    '@local-bi/ui-kit/arc/toast-stack/toast-stack.tsx',
-  ],
   'packages/bi-shell/src/pages/ReportsPage.tsx': [
     '@local-bi/ui-kit/arc/badge/badge.tsx',
     '@local-bi/ui-kit/arc/button/button.tsx',

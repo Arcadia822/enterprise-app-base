@@ -28,8 +28,9 @@
     "format:write": "node scripts/run-oxfmt.mjs --write",
     "lint:scrollbars": "node scripts/check-standard-scrollbars.mjs",
     "lint:single-line-cells": "node scripts/check-single-line-cells.mjs",
+    "lint:ui-layers": "node scripts/check-ui-layers.mjs",
     "audit:cleanliness": "node scripts/audit-base-cleanliness.mjs",
-    "check:boundaries": "python3 scripts/check-no-prod-leakage.py && bun scripts/verify-domain-spi.mjs && pnpm run lint:scrollbars && pnpm run lint:single-line-cells && pnpm run audit:cleanliness",
+    "check:boundaries": "python3 scripts/check-no-prod-leakage.py && bun scripts/verify-domain-spi.mjs && pnpm run lint:scrollbars && pnpm run lint:single-line-cells && pnpm run lint:ui-layers && pnpm run audit:cleanliness",
     "verify:foundation": "pnpm run typecheck:workspace && pnpm run test:ts && pnpm run test:py && pnpm run check:boundaries && pnpm run lint:ox && VITE_BI_DOMAIN=template-demo pnpm run build:web && pnpm run build:status-page",
     "preview:web": "pnpm --filter @local-bi/web preview"
   },

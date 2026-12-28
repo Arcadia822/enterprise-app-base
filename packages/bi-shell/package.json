@@ -35,6 +35,7 @@
   "dependencies": {
     "@local-bi/analytics-core": "workspace:*",
     "@local-bi/contracts": "workspace:*",
+    "@local-bi/i18n": "workspace:*",
     "@local-bi/ui-kit": "workspace:*",
     "@radix-ui/react-dropdown-menu": "catalog:",
     "@tanstack/react-query": "catalog:",

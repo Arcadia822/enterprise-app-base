@@ -45,6 +45,7 @@ async function importDomainModule(entryPath) {
 
   const webAnchorDir = path.join(REPO_ROOT, 'apps/web');
   const apiAnchorDir = path.join(REPO_ROOT, 'apps/api');
+  const templateAnchorDir = path.join(REPO_ROOT, 'domains/_template');
   const buildResult = await Bun.build({
     entrypoints: [resolvedEntry],
     target: 'bun',
@@ -57,11 +58,12 @@ async function importDomainModule(entryPath) {
             if (args.importer && args.importer.startsWith(REPO_ROOT + path.sep)) {
               return undefined;
             }
-            // Resolve workspace packages from REPO_ROOT / apps/web / apps/api first so Bun does not
+            // Resolve workspace packages from REPO_ROOT / apps/web / apps/api / domains/_template first so Bun does not
             // trigger network auto-install when importer resides in an isolated temp dir.
             for (const anchorDir of [
               webAnchorDir,
               apiAnchorDir,
+              templateAnchorDir,
               REPO_ROOT,
               args.importer ? path.dirname(args.importer) : null,
             ]) {

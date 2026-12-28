@@ -3030,6 +3030,7 @@ async function importExternalDomainModule(entryPath) {
   const resolvedEntry = path.resolve(entryPath);
   const webAnchorDir = path.join(REPO_ROOT, 'apps', 'web');
   const apiAnchorDir = path.join(REPO_ROOT, 'apps', 'api');
+  const templateAnchorDir = path.join(REPO_ROOT, 'domains', '_template');
   const sharedExternalPkgs = [
     'react',
     'react-dom',
@@ -3037,6 +3038,10 @@ async function importExternalDomainModule(entryPath) {
     'react/jsx-runtime',
     'react/jsx-dev-runtime',
     '@local-bi/contracts',
+    '@local-bi/i18n',
+    '@local-bi/i18n/react',
+    '@local-bi/i18n/formatters',
+    '@local-bi/i18n/namespaces/shell',
     '@local-bi/platform-core',
     '@local-bi/platform-core/triple-store',
     '@local-bi/analytics-core',
@@ -3057,7 +3062,7 @@ async function importExternalDomainModule(entryPath) {
   ];
   const externalMap = new Map();
   for (const pkg of sharedExternalPkgs) {
-    for (const anchor of [webAnchorDir, apiAnchorDir]) {
+    for (const anchor of [webAnchorDir, apiAnchorDir, templateAnchorDir]) {
       try {
         externalMap.set(pkg, Bun.resolveSync(pkg, anchor));
         break;
@@ -3081,7 +3086,7 @@ async function importExternalDomainModule(entryPath) {
               return { path: args.path, external: true };
             }
             if (args.path.startsWith('@local-bi/')) {
-              for (const anchorDir of [webAnchorDir, apiAnchorDir, REPO_ROOT]) {
+              for (const anchorDir of [webAnchorDir, apiAnchorDir, templateAnchorDir, REPO_ROOT]) {
                 try {
                   const resolved = Bun.resolveSync(args.path, anchorDir);
                   if (existsSync(resolved)) {
@@ -3099,6 +3104,7 @@ async function importExternalDomainModule(entryPath) {
             for (const anchorDir of [
               webAnchorDir,
               apiAnchorDir,
+              templateAnchorDir,
               REPO_ROOT,
               args.importer ? path.dirname(args.importer) : null,
             ]) {
@@ -3146,7 +3152,7 @@ async function importExternalDomainModule(entryPath) {
   }
   for (const spec of remainingWorkspaceSpecs) {
     let resolvedPath = null;
-    for (const anchor of [webAnchorDir, apiAnchorDir, REPO_ROOT]) {
+    for (const anchor of [webAnchorDir, apiAnchorDir, templateAnchorDir, REPO_ROOT]) {
       try {
         resolvedPath = Bun.resolveSync(spec, anchor);
         break;

@@ -18,6 +18,7 @@
     "@local-bi/analytics-core": "workspace:*",
     "@local-bi/app-shell": "workspace:*",
     "@local-bi/contracts": "workspace:*",
+    "@local-bi/i18n": "workspace:*",
     "@local-bi/platform-core": "workspace:*",
     "@local-bi/ui-kit": "workspace:*"
   },

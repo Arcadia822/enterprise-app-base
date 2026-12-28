@@ -1,7 +1,6 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
 import { hasAuthRedirectPending } from './auth/auth-pending-redirect.ts';
 import { Eye, EyeOff, LayoutGrid, Loader2, ShieldAlert, Star } from 'lucide-react';
-import { MotionConfig } from 'motion/react';
 import {
   resolveBrandName,
   type BiDomainPlugin,
@@ -829,7 +828,6 @@ function AppShellRouterView() {
     navigate,
     resolvedScheme,
     setTheme,
-    reduceMotion,
     rememberedAccount,
     clearRememberedAccount,
     openSettings,
@@ -1055,10 +1053,10 @@ function AppShellRouterView() {
       />
     );
     return (
-      <MotionConfig reducedMotion={reduceMotion ? 'always' : 'user'}>
+      <>
         {statusNode}
         <ToastStack position="bottom-center" label={toastLabel} />
-      </MotionConfig>
+      </>
     );
   }
 
@@ -1067,7 +1065,7 @@ function AppShellRouterView() {
     (isAuthenticated && routeId === 'login')
   ) {
     return (
-      <MotionConfig reducedMotion={reduceMotion ? 'always' : 'user'}>
+      <>
         <main role="status" aria-live="polite" className={styles.checkingScreen}>
           <Loader2
             size={16}
@@ -1090,7 +1088,7 @@ function AppShellRouterView() {
           </span>
         </main>
         <ToastStack position="bottom-center" label={toastLabel} />
-      </MotionConfig>
+      </>
     );
   }
 
@@ -1126,10 +1124,10 @@ function AppShellRouterView() {
       />
     );
     return (
-      <MotionConfig reducedMotion={reduceMotion ? 'always' : 'user'}>
+      <>
         {loginNode}
         <ToastStack position="bottom-center" label={toastLabel} />
-      </MotionConfig>
+      </>
     );
   }
 
@@ -1161,10 +1159,10 @@ function AppShellRouterView() {
       />
     );
     return (
-      <MotionConfig reducedMotion={reduceMotion ? 'always' : 'user'}>
+      <>
         {deviceNode}
         <ToastStack position="bottom-center" label={toastLabel} />
-      </MotionConfig>
+      </>
     );
   }
 
@@ -1299,11 +1297,11 @@ function AppShellRouterView() {
   );
 
   return (
-    <MotionConfig reducedMotion={reduceMotion ? 'always' : 'user'}>
+    <>
       {workspaceNode}
       {shell?.renderOverlays ? (shell.renderOverlays({ runtime }) as ReactNode) : null}
       <ToastStack position="bottom-center" label={toastLabel} />
-    </MotionConfig>
+    </>
   );
 }
 

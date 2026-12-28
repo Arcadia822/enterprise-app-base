@@ -1,4 +1,5 @@
 import type { CoreAppDomainPlugin, DomainNavIcon, Locale } from '@local-bi/contracts';
+import { defineNamespace } from '@local-bi/i18n';
 import { TEMPLATE_SEARCH_ALIASES } from './analytics/template-schemas.ts';
 import {
   TemplateAnalyticsPage,
@@ -129,24 +130,60 @@ const NAV_ICONS: Record<string, DomainNavIcon> = {
   analytics: AnalyticsNavIcon,
 };
 
-const NAV_LABELS: Record<string, { readonly zh: string; readonly en: string }> = {
-  overview: { zh: '示例总览', en: 'Starter Overview' },
-  records: { zh: '工单台账', en: 'Work Items' },
-  permissions: { zh: '权限管理', en: 'Permissions' },
-  analytics: { zh: '查询预览', en: 'Analytics Preview' },
-};
+export const templateI18nNamespace = defineNamespace({
+  name: 'template',
+  zh: {
+    nav: {
+      overview: '示例总览',
+      records: '工单台账',
+      permissions: '权限管理',
+      analytics: '查询预览',
+    },
+    enums: {
+      category: {
+        OPS: '运维巡检',
+        SUPPORT: '工单支持',
+      },
+      status: {
+        OPEN: '处理中',
+        CLOSED: '已完成',
+        ARCHIVED: '已归档',
+      },
+    },
+    summary: {
+      active_rows: '示例有效工单',
+      excluded_rows: '归档过滤行数',
+      departments: '示例组织单元',
+    },
+  },
+  en: {
+    nav: {
+      overview: 'Starter Overview',
+      records: 'Work Items',
+      permissions: 'Permissions',
+      analytics: 'Analytics Preview',
+    },
+    enums: {
+      category: {
+        OPS: 'Operations',
+        SUPPORT: 'Support',
+      },
+      status: {
+        OPEN: 'Open',
+        CLOSED: 'Closed',
+        ARCHIVED: 'Archived',
+      },
+    },
+    summary: {
+      active_rows: 'Active Work Items',
+      excluded_rows: 'Archived Excluded',
+      departments: 'Sample Org Units',
+    },
+  },
+});
 
-const ENUM_LABELS: Record<string, Record<string, { readonly zh: string; readonly en: string }>> = {
-  category: {
-    OPS: { zh: '运维巡检', en: 'Operations' },
-    SUPPORT: { zh: '工单支持', en: 'Support' },
-  },
-  status: {
-    OPEN: { zh: '处理中', en: 'Open' },
-    CLOSED: { zh: '已完成', en: 'Closed' },
-    ARCHIVED: { zh: '已归档', en: 'Archived' },
-  },
-};
+const TEMPLATE_NAV_IDS = ['overview', 'records', 'permissions', 'analytics'] as const;
+type TemplateNavId = (typeof TEMPLATE_NAV_IDS)[number];
 
 export const templateWebPlugin: CoreAppDomainPlugin = {
   domainId: 'template-demo',
@@ -162,10 +199,13 @@ export const templateWebPlugin: CoreAppDomainPlugin = {
   },
   navigation: {
     defaultRoute: 'overview',
-    items: Object.entries(NAV_LABELS).map(([id, label], index) => ({
+    items: TEMPLATE_NAV_IDS.map((id, index) => ({
       id,
       menuCode: id,
-      label,
+      label: {
+        zh: templateI18nNamespace.zh.nav[id],
+        en: templateI18nNamespace.en.nav[id],
+      },
       icon: NAV_ICONS[id],
       order: index + 1,
     })),
@@ -174,31 +214,48 @@ export const templateWebPlugin: CoreAppDomainPlugin = {
     fieldAliases: TEMPLATE_SEARCH_ALIASES,
   },
   i18n: {
-    formatEnumLabel: (group: string, code: string, locale: Locale) =>
-      ENUM_LABELS[group]?.[code]?.[locale] ?? code,
+    formatEnumLabel: (group: string, code: string, locale: Locale) => {
+      const enumGroup = (
+        templateI18nNamespace[locale].enums as Readonly<
+          Record<string, Readonly<Record<string, string>>>
+        >
+      )[group];
+      return enumGroup?.[code] ?? code;
+    },
   },
   sampleSummary: [
     {
       id: 'active_rows',
-      label: { zh: '示例有效工单', en: 'Active Work Items' },
+      label: {
+        zh: templateI18nNamespace.zh.summary.active_rows,
+        en: templateI18nNamespace.en.summary.active_rows,
+      },
       value: '20',
       tone: 'positive',
     },
     {
       id: 'excluded_rows',
-      label: { zh: '归档过滤行数', en: 'Archived Excluded' },
+      label: {
+        zh: templateI18nNamespace.zh.summary.excluded_rows,
+        en: templateI18nNamespace.en.summary.excluded_rows,
+      },
       value: '2',
       tone: 'warning',
     },
     {
       id: 'departments',
-      label: { zh: '示例组织单元', en: 'Sample Org Units' },
+      label: {
+        zh: templateI18nNamespace.zh.summary.departments,
+        en: templateI18nNamespace.en.summary.departments,
+      },
       value: '10',
       tone: 'neutral',
     },
   ],
-  getPageTitle: ({ locale, routeId }) =>
-    (NAV_LABELS[routeId] ?? NAV_LABELS.overview)[locale],
+  getPageTitle: ({ locale, routeId }) => {
+    const nav = templateI18nNamespace[locale].nav;
+    return routeId in nav ? nav[routeId as TemplateNavId] : nav.overview;
+  },
   // Mount cleanly onto @local-bi/app-shell declarative slots (ZERO renderApp bypass).
   shell: {
     supportsMcpWrite: true,

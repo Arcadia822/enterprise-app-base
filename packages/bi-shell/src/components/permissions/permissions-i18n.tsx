@@ -1,5 +1,6 @@
 import { createContext, useContext, useMemo, type ReactNode } from 'react';
 import type { Locale } from '@local-bi/contracts';
+import { shellPermissionsNamespace } from '@local-bi/i18n/namespaces/shell';
 import { useOptionalAppShell } from '../../AppShellContext.tsx';
 import { maskSensitiveEmail, maskSensitiveName } from '../../privacy.ts';
 import {
@@ -8,6 +9,8 @@ import {
   getDefaultPermissionsPageCopy,
   type PermissionsPageCopy,
 } from './permissions-i18n-defaults.ts';
+
+export const SHELL_PERMISSIONS_NAMESPACE = shellPermissionsNamespace;
 
 export {
   DEFAULT_PERMISSIONS_PAGE_COPY_EN,

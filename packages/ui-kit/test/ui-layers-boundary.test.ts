@@ -322,7 +322,7 @@ describe('3-Layer UI boundary static enforcer (scripts/check-ui-layers.mjs)', ()
     `;
     const defaultLegacy = lintUiLayersSource(
       legacySnippet,
-      'packages/bi-shell/src/pages/PermissionsPage.tsx',
+      'packages/bi-shell/src/pages/ReportsPage.tsx',
     );
     assert.equal(defaultLegacy.legacyAllowlistedCount, 1);
     assert.equal(defaultLegacy.violations.length, 2);
@@ -333,11 +333,20 @@ describe('3-Layer UI boundary static enforcer (scripts/check-ui-layers.mjs)', ()
 
     const strictLegacy = lintUiLayersSource(
       legacySnippet,
-      'packages/bi-shell/src/pages/PermissionsPage.tsx',
+      'packages/bi-shell/src/pages/ReportsPage.tsx',
       { strict: true },
     );
     assert.equal(strictLegacy.legacyAllowlistedCount, 0);
     assert.equal(strictLegacy.violations.length, 3);
+
+    // PermissionsPage.tsx was migrated to barrel imports and removed from the legacy allowlist
+    const migratedPermissions = lintUiLayersSource(
+      `import { Badge } from '@local-bi/ui-kit/arc/badge/badge.tsx';`,
+      'packages/bi-shell/src/pages/PermissionsPage.tsx',
+    );
+    assert.equal(migratedPermissions.legacyAllowlistedCount, 0);
+    assert.equal(migratedPermissions.violations.length, 1);
+    assert.equal(migratedPermissions.violations[0]?.code, 'UI_DEEP_INTERNAL_PATH');
   });
 
   test('7. DOMAIN_RAW_SERVER_IMPORT blocks @local-bi/platform-core and server-only modules in browser layers', async () => {
@@ -408,7 +417,7 @@ describe('3-Layer UI boundary static enforcer (scripts/check-ui-layers.mjs)', ()
       );
       writeFixtureFile(
         tmpRoot,
-        'packages/bi-shell/src/pages/PermissionsPage.tsx',
+        'packages/bi-shell/src/pages/ReportsPage.tsx',
         `import { Badge } from '@local-bi/ui-kit/arc/badge/badge.tsx'; export { Badge };`,
       );
       writeFixtureFile(

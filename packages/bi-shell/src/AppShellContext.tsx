@@ -26,6 +26,7 @@ import {
 
 export { HEADER_SLOT_DISCIPLINE, type HeaderSlotRole };
 import { TimezoneProvider } from '@local-bi/ui-kit/arc/localized-timestamp';
+import { MotionRoot } from '@local-bi/ui-kit/motion';
 import { AppQueryProvider } from './query/index.ts';
 import { useShellQueryContext } from './query/app-query-provider.tsx';
 import {
@@ -590,15 +591,19 @@ export function AppShellProvider({
     ],
   );
 
-  const content = manageAppearance ? (
-    <TimezoneProvider
-      preference={appearanceCtrl.timezonePreference}
-      onPreferenceChange={appearanceCtrl.setTimezonePreference}
-    >
-      {children}
-    </TimezoneProvider>
-  ) : (
-    children
+  const content = (
+    <MotionRoot reduceMotion={manageAppearance ? appearanceCtrl.reduceMotion : false}>
+      {manageAppearance ? (
+        <TimezoneProvider
+          preference={appearanceCtrl.timezonePreference}
+          onPreferenceChange={appearanceCtrl.setTimezonePreference}
+        >
+          {children}
+        </TimezoneProvider>
+      ) : (
+        children
+      )}
+    </MotionRoot>
   );
 
   // Mount AppQueryProvider bound to the active shell runtime unless an enclosing
