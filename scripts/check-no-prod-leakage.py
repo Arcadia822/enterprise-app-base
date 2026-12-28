@@ -32,6 +32,7 @@ ALL_CODE_ROOTS = (
 )
 CORE_PILLAR_ROOTS = (
     "packages/contracts",
+    "packages/i18n",
     "packages/logs",
     "packages/notifications",
     "packages/ui-kit",

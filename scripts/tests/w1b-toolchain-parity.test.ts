@@ -14,6 +14,7 @@ const WORKSPACE_PACKAGE_JSONS = [
   'packages/app-shell/package.json',
   'packages/bi-shell/package.json',
   'packages/contracts/package.json',
+  'packages/i18n/package.json',
   'packages/logs/package.json',
   'packages/mcp-bridge/package.json',
   'packages/notifications/package.json',
