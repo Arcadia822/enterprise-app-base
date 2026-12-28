@@ -157,9 +157,14 @@ describe('SSO ProviderRegistry', () => {
         throw new Error('not called in unit test');
       },
     };
-    sso.register('okta', () => customOkta);
-    const resolvedOkta = sso.resolve('okta', mockAuthConfig);
+    let seenProviderIdInFactory: string | undefined;
+    sso.register('okta', (cfg) => {
+      seenProviderIdInFactory = cfg.providerId;
+      return customOkta;
+    });
+    const resolvedOkta = sso.resolve('  OKTA  ', mockAuthConfig);
     assert.equal(resolvedOkta.providerId, 'okta');
+    assert.equal(seenProviderIdInFactory, 'okta');
 
     const legacyBridge = sso.toAuthProviderRegistry();
     assert.equal(legacyBridge.has('okta'), true);
@@ -194,6 +199,43 @@ describe('Storage ProviderRegistry', () => {
     );
     assert.throws(
       () => storage.resolve('s3', { runtimeConfig: { bucket: 'test-bucket' } }),
+      (err: unknown) => err instanceof ObjectStorageConfigError,
+    );
+
+    // Region inference and fail-closed validation on runtimeConfig without explicit region:
+    // - S3 defaults to us-east-1 (not 'local')
+    // - OSS infers cn-hangzhou from hostname
+    // - OSS with custom hostname and missing region fails closed
+    const s3Adapter = storage.resolve('s3', {
+      runtimeConfig: {
+        endpoint: 'https://s3.example.com',
+        bucket: 'demo-bucket',
+        accessKeyId: 'ak_test',
+        secretAccessKey: 'sk_test_secret_value',
+      },
+    });
+    assert.equal(s3Adapter.backendName, 's3');
+
+    const ossInferred = storage.resolve('oss', {
+      runtimeConfig: {
+        endpoint: 'https://oss-cn-hangzhou.aliyuncs.com',
+        bucket: 'demo-bucket',
+        accessKeyId: 'ak_test',
+        secretAccessKey: 'sk_test_secret_value',
+      },
+    });
+    assert.equal(ossInferred.backendName, 'oss');
+
+    assert.throws(
+      () =>
+        storage.resolve('oss', {
+          runtimeConfig: {
+            endpoint: 'https://custom-oss.example.com',
+            bucket: 'demo-bucket',
+            accessKeyId: 'ak_test',
+            secretAccessKey: 'sk_test_secret_value',
+          },
+        }),
       (err: unknown) => err instanceof ObjectStorageConfigError,
     );
 
@@ -464,6 +506,228 @@ describe('Notification ProviderRegistry & ReportDelivery bridge', () => {
     assert.equal(delivered.channel, 'email');
     assert.equal(delivered.messageId, 'ses-42');
     assert.equal(sentMessages[0], 'exec@example.com:Daily KPI Summary');
+
+    // Dry-run must skip live send; direct invalid email target must fail closed; timeoutMs forwards AbortSignal.
+    const dryRunResult = await bridgeAdapter.deliver(
+      createSampleReportPayload(),
+      { channel: 'email', recipient: 'exec@example.com' },
+      {
+        domainId: 'template-demo',
+        idempotencyKey: 'run-dry-1',
+        dryRun: true,
+      },
+    );
+    assert.equal(dryRunResult.status, 'skipped');
+    assert.equal(sentMessages.length, 1);
+
+    const directInvalid = await bridgeAdapter.deliver(
+      createSampleReportPayload(),
+      { channel: 'email', recipient: 'not-an-email' },
+      {
+        domainId: 'template-demo',
+        idempotencyKey: 'run-invalid-1',
+      },
+    );
+    assert.equal(directInvalid.status, 'failed');
+
+    let receivedSignal: AbortSignal | undefined;
+    const signalCheckingAdapter = createReportDeliveryAdapterFromNotificationProvider({
+      id: 'sig-check',
+      channel: 'email',
+      async send(_msg, sig) {
+        receivedSignal = sig;
+        return { ok: true, providerId: 'sig-check', sentAt: '2026-12-28T10:00:00.000Z' };
+      },
+    });
+    const withTimeout = await signalCheckingAdapter.deliver(
+      createSampleReportPayload(),
+      { channel: 'sig-check', recipient: 'ops@example.com' },
+      { domainId: 'template-demo', idempotencyKey: 'run-timeout-1', timeoutMs: 500 },
+    );
+    assert.equal(withTimeout.status, 'delivered');
+    assert.ok(receivedSignal instanceof AbortSignal);
+  });
+
+  test('hardens Resend SSRF/redirects/redaction-before-slice, SMTP CRLF/port, and webhook/feishu secret isolation', async () => {
+    const notifications = createNotificationProviderRegistry();
+
+    // 1. Resend SSRF blocks private/loopback/metadata HTTPS baseUrls at resolve time.
+    for (const badBase of [
+      'https://169.254.169.254',
+      'https://127.0.0.1:8443',
+      'https://localhost',
+      'https://metadata.google.internal',
+      'https://10.0.0.5',
+    ]) {
+      assert.throws(
+        () =>
+          notifications.resolve('resend', {
+            resend: {
+              apiKey: 're_test_1234567890',
+              from: 'alerts@example.com',
+              baseUrl: badBase,
+            },
+          }),
+        (err: unknown) => err instanceof NotificationProviderConfigError,
+      );
+    }
+
+    // 2. Resend DNS SSRF check blocks hostname resolving to private IP.
+    const resendDnsBlocked = notifications.resolve('resend', {
+      resend: {
+        apiKey: 're_test_1234567890',
+        from: 'alerts@example.com',
+        baseUrl: 'https://rebind.example.com',
+        resolveHostname: async () => ['10.20.30.40'],
+        fetchImpl: (async () => {
+          throw new Error('fetch should not be called on SSRF block');
+        }) as typeof fetch,
+      },
+    });
+    const dnsRes = await resendDnsBlocked.send({
+      to: ['user@example.com'],
+      subject: 'Hello',
+      text: 'Body',
+    });
+    assert.equal(dnsRes.ok, false);
+    assert.equal(dnsRes.errorCode, 'SSRF_BLOCKED');
+
+    // 3. Resend blocks HTTP 3xx redirects and passes redirect: 'manual'.
+    let seenRedirectMode: RequestRedirect | undefined;
+    const resendRedirect = notifications.resolve('resend', {
+      resend: {
+        apiKey: 're_test_1234567890',
+        from: 'alerts@example.com',
+        fetchImpl: (async (_input, init) => {
+          seenRedirectMode = init?.redirect;
+          return new Response('', { status: 302, headers: { location: 'https://127.0.0.1/' } });
+        }) as typeof fetch,
+      },
+    });
+    const redirectRes = await resendRedirect.send({
+      to: ['user@example.com'],
+      subject: 'Hello',
+      text: 'Body',
+    });
+    assert.equal(seenRedirectMode, 'manual');
+    assert.equal(redirectRes.ok, false);
+    assert.equal(redirectRes.errorCode, 'REDIRECT_BLOCKED');
+
+    // 4. Resend redacts apiKey BEFORE slicing at byte 240 so boundary-straddling secrets never leak prefix.
+    const boundarySecret = 'opaque_resend_boundary_secret_XYZ987654321';
+    const padding = 'x'.repeat(230);
+    const resendBoundaryFail = notifications.resolve('resend', {
+      resend: {
+        apiKey: boundarySecret,
+        from: 'alerts@example.com',
+        fetchImpl: (async () =>
+          new Response(`${padding}${boundarySecret} tail`, { status: 500 })) as typeof fetch,
+      },
+    });
+    const boundaryRes = await resendBoundaryFail.send({
+      to: ['user@example.com'],
+      subject: 'Hello',
+      text: 'Body',
+    });
+    assert.equal(boundaryRes.ok, false);
+    assert.equal(boundaryRes.errorMessage?.includes('opaque_resend'), false);
+
+    // 5. SMTP rejects malformed SMTP_PORT ('587abc') and CRLF header injection in subject/idempotencyKey/recipients.
+    assert.throws(
+      () =>
+        notifications.resolve('smtp', {
+          env: { SMTP_HOST: 'smtp.example.com', SMTP_PORT: '587abc', SMTP_FROM: 'a@example.com' },
+          smtp: {
+            transport: {
+              async sendMail() {},
+            },
+          },
+        }),
+      (err: unknown) => err instanceof NotificationProviderConfigError,
+    );
+
+    const smtpStrict = notifications.resolve('smtp', {
+      smtp: {
+        host: 'smtp.example.com',
+        port: 587,
+        from: 'noreply@example.com',
+        transport: {
+          async sendMail() {
+            throw new Error('transport must not run on invalid CRLF input');
+          },
+        },
+      },
+    });
+    const crlfSubject = await smtpStrict.send({
+      to: ['team@example.com'],
+      subject: 'Hello\r\nBcc: attacker@evil.com',
+      text: 'Body',
+    });
+    assert.equal(crlfSubject.ok, false);
+    assert.equal(crlfSubject.errorCode, 'INVALID_MESSAGE');
+
+    const crlfIdem = await smtpStrict.send({
+      to: ['team@example.com'],
+      subject: 'Clean',
+      text: 'Body',
+      idempotencyKey: 'key\r\nX-Injected: 1',
+    });
+    assert.equal(crlfIdem.ok, false);
+    assert.equal(crlfIdem.errorCode, 'INVALID_MESSAGE');
+
+    const crlfRecipient = await smtpStrict.send({
+      to: ['team@example.com', 'evil@example.com\r\nBcc: leak@evil.com'],
+      subject: 'Clean',
+      text: 'Body',
+    });
+    assert.equal(crlfRecipient.ok, false);
+    assert.equal(crlfRecipient.errorCode, 'INVALID_RECIPIENTS');
+
+    // 6. Webhook global secret and custom headers MUST NOT leak to arbitrary caller-supplied URLs in message.to,
+    //    and aborted AbortSignal short-circuits before delivery.
+    const seenWebhookCalls: { url: string; headers: Headers }[] = [];
+    const webhookWithSecret = notifications.resolve('webhook', {
+      webhook: {
+        url: 'https://hooks.trusted.example/default',
+        secret: 'global-webhook-signing-secret',
+        headers: { 'x-internal-auth': 'Bearer top-secret-header' },
+        allowPrivateNetworkUrls: true,
+        fetchImpl: (async (input, init) => {
+          seenWebhookCalls.push({ url: String(input), headers: new Headers(init?.headers) });
+          return new Response('ok', { status: 200 });
+        }) as typeof fetch,
+      },
+    });
+
+    const callerUrlRes = await webhookWithSecret.send({
+      to: ['https://caller-override.example/hook'],
+      subject: 'Caller Hook',
+      text: 'Must not receive default secret or headers',
+    });
+    assert.equal(callerUrlRes.ok, true);
+    assert.equal(seenWebhookCalls.length, 1);
+    assert.equal(seenWebhookCalls[0]?.headers.get('x-internal-auth'), null);
+    assert.equal(seenWebhookCalls[0]?.headers.get('x-report-signature-256'), null);
+
+    const defaultUrlRes = await webhookWithSecret.send({
+      to: [],
+      subject: 'Default Hook',
+      text: 'Receives configured default secret and headers',
+    });
+    assert.equal(defaultUrlRes.ok, true);
+    assert.equal(seenWebhookCalls.length, 2);
+    assert.equal(seenWebhookCalls[1]?.headers.get('x-internal-auth'), 'Bearer top-secret-header');
+    assert.ok(seenWebhookCalls[1]?.headers.get('x-report-signature-256'));
+
+    const abortedController = new AbortController();
+    abortedController.abort();
+    const abortedWebhookRes = await webhookWithSecret.send(
+      { to: [], subject: 'Aborted', text: 'Should not send' },
+      abortedController.signal,
+    );
+    assert.equal(abortedWebhookRes.ok, false);
+    assert.equal(abortedWebhookRes.errorCode, 'REQUEST_ABORTED');
+    assert.equal(seenWebhookCalls.length, 2);
   });
 });
 

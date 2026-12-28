@@ -1,4 +1,4 @@
-import type { AuthProviderId } from '@local-bi/contracts';
+import { normalizeProviderId, type AuthProviderId } from '@local-bi/contracts';
 import type { AuthRuntimeConfig } from '../auth/config.ts';
 import { createFeishuIdentityProvider } from '../auth/feishu-provider.ts';
 import {
@@ -68,9 +68,10 @@ export function createSsoProviderRegistry(
     id: AuthProviderId,
     config: SsoProviderResolveConfig,
   ): ServerIdentityOrgProvider => {
+    const normalizedId = (normalizeProviderId(id) ?? id) as AuthProviderId;
     const normalizedConfig: SsoProviderResolveConfig = {
       ...config,
-      providerId: id,
+      providerId: normalizedId,
     };
     return registry.resolve(id, normalizedConfig);
   };

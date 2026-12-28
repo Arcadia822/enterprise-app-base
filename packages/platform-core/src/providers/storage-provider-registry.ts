@@ -76,7 +76,7 @@ function buildBuiltinStorageRuntimeConfig(
     return {
       driver,
       ...(rc.endpoint !== undefined ? { endpoint: rc.endpoint } : {}),
-      region: rc.region ?? 'local',
+      region: rc.region ?? (driver === 'local' || driver === 'memory' ? 'local' : ''),
       ...(rc.bucket !== undefined ? { bucket: rc.bucket } : {}),
       prefix: rc.prefix ?? '',
       ...(rc.accessKeyId !== undefined ? { accessKeyId: rc.accessKeyId } : {}),

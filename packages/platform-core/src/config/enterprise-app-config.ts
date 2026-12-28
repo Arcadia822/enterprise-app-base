@@ -163,7 +163,7 @@ const SENSITIVE_QUERY_PARAM_RE =
   /([?&](?:token|key|api_key|apikey|secret|password|passwd|sig|signature|auth|access_token|client_secret)=)([^&#\s]*)/gi;
 const AUTH_SCHEME_RE = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{4,}/gi;
 const SENSITIVE_KV_RE =
-  /\b([A-Za-z0-9_.-]*(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|signing[_-]?key|cookie|authorization|database[_-]?url|dsn)[A-Za-z0-9_.-]*)\s*([:=])\s*("[^"]*"|'[^']*'|[^\s,;]+)/gi;
+  /(["']?)([A-Za-z0-9_.-]*(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|signing[_-]?key|cookie|authorization|database[_-]?url|dsn)[A-Za-z0-9_.-]*)\1\s*([:=])\s*("[^"]*"|'[^']*'|[^\s,;}]+)/gi;
 const OP_REF_RE = /\bop:\/\/[^\s,;]+/gi;
 const KNOWN_SECRET_TOKEN_RE =
   /\b(?:sk-[A-Za-z0-9._-]{8,}|re_[A-Za-z0-9._-]{8,}|ghp_[A-Za-z0-9]{12,}|cli_[A-Za-z0-9._-]{8,}|xox[baprs]-[A-Za-z0-9-]{8,}|AKIA[0-9A-Z]{16})\b/g;
@@ -176,7 +176,17 @@ export function redactConfigDiagnosticText(input: string): string {
     .replace(AUTH_SCHEME_RE, '$1 [REDACTED]')
     .replace(OP_REF_RE, 'op://[REDACTED]')
     .replace(KNOWN_SECRET_TOKEN_RE, '[REDACTED]')
-    .replace(SENSITIVE_KV_RE, '$1$2[REDACTED]');
+    .replace(
+      SENSITIVE_KV_RE,
+      (_match, quote: string, key: string, sep: string, rawVal: string) => {
+        const redactedVal = rawVal.startsWith('"')
+          ? '"[REDACTED]"'
+          : rawVal.startsWith("'")
+            ? "'[REDACTED]'"
+            : '[REDACTED]';
+        return `${quote}${key}${quote}${sep}${redactedVal}`;
+      },
+    );
 }
 
 export function parseOptionalBooleanEnv(raw: string | undefined): boolean | undefined {
@@ -255,7 +265,9 @@ function hasDomainLakehouseSlices(domain: DomainDeclarativeAppConfig): boolean {
   return (
     Array.isArray(domain.slices) &&
     domain.slices.length > 0 &&
-    domain.columnWhitelists !== undefined &&
+    typeof domain.columnWhitelists === 'object' &&
+    domain.columnWhitelists !== null &&
+    !Array.isArray(domain.columnWhitelists) &&
     Object.keys(domain.columnWhitelists).length > 0
   );
 }
@@ -570,6 +582,19 @@ function resolveProviderSlot<TId extends string>(
   return { value: options.defaultValue, source: 'default', matchedKey: 'default' };
 }
 
+function stripUndefinedEntries<T extends object>(obj: T | undefined): Partial<T> {
+  if (!obj) {
+    return {};
+  }
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(obj)) {
+    if (value !== undefined) {
+      out[key] = value;
+    }
+  }
+  return out as Partial<T>;
+}
+
 function mergeExplicitOverrides(
   explicit: EnterpriseAppConfigOverride | undefined,
   appConfig: EnterpriseAppConfigOverride | undefined,
@@ -583,18 +608,23 @@ function mergeExplicitOverrides(
   if (!appConfig) {
     return explicit;
   }
-  const mergedFeatures =
-    appConfig.features || explicit.features
-      ? {
-          ...appConfig.features,
-          ...explicit.features,
-        }
-      : undefined;
+  let mergedFeatures: PartialEnterpriseAppFeatureFlags | undefined;
+  if (appConfig.features || explicit.features) {
+    const baseFeatures = stripUndefinedEntries(appConfig.features);
+    const overrideFeatures = stripUndefinedEntries(explicit.features);
+    if (overrideFeatures.aiEnabled !== undefined && overrideFeatures.ai === undefined) {
+      delete (baseFeatures as Record<string, unknown>).ai;
+    }
+    mergedFeatures = {
+      ...baseFeatures,
+      ...overrideFeatures,
+    };
+  }
   const mergedProviders =
     appConfig.providers || explicit.providers
       ? {
-          ...appConfig.providers,
-          ...explicit.providers,
+          ...stripUndefinedEntries(appConfig.providers),
+          ...stripUndefinedEntries(explicit.providers),
         }
       : undefined;
   return {

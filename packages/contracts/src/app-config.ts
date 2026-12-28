@@ -46,7 +46,11 @@ export function normalizeEnterpriseAppEnv(value: unknown): EnterpriseAppEnv | nu
 }
 
 export function isValidDomainId(value: unknown): value is string {
-  return typeof value === 'string' && ENTERPRISE_DOMAIN_ID_PATTERN.test(value);
+  return (
+    typeof value === 'string' &&
+    !FORBIDDEN_PROVIDER_ID_NAMES.has(value) &&
+    ENTERPRISE_DOMAIN_ID_PATTERN.test(value)
+  );
 }
 
 export function normalizeProviderId(value: unknown): string | null {

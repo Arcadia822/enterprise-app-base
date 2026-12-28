@@ -98,6 +98,9 @@ describe('EnterpriseAppConfig contracts', () => {
     assert.equal(isValidDomainId('A'), false);
     assert.equal(isValidDomainId('UPPER'), false);
     assert.equal(isValidDomainId('../evil'), false);
+    assert.equal(isValidDomainId('constructor'), false);
+    assert.equal(isValidDomainId('prototype'), false);
+    assert.equal(isValidDomainId('__proto__'), false);
 
     assert.equal(isValidProviderId('mock'), true);
     assert.equal(isValidProviderId('custom_provider-1.0'), true);

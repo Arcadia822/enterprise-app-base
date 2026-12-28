@@ -14,9 +14,12 @@ import {
 } from '@local-bi/contracts';
 import { redactConfigDiagnosticText } from '../config/enterprise-app-config.ts';
 import {
+  assertResolvedHostSafe,
   createFeishuReportDeliveryAdapter,
   createWebhookReportDeliveryAdapter,
+  validateDeliveryUrl,
   type FeishuReportDeliveryAdapterOptions,
+  type ResolveHostnameFn,
   type WebhookReportDeliveryAdapterOptions,
 } from '../reports/delivery.ts';
 import {
@@ -31,9 +34,11 @@ const MIN_TIMEOUT_MS = 50;
 const MAX_TIMEOUT_MS = 120_000;
 const MAX_CONSOLE_PREVIEW_CHARS = 200;
 const MAX_ERROR_BODY_CHARS = 240;
+const MAX_RESPONSE_BODY_BYTES = 64 * 1024;
 const DEFAULT_RESEND_BASE_URL = 'https://api.resend.com';
 const SENSITIVE_META_KEY_RE = /(?:auth|token|secret|key|cookie|sign|password|passwd|credential|dsn)/i;
 const SIMPLE_EMAIL_RE = /^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/;
+const STRICT_UINT_RE = /^\d+$/;
 // eslint-disable-next-line no-control-regex
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
 
@@ -78,6 +83,8 @@ export interface ResendNotificationConfig {
   readonly from?: string;
   readonly baseUrl?: string;
   readonly allowInsecureHttp?: boolean;
+  readonly allowPrivateNetworkUrls?: boolean;
+  readonly resolveHostname?: ResolveHostnameFn;
   readonly timeoutMs?: number;
   readonly fetchImpl?: typeof fetch;
 }
@@ -170,14 +177,50 @@ function redactWithExplicitSecrets(text: string, secrets: readonly (string | und
   return redactConfigDiagnosticText(out);
 }
 
-function normalizeRecipients(to: readonly string[]): string[] {
+type ParseRecipientsResult =
+  | { readonly ok: true; readonly recipients: readonly string[] }
+  | { readonly ok: false; readonly errorCode: 'EMPTY_RECIPIENTS' | 'INVALID_RECIPIENTS'; readonly errorMessage: string };
+
+function parseRecipientsStrict(
+  to: readonly string[],
+  allowEmpty = false,
+): ParseRecipientsResult {
   if (!Array.isArray(to)) {
-    return [];
+    return {
+      ok: false,
+      errorCode: 'INVALID_RECIPIENTS',
+      errorMessage: 'Recipients must be an array of strings',
+    };
   }
-  return to
-    .filter((item): item is string => typeof item === 'string')
-    .map((item) => item.trim())
-    .filter((item) => item.length > 0 && !CONTROL_CHAR_RE.test(item));
+  const recipients: string[] = [];
+  for (const item of to) {
+    if (typeof item !== 'string') {
+      return {
+        ok: false,
+        errorCode: 'INVALID_RECIPIENTS',
+        errorMessage: 'Every recipient must be a string',
+      };
+    }
+    if (CONTROL_CHAR_RE.test(item)) {
+      return {
+        ok: false,
+        errorCode: 'INVALID_RECIPIENTS',
+        errorMessage: 'Recipient contains forbidden control characters',
+      };
+    }
+    const trimmed = item.trim();
+    if (trimmed.length > 0) {
+      recipients.push(trimmed);
+    }
+  }
+  if (!allowEmpty && recipients.length === 0) {
+    return {
+      ok: false,
+      errorCode: 'EMPTY_RECIPIENTS',
+      errorMessage: 'At least one recipient is required',
+    };
+  }
+  return { ok: true, recipients };
 }
 
 function sanitizeMetadataForLog(
@@ -197,27 +240,73 @@ function sanitizeMetadataForLog(
   return sanitized;
 }
 
-function validateHttpsBaseUrl(rawUrl: string, allowInsecureHttp: boolean, label: string): string {
+function validateResendBaseUrl(
+  rawUrl: string,
+  allowInsecureHttp: boolean,
+  allowPrivateNetworkUrls: boolean,
+  label: string,
+): { readonly baseUrl: string; readonly parsedUrl: URL } {
   const trimmed = rawUrl.trim().replace(/\/+$/, '');
   if (!trimmed || CONTROL_CHAR_RE.test(trimmed) || /\s/.test(trimmed)) {
-    throw new NotificationProviderConfigError(`Invalid ${label}: contains whitespace or control chars`);
+    throw new NotificationProviderConfigError(
+      `Invalid ${label}: contains whitespace or control chars`,
+    );
   }
-  let parsed: URL;
-  try {
-    parsed = new URL(trimmed);
-  } catch {
-    throw new NotificationProviderConfigError(`Invalid ${label}: malformed URL`);
+  const validated = validateDeliveryUrl(trimmed, {
+    requireHttps: !allowInsecureHttp,
+    allowPrivateNetworkUrls,
+    disallowQueryOrHash: true,
+  });
+  if (!validated.ok) {
+    throw new NotificationProviderConfigError(`Invalid ${label}: ${validated.reason}`);
   }
-  if (parsed.username || parsed.password) {
-    throw new NotificationProviderConfigError(`Invalid ${label}: URL credentials are forbidden`);
-  }
-  if (parsed.protocol !== 'https:' && !(allowInsecureHttp && parsed.protocol === 'http:')) {
+  if (!allowInsecureHttp && validated.url.protocol !== 'https:') {
     throw new NotificationProviderConfigError(`Invalid ${label}: expected https:// URL`);
   }
-  if (parsed.search || parsed.hash) {
-    throw new NotificationProviderConfigError(`Invalid ${label}: query and fragment are forbidden`);
+  return {
+    baseUrl: trimmed,
+    parsedUrl: validated.url,
+  };
+}
+
+async function readBoundedResponseText(response: Response, maxBytes: number): Promise<string> {
+  const body = response.body;
+  if (!body || typeof body.getReader !== 'function') {
+    const text = await response.text().catch(() => '');
+    return text.slice(0, maxBytes);
   }
-  return trimmed;
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  try {
+    while (totalBytes < maxBytes) {
+      const { done, value } = await reader.read();
+      if (done) {
+        break;
+      }
+      if (!value || value.byteLength === 0) {
+        continue;
+      }
+      const remaining = maxBytes - totalBytes;
+      if (value.byteLength > remaining) {
+        chunks.push(value.subarray(0, remaining));
+        totalBytes += remaining;
+        await reader.cancel().catch(() => {});
+        break;
+      }
+      chunks.push(value);
+      totalBytes += value.byteLength;
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const merged = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(merged);
 }
 
 function createAbortSignalWithTimeout(
@@ -225,20 +314,27 @@ function createAbortSignalWithTimeout(
   outerSignal?: AbortSignal,
 ): { readonly signal: AbortSignal; readonly cleanup: () => void } {
   const controller = new AbortController();
+
+  if (outerSignal?.aborted) {
+    controller.abort(outerSignal.reason ?? new Error('Notification request aborted'));
+    return {
+      signal: controller.signal,
+      cleanup() {},
+    };
+  }
+
   const timer = setTimeout(() => {
     controller.abort(new Error(`Notification request timed out after ${timeoutMs}ms`));
   }, timeoutMs);
+  (timer as unknown as { unref?: () => void }).unref?.();
 
   const onOuterAbort = () => {
+    clearTimeout(timer);
     controller.abort(outerSignal?.reason ?? new Error('Notification request aborted'));
   };
 
   if (outerSignal) {
-    if (outerSignal.aborted) {
-      onOuterAbort();
-    } else {
-      outerSignal.addEventListener('abort', onOuterAbort, { once: true });
-    }
+    outerSignal.addEventListener('abort', onOuterAbort, { once: true });
   }
 
   return {
@@ -305,13 +401,13 @@ export function createNoopNotificationProvider(
     channel: 'noop',
     async send(message): Promise<NotificationSendResult> {
       const sentAt = new Date(nowMs()).toISOString();
-      const recipients = normalizeRecipients(message.to);
-      if (recipients.length === 0) {
+      const parsed = parseRecipientsStrict(message.to);
+      if (!parsed.ok) {
         return {
           ok: false,
           providerId: 'noop',
-          errorCode: 'EMPTY_RECIPIENTS',
-          errorMessage: 'At least one recipient is required',
+          errorCode: parsed.errorCode,
+          errorMessage: parsed.errorMessage,
           sentAt,
         };
       }
@@ -343,13 +439,13 @@ export function createConsoleNotificationProvider(
     channel: 'console',
     async send(message): Promise<NotificationSendResult> {
       const sentAt = new Date(nowMs()).toISOString();
-      const recipients = normalizeRecipients(message.to);
-      if (recipients.length === 0) {
+      const parsed = parseRecipientsStrict(message.to);
+      if (!parsed.ok) {
         return {
           ok: false,
           providerId: 'console',
-          errorCode: 'EMPTY_RECIPIENTS',
-          errorMessage: 'At least one recipient is required',
+          errorCode: parsed.errorCode,
+          errorMessage: parsed.errorMessage,
           sentAt,
         };
       }
@@ -358,10 +454,17 @@ export function createConsoleNotificationProvider(
         event: 'notification.console.sent',
         providerId: 'console',
         messageId,
-        recipientCount: recipients.length,
+        recipientCount: parsed.recipients.length,
         subject: redactConfigDiagnosticText(message.subject).slice(0, MAX_CONSOLE_PREVIEW_CHARS),
         textPreview: redactConfigDiagnosticText(message.text).slice(0, MAX_CONSOLE_PREVIEW_CHARS),
-        ...(message.templateId ? { templateId: message.templateId } : {}),
+        ...(message.templateId
+          ? {
+              templateId: redactConfigDiagnosticText(message.templateId).slice(
+                0,
+                MAX_CONSOLE_PREVIEW_CHARS,
+              ),
+            }
+          : {}),
         ...(message.metadata ? { metadata: sanitizeMetadataForLog(message.metadata) } : {}),
         sentAt,
       });
@@ -389,10 +492,12 @@ export function createResendNotificationProvider(
   const rawBaseUrl =
     resendCfg?.baseUrl?.trim() || readTrimmedEnv(env, 'RESEND_API_BASE_URL') || DEFAULT_RESEND_BASE_URL;
   const allowInsecureHttp = resendCfg?.allowInsecureHttp === true;
+  const allowPrivateNetworkUrls = resendCfg?.allowPrivateNetworkUrls === true;
   const timeoutMs = clampTimeoutMs(resendCfg?.timeoutMs);
+  const hasCustomFetch = resendCfg?.fetchImpl !== undefined;
   const fetchImpl = resendCfg?.fetchImpl ?? globalThis.fetch;
 
-  if (!apiKey) {
+  if (!apiKey || CONTROL_CHAR_RE.test(apiKey)) {
     throw new NotificationProviderConfigError(
       'NOTIFICATION_PROVIDER=resend requires RESEND_API_KEY (or resend.apiKey)',
     );
@@ -402,20 +507,43 @@ export function createResendNotificationProvider(
       'NOTIFICATION_PROVIDER=resend requires NOTIFICATION_FROM_EMAIL (or resend.from)',
     );
   }
-  const baseUrl = validateHttpsBaseUrl(rawBaseUrl, allowInsecureHttp, 'RESEND_API_BASE_URL');
+  const { baseUrl, parsedUrl } = validateResendBaseUrl(
+    rawBaseUrl,
+    allowInsecureHttp,
+    allowPrivateNetworkUrls,
+    'RESEND_API_BASE_URL',
+  );
 
   return {
     id: 'resend',
     channel: 'email',
     async send(message, signal): Promise<NotificationSendResult> {
       const sentAt = new Date(nowMs()).toISOString();
-      const recipients = normalizeRecipients(message.to);
-      if (recipients.length === 0) {
+      const parsedRecipients = parseRecipientsStrict(message.to);
+      if (!parsedRecipients.ok) {
         return {
           ok: false,
           providerId: 'resend',
-          errorCode: 'EMPTY_RECIPIENTS',
-          errorMessage: 'At least one email recipient is required',
+          errorCode: parsedRecipients.errorCode,
+          errorMessage: parsedRecipients.errorMessage,
+          sentAt,
+        };
+      }
+      if (CONTROL_CHAR_RE.test(message.subject)) {
+        return {
+          ok: false,
+          providerId: 'resend',
+          errorCode: 'INVALID_MESSAGE',
+          errorMessage: 'Subject contains forbidden control characters',
+          sentAt,
+        };
+      }
+      if (message.idempotencyKey !== undefined && CONTROL_CHAR_RE.test(message.idempotencyKey)) {
+        return {
+          ok: false,
+          providerId: 'resend',
+          errorCode: 'INVALID_MESSAGE',
+          errorMessage: 'idempotencyKey contains forbidden control characters',
           sentAt,
         };
       }
@@ -429,21 +557,40 @@ export function createResendNotificationProvider(
         };
       }
 
+      if (!allowPrivateNetworkUrls && (!hasCustomFetch || resendCfg?.resolveHostname !== undefined)) {
+        const hostCheck = await assertResolvedHostSafe(parsedUrl.hostname, {
+          allowPrivateNetworkUrls: false,
+          ...(resendCfg?.resolveHostname !== undefined
+            ? { resolveHostname: resendCfg.resolveHostname }
+            : {}),
+        });
+        if (!hostCheck.ok) {
+          return {
+            ok: false,
+            providerId: 'resend',
+            errorCode: 'SSRF_BLOCKED',
+            errorMessage: redactWithExplicitSecrets(hostCheck.reason, [apiKey]),
+            sentAt,
+          };
+        }
+      }
+
       const { signal: combinedSignal, cleanup } = createAbortSignalWithTimeout(timeoutMs, signal);
       try {
         const headers: Record<string, string> = {
           authorization: `Bearer ${apiKey}`,
           'content-type': 'application/json',
         };
-        if (message.idempotencyKey && !CONTROL_CHAR_RE.test(message.idempotencyKey)) {
+        if (message.idempotencyKey) {
           headers['idempotency-key'] = message.idempotencyKey;
         }
         const response = await fetchImpl(`${baseUrl}/emails`, {
           method: 'POST',
           headers,
+          redirect: 'manual',
           body: JSON.stringify({
             from,
-            to: recipients,
+            to: parsedRecipients.recipients,
             subject: message.subject,
             text: message.text,
             ...(message.html !== undefined ? { html: message.html } : {}),
@@ -451,15 +598,29 @@ export function createResendNotificationProvider(
           signal: combinedSignal,
         });
 
-        const rawBody = await response.text().catch(() => '');
+        if (response.status >= 300 && response.status < 400) {
+          await response.body?.cancel?.().catch(() => {});
+          return {
+            ok: false,
+            providerId: 'resend',
+            errorCode: 'REDIRECT_BLOCKED',
+            errorMessage: `Resend API redirect (${response.status}) blocked for security`,
+            sentAt,
+          };
+        }
+
+        const rawBody = await readBoundedResponseText(response, MAX_RESPONSE_BODY_BYTES);
         if (!response.ok) {
-          const preview = redactWithExplicitSecrets(rawBody.slice(0, MAX_ERROR_BODY_CHARS), [apiKey]);
+          const redacted = redactWithExplicitSecrets(rawBody, [apiKey]).slice(
+            0,
+            MAX_ERROR_BODY_CHARS,
+          );
           return {
             ok: false,
             providerId: 'resend',
             errorCode: `HTTP_${response.status}`,
-            errorMessage: preview
-              ? `Resend API error (${response.status}): ${preview}`
+            errorMessage: redacted
+              ? `Resend API error (${response.status}): ${redacted}`
               : `Resend API error (${response.status})`,
             sentAt,
           };
@@ -500,6 +661,33 @@ export function createResendNotificationProvider(
   };
 }
 
+function parseStrictSmtpPort(rawPort: number | string | undefined): number {
+  if (rawPort === undefined) {
+    return 587;
+  }
+  if (typeof rawPort === 'number') {
+    if (!Number.isInteger(rawPort) || rawPort < 1 || rawPort > 65535) {
+      throw new NotificationProviderConfigError(
+        'NOTIFICATION_PROVIDER=smtp requires a valid SMTP port between 1 and 65535',
+      );
+    }
+    return rawPort;
+  }
+  const trimmed = rawPort.trim();
+  if (!STRICT_UINT_RE.test(trimmed)) {
+    throw new NotificationProviderConfigError(
+      'NOTIFICATION_PROVIDER=smtp requires a valid integer SMTP_PORT between 1 and 65535',
+    );
+  }
+  const parsed = Number.parseInt(trimmed, 10);
+  if (!Number.isInteger(parsed) || parsed < 1 || parsed > 65535) {
+    throw new NotificationProviderConfigError(
+      'NOTIFICATION_PROVIDER=smtp requires a valid SMTP port between 1 and 65535',
+    );
+  }
+  return parsed;
+}
+
 export function createSmtpNotificationProvider(
   config: NotificationProviderResolveConfig = {},
 ): NotificationProvider {
@@ -507,13 +695,7 @@ export function createSmtpNotificationProvider(
   const smtpCfg = config.smtp;
   const nowMs = config.nowMs ?? (() => Date.now());
   const host = smtpCfg?.host?.trim() || readTrimmedEnv(env, 'SMTP_HOST');
-  const rawPort = smtpCfg?.port ?? readTrimmedEnv(env, 'SMTP_PORT');
-  const port =
-    rawPort === undefined
-      ? 587
-      : typeof rawPort === 'number'
-        ? rawPort
-        : Number.parseInt(rawPort, 10);
+  const port = parseStrictSmtpPort(smtpCfg?.port ?? readTrimmedEnv(env, 'SMTP_PORT'));
   const from =
     smtpCfg?.from?.trim() ||
     readTrimmedEnv(env, 'NOTIFICATION_FROM_EMAIL') ||
@@ -523,11 +705,6 @@ export function createSmtpNotificationProvider(
   if (!host || CONTROL_CHAR_RE.test(host)) {
     throw new NotificationProviderConfigError(
       'NOTIFICATION_PROVIDER=smtp requires SMTP_HOST (or smtp.host)',
-    );
-  }
-  if (!Number.isInteger(port) || port < 1 || port > 65535) {
-    throw new NotificationProviderConfigError(
-      'NOTIFICATION_PROVIDER=smtp requires a valid SMTP port between 1 and 65535',
     );
   }
   if (!from || CONTROL_CHAR_RE.test(from)) {
@@ -548,13 +725,40 @@ export function createSmtpNotificationProvider(
     channel: 'email',
     async send(message, signal): Promise<NotificationSendResult> {
       const sentAt = new Date(nowMs()).toISOString();
-      const recipients = normalizeRecipients(message.to);
-      if (recipients.length === 0) {
+      const parsedRecipients = parseRecipientsStrict(message.to);
+      if (!parsedRecipients.ok) {
         return {
           ok: false,
           providerId: 'smtp',
-          errorCode: 'EMPTY_RECIPIENTS',
-          errorMessage: 'At least one email recipient is required',
+          errorCode: parsedRecipients.errorCode,
+          errorMessage: parsedRecipients.errorMessage,
+          sentAt,
+        };
+      }
+      if (CONTROL_CHAR_RE.test(message.subject)) {
+        return {
+          ok: false,
+          providerId: 'smtp',
+          errorCode: 'INVALID_MESSAGE',
+          errorMessage: 'Subject contains forbidden control characters',
+          sentAt,
+        };
+      }
+      if (message.idempotencyKey !== undefined && CONTROL_CHAR_RE.test(message.idempotencyKey)) {
+        return {
+          ok: false,
+          providerId: 'smtp',
+          errorCode: 'INVALID_MESSAGE',
+          errorMessage: 'idempotencyKey contains forbidden control characters',
+          sentAt,
+        };
+      }
+      if (signal?.aborted) {
+        return {
+          ok: false,
+          providerId: 'smtp',
+          errorCode: 'REQUEST_ABORTED',
+          errorMessage: 'Notification request aborted',
           sentAt,
         };
       }
@@ -562,7 +766,7 @@ export function createSmtpNotificationProvider(
         const result = await transport.sendMail(
           {
             from,
-            to: recipients,
+            to: parsedRecipients.recipients,
             subject: message.subject,
             text: message.text,
             ...(message.html !== undefined ? { html: message.html } : {}),
@@ -624,12 +828,32 @@ function createReportDeliveryBackedNotificationProvider(
   return {
     id: providerId,
     channel: providerId,
-    async send(message): Promise<NotificationSendResult> {
+    async send(message, signal): Promise<NotificationSendResult> {
       const sentAt = new Date(nowMs()).toISOString();
-      const recipients = normalizeRecipients(message.to);
+      if (signal?.aborted) {
+        return {
+          ok: false,
+          providerId,
+          errorCode: 'REQUEST_ABORTED',
+          errorMessage: 'Notification request aborted',
+          sentAt,
+        };
+      }
+
+      const parsedRecipients = parseRecipientsStrict(message.to, true);
+      if (!parsedRecipients.ok) {
+        return {
+          ok: false,
+          providerId,
+          errorCode: parsedRecipients.errorCode,
+          errorMessage: parsedRecipients.errorMessage,
+          sentAt,
+        };
+      }
+
       const urls =
-        recipients.length > 0
-          ? recipients
+        parsedRecipients.recipients.length > 0
+          ? parsedRecipients.recipients
           : options.defaultUrl
             ? [options.defaultUrl]
             : [];
@@ -657,11 +881,24 @@ function createReportDeliveryBackedNotificationProvider(
       };
 
       for (const url of urls) {
+        if (signal?.aborted) {
+          return {
+            ok: false,
+            providerId,
+            errorCode: 'REQUEST_ABORTED',
+            errorMessage: 'Notification request aborted',
+            sentAt,
+          };
+        }
+
+        // Security invariant: NEVER forward global/default webhook secret or headers
+        // to arbitrary caller-supplied URLs in message.to.
+        const isConfiguredDefaultUrl = options.defaultUrl !== undefined && url === options.defaultUrl;
         const target: ReportDeliveryTarget = {
           channel: providerId,
           url,
-          ...(options.secret ? { secret: options.secret } : {}),
-          ...(options.headers ? { headers: options.headers } : {}),
+          ...(isConfiguredDefaultUrl && options.secret ? { secret: options.secret } : {}),
+          ...(isConfiguredDefaultUrl && options.headers ? { headers: options.headers } : {}),
         };
         const validation = adapter.validateTarget(target, {
           ...(options.env !== undefined ? { env: options.env } : {}),
@@ -723,70 +960,112 @@ export function createReportDeliveryAdapterFromNotificationProvider(
   const displayName = options.displayName ?? `Notification (${provider.id})`;
   const defaultRecipients = options.defaultRecipients ?? [];
 
-  const extractRecipients = (target: ReportDeliveryTarget): string[] => {
+  const extractRecipientsStrict = (target: ReportDeliveryTarget): ParseRecipientsResult => {
     const raw = target.recipient ?? target.url;
     if (typeof raw === 'string' && raw.trim().length > 0) {
-      return raw
-        .split(',')
-        .map((item) => item.trim())
-        .filter((item) => item.length > 0 && !CONTROL_CHAR_RE.test(item));
+      if (CONTROL_CHAR_RE.test(raw)) {
+        return {
+          ok: false,
+          errorCode: 'INVALID_RECIPIENTS',
+          errorMessage: `Notification delivery channel "${adapterId}" recipient contains forbidden control characters`,
+        };
+      }
+      return parseRecipientsStrict(raw.split(','));
     }
-    return normalizeRecipients(defaultRecipients);
+    return parseRecipientsStrict(defaultRecipients);
+  };
+
+  const validateTarget = (target: ReportDeliveryTarget): ReportDeliveryValidationResult => {
+    const parsed = extractRecipientsStrict(target);
+    if (!parsed.ok) {
+      return {
+        valid: false,
+        reason:
+          parsed.errorCode === 'EMPTY_RECIPIENTS'
+            ? `Notification delivery channel "${adapterId}" requires at least one recipient`
+            : parsed.errorMessage,
+      };
+    }
+    if (provider.channel === 'email') {
+      const invalid = parsed.recipients.find((addr) => !SIMPLE_EMAIL_RE.test(addr));
+      if (invalid) {
+        return {
+          valid: false,
+          reason: `Invalid email recipient for notification channel "${adapterId}"`,
+        };
+      }
+    }
+    return { valid: true };
   };
 
   return {
     id: adapterId,
     displayName,
-    validateTarget(target): ReportDeliveryValidationResult {
-      const recipients = extractRecipients(target);
-      if (recipients.length === 0) {
-        return {
-          valid: false,
-          reason: `Notification delivery channel "${adapterId}" requires at least one recipient`,
-        };
-      }
-      if (provider.channel === 'email') {
-        const invalid = recipients.find((addr) => !SIMPLE_EMAIL_RE.test(addr));
-        if (invalid) {
-          return {
-            valid: false,
-            reason: `Invalid email recipient for notification channel "${adapterId}"`,
-          };
-        }
-      }
-      return { valid: true };
-    },
+    validateTarget,
     async deliver(
       payload: ReportDeliveryPayload,
       target: ReportDeliveryTarget,
       ctx: ReportDeliveryContext,
     ): Promise<ReportDeliveryResult> {
       const nowFn = ctx.nowMs ?? options.nowMs ?? (() => Date.now());
-      const recipients = extractRecipients(target);
-      if (recipients.length === 0) {
+      const validation = validateTarget(target);
+      if (!validation.valid) {
         return {
           channel: adapterId,
           status: 'failed',
           deliveredAt: new Date(nowFn()).toISOString(),
           endpointSanitized: null,
-          error: `Notification delivery channel "${adapterId}" requires at least one recipient`,
+          error: redactConfigDiagnosticText(
+            validation.reason ?? `Invalid target for notification channel "${adapterId}"`,
+          ),
         };
       }
 
+      const parsedRecipients = extractRecipientsStrict(target);
+      if (!parsedRecipients.ok) {
+        return {
+          channel: adapterId,
+          status: 'failed',
+          deliveredAt: new Date(nowFn()).toISOString(),
+          endpointSanitized: null,
+          error: parsedRecipients.errorMessage,
+        };
+      }
+
+      if (ctx.dryRun === true) {
+        return {
+          channel: adapterId,
+          status: 'skipped',
+          deliveredAt: new Date(nowFn()).toISOString(),
+          endpointSanitized: null,
+          details: {
+            dryRun: true,
+            recipientCount: parsedRecipients.recipients.length,
+          },
+        };
+      }
+
+      const timeoutBridge =
+        ctx.timeoutMs !== undefined
+          ? createAbortSignalWithTimeout(clampTimeoutMs(ctx.timeoutMs))
+          : undefined;
       try {
         const subject = payload.analysis?.title || payload.routine.name;
         const text = payload.analysis?.markdown || payload.summary;
-        const result = await provider.send({
-          idempotencyKey: ctx.idempotencyKey || payload.runId,
-          to: recipients,
-          subject,
-          text,
-          metadata: {
-            domainId: ctx.domainId || payload.routine.domainId,
-            routineId: payload.routine.id,
-            runId: payload.runId,
+        const result = await provider.send(
+          {
+            idempotencyKey: ctx.idempotencyKey || payload.runId,
+            to: parsedRecipients.recipients,
+            subject,
+            text,
+            metadata: {
+              domainId: ctx.domainId || payload.routine.domainId,
+              routineId: payload.routine.id,
+              runId: payload.runId,
+            },
           },
-        });
+          timeoutBridge?.signal,
+        );
         if (!result.ok) {
           return {
             channel: adapterId,
@@ -813,6 +1092,8 @@ export function createReportDeliveryAdapterFromNotificationProvider(
           endpointSanitized: null,
           error: redactConfigDiagnosticText(err instanceof Error ? err.message : String(err)),
         };
+      } finally {
+        timeoutBridge?.cleanup();
       }
     },
   };

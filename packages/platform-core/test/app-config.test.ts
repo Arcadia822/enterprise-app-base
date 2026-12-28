@@ -355,4 +355,46 @@ describe('EnterpriseAppConfig resolution & precedence', () => {
     assert.ok(FEATURE_FLAG_ENV_VARS.ai.includes('APP_FEATURE_AI'));
     assert.ok(PROVIDER_ENV_VARS.storage.includes('OBJECT_STORAGE_DRIVER'));
   });
+
+  test('explicit + appConfig merge strips undefined, preserves explicit.aiEnabled precedence, redacts JSON secrets, and handles null columnWhitelists', () => {
+    const merged = resolveEnterpriseAppConfig({
+      domainManifest: { domainId: 'merge-app' },
+      env: { APP_FEATURE_AI: 'true', AUTH_PROVIDER: 'feishu' },
+      appConfig: {
+        features: { ai: true, reports: false },
+        providers: { sso: 'oidc' },
+      },
+      explicit: {
+        features: {
+          ai: undefined,
+          aiEnabled: false,
+          reports: undefined,
+        },
+        providers: {
+          sso: undefined,
+        },
+      },
+    });
+    assert.equal(merged.config.features.ai, false);
+    assert.equal(merged.config.features.reports, false);
+    assert.equal(merged.config.providers.sso, 'oidc');
+
+    const jsonSecretBody =
+      '{"password":"my-json-password","api_key":"opaque-json-key-999","client_secret":"opaque-secret","ok":false}';
+    const redactedJson = redactConfigDiagnosticText(jsonSecretBody);
+    assert.equal(redactedJson.includes('my-json-password'), false);
+    assert.equal(redactedJson.includes('opaque-json-key-999'), false);
+    assert.equal(redactedJson.includes('opaque-secret'), false);
+    assert.equal(redactedJson.includes('"ok":false'), true);
+
+    const nullWhitelists = resolveEnterpriseAppConfig({
+      env: {},
+      domainExtension: {
+        domainId: 'null-wl-app',
+        slices: [{ name: 's1' }],
+        columnWhitelists: null as unknown as Readonly<Record<string, unknown>>,
+      },
+    });
+    assert.equal(nullWhitelists.config.features.analytics, false);
+  });
 });
