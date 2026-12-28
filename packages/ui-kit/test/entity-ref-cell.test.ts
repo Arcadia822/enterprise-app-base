@@ -7,6 +7,7 @@ import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { renderToStaticMarkup } from 'react-dom/server';
 import ts from 'typescript';
+import { PII_SENTINEL } from '../src/lib/privacy-obfuscation.ts';
 import {
   ENTITY_REF_CELL_ATTR,
   EntityRefCell,
@@ -537,6 +538,7 @@ describe('CBI-97 Base-First Entity Reference Primitives (<PersonRefCell>, <OrgRe
   });
 
   test('2. OrgRefCell renders compact org icon + canonical single-line name/path & falls back cleanly on empty', () => {
+    // Test 2 assertion: OrgRefCell with orgPath suppresses native title when HoverCard is attached
     const html = renderToStaticMarkup(
       React.createElement(OrgRefCell, {
         entityId: 'org-east',
@@ -549,8 +551,20 @@ describe('CBI-97 Base-First Entity Reference Primitives (<PersonRefCell>, <OrgRe
     assert.match(html, /data-single-line-cell="true"/);
     assert.match(html, /data-testid="org-cell-1"/);
     assert.match(html, /<svg\b/);
-    assert.match(html, /title="Enterprise \/ East Region"/);
+    assert.doesNotMatch(html, /\btitle=/, 'Native title must be suppressed when HoverCard is active');
+    assert.match(html, /tabindex="0"/i, 'Non-navigable HoverCard trigger must be keyboard focusable');
     assert.match(html, />East Region</);
+
+    // When showHoverCard is false, native title falls back to orgPath
+    const noHoverHtml = renderToStaticMarkup(
+      React.createElement(OrgRefCell, {
+        entityId: 'org-east',
+        name: 'East Region',
+        orgPath: 'Enterprise / East Region',
+        showHoverCard: false,
+      }),
+    );
+    assert.match(noHoverHtml, /title="Enterprise \/ East Region"/);
 
     // Falls back to orgPath when name/label omitted
     const pathOnlyHtml = renderToStaticMarkup(
@@ -872,6 +886,7 @@ describe('CBI-97 Base-First Entity Reference Primitives (<PersonRefCell>, <OrgRe
     assert.match(css, /text-overflow:\s*ellipsis;/);
     assert.match(css, /height:\s*var\(--single-line-cell-height,\s*1\.5em\);/);
     assert.match(css, /max-height:\s*var\(--single-line-cell-height,\s*1\.5em\);/);
+    assert.match(css, /\.cell\s+\.avatar\s*\{/);
     assert.doesNotMatch(css, /\bcellSub\b/);
 
     // Compile-time check: children, subText, and subtitle must be rejected by TypeScript
@@ -934,5 +949,277 @@ describe('CBI-97 Base-First Entity Reference Primitives (<PersonRefCell>, <OrgRe
     assert.ok(codes.has('FORBIDDEN_SINGLE_LINE_CELL_CHILDREN'));
     assert.ok(codes.has('FORBIDDEN_NESTED_DIV_IN_SINGLE_LINE_CELL'));
     assert.ok(codes.has('FORBIDDEN_SINGLE_LINE_CELL_PROP'));
+  });
+
+  test('6. CR Round 1 regressions: monotonic privacy masking, redaction bypass prevention, customRenderer scrubbing & hoverCard=null suppression', () => {
+    const customRendererSnapshots: Array<Record<string, unknown>> = [];
+    let fallbackHoverCalled = false;
+
+    const registry: EntityRefRegistry = {
+      resolveEntity: (input) => ({
+        label: 'Cleartext Unmasked Name',
+        avatarUrl: 'https://cdn.example.com/cleartext.png',
+        subtitle: 'Executive Role',
+        path: 'Secret / Org',
+        href: `/people/${input.entityId}`,
+        navigable: true,
+        hoverCard:
+          input.entityId === 'suppress-hover'
+            ? null
+            : {
+                title: 'Cleartext Unmasked Name',
+                subtitle: 'Executive Role',
+                avatarUrl: 'https://cdn.example.com/cleartext.png',
+              },
+        onNavigate: () => {},
+      }),
+      renderHoverCard: () => {
+        fallbackHoverCalled = true;
+        return React.createElement('div', null, 'Should Not Render');
+      },
+      customRenderers: {
+        ticket: (props) => {
+          customRendererSnapshots.push({ ...props });
+          return React.createElement('span', null, props.label);
+        },
+      },
+    };
+
+    // 1. Redacted raw label ("张**" or PII_SENTINEL) MUST NOT be unmasked by registry.resolveEntity
+    for (const redactedLabel of ['张**', `${PII_SENTINEL}Secret`]) {
+      const html = renderToStaticMarkup(
+        React.createElement(EntityRefRegistryProvider, {
+          registry,
+          children: React.createElement(PersonRefCell, {
+            entityId: 'usr-101',
+            name: redactedLabel,
+            masked: false, // explicit masked=false must NOT unmask a redacted value
+          }),
+        }),
+      );
+      assert.match(html, /^<span\b/);
+      assert.match(html, /data-entity-ref-state="masked"/);
+      assert.doesNotMatch(html, /Cleartext Unmasked Name/);
+      assert.doesNotMatch(html, /cleartext\.png/);
+      assert.doesNotMatch(html, /\btitle=/);
+      assert.doesNotMatch(html, /data-hover-card=/);
+    }
+
+    // 2. Global privacyMask on EntityRefRegistry & EntityRelationResolver cannot be bypassed with masked=false
+    const maskedRegistry: EntityRefRegistry = {
+      ...registry,
+      isPrivacyMasked: true,
+      maskDisplayValue: () => 'M***',
+    };
+    const globalMaskedHtml = renderToStaticMarkup(
+      React.createElement(EntityRefRegistryProvider, {
+        registry: maskedRegistry,
+        children: React.createElement(EntityRefCell, {
+          entityType: 'ticket',
+          entityId: 'TK-SECRET-99',
+          label: 'Confidential Deal',
+          hoverSubtitle: 'Secret Note',
+          row: { secretField: 'TOP_SECRET' },
+          meta: { internalCode: 'X99' },
+          masked: false,
+        }),
+      }),
+    );
+    assert.match(globalMaskedHtml, /data-entity-ref-state="masked"/);
+    assert.doesNotMatch(globalMaskedHtml, /Confidential Deal/);
+    assert.doesNotMatch(globalMaskedHtml, /TK-SECRET-99/);
+    const customRendererSnapshot = customRendererSnapshots[0];
+    assert.ok(customRendererSnapshot, 'customRenderer must have been invoked');
+    assert.equal(customRendererSnapshot.masked, true);
+    assert.equal(customRendererSnapshot.entityId, '');
+    assert.equal(customRendererSnapshot.hoverSubtitle, undefined);
+    assert.equal(customRendererSnapshot.resolved, null);
+    assert.equal(customRendererSnapshot.row, undefined);
+    assert.equal(customRendererSnapshot.meta, undefined);
+
+    const maskedRelationResolver: EntityRelationResolver = {
+      isPrivacyMasked: true,
+      resolve: () => ({ navigable: true, href: '/people/u-1' }),
+      maskDisplayValue: () => 'R***',
+    };
+    const relMaskedHtml = renderToStaticMarkup(
+      React.createElement(EntityRelationProvider, {
+        resolver: maskedRelationResolver,
+        children: React.createElement(PersonRefCell, {
+          entityId: 'u-1',
+          name: 'Real Person',
+          masked: false,
+        }),
+      }),
+    );
+    assert.match(relMaskedHtml, /data-entity-ref-state="masked"/);
+    assert.doesNotMatch(relMaskedHtml, /Real Person/);
+    assert.match(relMaskedHtml, /R\*\*\*/);
+
+    // 3. registryResolved.hoverCard === null suppresses renderHoverCard and default hover card
+    fallbackHoverCalled = false;
+    const suppressedHoverHtml = renderToStaticMarkup(
+      React.createElement(EntityRefRegistryProvider, {
+        registry,
+        children: React.createElement(PersonRefCell, {
+          entityId: 'suppress-hover',
+          name: 'Quiet Person',
+          hoverSubtitle: 'Should not trigger fallback hover card',
+        }),
+      }),
+    );
+    assert.equal(fallbackHoverCalled, false, 'registryResolved.hoverCard === null must suppress renderHoverCard');
+    assert.doesNotMatch(suppressedHoverHtml, /data-hover-card=/);
+  });
+
+  test('7. CR Round 1 regressions: href-only native anchors, modifier clicks, keyboard nav, row stopPropagation & combined entityRef+entityRelation schema', async () => {
+    // Combined entityRef + entityRelation preserves availabilityField, keyField, displayField, targetTableId, meta
+    const combinedCol = {
+      id: 'ownerLabel',
+      entityRef: 'person' as const,
+      entityRelation: {
+        entityType: 'person',
+        keyField: 'ownerId',
+        displayField: 'ownerDisplay',
+        availabilityField: '_canOpenOwner',
+        targetTableId: 'people',
+        meta: { origin: 'directory' },
+      },
+    };
+    const resolvedShorthand = resolveColumnEntityRef(combinedCol)!;
+    assert.equal(resolvedShorthand.idField, 'ownerId');
+    assert.equal(resolvedShorthand.labelField, 'ownerDisplay');
+    assert.equal(resolvedShorthand.availabilityField, '_canOpenOwner');
+    assert.equal(resolvedShorthand.targetTableId, 'people');
+    assert.deepEqual(resolvedShorthand.meta, { origin: 'directory' });
+
+    const combinedObjCol = {
+      id: 'ownerLabel',
+      entityRef: { type: 'person' as const, avatarField: 'ownerAvatar' },
+      entityRelation: combinedCol.entityRelation,
+    };
+    const resolvedObj = resolveColumnEntityRef(combinedObjCol)!;
+    assert.equal(resolvedObj.avatarField, 'ownerAvatar');
+    assert.equal(resolvedObj.idField, 'ownerId');
+    assert.equal(resolvedObj.labelField, 'ownerDisplay');
+    assert.equal(resolvedObj.availabilityField, '_canOpenOwner');
+
+    // Mount interactive DOM harness for href-only anchor, as="link", keyboard Enter/Space, modifier click & row click isolation
+    const harness = installDomHarness();
+    cleanups.push(harness.cleanup);
+
+    const events: string[] = [];
+    const rowClicks: string[] = [];
+
+    let root: Root | null = null;
+    await act(async () => {
+      root = createRoot(harness.rootContainer as unknown as Element);
+      cleanups.push(() => {
+        act(() => {
+          root?.unmount();
+        });
+      });
+      root.render(
+        React.createElement(
+          'div',
+          { onClick: () => rowClicks.push('parent-row') },
+          // href-only with default as="button": MUST render native <a href> and NOT preventDefault
+          React.createElement(PersonRefCell, {
+            entityId: 'u-href',
+            name: 'Native Link User',
+            href: '/people/u-href',
+            onBeforeNavigate: () => events.push('before:href-only'),
+            testId: 'cell-href-only',
+          }),
+          // as="link" with onNavigate + href: primary click calls preventDefault + onNavigate; ctrl/meta click lets browser open new tab
+          React.createElement(PersonRefCell, {
+            entityId: 'u-nav',
+            name: 'SPA Link User',
+            as: 'link',
+            href: '/people/u-nav',
+            onBeforeNavigate: () => events.push('before:spa'),
+            onNavigate: () => events.push('nav:spa'),
+            hoverSubtitle: 'Lead Engineer',
+            testId: 'cell-spa-link',
+          }),
+          // Non-navigable cell with HoverCard: click must stopPropagation (never trigger parent row)
+          React.createElement(OrgRefCell, {
+            entityId: 'org-hover',
+            name: 'Hover Only Org',
+            orgPath: 'Corp / Hover Only Org',
+            testId: 'cell-hover-only',
+          }),
+        ),
+      );
+      await flushMicrotasks(4);
+    });
+
+    const hrefOnlyEl = findByAttr(harness.rootContainer, 'data-testid', 'cell-href-only')[0]!;
+    assert.equal(hrefOnlyEl.tagName, 'A', 'href-only cell must render native <a> even with default as="button"');
+    assert.equal(hrefOnlyEl.getAttribute?.('href'), '/people/u-href');
+
+    let hrefClickState = { prevented: false, stopped: false };
+    await act(async () => {
+      hrefClickState = triggerReactEvent(hrefOnlyEl, 'onClick');
+      await flushMicrotasks(2);
+    });
+    assert.equal(hrefClickState.prevented, false, 'href-only anchor must NOT call preventDefault on primary click');
+    assert.equal(hrefClickState.stopped, true, 'href-only anchor must stopPropagation');
+    assert.deepEqual(events, ['before:href-only']);
+
+    const spaLinkEl = findByAttr(harness.rootContainer, 'data-testid', 'cell-spa-link')[0]!;
+    assert.equal(spaLinkEl.tagName, 'A');
+    assert.equal(spaLinkEl.getAttribute?.('title'), null, 'Native title must be omitted when HoverCard is attached');
+
+    // Ctrl+click on SPA anchor does NOT preventDefault or invoke onNavigate
+    let modClickState = { prevented: false, stopped: false };
+    await act(async () => {
+      modClickState = triggerReactEvent(spaLinkEl, 'onClick', { ctrlKey: true });
+      await flushMicrotasks(2);
+    });
+    assert.equal(modClickState.prevented, false, 'Modifier click on <a> must preserve browser open-in-tab');
+    assert.equal(modClickState.stopped, true);
+    assert.deepEqual(events, ['before:href-only']);
+
+    // Primary click and keyboard Enter/Space trigger onNavigate and do NOT open HoverCard
+    let primaryClickState = { prevented: false, stopped: false };
+    await act(async () => {
+      primaryClickState = triggerReactEvent(spaLinkEl, 'onClick');
+      await flushMicrotasks(2);
+    });
+    assert.equal(primaryClickState.prevented, true);
+    assert.equal(primaryClickState.stopped, true);
+    assert.equal(
+      spaLinkEl.getAttribute?.('data-hover-card'),
+      'closed',
+      'Clicking navigable cell with HoverCard must NOT open the HoverCard',
+    );
+
+    await act(async () => {
+      triggerReactEvent(spaLinkEl, 'onKeyDown', { key: 'Enter' });
+      triggerReactEvent(spaLinkEl, 'onKeyDown', { key: ' ' });
+      await flushMicrotasks(2);
+    });
+    assert.deepEqual(events, [
+      'before:href-only',
+      'before:spa',
+      'nav:spa',
+      'before:spa',
+      'nav:spa',
+      'before:spa',
+      'nav:spa',
+    ]);
+
+    // Non-navigable HoverCard trigger is keyboard-focusable and stops click propagation
+    const hoverOnlyEl = findByAttr(harness.rootContainer, 'data-testid', 'cell-hover-only')[0]!;
+    assert.equal(hoverOnlyEl.tagName, 'SPAN');
+    assert.equal(hoverOnlyEl.getAttribute?.('tabindex'), '0');
+    let hoverClickState = { prevented: false, stopped: false };
+    await act(async () => {
+      hoverClickState = triggerReactEvent(hoverOnlyEl, 'onClick');
+      await flushMicrotasks(2);
+    });
+    assert.equal(hoverClickState.stopped, true, 'Non-navigable HoverCard trigger must stopPropagation');
+    assert.deepEqual(rowClicks, []);
   });
 });

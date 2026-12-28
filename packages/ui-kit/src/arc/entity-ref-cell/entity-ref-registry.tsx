@@ -52,6 +52,13 @@ export interface ResolvedEntityRefData {
   readonly sensitive?: boolean;
 }
 
+/**
+ * Presentation-only props passed to a custom single-line entity renderer.
+ * Navigation interactivity (`<button>` / `<a>`) is owned solely by the outer `EntityRefCell` shell
+ * so custom renderers never produce nested interactive DOM elements.
+ * When `masked` is `true`, `entityId`, `hoverSubtitle`, `orgPath`, `row`, `meta`, and `resolved`
+ * are scrubbed so cleartext PII cannot leak into custom renderers.
+ */
 export interface EntityRefCustomRendererProps {
   readonly entityType: EntityRefType;
   readonly entityId: string;
@@ -68,8 +75,6 @@ export interface EntityRefCustomRendererProps {
   readonly fallback: string;
   readonly className?: string;
   readonly testId?: string;
-  readonly href?: string;
-  readonly onNavigate?: () => void;
 }
 
 export type EntityRefCustomRenderer = (

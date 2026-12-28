@@ -496,21 +496,31 @@ export function resolveColumnEntityRef(
     "id" | "entityType" | "entityRef" | "entityRelation" | "entityLinkKind" | "entityLinkKeyField"
   >,
 ): EntityRefSpec | undefined {
+  const rel = col.entityRelation;
   if (typeof col.entityRef === "string") {
     const type = col.entityRef.trim();
     if (type) {
       return {
         type,
-        idField: col.id,
-        labelField: col.id,
+        idField: rel?.keyField ?? col.entityLinkKeyField ?? col.id,
+        labelField: rel?.displayField ?? col.id,
+        ...(rel?.availabilityField ? { availabilityField: rel.availabilityField } : {}),
+        ...(rel?.targetTableId ? { targetTableId: rel.targetTableId } : {}),
+        ...(rel?.meta ? { meta: rel.meta } : {}),
       };
     }
   } else if (col.entityRef && col.entityRef.type.trim()) {
+    const availabilityField = col.entityRef.availabilityField ?? rel?.availabilityField;
+    const targetTableId = col.entityRef.targetTableId ?? rel?.targetTableId;
+    const meta = col.entityRef.meta ?? rel?.meta;
     return {
       ...col.entityRef,
       type: col.entityRef.type.trim(),
-      idField: col.entityRef.idField ?? col.id,
-      labelField: col.entityRef.labelField ?? col.id,
+      idField: col.entityRef.idField ?? rel?.keyField ?? col.entityLinkKeyField ?? col.id,
+      labelField: col.entityRef.labelField ?? rel?.displayField ?? col.id,
+      ...(availabilityField ? { availabilityField } : {}),
+      ...(targetTableId ? { targetTableId } : {}),
+      ...(meta ? { meta } : {}),
     };
   }
 
@@ -518,30 +528,22 @@ export function resolveColumnEntityRef(
   if (directType) {
     return {
       type: directType,
-      idField: col.entityRelation?.keyField ?? col.entityLinkKeyField ?? col.id,
-      labelField: col.entityRelation?.displayField ?? col.id,
-      ...(col.entityRelation?.availabilityField
-        ? { availabilityField: col.entityRelation.availabilityField }
-        : {}),
-      ...(col.entityRelation?.targetTableId
-        ? { targetTableId: col.entityRelation.targetTableId }
-        : {}),
-      ...(col.entityRelation?.meta ? { meta: col.entityRelation.meta } : {}),
+      idField: rel?.keyField ?? col.entityLinkKeyField ?? col.id,
+      labelField: rel?.displayField ?? col.id,
+      ...(rel?.availabilityField ? { availabilityField: rel.availabilityField } : {}),
+      ...(rel?.targetTableId ? { targetTableId: rel.targetTableId } : {}),
+      ...(rel?.meta ? { meta: rel.meta } : {}),
     };
   }
 
-  if (col.entityRelation && col.entityRelation.entityType.trim()) {
+  if (rel && rel.entityType.trim()) {
     return {
-      type: col.entityRelation.entityType.trim(),
-      idField: col.entityRelation.keyField ?? col.id,
-      labelField: col.entityRelation.displayField ?? col.id,
-      ...(col.entityRelation.availabilityField
-        ? { availabilityField: col.entityRelation.availabilityField }
-        : {}),
-      ...(col.entityRelation.targetTableId
-        ? { targetTableId: col.entityRelation.targetTableId }
-        : {}),
-      ...(col.entityRelation.meta ? { meta: col.entityRelation.meta } : {}),
+      type: rel.entityType.trim(),
+      idField: rel.keyField ?? col.id,
+      labelField: rel.displayField ?? col.id,
+      ...(rel.availabilityField ? { availabilityField: rel.availabilityField } : {}),
+      ...(rel.targetTableId ? { targetTableId: rel.targetTableId } : {}),
+      ...(rel.meta ? { meta: rel.meta } : {}),
     };
   }
 

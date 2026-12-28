@@ -49,6 +49,8 @@ export interface HoverCardProps {
   openDelay?: number;
   /** Milliseconds of grace after the pointer leaves, so it can travel into the card. */
   closeDelay?: number;
+  /** Whether clicking the trigger opens/toggles the card (default `true`; set `false` for navigable links/buttons). */
+  openOnClick?: boolean;
   className?: string;
 }
 
@@ -96,7 +98,7 @@ const Surface = forwardRef<HTMLDivElement, SurfaceProps>(function Surface({ inst
   </motion.div>;
 });
 
-export function HoverCard({ children, content, side = "bottom", align = "start", openDelay = OPEN_DELAY, closeDelay = CLOSE_DELAY, className }: HoverCardProps) {
+export function HoverCard({ children, content, side = "bottom", align = "start", openDelay = OPEN_DELAY, closeDelay = CLOSE_DELAY, openOnClick = true, className }: HoverCardProps) {
   const id = useId();
   const cardId = `${id}-card`;
   const state = useSyncExternalStore(cards.subscribe, cards.get, cards.server);
@@ -138,6 +140,11 @@ export function HoverCard({ children, content, side = "bottom", align = "start",
       onPointerLeave={(event: PointerEvent) => { if (!mouse(event)) return; inside.current.trigger = false; dismissed.current = false; scheduleClose(); }}
       onPointerDown={(event: PointerEvent) => { pointerType.current = event.pointerType; }}
       onClick={() => {
+        if (!openOnClick) {
+          hide();
+          pointerType.current = "";
+          return;
+        }
         // A tap toggles the card on touch; a click or Enter opens it without the wait.
         const isOpen = cards.get().id === id;
         if (pointerType.current === "touch") { if (isOpen) hide(); else show(); } else if (!isOpen) show();

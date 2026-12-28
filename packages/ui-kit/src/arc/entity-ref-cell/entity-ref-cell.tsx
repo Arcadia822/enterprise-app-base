@@ -230,6 +230,7 @@ interface InternalResolvedCellState {
   readonly isEmpty: boolean;
   readonly isMasked: boolean;
   readonly navigable: boolean;
+  readonly hasNavHandler: boolean;
   readonly stateReason: string;
   readonly href?: string;
   readonly avatarUrl?: string;
@@ -238,6 +239,7 @@ interface InternalResolvedCellState {
   readonly safeAriaLabel?: string;
   readonly hoverCardNode: ReactNode | null;
   readonly registryResolved: ResolvedEntityRefData | null;
+  readonly runBeforeNavigate: () => void;
   readonly performNavigate: () => void;
 }
 
@@ -290,6 +292,11 @@ function useEntityRefCellResolution(params: {
       ? params.orgPath.replace(/[\r\n]+/g, " ").trim()
       : "";
 
+  // Evaluate raw value redaction BEFORE any registry lookup so a registry cannot unmask a redacted cell.
+  const rawValueRedacted =
+    isMaskedOrRedactedValue(rawLabelText) || isMaskedOrRedactedValue(trimmedId);
+  const preLookupMasked = params.masked === true || rawValueRedacted;
+
   const lookupInput = React.useMemo<EntityRefLookupInput>(
     () => ({
       entityType: normalizedType,
@@ -317,15 +324,17 @@ function useEntityRefCellResolution(params: {
   );
 
   const registryResolved = React.useMemo<ResolvedEntityRefData | null>(() => {
-    if (!registry?.resolveEntity || !effectiveLookupId) return null;
+    if (preLookupMasked || !registry?.resolveEntity || !effectiveLookupId) return null;
     return registry.resolveEntity(lookupInput) ?? null;
-  }, [effectiveLookupId, lookupInput, registry]);
+  }, [effectiveLookupId, lookupInput, preLookupMasked, registry]);
 
   const effectiveEntityType = (
     registryResolved?.entityType?.trim() || normalizedType
   ) as EntityRefType;
 
-  const resolvedLabelCandidate = registryResolved?.label ?? rawLabelText;
+  const resolvedLabelCandidate = preLookupMasked
+    ? rawLabelText
+    : (registryResolved?.label ?? rawLabelText);
   const formattedResolvedLabel = formatSingleLineCellValue(
     resolvedLabelCandidate,
     params.fallback,
@@ -335,12 +344,14 @@ function useEntityRefCellResolution(params: {
   const relationInput = React.useMemo<EntityRelationResolveInput>(
     () => ({
       entityType: effectiveEntityType,
-      entityId: registryResolved?.entityId?.trim() || effectiveLookupId,
+      entityId: preLookupMasked
+        ? ""
+        : (registryResolved?.entityId?.trim() || effectiveLookupId),
       displayLabel: formattedResolvedLabel.isEmpty ? undefined : formattedResolvedLabel.text,
-      row: params.row,
+      row: preLookupMasked ? undefined : params.row,
       relation: params.relation,
       sourceContext: params.sourceContext,
-      meta: params.meta ?? params.relation?.meta,
+      meta: preLookupMasked ? undefined : (params.meta ?? params.relation?.meta),
     }),
     [
       effectiveEntityType,
@@ -351,16 +362,18 @@ function useEntityRefCellResolution(params: {
       params.relation,
       params.row,
       params.sourceContext,
+      preLookupMasked,
       registryResolved?.entityId,
     ],
   );
 
   const resolvedRelation = useResolvedEntityRelation(relationInput, {
     disabled: params.disabled || isEmpty,
-    masked: params.masked,
+    masked: preLookupMasked,
   });
 
   const valueRedacted =
+    rawValueRedacted ||
     isMaskedOrRedactedValue(formattedResolvedLabel.text) ||
     isMaskedOrRedactedValue(effectiveLookupId);
   const registryEntitySensitive =
@@ -370,7 +383,7 @@ function useEntityRefCellResolution(params: {
       : true);
   const registryMasked = Boolean(registry?.isPrivacyMasked && registryEntitySensitive);
   const isMasked = Boolean(
-    params.masked === true || valueRedacted || registryMasked || resolvedRelation.isMasked,
+    preLookupMasked || valueRedacted || registryMasked || resolvedRelation.isMasked,
   );
 
   const rowUnavailable = Boolean(
@@ -472,6 +485,9 @@ function useEntityRefCellResolution(params: {
       hoverCardNode = isHoverCardData(params.hoverCard)
         ? renderStructuredHoverCard(visualKind, params.hoverCard, params.customIcon)
         : params.hoverCard;
+    } else if (registryResolved?.hoverCard === null) {
+      // Explicit `hoverCard: null` from the registry suppresses fallback hover cards for this entity.
+      hoverCardNode = null;
     } else if (registryResolved?.hoverCard) {
       hoverCardNode = renderStructuredHoverCard(
         visualKind,
@@ -500,21 +516,26 @@ function useEntityRefCellResolution(params: {
     }
   }
 
-  const performNavigate = React.useCallback(() => {
+  const runBeforeNavigate = React.useCallback(() => {
     params.onBeforeNavigate?.();
     contextBeforeNavigate?.();
+  }, [contextBeforeNavigate, params.onBeforeNavigate]);
+
+  const performNavigate = React.useCallback(() => {
+    runBeforeNavigate();
     navHandler?.();
-  }, [contextBeforeNavigate, navHandler, params.onBeforeNavigate]);
+  }, [navHandler, runBeforeNavigate]);
 
   return {
     visualKind,
     effectiveEntityType,
-    entityId: registryResolved?.entityId?.trim() || effectiveLookupId,
+    entityId: isMasked ? "" : (registryResolved?.entityId?.trim() || effectiveLookupId),
     displayText,
-    rawLabel: formattedResolvedLabel.isEmpty ? "" : formattedResolvedLabel.text,
+    rawLabel: isMasked ? "" : (formattedResolvedLabel.isEmpty ? "" : formattedResolvedLabel.text),
     isEmpty,
     isMasked,
     navigable,
+    hasNavHandler: Boolean(navHandler),
     stateReason,
     href: isMasked ? undefined : resolvedHref,
     avatarUrl: resolvedAvatarUrl,
@@ -522,7 +543,8 @@ function useEntityRefCellResolution(params: {
     safeTitle,
     safeAriaLabel,
     hoverCardNode,
-    registryResolved,
+    registryResolved: isMasked ? null : registryResolved,
+    runBeforeNavigate,
     performNavigate,
   };
 }
@@ -558,14 +580,25 @@ function renderCellShell(params: {
     "data-testid": testId,
   };
 
+  const hasHoverCard = state.hoverCardNode !== null;
+  // Suppress native browser title tooltip whenever a rich HoverCard is attached so they never overlap.
+  const triggerTitle = hasHoverCard ? undefined : state.safeTitle;
+
   let triggerEl: ReactElement;
 
   if (!state.navigable) {
+    const handlePlainClick = hasHoverCard
+      ? (event: MouseEvent<HTMLSpanElement>) => {
+          if (stopPropagation) event.stopPropagation();
+        }
+      : undefined;
     triggerEl = (
       <span
         className={baseClasses}
         style={style}
-        title={state.safeTitle}
+        title={triggerTitle}
+        tabIndex={hasHoverCard ? 0 : undefined}
+        onClick={handlePlainClick}
         {...sharedDataAttrs}
       >
         {leading}
@@ -573,35 +606,44 @@ function renderCellShell(params: {
       </span>
     );
   } else {
-    const useAnchor = (as === "link" || as === "auto") && Boolean(state.href) && !state.isMasked;
+    // Always use native <a> when href is the sole navigation mechanism (no JS navHandler),
+    // or when caller explicitly requests `as="link"` / `as="auto"` with a resolved href.
+    const useAnchor =
+      Boolean(state.href) &&
+      !state.isMasked &&
+      (!state.hasNavHandler || as === "link" || as === "auto");
     if (useAnchor && state.href) {
       const handleAnchorClick = (event: MouseEvent<HTMLAnchorElement>) => {
-        if (
+        const isPrimaryUnmodified =
           !event.metaKey &&
           !event.ctrlKey &&
           !event.shiftKey &&
           !event.altKey &&
-          event.button === 0
-        ) {
-          event.preventDefault();
-          if (stopPropagation) event.stopPropagation();
-          state.performNavigate();
-        } else if (stopPropagation) {
-          event.stopPropagation();
+          event.button === 0;
+        if (stopPropagation) event.stopPropagation();
+        if (isPrimaryUnmodified) {
+          if (state.hasNavHandler) {
+            event.preventDefault();
+            state.performNavigate();
+          } else {
+            // Let the browser follow native href navigation while still running pre-nav hooks.
+            state.runBeforeNavigate();
+          }
         }
       };
 
       const handleAnchorKeyDown = (event: KeyboardEvent<HTMLAnchorElement>) => {
-        if (
-          (event.key === "Enter" || event.key === " ") &&
-          !event.metaKey &&
-          !event.ctrlKey &&
-          !event.shiftKey &&
-          !event.altKey
-        ) {
-          event.preventDefault();
+        const isUnmodified =
+          !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey;
+        if (!isUnmodified) return;
+        if (event.key === "Enter" || event.key === " ") {
           if (stopPropagation) event.stopPropagation();
-          state.performNavigate();
+          if (state.hasNavHandler) {
+            event.preventDefault();
+            state.performNavigate();
+          } else if (event.key === "Enter") {
+            state.runBeforeNavigate();
+          }
         }
       };
 
@@ -610,7 +652,7 @@ function renderCellShell(params: {
           href={state.href}
           className={baseClasses}
           style={style}
-          title={state.safeTitle}
+          title={triggerTitle}
           aria-label={state.safeAriaLabel}
           data-entity-link={state.effectiveEntityType}
           onClick={handleAnchorClick}
@@ -640,7 +682,7 @@ function renderCellShell(params: {
           type="button"
           className={baseClasses}
           style={style}
-          title={state.safeTitle}
+          title={triggerTitle}
           aria-label={state.safeAriaLabel}
           data-entity-link={state.effectiveEntityType}
           onClick={handleButtonClick}
@@ -654,9 +696,9 @@ function renderCellShell(params: {
     }
   }
 
-  if (state.hoverCardNode !== null) {
+  if (hasHoverCard) {
     return (
-      <HoverCard content={state.hoverCardNode}>
+      <HoverCard content={state.hoverCardNode} openOnClick={!state.navigable}>
         {triggerEl}
       </HoverCard>
     );
@@ -731,7 +773,7 @@ export function PersonRefCell(props: PersonRefCellProps): ReactElement {
   const leading =
     !state.isEmpty && showAvatar ? (
       <Avatar
-        name={state.rawLabel || state.displayText}
+        name={state.isMasked ? "•" : (state.rawLabel || state.displayText)}
         src={state.avatarUrl}
         size="sm"
         status={state.isMasked ? undefined : status}
@@ -1065,22 +1107,20 @@ function GenericOrCustomEntityRefCell(props: {
   if (props.customRenderer && !state.isEmpty) {
     const customNode = props.customRenderer({
       entityType: state.effectiveEntityType,
-      entityId: state.entityId,
+      entityId: state.isMasked ? "" : state.entityId,
       label: state.displayText,
-      avatarUrl: state.avatarUrl,
-      hoverSubtitle: props.hoverSubtitle ?? undefined,
-      orgPath: state.resolvedPath,
-      row: props.row,
+      avatarUrl: state.isMasked ? undefined : state.avatarUrl,
+      hoverSubtitle: state.isMasked ? undefined : (props.hoverSubtitle ?? undefined),
+      orgPath: state.isMasked ? undefined : state.resolvedPath,
+      row: state.isMasked ? undefined : props.row,
       sourceContext: props.sourceContext,
-      meta: props.meta,
-      resolved: state.registryResolved,
+      meta: state.isMasked ? undefined : props.meta,
+      resolved: state.isMasked ? null : state.registryResolved,
       navigable: state.navigable,
       masked: state.isMasked,
       fallback: props.fallback,
       className: props.className,
       testId: props.testId,
-      href: state.href,
-      onNavigate: state.navigable ? state.performNavigate : undefined,
     });
     return renderCellShell({
       state,
