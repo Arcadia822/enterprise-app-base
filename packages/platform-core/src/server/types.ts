@@ -9,6 +9,7 @@ import type {
   PermissionsPolicyConfig,
   ReportDeliveryAdapter,
 } from '@local-bi/contracts';
+import type { Logger } from '@local-bi/logs';
 import type { ReportDeliveryRegistry } from '../reports/delivery.ts';
 import type { AuthRuntimeConfig } from '../auth/config.ts';
 import type { EdgeSignatureMetricsCollector } from '../auth/edge-signature.ts';
@@ -165,6 +166,7 @@ export interface PlatformServerOptions {
   readonly mcp?: PlatformMcpOptions;
   readonly reports?: PlatformReportsOptions;
   readonly domainDb?: PlatformDomainDbOptions;
+  readonly logger?: Logger;
   readonly createDefaultPermissionsConfig?: DomainDefaultPermissionsFactory;
   /**
    * Enable or disable backend AI / Agent / MCP routes and LLM report synthesis.

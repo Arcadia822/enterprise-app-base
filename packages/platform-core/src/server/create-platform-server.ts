@@ -182,6 +182,7 @@ function buildPlatformRuntimeAndHandler(options: PlatformServerOptions) {
               }),
             auditLogger: rt.auditLogger,
             domainDb: rt.domainDb,
+            logger: rt.logger,
             readJsonBody,
             sendJson,
             sendError,
@@ -197,15 +198,19 @@ function buildPlatformRuntimeAndHandler(options: PlatformServerOptions) {
       const rawPath = (req.url ?? '/').split(/[?#]/, 1)[0] ?? '/';
       const segments = rawPath.split('/').filter(Boolean);
       const routeGroup = segments.length > 0 ? `/${segments.slice(0, 2).join('/')}` : '/';
-      console.error(
-        JSON.stringify({
-          event: 'platform_unhandled_error',
-          env: resolveRuntimeEnv(process.env),
-          method: req.method ?? 'GET',
-          routeGroup,
-          errorName: err instanceof Error ? err.name : 'UnknownError',
-        }),
-      );
+      const rawReqId = req.headers['x-request-id'];
+      const candidateReqId = Array.isArray(rawReqId) ? rawReqId[0] : rawReqId;
+      const requestId =
+        typeof candidateReqId === 'string' && /^[A-Za-z0-9._-]{1,128}$/.test(candidateReqId.trim())
+          ? candidateReqId.trim()
+          : undefined;
+      rt.logger.error('platform_unhandled_error', {
+        env: resolveRuntimeEnv(process.env),
+        ...(requestId ? { requestId } : {}),
+        method: req.method ?? 'GET',
+        routeGroup,
+        errorName: err instanceof Error ? err.name : 'UnknownError',
+      });
       if (!res.headersSent) {
         sendError(res, 503, 'CONTROL_PLANE_UNAVAILABLE', 'Internal platform error');
       } else if (!res.writableEnded) {

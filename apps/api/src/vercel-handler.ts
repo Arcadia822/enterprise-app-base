@@ -3,12 +3,14 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createDuckDbNodeSlicePruner } from '@local-bi/analytics-core/server';
+import { createLogger, resolveLogLevel, type Logger } from '@local-bi/logs';
 import {
   createControlPlaneStoreFromConfig,
   createPlatformRequestHandler,
   resolveAiEnabledFromEnv,
   resolveAuthConfigFromEnv,
   resolveDcdnConfigFromEnv,
+  resolveRuntimeEnv,
   type ControlPlaneStore,
   type ControlPlaneStoreHandle,
   type CreateControlPlaneStoreOptions,
@@ -32,6 +34,7 @@ export interface CreateVercelHandlerOverrides {
   readonly controlPlaneStore?: ControlPlaneStore;
   readonly oauthTransactionStore?: OAuthTransactionStore;
   readonly pgPoolFactory?: CreateControlPlaneStoreOptions['poolFactory'];
+  readonly logger?: Logger;
 }
 
 export function restoreVercelRequestUrl(rawUrl: string | undefined): string {
@@ -182,6 +185,14 @@ export function createVercelHandler(
   const authConfig = resolveAuthConfigFromEnv(env);
   const dcdnConfig = resolveDcdnConfigFromEnv(env);
   const envAiEnabled = resolveAiEnabledFromEnv(env);
+  const handlerLogger =
+    overrides?.logger ??
+    createLogger({
+      service: 'api-vercel',
+      env: resolveRuntimeEnv(env),
+      domainId,
+      level: resolveLogLevel(env.LOG_LEVEL),
+    });
   const slicePruner = createDuckDbNodeSlicePruner(
     duckdbDistDir ? { distDir: duckdbDistDir } : undefined,
   );
@@ -218,6 +229,7 @@ export function createVercelHandler(
     createPlatformRequestHandler({
       domainExtension,
       lakeRoot,
+      logger: handlerLogger.child({ service: 'platform-core' }),
       ...(envAiEnabled !== undefined ? { aiEnabled: envAiEnabled } : {}),
       slicePruner,
       auth: {
@@ -283,9 +295,10 @@ export function createVercelHandler(
       try {
         await controlPlaneHandle.ensureReady();
       } catch (err) {
-        console.error(
-          `[vercel-handler] PostgreSQL control-plane readiness failed (${controlPlaneHandle.redactedPgUrl ?? 'postgres'}): ${err instanceof Error ? err.message : String(err)}`,
-        );
+        handlerLogger.error('vercel_control_plane_unavailable', {
+          controlPlanePgUrl: controlPlaneHandle.redactedPgUrl ?? 'postgres',
+          error: err,
+        });
         if (!res.headersSent) {
           res.statusCode = 503;
           res.setHeader('content-type', 'application/json; charset=utf-8');
@@ -306,10 +319,10 @@ export function createVercelHandler(
     try {
       platformHandler = await ensureHandler();
     } catch (error) {
-      console.error(
-        `[vercel-handler] Failed to initialize domain handler for "${domainId}":`,
-        error instanceof Error ? error.message : String(error),
-      );
+      handlerLogger.error('vercel_domain_init_failed', {
+        domainId,
+        error,
+      });
       if (!res.headersSent) {
         const payload = JSON.stringify({
           ok: false,

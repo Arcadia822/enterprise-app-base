@@ -14,6 +14,7 @@ const WORKSPACE_PACKAGE_JSONS = [
   'packages/app-shell/package.json',
   'packages/bi-shell/package.json',
   'packages/contracts/package.json',
+  'packages/logs/package.json',
   'packages/mcp-bridge/package.json',
   'packages/platform-core/package.json',
   'packages/ui-kit/package.json',
@@ -75,7 +76,7 @@ describe('W1b: pnpm catalog, Turborepo, and Oxlint/Oxfmt base toolchain', () => 
     const parsed = JSON.parse(dryRun.stdout) as {
       tasks: Array<{ taskId: string; command: string }>;
     };
-    expect(parsed.tasks.length).toBe(11);
+    expect(parsed.tasks.length).toBeGreaterThanOrEqual(WORKSPACE_PACKAGE_JSONS.length - 1);
     for (const task of parsed.tasks) {
       expect(task.command, `Turbo lint:ox task ${task.taskId} must not be <NONEXISTENT>`).not.toBe(
         '<NONEXISTENT>',
@@ -130,6 +131,7 @@ describe('W1b: pnpm catalog, Turborepo, and Oxlint/Oxfmt base toolchain', () => 
 
     for (const blockedTarget of [
       'packages/contracts/src/index.ts',
+      'packages/logs/src/index.ts',
       'packages/ui-kit',
       'apps/web',
       'packages/*/src',

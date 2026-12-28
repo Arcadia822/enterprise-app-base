@@ -773,10 +773,10 @@ export async function handlePermissionsAdminRoutes(input: PlatformRouteRequest):
               matchedInactive = true;
             }
           } catch (err) {
-            console.warn(
-              '[platform-core] /api/admin/permissions/simulate failed to query Feishu org-tree index:',
-              err,
-            );
+            rt.logger.warn('permissions_simulate_feishu_index_failed', {
+              route: '/api/admin/permissions/simulate',
+              error: err,
+            });
           }
         }
       }

@@ -12,6 +12,7 @@
     "@local-bi/analytics-core": "workspace:*",
     "@local-bi/contracts": "workspace:*",
     "@local-bi/domain-template": "workspace:*",
+    "@local-bi/logs": "workspace:*",
     "@local-bi/platform-core": "workspace:*",
     "pg": "catalog:"
   },

@@ -45,6 +45,7 @@ import {
   SecurityEpochState,
   StatusViewerRole,
 } from '@local-bi/contracts';
+import { createLogger, resolveLogLevel } from '@local-bi/logs';
 import { resolveAuthConfigFromEnv } from '../auth/config.ts';
 import {
   formatSetCookie,
@@ -290,6 +291,13 @@ function resolveEffectiveMockProviderOptions(
 
 export function createPlatformServerRuntime(options: PlatformServerOptions) {
   const { domainExtension, lakeRoot } = options;
+  const logger =
+    options.logger ??
+    createLogger({
+      service: 'platform-core',
+      domainId: domainExtension.domainId,
+      level: resolveLogLevel(process.env.LOG_LEVEL),
+    });
   const domainSpi = domainExtension as ApiDomainExtensionWithBackendSpi;
   const aiEnabled = resolvePlatformAiEnabled(options);
   const customDefaultPermissionsFactory =
@@ -442,9 +450,10 @@ export function createPlatformServerRuntime(options: PlatformServerOptions) {
         orgStore.importSnapshot(startupSnapshot);
       }
     } catch (err) {
-      console.warn(
-        `[platform-core] Failed to load startup org snapshot (${orgSnapshotPath}): ${err instanceof Error ? err.message : String(err)}`,
-      );
+      logger.warn('org_snapshot_load_failed', {
+        snapshotPath: orgSnapshotPath,
+        error: err,
+      });
     }
   }
 
@@ -3343,9 +3352,10 @@ export function createPlatformServerRuntime(options: PlatformServerOptions) {
                 await orgBridge.syncSnapshot(diskSnapshot);
               }
             } catch (err) {
-              console.warn(
-                `[platform-core] Failed to reconcile startup org snapshot (${orgSnapshotPath}): ${err instanceof Error ? err.message : String(err)}`,
-              );
+              logger.warn('org_snapshot_reconcile_failed', {
+                snapshotPath: orgSnapshotPath,
+                error: err,
+              });
             }
           }
         }
@@ -3565,10 +3575,9 @@ export function createPlatformServerRuntime(options: PlatformServerOptions) {
       }
       return applyFeishuUserIdToIdentity(effectiveIdentity, incomingFeishuUserId);
     } catch (err) {
-      console.warn(
-        '[platform-core] Best-effort feishuUserId enrichment during login failed:',
-        err instanceof Error ? err.message : String(err),
-      );
+      logger.warn('feishu_user_id_enrichment_failed', {
+        error: err,
+      });
       return effectiveIdentity;
     }
   }
@@ -4387,7 +4396,9 @@ export function createPlatformServerRuntime(options: PlatformServerOptions) {
           clearPrunedSliceCache();
         }
       } catch (err) {
-        console.warn('[platform-core] Background org reconcile failed:', err);
+        logger.warn('background_org_reconcile_failed', {
+          error: err,
+        });
       }
     })().finally(() => {
       if (inFlightBackgroundReconcile === promise) {
@@ -4597,6 +4608,7 @@ export function createPlatformServerRuntime(options: PlatformServerOptions) {
     prunedSliceCache,
     latestCacheKeyByArtifact,
     domainDb,
+    logger,
     close,
     computeEffectiveSliceWhereHash,
     computeSlicePolicyHash,

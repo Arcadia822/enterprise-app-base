@@ -13,6 +13,7 @@ COPY packages/analytics-core/package.json ./packages/analytics-core/package.json
 COPY packages/app-shell/package.json ./packages/app-shell/package.json
 COPY packages/bi-shell/package.json ./packages/bi-shell/package.json
 COPY packages/contracts/package.json ./packages/contracts/package.json
+COPY packages/logs/package.json ./packages/logs/package.json
 COPY packages/mcp-bridge/package.json ./packages/mcp-bridge/package.json
 COPY packages/platform-core/package.json ./packages/platform-core/package.json
 COPY packages/ui-kit/package.json ./packages/ui-kit/package.json
@@ -41,11 +42,13 @@ COPY --from=bun-bin /usr/local/bin/bun /usr/local/bin/bun
 COPY --from=org-sync-deps --chown=10001:10001 /app/package.json ./package.json
 COPY --from=org-sync-deps --chown=10001:10001 /app/node_modules ./node_modules
 COPY --from=org-sync-deps --chown=10001:10001 /app/packages/contracts ./packages/contracts
+COPY --from=org-sync-deps --chown=10001:10001 /app/packages/logs ./packages/logs
 COPY --from=org-sync-deps --chown=10001:10001 /app/packages/platform-core ./packages/platform-core
 
 # Copy source trees directly with non-root ownership (eliminates slow recursive chown over node_modules)
 COPY --chown=10001:10001 tsconfig.base.json ./tsconfig.base.json
 COPY --chown=10001:10001 packages/contracts ./packages/contracts
+COPY --chown=10001:10001 packages/logs ./packages/logs
 COPY --chown=10001:10001 packages/platform-core ./packages/platform-core
 COPY --chown=10001:10001 packages/feishu-bitable ./packages/feishu-bitable
 COPY --chown=10001:10001 services/etl-core ./services/etl-core

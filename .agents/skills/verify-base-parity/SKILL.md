@@ -1,6 +1,6 @@
 ---
 name: verify-base-parity
-description: Verify 0-diff parity across all 10 shared src directories between enterprise-app-base and a downstream repo plus cleanliness and Factory gates.
+description: Verify 0-diff parity across all 11 shared src directories between enterprise-app-base and a downstream repo plus cleanliness and Factory gates.
 ---
 
 # Verify Base Parity
@@ -8,11 +8,11 @@ description: Verify 0-diff parity across all 10 shared src directories between e
 ## When to Use
 
 - Before merging any Base-First change in `enterprise-app-base`, after forward-syncing into a downstream repo, or when auditing starter cleanliness.
-- Do NOT skip when touching any file inside the 10 shared `*/src` directories (`packages/{contracts,platform-core,analytics-core,mcp-bridge,ui-kit,bi-shell,app-shell}/src`, `apps/{api,web,status-page}/src`).
+- Do NOT skip when touching any file inside the 11 shared `*/src` directories (`packages/{contracts,logs,platform-core,analytics-core,mcp-bridge,ui-kit,bi-shell,app-shell}/src`, `apps/{api,web,status-page}/src`).
 
 ## Files to Touch
 
-- Read-only verification across the 10 shared `*/src` directories (plus any newly promoted shared base package).
+- Read-only verification across the 11 shared `*/src` directories (plus any newly promoted shared base package).
 - `scripts/audit-base-cleanliness.mjs` — zero forbidden org/domain/personal tokens in `enterprise-app-base`.
 - `scripts/check-no-prod-leakage.py` and `scripts/verify-domain-spi.mjs` — boundary and SPI gates.
 - `.agents/skills/factory/scripts/assign-skills.ts` — generated Factory skill parity check (`--project . --check`).
@@ -23,7 +23,7 @@ description: Verify 0-diff parity across all 10 shared src directories between e
 1. Run the cleanliness audit in `enterprise-app-base` and confirm `0 hits`.
 2. Run full foundation and boundary checks (`pnpm run verify:foundation` and `pnpm run check:boundaries`).
 3. Verify generated Factory assign-skills parity (`bun .agents/skills/factory/scripts/assign-skills.ts --project . --check`).
-4. Compare all 10 shared `*/src` directories against the peer repository with `diff -rq` and confirm `SHARED_10DIR_DIFF_COUNT=0`.
+4. Compare all 11 shared `*/src` directories against the peer repository with `diff -rq` and confirm `SHARED_11DIR_DIFF_COUNT=0`.
 
 ## Verification Gate
 
@@ -31,5 +31,5 @@ description: Verify 0-diff parity across all 10 shared src directories between e
 node scripts/audit-base-cleanliness.mjs
 pnpm run verify:foundation
 bun .agents/skills/factory/scripts/assign-skills.ts --project . --check
-BASE_DIR=../enterprise-app-base; DIFFS=0; for d in packages/{contracts,platform-core,analytics-core,mcp-bridge,ui-kit,bi-shell,app-shell}/src apps/{api,web,status-page}/src; do diff -rq "$BASE_DIR/$d" "$d" || DIFFS=$((DIFFS+1)); done; echo "SHARED_10DIR_DIFF_COUNT=$DIFFS" && test "$DIFFS" -eq 0
+BASE_DIR=../enterprise-app-base; DIFFS=0; for d in packages/{contracts,logs,platform-core,analytics-core,mcp-bridge,ui-kit,bi-shell,app-shell}/src apps/{api,web,status-page}/src; do diff -rq "$BASE_DIR/$d" "$d" || DIFFS=$((DIFFS+1)); done; echo "SHARED_11DIR_DIFF_COUNT=$DIFFS" && test "$DIFFS" -eq 0
 ```

@@ -790,16 +790,13 @@ export async function handleAuthSessionRoutes(input: PlatformRouteRequest): Prom
           for (const [stage, ms] of stageRecords) {
             stagesMs[stage] = Number(formatMs(ms));
           }
-          console.info(
-            JSON.stringify({
-              event: 'auth_callback_timing',
-              env: resolveRuntimeEnv(process.env),
-              provider: targetProvider,
-              outcome: outcomeLabel,
-              stagesMs,
-              totalMs: Number(formatMs(totalMs)),
-            }),
-          );
+          rt.logger.info('auth_callback_timing', {
+            env: resolveRuntimeEnv(process.env),
+            provider: targetProvider,
+            outcome: outcomeLabel,
+            stagesMs,
+            totalMs: Number(formatMs(totalMs)),
+          });
         };
         const errorOutcome = (
           statusCode: number,

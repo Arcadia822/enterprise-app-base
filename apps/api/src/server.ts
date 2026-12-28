@@ -1,5 +1,6 @@
 import { join, resolve } from 'node:path';
 import { createDuckDbNodeSlicePruner } from '@local-bi/analytics-core/server';
+import { createLogger, resolveLogLevel } from '@local-bi/logs';
 import {
   createControlPlaneStoreFromConfig,
   createPlatformServer,
@@ -121,6 +122,7 @@ if (args.includes('--help') || args.includes('-h')) {
         'REPORT_FEISHU_RECEIVE_ID_TYPE',
         'AI_ENABLED',
         'PLATFORM_AI_ENABLED',
+        'LOG_LEVEL',
       ],
     }),
   );
@@ -130,6 +132,13 @@ if (args.includes('--help') || args.includes('-h')) {
 const domainId = resolveActiveApiDomainId({
   explicitDomainId: readFlag(args, '--domain'),
   env: process.env,
+});
+const runtimeEnv = resolveRuntimeEnv(process.env);
+const apiLogger = createLogger({
+  service: 'api',
+  env: runtimeEnv,
+  domainId,
+  level: resolveLogLevel(process.env.LOG_LEVEL),
 });
 const lakeRoot = resolve(readFlag(args, '--lake-root') ?? process.env.LAKE_ROOT ?? '.local-lake');
 const port = Number(readFlag(args, '--port') ?? process.env.API_PORT ?? '3001');
@@ -157,9 +166,11 @@ if (controlPlaneHandle.driver === 'postgres') {
     pgReadiness = await controlPlaneHandle.ensureReady();
   } catch (err) {
     await controlPlaneHandle.close().catch(() => {});
-    console.error(
-      `Startup failed: PostgreSQL control-plane readiness check failed (${controlPlaneHandle.redactedPgUrl ?? 'postgres'}): ${err instanceof Error ? err.message : String(err)}`,
-    );
+    apiLogger.error('api_startup_failed', {
+      reason: 'postgres_control_plane_readiness_failed',
+      controlPlanePgUrl: controlPlaneHandle.redactedPgUrl ?? 'postgres',
+      error: err,
+    });
     process.exit(1);
   }
 }
@@ -173,6 +184,7 @@ const resolvedAiEnabled = resolvePlatformAiEnabled({
 const server = createPlatformServer({
   domainExtension,
   lakeRoot,
+  logger: apiLogger.child({ service: 'platform-core' }),
   ...(envAiEnabled !== undefined ? { aiEnabled: envAiEnabled } : {}),
   slicePruner: createDuckDbNodeSlicePruner(),
   auth: {
@@ -227,36 +239,33 @@ server.once('close', () => {
 server.listen(port, '127.0.0.1', () => {
   const addr = server.address();
   const boundPort = addr && typeof addr !== 'string' ? addr.port : port;
-  console.log(
-    JSON.stringify({
-      event: 'api_listening',
-      env: resolveRuntimeEnv(process.env),
-      domainId,
-      lakeRoot,
-      port: boundPort,
-      url: `http://127.0.0.1:${boundPort}`,
-      providerId: authConfig.providerId,
-      cookieSecure: authConfig.cookieSecure,
-      allowedOriginsCount: authConfig.allowedOrigins.length,
-      controlPlaneDriver: controlPlaneHandle.driver,
-      controlPlanePersisted: true,
-      ...(controlPlaneHandle.driver === 'postgres'
-        ? {
-            controlPlanePgUrl: controlPlaneHandle.redactedPgUrl,
-            controlPlaneSchemaReady: pgReadiness?.ready ?? false,
-            controlPlaneAppliedMigrations: pgReadiness?.appliedMigrationsCount ?? 0,
-          }
-        : {
-            controlPlaneStatePath: controlPlaneHandle.statePath ?? defaultControlPlaneStatePath,
-          }),
-      pdpMode: authConfig.cerbos.pdpMode,
-      externalCerbosEnabled: authConfig.cerbos.externalCerbosEnabled,
-      cerbosMode: authConfig.cerbos.mode,
-      objectStorageDriver: authConfig.objectStorage.driver,
-      dcdnEnabled: dcdnConfig.enabled,
-      dcdnSlicePathStyle: dcdnConfig.edgeSlicePathStyle,
-      dcdnEnforceActiveVersion: dcdnConfig.enforceActiveVersion,
-      aiEnabled: resolvedAiEnabled,
-    }),
-  );
+  apiLogger.info('api_listening', {
+    env: runtimeEnv,
+    domainId,
+    lakeRoot,
+    port: boundPort,
+    url: `http://127.0.0.1:${boundPort}`,
+    providerId: authConfig.providerId,
+    cookieSecure: authConfig.cookieSecure,
+    allowedOriginsCount: authConfig.allowedOrigins.length,
+    controlPlaneDriver: controlPlaneHandle.driver,
+    controlPlanePersisted: true,
+    ...(controlPlaneHandle.driver === 'postgres'
+      ? {
+          controlPlanePgUrl: controlPlaneHandle.redactedPgUrl,
+          controlPlaneSchemaReady: pgReadiness?.ready ?? false,
+          controlPlaneAppliedMigrations: pgReadiness?.appliedMigrationsCount ?? 0,
+        }
+      : {
+          controlPlaneStatePath: controlPlaneHandle.statePath ?? defaultControlPlaneStatePath,
+        }),
+    pdpMode: authConfig.cerbos.pdpMode,
+    externalCerbosEnabled: authConfig.cerbos.externalCerbosEnabled,
+    cerbosMode: authConfig.cerbos.mode,
+    objectStorageDriver: authConfig.objectStorage.driver,
+    dcdnEnabled: dcdnConfig.enabled,
+    dcdnSlicePathStyle: dcdnConfig.edgeSlicePathStyle,
+    dcdnEnforceActiveVersion: dcdnConfig.enforceActiveVersion,
+    aiEnabled: resolvedAiEnabled,
+  });
 });

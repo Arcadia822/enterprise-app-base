@@ -13,6 +13,7 @@ import type {
   PlatformCsrfCheckResult,
   PlatformRequestAuthMethod,
 } from '@local-bi/contracts';
+import { createLogger, resolveLogLevel, type Logger } from '@local-bi/logs';
 import type { PlatformSession } from '../auth/session-store.ts';
 import { CerbosUnavailableError } from '../cerbos/index.ts';
 import type { ControlPlaneAuditLogger } from '../control-plane/audit.ts';
@@ -212,6 +213,7 @@ export interface DomainRouterDispatchDeps {
   ) => PlatformCsrfCheckResult;
   readonly auditLogger: ControlPlaneAuditLogger;
   readonly domainDb: DomainSqlExecutor | null;
+  readonly logger?: Logger;
   readonly readJsonBody: (req: IncomingMessage, maxBytes?: number) => Promise<Record<string, unknown>>;
   readonly sendJson: (
     res: ServerResponse,
@@ -581,16 +583,27 @@ export function createDomainRouter(domainId: string): MountedDomainRouter {
           }
           return true;
         }
-        console.error(
-          JSON.stringify({
-            event: 'domain_route_error',
-            env: resolveRuntimeEnv(process.env),
+        const routeLogger =
+          deps.logger ??
+          createLogger({
+            service: 'platform-core',
             domainId: deps.domainId,
-            method,
-            route: matchedRoute.subpath,
-            errorName: err instanceof Error ? err.name : 'UnknownError',
-          }),
-        );
+            level: resolveLogLevel(process.env.LOG_LEVEL),
+          });
+        const rawReqId = req.headers['x-request-id'];
+        const candidateReqId = Array.isArray(rawReqId) ? rawReqId[0] : rawReqId;
+        const requestId =
+          typeof candidateReqId === 'string' && /^[A-Za-z0-9._-]{1,128}$/.test(candidateReqId.trim())
+            ? candidateReqId.trim()
+            : undefined;
+        routeLogger.error('domain_route_error', {
+          env: resolveRuntimeEnv(process.env),
+          ...(requestId ? { requestId } : {}),
+          domainId: deps.domainId,
+          method,
+          route: matchedRoute.subpath,
+          errorName: err instanceof Error ? err.name : 'UnknownError',
+        });
         await ctx.auditLog({
           eventAction: matchedRoute.options.auditAction ?? 'DOMAIN_ROUTE_ERROR',
           resourceKind: matchedRoute.options.resourceKind ?? `domain:${deps.domainId}`,

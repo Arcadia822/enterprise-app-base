@@ -237,10 +237,11 @@ export async function handleOrgDirectoryRoutes(input: PlatformRouteRequest): Pro
               }
             }
           } catch (err) {
-            console.warn(
-              '[platform-core] /api/directory/users failed to build Feishu org-tree index; falling back to orgStore:',
-              err,
-            );
+            rt.logger.warn('directory_users_feishu_index_failed', {
+              route: '/api/directory/users',
+              fallback: 'orgStore',
+              error: err,
+            });
           }
         }
 
@@ -272,10 +273,11 @@ export async function handleOrgDirectoryRoutes(input: PlatformRouteRequest): Pro
               }
             }
           } catch (err) {
-            console.warn(
-              '[platform-core] /api/directory/users provider.syncDepartments failed; falling back to orgStore/fixtures:',
-              err,
-            );
+            rt.logger.warn('directory_users_sync_departments_failed', {
+              route: '/api/directory/users',
+              fallback: 'orgStore/fixtures',
+              error: err,
+            });
           }
         }
         for (const dept of orgStore.listDepartments()) {
@@ -301,10 +303,11 @@ export async function handleOrgDirectoryRoutes(input: PlatformRouteRequest): Pro
               userMap.set(user.userId, user);
             }
           } catch (err) {
-            console.warn(
-              '[platform-core] /api/directory/users provider.syncUsers failed; falling back to orgStore/fixtures:',
-              err,
-            );
+            rt.logger.warn('directory_users_sync_users_failed', {
+              route: '/api/directory/users',
+              fallback: 'orgStore/fixtures',
+              error: err,
+            });
           }
         }
         for (const user of orgStore.listUsers()) {
@@ -350,10 +353,11 @@ export async function handleOrgDirectoryRoutes(input: PlatformRouteRequest): Pro
               }
             }
           } catch (err) {
-            console.warn(
-              '[platform-core] /api/directory/users provider.syncDepartments failed; falling back to orgStore:',
-              err,
-            );
+            rt.logger.warn('directory_users_sync_departments_failed', {
+              route: '/api/directory/users',
+              fallback: 'orgStore',
+              error: err,
+            });
           }
         }
         for (const dept of orgStore.listDepartments()) {
@@ -372,10 +376,11 @@ export async function handleOrgDirectoryRoutes(input: PlatformRouteRequest): Pro
               userMap.set(user.userId, user);
             }
           } catch (err) {
-            console.warn(
-              '[platform-core] /api/directory/users provider.syncUsers failed; falling back to orgStore:',
-              err,
-            );
+            rt.logger.warn('directory_users_sync_users_failed', {
+              route: '/api/directory/users',
+              fallback: 'orgStore',
+              error: err,
+            });
           }
         }
         for (const user of orgStore.listUsers()) {

@@ -10,6 +10,8 @@
     ".": "./src/index.ts",
     "./shell": "./src/shell.ts",
     "./layouts": "./src/layouts.ts",
+    "./business-date": "./src/lib/business-date.ts",
+    "./org-parent-resolver": "./src/lib/org-parent-resolver.ts",
     "./workbench": "./src/workbench.ts",
     "./reports": "./src/reports.ts",
     "./permissions": "./src/permissions.ts",
