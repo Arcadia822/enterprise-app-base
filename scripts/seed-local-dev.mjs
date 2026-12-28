@@ -584,12 +584,14 @@ function resolveContainedTargetPath(baseDir, relSegments, label, createMissingPa
   return { baseReal, targetPath: current };
 }
 
+const OS_TOP_LEVEL_SYMLINKS = new Set(['/tmp', '/var', '/etc']);
+
 function assertSafeStatePathChain(statePath, lakeRoot, createMissingParents) {
   const resolvedState = path.resolve(statePath);
   if (lakeRoot) {
     const resolvedLake = path.resolve(lakeRoot);
     const rel = path.relative(resolvedLake, resolvedState);
-    if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
+    if (rel && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel)) {
       const segments = rel.split(path.sep);
       return resolveContainedTargetPath(
         resolvedLake,
@@ -600,33 +602,33 @@ function assertSafeStatePathChain(statePath, lakeRoot, createMissingParents) {
     }
   }
 
-  // Standalone statePath outside lakeRoot: find deepest existing ancestor of parentDir and ensure it is not a symlink.
-  const parentDir = path.dirname(resolvedState);
-  let existingAncestor = parentDir;
-  while (!existsSync(existingAncestor)) {
-    const nextParent = path.dirname(existingAncestor);
-    if (nextParent === existingAncestor) {
-      break;
+  // Standalone statePath outside lakeRoot: walk every path component from root down to target,
+  // rejecting any symlink segment (excluding standard macOS top-level /var, /tmp, /etc aliases).
+  const parsed = path.parse(resolvedState);
+  const segments = resolvedState
+    .slice(parsed.root.length)
+    .split(path.sep)
+    .filter(Boolean);
+  let cursor = parsed.root;
+  for (let i = 0; i < segments.length; i += 1) {
+    cursor = path.join(cursor, segments[i]);
+    const isFileSegment = i === segments.length - 1;
+    if (existsSync(cursor)) {
+      const st = lstatSync(cursor);
+      if (st.isSymbolicLink() && !(i === 0 && OS_TOP_LEVEL_SYMLINKS.has(cursor))) {
+        throw new Error(
+          `Refusing symlink segment for control-plane state path: ${cursor}`,
+        );
+      }
+      if (!isFileSegment && !st.isDirectory() && !st.isSymbolicLink()) {
+        throw new Error(
+          `Control-plane state path component is not a directory: ${cursor}`,
+        );
+      }
+    } else if (!isFileSegment && createMissingParents) {
+      mkdirSync(cursor, { mode: 0o700 });
     }
-    existingAncestor = nextParent;
   }
-  if (existsSync(existingAncestor)) {
-    const st = lstatSync(existingAncestor);
-    if (st.isSymbolicLink()) {
-      throw new Error(
-        `Refusing symlink ancestor for control-plane state path: ${existingAncestor}`,
-      );
-    }
-    if (!st.isDirectory()) {
-      throw new Error(
-        `Control-plane state ancestor is not a directory: ${existingAncestor}`,
-      );
-    }
-  }
-  if (!existsSync(parentDir) && createMissingParents) {
-    mkdirSync(parentDir, { recursive: true, mode: 0o700 });
-  }
-  assertNotSymlinkIfExists(resolvedState, 'control-plane state file');
   return resolvedState;
 }
 

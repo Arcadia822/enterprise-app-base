@@ -21,7 +21,7 @@ description: Build a standard single-line tabular ledger page using DataTablePag
 ## Exact Steps
 
 1. Import `DataTablePageLayout` from `@local-bi/app-shell/layouts` and enable `fullBleed: true` on the route so header hoisting and sticky geometry connect automatically.
-2. Define typed columns with explicit keys, widths, and bilingual (`zh`/`en`) labels matching `TableColumnSchema` (`packages/ui-kit/src/lib/table-schema.ts`).
+2. Define typed `DataTableColumn` columns (`key`, `label`, `width`) for `DataTablePageLayout`, or `TableColumnSchema` (`id`, `labelZh`/`labelEn` in `packages/ui-kit/src/lib/table-schema.ts`) for schema-driven tables.
 3. Render every cell strictly single-line using `SingleLineCell` or `EntityRefCell` from `@local-bi/ui-kit`; move secondary descriptions or history into dedicated columns or `EntityDetailPageLayout`.
 4. Bind date filtering to `TableDateRangePolicy` from `@local-bi/contracts` (and `table-date-range-policy` helpers in `@local-bi/ui-kit`) instead of ad-hoc date math.
 5. Configure `savedViews`, `filterFields`, and `displayMenu` props on `DataTablePageLayout` (backed by `SavedViewTabs`, `FilterBar`, and `DisplayMenu`), and keep all overflow containers on `ScrollArea`.

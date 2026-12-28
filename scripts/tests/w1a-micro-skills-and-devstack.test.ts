@@ -652,6 +652,42 @@ describe('W1a: scripts/seed-local-dev.mjs (zero-Docker file+local and mocked pos
       }),
     ).rejects.toThrow(/Refusing symlink segment/i);
     expect(existsSync(path.join(outsideDir, 'control-plane-state.json'))).toBe(false);
+
+    // Standalone --state-path outside lakeRoot with an intermediate symlink to an existing subdirectory must also fail closed.
+    const outsideSub = path.join(outsideDir, 'sub');
+    mkdirSync(outsideSub, { recursive: true });
+    const standaloneBase = path.join(tmpDir, 'standalone');
+    mkdirSync(standaloneBase, { recursive: true });
+    symlinkSync(outsideDir, path.join(standaloneBase, 'link'));
+    await expect(
+      runLocalSeed({
+        driver: 'file',
+        storage: 'local',
+        domainId: 'template-demo',
+        dataVersion: 'seed-v1',
+        lakeRoot: createTempDir('w1a-standalone-lake-'),
+        statePath: path.join(standaloneBase, 'link', 'sub', 'state.json'),
+        dryRun: false,
+      }),
+    ).rejects.toThrow(/Refusing symlink segment/i);
+    expect(existsSync(path.join(outsideSub, 'state.json'))).toBe(false);
+
+    // In-root path whose first segment starts with '..' (e.g. '..data') must still use lakeRoot containment.
+    const lakeRoot3 = path.join(tmpDir, 'lake3');
+    mkdirSync(lakeRoot3, { recursive: true });
+    symlinkSync(outsideDir, path.join(lakeRoot3, '..data'));
+    await expect(
+      runLocalSeed({
+        driver: 'file',
+        storage: 'local',
+        domainId: 'template-demo',
+        dataVersion: 'seed-v1',
+        lakeRoot: lakeRoot3,
+        statePath: path.join(lakeRoot3, '..data', 'sub', 'state.json'),
+        dryRun: false,
+      }),
+    ).rejects.toThrow(/Refusing symlink segment/i);
+    expect(existsSync(path.join(outsideSub, 'state.json'))).toBe(false);
   });
 
   test('CLI --driver file --dry-run --json exits 0 with zero side effects under isolated env', () => {
