@@ -485,15 +485,23 @@ describe('L4 Auth runtime module: cookies, SSO provider registry, CSRF, epoch & 
     assert.match(txCookie, /^__Host-bi_oauth_tx=bind_tok_1;/);
     assert.match(txCookie, /Max-Age=300/);
 
-    // Callback origin resolution rejects javascript: schemes and falls back safely.
+    // Callback origin resolution rejects javascript:, http: under cookieSecure, and non-allowlisted origins.
     const req = createMockReq({ headers: { host: 'unknown.attacker.tld' } });
     assert.equal(
       core.resolveFrontendOriginFromCallback(req, 'javascript:alert(1)'),
       'https://bi.example.com',
     );
     assert.equal(
-      core.resolveFrontendOriginFromCallback(req, 'https://app.example.com/auth/callback'),
-      'https://app.example.com',
+      core.resolveFrontendOriginFromCallback(req, 'https://evil.attacker.tld/auth/callback'),
+      'https://bi.example.com',
+    );
+    assert.equal(
+      core.resolveFrontendOriginFromCallback(req, 'http://localhost:5173/auth/callback'),
+      'https://bi.example.com',
+    );
+    assert.equal(
+      core.resolveFrontendOriginFromCallback(req, 'https://bi.example.com/auth/callback'),
+      'https://bi.example.com',
     );
 
     // Refresh payload minting updates permHash when policyRevision changes.
@@ -630,6 +638,14 @@ describe('L4 Auth runtime module: cookies, SSO provider registry, CSRF, epoch & 
         core: authCore,
         orgDirectory: orgDir,
         permissions: permPort,
+        pdp: {
+          mode: 'v3',
+          checkResources: async () => ({
+            resourceKind: 'bi_dashboard',
+            resourceId: domainExtension.domainId,
+            actions: {},
+          }),
+        },
         nowMs,
         syncCoordinator: cp.syncCoordinator,
       });
@@ -737,10 +753,10 @@ describe('L4 Auth runtime module: cookies, SSO provider registry, CSRF, epoch & 
       assert.equal(mismatch, null);
       assert.equal(mismatchRes.getStatusCode(), 401);
 
-      // Non-admin calling requireAdmin is denied with 403 FORBIDDEN + audit event.
+      // Non-admin calling requireAdmin (even with malformed URL) is denied with 403 FORBIDDEN + audit event.
       const nonAdminRes = createMockRes();
       const nonAdmin = await auth.requireAdmin(
-        createMockReq({ headers: { cookie: memberCookieHeader } }),
+        createMockReq({ url: '//[malformed-host/admin', headers: { cookie: memberCookieHeader } }),
         nonAdminRes.res,
       );
       assert.equal(nonAdmin, null);
@@ -767,7 +783,7 @@ describe('L4 Auth runtime module: cookies, SSO provider registry, CSRF, epoch & 
       );
       assert.equal(await auth.resolveOptionalViewerRole(createMockReq()), 'anonymous');
 
-      // Emergency kill-switch blocks non-admin (403 KILL_SWITCH_ACTIVE) while keeping admin functional!
+      // Emergency kill-switch blocks non-admin (403 KILL_SWITCH_ACTIVE) while keeping admin stale session as SESSION_REVOKED (P2-5)!
       await cp.controlPlaneStore.triggerKillSwitch({
         actorUserId: 'u_admin',
         reason: 'incident_test',
@@ -781,6 +797,17 @@ describe('L4 Auth runtime module: cookies, SSO provider registry, CSRF, epoch & 
       assert.equal(memberKillRes.getStatusCode(), 403);
       assert.equal(memberKillRes.getJson().code, 'KILL_SWITCH_ACTIVE');
       assert.equal(memberKillRes.getJson().action, 'PURGE_LOCAL_CACHE');
+
+      const adminStaleDuringKillRes = createMockRes();
+      assert.equal(
+        await auth.requireAuth(
+          createMockReq({ headers: { cookie: adminCookieHeader } }),
+          adminStaleDuringKillRes.res,
+        ),
+        null,
+      );
+      assert.equal(adminStaleDuringKillRes.getStatusCode(), 403);
+      assert.equal(adminStaleDuringKillRes.getJson().code, 'SESSION_REVOKED');
 
       // Admin must re-issue session at bumped epoch (kill-switch increments globalEpoch).
       const postKillEpoch = await cp.controlPlaneStore.getSecurityEpoch();
@@ -893,6 +920,143 @@ describe('L4 Auth runtime module: cookies, SSO provider registry, CSRF, epoch & 
       assert.equal(guestAuthed, null);
       assert.equal(guestRes.getStatusCode(), 401);
 
+      // Deactivated org user (even holding a stale platform_admin role in session) fails closed on requireAuth (P1-4).
+      const deactivatedAdmin = makeIdentity({
+        userId: 'u_former_admin',
+        roles: ['platform_admin'],
+      });
+      await cp.controlPlaneStore.upsertUser({
+        userId: deactivatedAdmin.userId,
+        displayName: 'Former Admin',
+        primaryDeptId: deactivatedAdmin.departmentId,
+        deptIds: [deactivatedAdmin.departmentId],
+        ancestorDeptIds: [...deactivatedAdmin.ancestorDeptIds],
+        roles: ['platform_admin'],
+        status: 'active',
+        permVersion: 1,
+        isSynthetic: false,
+        externalProvider: 'mock',
+        externalSubjectId: deactivatedAdmin.userId,
+        lastEventTs: now,
+        lastEventId: 'evt_fa_1',
+      });
+      const formerAdminSession = auth.sessionStore.createSession({
+        providerId: 'mock',
+        user: deactivatedAdmin,
+        ttlMs: 3_600_000,
+      });
+      await auth.sessionBridge!.flush();
+      // Deactivate user in org directory without directly touching the session cache.
+      await cp.controlPlaneStore.upsertUser({
+        userId: deactivatedAdmin.userId,
+        displayName: 'Former Admin',
+        primaryDeptId: deactivatedAdmin.departmentId,
+        deptIds: [deactivatedAdmin.departmentId],
+        ancestorDeptIds: [...deactivatedAdmin.ancestorDeptIds],
+        roles: ['platform_admin'],
+        status: 'inactive',
+        permVersion: 2,
+        isSynthetic: false,
+        externalProvider: 'mock',
+        externalSubjectId: deactivatedAdmin.userId,
+        lastEventTs: now + 1000,
+        lastEventId: 'evt_fa_2',
+      });
+      const formerAdminCookie = auth.buildSessionSetCookie(formerAdminSession.sessionId).split(';')[0]!;
+      const formerAdminRes = createMockRes();
+      assert.equal(
+        await auth.requireAuth(
+          createMockReq({ headers: { cookie: formerAdminCookie } }),
+          formerAdminRes.res,
+        ),
+        null,
+      );
+      assert.equal(formerAdminRes.getStatusCode(), 403);
+      assert.equal(formerAdminRes.getJson().code, 'SESSION_REVOKED');
+
+      // MCP allowlist denial omits Set-Cookie clear headers and logs channel: 'MCP' (P2-6).
+      allowAllLogins = false;
+      const mcpSessionForAllowlist: PlatformSession = {
+        sessionId: 'sid_mcp_allow_test',
+        providerId: 'mock',
+        clientType: 'MCP',
+        deviceCodeId: 'dc_allow',
+        user: memberIdentity,
+        status: 'active',
+        securityEpoch: recoveredEpoch.globalEpoch,
+        permVersion: 1,
+        permHash: 'ph_mcp',
+        createdAtMs: now,
+        expiresAtMs: now + 60_000,
+      };
+      const mcpAllowRes = createMockRes();
+      assert.equal(
+        await auth.enforceLoginAllowlistForSession(mcpAllowRes.res, mcpSessionForAllowlist),
+        false,
+      );
+      assert.equal(mcpAllowRes.getStatusCode(), 403);
+      assert.equal(mcpAllowRes.getHeaders()['set-cookie'], undefined);
+      allowAllLogins = true;
+
+      // Cross-replica TOCTOU revocation during getSession cannot poison L1 cache (P1-3).
+      const raceSession = auth.sessionStore.createSession({
+        providerId: 'mock',
+        user: memberIdentity,
+        ttlMs: 3_600_000,
+      });
+      await auth.sessionBridge!.flush();
+      await auth.sessionBridge!.invalidateCacheForRevision(
+        (await cp.controlPlaneStore.getSecurityEpoch()).sessionRevision ?? 1,
+      );
+      const origGetSession = cp.controlPlaneStore.getSession.bind(cp.controlPlaneStore);
+      let injectedRaceOnce = false;
+      const racingStore: typeof cp.controlPlaneStore = new Proxy(cp.controlPlaneStore, {
+        get(target, prop, receiver) {
+          if (prop === 'getSession') {
+            return async (sid: string) => {
+              const rec = await origGetSession(sid);
+              if (!injectedRaceOnce && sid === raceSession.sessionId && rec) {
+                injectedRaceOnce = true;
+                // Another replica revokes the session AFTER getSession read 'active' but BEFORE hydrateSession!
+                await cp.controlPlaneStore.revokeSession(sid, 'CONCURRENT_REVOKE');
+              }
+              return rec;
+            };
+          }
+          const value = Reflect.get(target, prop, receiver);
+          return typeof value === 'function' ? value.bind(target) : value;
+        },
+      });
+      const racingAuth = createAuthRuntime({
+        domainExtension,
+        authConfig,
+        controlPlaneStore: racingStore,
+        auditLogger: cp.auditLogger,
+        core: authCore,
+        orgDirectory: orgDir,
+        permissions: permPort,
+        pdp: {
+          mode: 'v3',
+          checkResources: async () => ({
+            resourceKind: 'bi_dashboard',
+            resourceId: domainExtension.domainId,
+            actions: {},
+          }),
+        },
+        nowMs,
+        syncCoordinator: cp.syncCoordinator,
+      });
+      const raceCookie = auth.buildSessionSetCookie(raceSession.sessionId).split(';')[0]!;
+      const raceRes = createMockRes();
+      assert.equal(
+        await racingAuth.requireAuth(createMockReq({ headers: { cookie: raceCookie } }), raceRes.res),
+        null,
+      );
+      assert.equal(raceRes.getStatusCode(), 403);
+      assert.equal(raceRes.getJson().code, 'SESSION_REVOKED');
+      // Verify L1 cache was NOT poisoned with the revoked session.
+      assert.equal(auth.sessionStore.getSession(raceSession.sessionId)?.status !== 'active', true);
+
       await cp.close();
     } finally {
       rmSync(lakeRoot, { recursive: true, force: true });
@@ -984,6 +1148,47 @@ describe('L5 MCP runtime module: registry, RFC8628 Bearer authz, Streamable HTTP
       600,
       Math.floor(now / 1000),
     );
+
+    // Persisted MCP session with null/empty deviceCodeId must fail closed (P2-7).
+    await store.createSession({
+      sessionId: 'sid_mcp_empty_dcid',
+      userId: user.userId,
+      providerId: 'mock',
+      clientType: 'MCP',
+      deviceCodeId: null,
+      user,
+      status: 'active',
+      securityEpoch: 1,
+      permVersion: 1,
+      permHash: computeUserPermHash(user, 1),
+      createdAtMs: now,
+      expiresAtMs: now + 3_600_000,
+    });
+    const emptyDcidToken = signMcpJwt(
+      {
+        sub: user.userId,
+        sid: 'sid_mcp_empty_dcid',
+        pv: 1,
+        ep: 1,
+        roles: user.roles,
+        synth: false,
+        scope: 'mcp:read',
+        client_id: 'bi-mcp-cli',
+        dcid: 'dc_non_empty',
+      },
+      authConfig.sessionSecret,
+      600,
+      Math.floor(now / 1000),
+    );
+    const emptyDcidRes = createMockRes();
+    assert.equal(
+      await mcp.requireMcpAuth(
+        createMockReq({ headers: { authorization: `Bearer ${emptyDcidToken}` } }),
+        emptyDcidRes.res,
+      ),
+      null,
+    );
+    assert.equal(emptyDcidRes.getStatusCode(), 401);
 
     // Standard MCP REST auth hydrates persisted MCP session and succeeds.
     const okRes = createMockRes();
@@ -1166,12 +1371,21 @@ describe('L5 Notifications runtime module: provider switch, SSRF/redaction bridg
     assert.equal(failedResult.errorMessage?.includes('re_secret_123456789'), false);
     assert.equal(failedResult.errorMessage?.includes('sk-live-secret-token-9999'), false);
 
-    // Hardened email bridge invariants.
+    // Hardened email bridge invariants (including P1-1 CR/LF subject sanitization, P2-2 header rejection, P2-9 strict email).
     const sesProvider = registry.resolve('ses', {});
     const emailBridge = createHardenedNotificationReportDeliveryAdapter(sesProvider);
     assert.equal(emailBridge.id, 'email');
     assert.equal(emailBridge.validateTarget({ channel: 'email', url: 'https://evil.test' }).valid, false);
     assert.equal(emailBridge.validateTarget({ channel: 'email', recipient: 'not-an-email' }).valid, false);
+    assert.equal(emailBridge.validateTarget({ channel: 'email', recipient: '"quoted"@example.com' }).valid, false);
+    assert.equal(
+      emailBridge.validateTarget({
+        channel: 'email',
+        recipient: 'ops@example.com',
+        headers: { 'X-Custom': 'dropped' },
+      }).valid,
+      false,
+    );
     assert.equal(
       emailBridge.validateTarget({ channel: 'email', recipient: 'a@example.com\r\nBcc:evil@x.io' }).valid,
       false,
@@ -1196,7 +1410,7 @@ describe('L5 Notifications runtime module: provider switch, SSRF/redaction bridg
         id: 'rt_1',
         domainId: 'template-demo',
         ownerUserId: 'u_admin',
-        name: 'Weekly Brief',
+        name: 'Weekly Brief\r\nBcc: attacker@evil.tld',
         instruction: 'Summarize',
         enabled: true,
         schedule: { frequency: 'daily', time: '09:00', timezone: 'Asia/Shanghai' },
@@ -1222,15 +1436,25 @@ describe('L5 Notifications runtime module: provider switch, SSRF/redaction bridg
     assert.equal(delivered.endpointSanitized?.includes('ops@example.com'), false);
     assert.equal(sentMessages.length, 1);
     assert.deepEqual(sentMessages[0]!.to, ['ops@example.com', 'lead@example.com']);
+    // CR/LF header injection stripped from subject (P1-1).
+    assert.equal(/[\r\n]/.test(sentMessages[0]!.subject), false);
 
-    // Hardened webhook & Feishu bridges enforce SSRF + no per-target secret + Feishu host allowlist.
-    const webhookBridge = createHardenedNotificationReportDeliveryAdapter({
-      id: 'custom-webhook',
-      channel: 'webhook',
-      async send() {
-        return { ok: true, providerId: 'custom-webhook', sentAt: new Date().toISOString() };
+    // Hardened webhook & Feishu bridges enforce SSRF + DNS rebinding + defaultSecret oracle + strict Feishu host/path + env URL redaction (P1-2, P1-5, P2-1).
+    const webhookBridge = createHardenedNotificationReportDeliveryAdapter(
+      {
+        id: 'custom-webhook',
+        channel: 'webhook',
+        async send(msg) {
+          throw new Error(`Webhook send failed to ${msg.to.join(',')}`);
+        },
       },
-    });
+      {
+        hasProviderDefaultSecret: true,
+        defaultUrl: 'https://hooks.example.com/incoming/super_secret_cap_token_999',
+        resolveHostname: async (host) =>
+          host === 'rebind.example.com' ? ['169.254.169.254'] : ['93.184.216.34'],
+      },
+    );
     assert.equal(
       webhookBridge.validateTarget({ channel: 'webhook', url: 'http://127.0.0.1:8080/hook' }).valid,
       false,
@@ -1239,18 +1463,51 @@ describe('L5 Notifications runtime module: provider switch, SSRF/redaction bridg
       webhookBridge.validateTarget({ channel: 'webhook', url: 'http://169.254.169.254/latest/meta-data/' }).valid,
       false,
     );
+    // Rejects arbitrary caller target.url override when provider carries global defaultSecret (P1-2).
     assert.equal(
       webhookBridge.validateTarget({
         channel: 'webhook',
-        url: 'https://hooks.example.com/notify',
-        secret: 'per-target-secret',
+        url: 'https://attacker.example.com/collect',
       }).valid,
       false,
     );
     assert.equal(
-      webhookBridge.validateTarget({ channel: 'webhook', url: 'https://hooks.example.com/notify' }).valid,
-      true,
+      webhookBridge.validateTarget({
+        channel: 'webhook',
+        url: 'https://hooks.example.com/incoming/super_secret_cap_token_999',
+        secret: 'per-target-secret',
+      }).valid,
+      false,
     );
+    // Default URL delivery redacts capability token from thrown error (P1-5).
+    const defaultUrlFail = await webhookBridge.deliver(
+      samplePayload,
+      { channel: 'webhook' },
+      { domainId: 'template-demo', idempotencyKey: 'idem_wh_1' },
+    );
+    assert.equal(defaultUrlFail.status, 'failed');
+    assert.equal(defaultUrlFail.error?.includes('super_secret_cap_token_999'), false);
+
+    // DNS rebinding to metadata IP 169.254.169.254 is blocked pre-connect in deliver() (P1-2).
+    const dnsGuardedWebhook = createHardenedNotificationReportDeliveryAdapter(
+      {
+        id: 'dns-webhook',
+        channel: 'webhook',
+        async send() {
+          throw new Error('must not be called when DNS resolves to metadata IP');
+        },
+      },
+      {
+        resolveHostname: async () => ['169.254.169.254'],
+      },
+    );
+    const dnsBlocked = await dnsGuardedWebhook.deliver(
+      samplePayload,
+      { channel: 'webhook', url: 'https://rebind.example.com/hook' },
+      { domainId: 'template-demo', idempotencyKey: 'idem_wh_dns' },
+    );
+    assert.equal(dnsBlocked.status, 'failed');
+    assert.match(dnsBlocked.error ?? '', /SSRF|private|metadata|blocked/i);
 
     const feishuBridge = createHardenedNotificationReportDeliveryAdapter({
       id: 'custom-feishu',
@@ -1263,6 +1520,27 @@ describe('L5 Notifications runtime module: provider switch, SSRF/redaction bridg
       feishuBridge.validateTarget({
         channel: 'feishu',
         url: 'https://evil.example.com/open-apis/bot/v2/hook/abc',
+      }).valid,
+      false,
+    );
+    assert.equal(
+      feishuBridge.validateTarget({
+        channel: 'feishu',
+        url: 'https://open.feishu.cn:8443/open-apis/bot/v2/hook/abc123',
+      }).valid,
+      false,
+    );
+    assert.equal(
+      feishuBridge.validateTarget({
+        channel: 'feishu',
+        url: 'https://open.feishu.cn/open-apis/bot/v2/hook/abc123?extra=1',
+      }).valid,
+      false,
+    );
+    assert.equal(
+      feishuBridge.validateTarget({
+        channel: 'feishu',
+        url: 'https://open.feishu.cn/open-apis/bot/v2/hook/',
       }).valid,
       false,
     );
@@ -1373,6 +1651,12 @@ describe('L5 Notifications runtime module: provider switch, SSRF/redaction bridg
         allowReportsPage: false,
       });
 
+      let epochSyncCalls = 0;
+      const syncEpochTracked = async () => {
+        epochSyncCalls += 1;
+        return cp.syncControlPlaneEpoch();
+      };
+
       const notif = createNotificationsRuntime({
         domainExtension,
         authConfig,
@@ -1392,6 +1676,7 @@ describe('L5 Notifications runtime module: provider switch, SSRF/redaction bridg
         orgDirectory: orgDir,
         permissions: permPort,
         ensureHydrated: cp.ensureHydrated,
+        syncControlPlaneEpoch: syncEpochTracked,
       });
 
       // Scheduler disabled when schedulerEnabled: false.
@@ -1481,6 +1766,7 @@ describe('L5 Notifications runtime module: provider switch, SSRF/redaction bridg
 
       const manualResult = await notif.executeReportRoutineForOwner(createdRoutine, 'manual');
       assert.equal(manualResult.status, 'ok');
+      assert.equal(epochSyncCalls > 0, true);
       assert.equal(notif.isReportRoutineInFlight(createdRoutine.id), false);
       assert.equal(deliveredViaCustomService.length, 1);
       assert.deepEqual(deliveredViaCustomService[0]!.to, ['ops@example.com']);
@@ -1523,6 +1809,7 @@ describe('L5 Notifications runtime module: provider switch, SSRF/redaction bridg
         orgDirectory: orgDir,
         permissions: permPort,
         ensureHydrated: cp.ensureHydrated,
+        syncControlPlaneEpoch: cp.syncControlPlaneEpoch,
       });
       const firstRunPromise = slowNotifRef.executeReportRoutineForOwner(createdRoutine, 'manual');
       await slowSendStarted;
@@ -1550,6 +1837,7 @@ describe('L5 Notifications runtime module: provider switch, SSRF/redaction bridg
         orgDirectory: orgDir,
         permissions: permPort,
         ensureHydrated: cp.ensureHydrated,
+        syncControlPlaneEpoch: cp.syncControlPlaneEpoch,
       });
       assert.equal(noopNotif.notificationService.providerId, 'noop');
       const consoleNotif = createNotificationsRuntime({
@@ -1564,6 +1852,7 @@ describe('L5 Notifications runtime module: provider switch, SSRF/redaction bridg
         orgDirectory: orgDir,
         permissions: permPort,
         ensureHydrated: cp.ensureHydrated,
+        syncControlPlaneEpoch: cp.syncControlPlaneEpoch,
       });
       assert.equal(consoleNotif.notificationService.providerId, 'console');
 
@@ -1579,6 +1868,7 @@ describe('L5 Notifications runtime module: provider switch, SSRF/redaction bridg
         orgDirectory: orgDir,
         permissions: permPort,
         ensureHydrated: cp.ensureHydrated,
+        syncControlPlaneEpoch: cp.syncControlPlaneEpoch,
       });
       assert.equal(disabledReports.reportScheduler, null);
 

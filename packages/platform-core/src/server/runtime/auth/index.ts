@@ -144,7 +144,7 @@ export interface CreateAuthRuntimeContext extends CreateAuthCoreRuntimeContext {
   readonly auditLogger: ControlPlaneAuditLogger;
   readonly orgDirectory: AuthOrgDirectoryPort;
   readonly permissions: AuthPermissionsPort;
-  readonly pdp?: AuthPdpPort;
+  readonly pdp: AuthPdpPort;
   readonly ensureHydrated?: () => Promise<void>;
   readonly syncControlPlaneEpoch?: () => Promise<SecurityEpochState>;
 }
@@ -252,7 +252,14 @@ export function createAuthCoreRuntime(ctx: CreateAuthCoreRuntimeContext): AuthCo
     }
     try {
       const parsed = new URL(txRedirectUri);
-      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      const schemeAllowed = authConfig.cookieSecure
+        ? parsed.protocol === 'https:'
+        : parsed.protocol === 'http:' || parsed.protocol === 'https:';
+      if (
+        schemeAllowed &&
+        (authConfig.allowedOrigins.length === 0 ||
+          authConfig.allowedOrigins.includes(parsed.origin))
+      ) {
         return parsed.origin;
       }
       return authConfig.allowedOrigins[0] ?? '';
@@ -454,14 +461,31 @@ export function createAuthCoreRuntime(ctx: CreateAuthCoreRuntimeContext): AuthCo
 export function createAuthRuntime(ctx: CreateAuthRuntimeContext): AuthRuntime {
   const core = ctx.core ?? createAuthCoreRuntime(ctx);
 
+  let fallbackHydratePromise: Promise<void> | null = null;
+  let fallbackHydrated = false;
   const ensureHydrated =
     ctx.ensureHydrated ??
     (ctx.syncCoordinator
       ? () => ctx.syncCoordinator!.ensureHydrated()
       : async () => {
-          if (core.sessionBridge) {
-            await core.sessionBridge.hydrate();
+          if (fallbackHydrated || !core.sessionBridge) {
+            return;
           }
+          if (!fallbackHydratePromise) {
+            fallbackHydratePromise = core.sessionBridge
+              .hydrate()
+              .then(() => {
+                fallbackHydrated = true;
+              })
+              .catch((err) => {
+                fallbackHydrated = false;
+                throw err;
+              })
+              .finally(() => {
+                fallbackHydratePromise = null;
+              });
+          }
+          await fallbackHydratePromise;
         });
 
   const syncControlPlaneEpoch =
@@ -488,7 +512,7 @@ export function createAuthRuntime(ctx: CreateAuthRuntimeContext): AuthRuntime {
     sessionBridge: core.sessionBridge,
     orgDirectory: ctx.orgDirectory,
     permissions: ctx.permissions,
-    ...(ctx.pdp ? { pdp: ctx.pdp } : {}),
+    pdp: ctx.pdp,
     ensureHydrated,
     syncControlPlaneEpoch,
     buildClearSessionCookie: core.buildClearSessionCookie,

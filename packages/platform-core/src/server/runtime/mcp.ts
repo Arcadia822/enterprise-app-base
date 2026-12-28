@@ -189,7 +189,7 @@ export function createMcpRuntime(ctx: CreateMcpRuntimeContext): McpRuntime {
     req: IncomingMessage,
     res: ServerResponse,
   ): Promise<McpAuthenticatedContext | null> {
-    const epochState = await syncControlPlaneEpoch();
+    let epochState = await syncControlPlaneEpoch();
     let auth = authenticateMcpRequest(req, {
       sessionStore,
       sessionSecret: authConfig.sessionSecret,
@@ -206,15 +206,21 @@ export function createMcpRuntime(ctx: CreateMcpRuntimeContext): McpRuntime {
           );
           if (verifiedMcp.ok) {
             const claims = verifiedMcp.claims;
-            const persisted = await controlPlaneStore.getSession(claims.sid);
-            const persistedMatches =
-              persisted !== null &&
-              persisted.clientType === 'MCP' &&
-              persisted.userId === claims.sub &&
-              (persisted.deviceCodeId ?? '') === claims.dcid;
-            const persistedRevoked = persistedMatches && persisted.status === 'revoked';
+            const revBefore = sessionBridge?.hydratedSessionRevision ?? 0;
+            let persisted = await controlPlaneStore.getSession(claims.sid);
+            const matchesMcpSession = (
+              record: typeof persisted,
+            ): record is NonNullable<typeof persisted> =>
+              record !== null &&
+              record.clientType === 'MCP' &&
+              record.userId === claims.sub &&
+              typeof record.deviceCodeId === 'string' &&
+              record.deviceCodeId.length > 0 &&
+              record.deviceCodeId === claims.dcid;
+            let persistedMatches = matchesMcpSession(persisted);
+            const persistedRevoked = persistedMatches && persisted!.status === 'revoked';
             const persistedStale =
-              persistedMatches && persisted.securityEpoch < epochState.globalEpoch;
+              persistedMatches && persisted!.securityEpoch < epochState.globalEpoch;
             const jwtStale = claims.ep !== epochState.globalEpoch;
 
             if (persistedRevoked || persistedStale || jwtStale || epochState.killSwitchActive) {
@@ -233,17 +239,81 @@ export function createMcpRuntime(ctx: CreateMcpRuntimeContext): McpRuntime {
             }
             if (
               persistedMatches &&
-              persisted.status === 'active' &&
-              persisted.securityEpoch === epochState.globalEpoch &&
-              persisted.expiresAtMs > nowMs() &&
+              persisted!.status === 'active' &&
+              persisted!.securityEpoch === epochState.globalEpoch &&
+              persisted!.expiresAtMs > nowMs() &&
               sessionBridge
             ) {
-              await sessionBridge.hydrateSession(persisted);
-              auth = authenticateMcpRequest(req, {
-                sessionStore,
-                sessionSecret: authConfig.sessionSecret,
-                nowMs: nowMs(),
-              });
+              // Guard against TOCTOU L1 cache poisoning across concurrent revocations.
+              const epochRevBefore = epochState.sessionRevision ?? 1;
+              const latestEpoch = await controlPlaneStore.getSecurityEpoch();
+              const revAdvanced =
+                sessionBridge.hydratedSessionRevision !== revBefore ||
+                (latestEpoch.sessionRevision ?? 1) > epochRevBefore ||
+                latestEpoch.globalEpoch !== epochState.globalEpoch ||
+                latestEpoch.killSwitchActive !== epochState.killSwitchActive;
+              if (revAdvanced) {
+                epochState = await syncControlPlaneEpoch();
+                persisted = await controlPlaneStore.getSession(claims.sid);
+                persistedMatches = matchesMcpSession(persisted);
+                const refreshedRevoked = persistedMatches && persisted!.status === 'revoked';
+                const refreshedStale =
+                  persistedMatches && persisted!.securityEpoch < epochState.globalEpoch;
+                const refreshedJwtStale = claims.ep !== epochState.globalEpoch;
+                if (
+                  refreshedRevoked ||
+                  refreshedStale ||
+                  refreshedJwtStale ||
+                  epochState.killSwitchActive
+                ) {
+                  sendError(
+                    res,
+                    403,
+                    epochState.killSwitchActive ? 'KILL_SWITCH_ACTIVE' : 'SESSION_REVOKED',
+                    epochState.killSwitchActive
+                      ? 'Emergency kill-switch is active'
+                      : refreshedStale || refreshedJwtStale
+                        ? 'Security epoch mismatch'
+                        : 'MCP session has been revoked',
+                    'PURGE_LOCAL_CACHE',
+                  );
+                  return null;
+                }
+              }
+              if (
+                persistedMatches &&
+                persisted!.status === 'active' &&
+                persisted!.securityEpoch === epochState.globalEpoch &&
+                persisted!.expiresAtMs > nowMs()
+              ) {
+                const preHydrateBridgeRev = sessionBridge.hydratedSessionRevision;
+                const preHydrateEpochRev = epochState.sessionRevision ?? 1;
+                await sessionBridge.hydrateSession(persisted!);
+                const postHydrateEpoch = await controlPlaneStore.getSecurityEpoch();
+                if (
+                  (postHydrateEpoch.sessionRevision ?? 1) > preHydrateEpochRev ||
+                  sessionBridge.hydratedSessionRevision !== preHydrateBridgeRev
+                ) {
+                  await sessionBridge.invalidateCacheForRevision(
+                    postHydrateEpoch.sessionRevision ?? preHydrateEpochRev + 1,
+                  );
+                  sendError(
+                    res,
+                    403,
+                    postHydrateEpoch.killSwitchActive ? 'KILL_SWITCH_ACTIVE' : 'SESSION_REVOKED',
+                    postHydrateEpoch.killSwitchActive
+                      ? 'Emergency kill-switch is active'
+                      : 'MCP session has been revoked',
+                    'PURGE_LOCAL_CACHE',
+                  );
+                  return null;
+                }
+                auth = authenticateMcpRequest(req, {
+                  sessionStore,
+                  sessionSecret: authConfig.sessionSecret,
+                  nowMs: nowMs(),
+                });
+              }
             }
           }
         }
@@ -283,7 +353,7 @@ export function createMcpRuntime(ctx: CreateMcpRuntimeContext): McpRuntime {
     res: ServerResponse,
     corsHeaders: Record<string, string>,
   ): Promise<McpAuthenticatedContext | null> {
-    const epochState = await syncControlPlaneEpoch();
+    let epochState = await syncControlPlaneEpoch();
     const hasAuthHeader =
       typeof req.headers.authorization === 'string' && req.headers.authorization.trim().length > 0;
     let auth = authenticateMcpRequest(req, {
@@ -306,15 +376,21 @@ export function createMcpRuntime(ctx: CreateMcpRuntimeContext): McpRuntime {
           );
           if (verifiedMcp.ok) {
             const claims = verifiedMcp.claims;
-            const persisted = await controlPlaneStore.getSession(claims.sid);
-            const persistedMatches =
-              persisted !== null &&
-              persisted.clientType === 'MCP' &&
-              persisted.userId === claims.sub &&
-              (persisted.deviceCodeId ?? '') === claims.dcid;
-            const persistedRevoked = persistedMatches && persisted.status === 'revoked';
+            const revBefore = sessionBridge?.hydratedSessionRevision ?? 0;
+            let persisted = await controlPlaneStore.getSession(claims.sid);
+            const matchesMcpSession = (
+              record: typeof persisted,
+            ): record is NonNullable<typeof persisted> =>
+              record !== null &&
+              record.clientType === 'MCP' &&
+              record.userId === claims.sub &&
+              typeof record.deviceCodeId === 'string' &&
+              record.deviceCodeId.length > 0 &&
+              record.deviceCodeId === claims.dcid;
+            let persistedMatches = matchesMcpSession(persisted);
+            const persistedRevoked = persistedMatches && persisted!.status === 'revoked';
             const persistedStale =
-              persistedMatches && persisted.securityEpoch < epochState.globalEpoch;
+              persistedMatches && persisted!.securityEpoch < epochState.globalEpoch;
             const jwtStale = claims.ep !== epochState.globalEpoch;
 
             if (
@@ -339,17 +415,88 @@ export function createMcpRuntime(ctx: CreateMcpRuntimeContext): McpRuntime {
                   : 'MCP session has been revoked';
             } else if (
               persistedMatches &&
-              persisted.status === 'active' &&
-              persisted.securityEpoch === epochState.globalEpoch &&
-              persisted.expiresAtMs > nowMs() &&
+              persisted!.status === 'active' &&
+              persisted!.securityEpoch === epochState.globalEpoch &&
+              persisted!.expiresAtMs > nowMs() &&
               sessionBridge
             ) {
-              await sessionBridge.hydrateSession(persisted);
-              auth = authenticateMcpRequest(req, {
-                sessionStore,
-                sessionSecret: authConfig.sessionSecret,
-                nowMs: nowMs(),
-              });
+              // Guard against TOCTOU L1 cache poisoning across concurrent revocations.
+              const epochRevBefore = epochState.sessionRevision ?? 1;
+              const latestEpoch = await controlPlaneStore.getSecurityEpoch();
+              const revAdvanced =
+                sessionBridge.hydratedSessionRevision !== revBefore ||
+                (latestEpoch.sessionRevision ?? 1) > epochRevBefore ||
+                latestEpoch.globalEpoch !== epochState.globalEpoch ||
+                latestEpoch.killSwitchActive !== epochState.killSwitchActive;
+              if (revAdvanced) {
+                epochState = await syncControlPlaneEpoch();
+                persisted = await controlPlaneStore.getSession(claims.sid);
+                persistedMatches = matchesMcpSession(persisted);
+                const refreshedRevoked = persistedMatches && persisted!.status === 'revoked';
+                const refreshedStale =
+                  persistedMatches && persisted!.securityEpoch < epochState.globalEpoch;
+                const refreshedJwtStale = claims.ep !== epochState.globalEpoch;
+                if (
+                  epochState.killSwitchActive &&
+                  (refreshedRevoked || refreshedStale || refreshedJwtStale || persistedMatches)
+                ) {
+                  sendError(
+                    res,
+                    403,
+                    'KILL_SWITCH_ACTIVE',
+                    'Emergency kill-switch is active',
+                    'PURGE_LOCAL_CACHE',
+                    { ...corsHeaders, 'mcp-protocol-version': MCP_PROTOCOL_VERSION },
+                  );
+                  return null;
+                }
+                if (refreshedRevoked || refreshedStale || refreshedJwtStale) {
+                  code = 'SESSION_REVOKED';
+                  message =
+                    refreshedStale || refreshedJwtStale
+                      ? 'Security epoch mismatch'
+                      : 'MCP session has been revoked';
+                  persistedMatches = false;
+                }
+              }
+              if (
+                persistedMatches &&
+                persisted!.status === 'active' &&
+                persisted!.securityEpoch === epochState.globalEpoch &&
+                persisted!.expiresAtMs > nowMs()
+              ) {
+                const preHydrateBridgeRev = sessionBridge.hydratedSessionRevision;
+                const preHydrateEpochRev = epochState.sessionRevision ?? 1;
+                await sessionBridge.hydrateSession(persisted!);
+                const postHydrateEpoch = await controlPlaneStore.getSecurityEpoch();
+                if (
+                  (postHydrateEpoch.sessionRevision ?? 1) > preHydrateEpochRev ||
+                  sessionBridge.hydratedSessionRevision !== preHydrateBridgeRev
+                ) {
+                  await sessionBridge.invalidateCacheForRevision(
+                    postHydrateEpoch.sessionRevision ?? preHydrateEpochRev + 1,
+                  );
+                  if (postHydrateEpoch.killSwitchActive) {
+                    sendError(
+                      res,
+                      403,
+                      'KILL_SWITCH_ACTIVE',
+                      'Emergency kill-switch is active',
+                      'PURGE_LOCAL_CACHE',
+                      { ...corsHeaders, 'mcp-protocol-version': MCP_PROTOCOL_VERSION },
+                    );
+                    return null;
+                  }
+                  code = 'SESSION_REVOKED';
+                  message = 'MCP session has been revoked';
+                } else {
+                  auth = authenticateMcpRequest(req, {
+                    sessionStore,
+                    sessionSecret: authConfig.sessionSecret,
+                    nowMs: nowMs(),
+                  });
+                }
+              }
             }
           }
         }

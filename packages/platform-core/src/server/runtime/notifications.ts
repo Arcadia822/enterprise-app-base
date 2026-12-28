@@ -48,6 +48,7 @@ import {
   type NotificationProviderResolveConfig,
 } from '../../providers/notification-provider-registry.ts';
 import {
+  assertResolvedHostSafe,
   computeNextRunAtIso,
   createDefaultReportDeliveryRegistry,
   createReportRoutineScheduler,
@@ -55,11 +56,11 @@ import {
   extractDeliveryUrlSecrets,
   resolveReportCronSecrets,
   runReportScheduleTick,
-  sanitizeDeliveryHeaders,
   sanitizeDeliveryUrl,
   validateDeliveryUrl,
   type ReportDeliveryRegistry,
   type ReportRoutineScheduler,
+  type ResolveHostnameFn,
 } from '../../reports/index.ts';
 import { sendError } from '../http-helpers.ts';
 import { resolveManifestSliceArtifact } from '../sanitizers.ts';
@@ -72,16 +73,22 @@ import type { OrgDirectoryRuntime, StorageRuntime } from './types.ts';
 
 // eslint-disable-next-line no-control-regex
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
-const SIMPLE_EMAIL_RE = /^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/;
+// eslint-disable-next-line no-control-regex
+const CONTROL_CHAR_GLOBAL_RE = /[\u0000-\u001f\u007f]+/g;
+const STRICT_EMAIL_RE =
+  /^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/;
+const MAX_EMAIL_LENGTH = 254;
 const MAX_EMAIL_RECIPIENTS = 50;
+const MAX_SUBJECT_LENGTH = 200;
 const MIN_TIMEOUT_MS = 50;
 const MAX_TIMEOUT_MS = 120_000;
-const RESERVED_WEBHOOK_BRIDGE_HEADERS = new Set([
-  'content-type',
-  'x-notification-signature-256',
-  'x-notification-timestamp',
-  'x-notification-idempotency-key',
-]);
+const FEISHU_HOOK_PATH_RE = /^\/open-apis\/bot\/v2\/hook\/[A-Za-z0-9_-]+$/;
+
+function sanitizeNotificationSubject(raw: string, fallback = 'Scheduled Report'): string {
+  const cleaned = raw.replace(CONTROL_CHAR_GLOBAL_RE, ' ').replace(/\s+/g, ' ').trim();
+  const effective = cleaned.length > 0 ? cleaned : fallback;
+  return effective.slice(0, MAX_SUBJECT_LENGTH);
+}
 
 function clampTimeoutMs(raw: number): number {
   if (!Number.isFinite(raw)) {
@@ -115,7 +122,74 @@ function redactWithSecrets(text: string, secrets: readonly (string | undefined)[
 function isTrustedFeishuWebhookUrl(url: URL): boolean {
   const host = url.hostname.toLowerCase();
   const isTrustedHost = host === 'open.feishu.cn' || host === 'open.larksuite.com';
-  return isTrustedHost && url.pathname.startsWith('/open-apis/bot/v2/hook/');
+  return (
+    isTrustedHost &&
+    url.protocol === 'https:' &&
+    url.port === '' &&
+    url.username === '' &&
+    url.password === '' &&
+    url.search === '' &&
+    url.hash === '' &&
+    FEISHU_HOOK_PATH_RE.test(url.pathname)
+  );
+}
+
+function collectConfiguredNotificationSecrets(
+  config: NotificationProviderResolveConfig,
+  env?: Readonly<Record<string, string | undefined>>,
+): readonly string[] {
+  const secrets: string[] = [];
+  const pushSecret = (value: string | undefined): void => {
+    const trimmed = value?.trim();
+    if (trimmed && trimmed.length >= 4) {
+      secrets.push(trimmed);
+    }
+  };
+  const pushUrlSecrets = (rawUrl: string | undefined): void => {
+    if (!rawUrl?.trim()) return;
+    for (const s of extractDeliveryUrlSecrets(rawUrl)) {
+      pushSecret(s);
+    }
+  };
+
+  pushSecret(config.resend?.apiKey);
+  pushSecret(config.smtp?.auth?.pass);
+  pushSecret(config.webhook?.secret);
+  pushUrlSecrets(config.webhook?.url);
+  if (config.webhook?.headers) {
+    for (const s of extractDeliveryUrlSecrets(undefined, undefined, config.webhook.headers)) {
+      pushSecret(s);
+    }
+  }
+  pushSecret(config.feishu?.secret);
+  pushUrlSecrets(config.feishu?.webhookUrl);
+
+  if (env) {
+    for (const key of [
+      'RESEND_API_KEY',
+      'SMTP_PASS',
+      'SMTP_PASSWORD',
+      'NOTIFICATION_WEBHOOK_SECRET',
+      'REPORT_WEBHOOK_SECRET',
+      'NOTIFICATION_FEISHU_WEBHOOK_SECRET',
+      'REPORT_FEISHU_WEBHOOK_SECRET',
+      'FEISHU_REPORT_WEBHOOK_SECRET',
+    ]) {
+      pushSecret(env[key]);
+    }
+    for (const urlKey of [
+      'SMTP_URL',
+      'NOTIFICATION_WEBHOOK_URL',
+      'REPORT_WEBHOOK_URL',
+      'NOTIFICATION_FEISHU_WEBHOOK_URL',
+      'REPORT_FEISHU_WEBHOOK_URL',
+      'FEISHU_REPORT_WEBHOOK_URL',
+    ]) {
+      pushUrlSecrets(env[urlKey]);
+    }
+  }
+
+  return Array.from(new Set(secrets));
 }
 
 function parseEmailRecipientList(raw: string): readonly string[] {
@@ -157,14 +231,18 @@ export function createRuntimeNotificationService(
       return provider.id;
     },
     async send(message: NotificationMessage, signal?: AbortSignal): Promise<NotificationSendResult> {
+      const sanitizedMessage: NotificationMessage = {
+        ...message,
+        subject: sanitizeNotificationSubject(message.subject, 'Notification'),
+      };
       const messageSecrets = [
         ...extraSecrets,
-        ...message.to.flatMap((dest) =>
+        ...sanitizedMessage.to.flatMap((dest) =>
           /^https?:\/\//i.test(dest.trim()) ? extractDeliveryUrlSecrets(dest) : [],
         ),
       ];
       try {
-        const result = await provider.send(message, signal);
+        const result = await provider.send(sanitizedMessage, signal);
         if (!result.ok) {
           const sanitizedError = result.errorMessage
             ? redactWithSecrets(result.errorMessage, messageSecrets)
@@ -233,6 +311,14 @@ export interface HardenedNotificationReportDeliveryAdapterOptions {
   readonly allowPrivateNetworkUrls?: boolean;
   readonly requireHttps?: boolean;
   readonly allowCustomWebhookHosts?: boolean;
+  /**
+   * When true, indicates the wrapped provider holds a global signing/auth secret.
+   * Caller-supplied `target.url` overrides that differ from `defaultUrl` are rejected
+   * fail-closed so the bridge cannot be abused as a signing/auth oracle.
+   */
+  readonly hasProviderDefaultSecret?: boolean;
+  readonly resolveHostname?: ResolveHostnameFn;
+  readonly extraSecretsToRedact?: readonly string[];
   readonly nowMs?: () => number;
 }
 
@@ -284,7 +370,7 @@ export function createHardenedNotificationReportDeliveryAdapter(
       };
     }
     for (const addr of recipients) {
-      if (!SIMPLE_EMAIL_RE.test(addr)) {
+      if (addr.length > MAX_EMAIL_LENGTH || !STRICT_EMAIL_RE.test(addr)) {
         return {
           ok: false,
           reason: `Invalid email recipient for delivery channel "${adapterId}"`,
@@ -329,6 +415,14 @@ export function createHardenedNotificationReportDeliveryAdapter(
   ): ReportDeliveryValidationResult => {
     const allowPrivate = ctx?.allowPrivateNetworkUrls ?? options.allowPrivateNetworkUrls ?? false;
 
+    if (target.headers && Object.keys(target.headers).length > 0) {
+      return {
+        valid: false,
+        reason:
+          'Per-target custom headers are not supported by generic NotificationProvider bridge; configure provider defaults or use a dedicated ReportDeliveryAdapter',
+      };
+    }
+
     if (channel === 'email') {
       if (target.url?.trim()) {
         return {
@@ -339,10 +433,6 @@ export function createHardenedNotificationReportDeliveryAdapter(
       const emailCheck = resolveEmailRecipients(target, ctx?.env);
       if (!emailCheck.ok) {
         return { valid: false, reason: emailCheck.reason };
-      }
-      const headerCheck = sanitizeDeliveryHeaders(target.headers);
-      if (!headerCheck.ok) {
-        return { valid: false, reason: headerCheck.reason };
       }
       return { valid: true };
     }
@@ -365,6 +455,17 @@ export function createHardenedNotificationReportDeliveryAdapter(
           reason: `Notification channel "${adapterId}" requires a target URL`,
         };
       }
+      if (
+        options.hasProviderDefaultSecret === true &&
+        target.url?.trim() &&
+        (!options.defaultUrl || target.url.trim() !== options.defaultUrl.trim())
+      ) {
+        return {
+          valid: false,
+          reason:
+            'Caller-supplied target URL override is not permitted when bridged provider carries a global signing secret',
+        };
+      }
       const requireHttps = options.requireHttps ?? !allowPrivate;
       const urlCheck = validateDeliveryUrl(resolved.url, {
         allowPrivateNetworkUrls: allowPrivate,
@@ -382,12 +483,8 @@ export function createHardenedNotificationReportDeliveryAdapter(
         return {
           valid: false,
           reason:
-            'Feishu webhook URL must target https://open.feishu.cn/open-apis/bot/v2/hook/... or https://open.larksuite.com/open-apis/bot/v2/hook/...',
+            'Feishu webhook URL must target https://open.feishu.cn/open-apis/bot/v2/hook/<token> or https://open.larksuite.com/open-apis/bot/v2/hook/<token>',
         };
-      }
-      const headerCheck = sanitizeDeliveryHeaders(target.headers, RESERVED_WEBHOOK_BRIDGE_HEADERS);
-      if (!headerCheck.ok) {
-        return { valid: false, reason: headerCheck.reason };
       }
       return { valid: true };
     }
@@ -397,10 +494,6 @@ export function createHardenedNotificationReportDeliveryAdapter(
         valid: false,
         reason: 'Delivery recipient contains invalid control characters',
       };
-    }
-    const headerCheck = sanitizeDeliveryHeaders(target.headers);
-    if (!headerCheck.ok) {
-      return { valid: false, reason: headerCheck.reason };
     }
     return { valid: true };
   };
@@ -416,7 +509,17 @@ export function createHardenedNotificationReportDeliveryAdapter(
     ): Promise<ReportDeliveryResult> {
       const nowFn = ctx.nowMs ?? options.nowMs ?? (() => Date.now());
       const deliveredAt = new Date(nowFn()).toISOString();
-      const secretsToRedact = extractDeliveryUrlSecrets(target.url, target.secret, target.headers);
+      const allowPrivate = ctx.allowPrivateNetworkUrls ?? options.allowPrivateNetworkUrls ?? false;
+      const preResolvedUrl =
+        channel === 'webhook' || channel === 'feishu' ? resolveUrlTarget(target, ctx.env) : {};
+      const secretsToRedact = Array.from(
+        new Set([
+          ...(options.extraSecretsToRedact ?? []),
+          ...extractDeliveryUrlSecrets(target.url, target.secret, target.headers),
+          ...(preResolvedUrl.url ? extractDeliveryUrlSecrets(preResolvedUrl.url) : []),
+          ...(options.defaultUrl ? extractDeliveryUrlSecrets(options.defaultUrl) : []),
+        ]),
+      );
 
       const validation = validateTarget(target, {
         ...(ctx.env !== undefined ? { env: ctx.env } : {}),
@@ -429,7 +532,11 @@ export function createHardenedNotificationReportDeliveryAdapter(
           channel: adapterId,
           status: 'failed',
           deliveredAt,
-          endpointSanitized: target.url ? sanitizeDeliveryUrl(target.url) : null,
+          endpointSanitized: preResolvedUrl.url
+            ? sanitizeDeliveryUrl(preResolvedUrl.url)
+            : target.url
+              ? sanitizeDeliveryUrl(target.url)
+              : null,
           error: redactWithSecrets(
             validation.reason ?? `Invalid delivery target for channel "${adapterId}"`,
             secretsToRedact,
@@ -454,10 +561,35 @@ export function createHardenedNotificationReportDeliveryAdapter(
         // Never expose raw recipient PII in endpointSanitized.
         endpointSanitized = `email:${to.length} recipient${to.length === 1 ? '' : 's'}`;
       } else if (channel === 'webhook' || channel === 'feishu') {
-        const resolved = resolveUrlTarget(target, ctx.env);
-        // Only pass explicit target.url in message.to so defaultUrl + defaultSecret stay isolated.
-        to = target.url?.trim() ? [target.url.trim()] : [];
-        endpointSanitized = resolved.url ? sanitizeDeliveryUrl(resolved.url) : null;
+        const effectiveUrl = preResolvedUrl.url;
+        if (!effectiveUrl) {
+          return {
+            channel: adapterId,
+            status: 'failed',
+            deliveredAt,
+            endpointSanitized: null,
+            error: `Notification channel "${adapterId}" requires a target URL`,
+          };
+        }
+        const parsedTargetUrl = new URL(effectiveUrl);
+        endpointSanitized = sanitizeDeliveryUrl(effectiveUrl);
+        // Pre-connect DNS SSRF guard: reject hosts resolving to private, loopback, or metadata IPs
+        // even when bridging custom NotificationProvider implementations.
+        const dnsCheck = await assertResolvedHostSafe(parsedTargetUrl.hostname, {
+          allowPrivateNetworkUrls: allowPrivate,
+          ...(options.resolveHostname ? { resolveHostname: options.resolveHostname } : {}),
+        });
+        if (!dnsCheck.ok) {
+          return {
+            channel: adapterId,
+            status: 'failed',
+            deliveredAt,
+            endpointSanitized,
+            error: redactWithSecrets(dnsCheck.reason, secretsToRedact),
+          };
+        }
+        // Pass the exact validated URL so validation, DNS check, endpointSanitized, and delivery match 1:1.
+        to = [effectiveUrl];
       } else {
         to = target.recipient?.trim() ? [target.recipient.trim()] : [adapterId];
         endpointSanitized = adapterId;
@@ -492,7 +624,10 @@ export function createHardenedNotificationReportDeliveryAdapter(
       }
 
       try {
-        const subject = (payload.analysis?.title?.trim() || payload.routine.name).slice(0, 200);
+        const subject = sanitizeNotificationSubject(
+          payload.analysis?.title?.trim() || payload.routine.name,
+          'Scheduled Report',
+        );
         const text = payload.analysis?.markdown || payload.summary;
         const result = await provider.send(
           {
@@ -645,6 +780,7 @@ export interface CreateNotificationsRuntimeContext {
   readonly orgDirectory: NotificationsOrgDirectoryPort;
   readonly permissions: NotificationsPermissionsPort;
   readonly ensureHydrated: () => Promise<void>;
+  readonly syncControlPlaneEpoch: () => Promise<SecurityEpochState>;
 }
 
 export type ExecuteReportRoutineForOwnerResult =
@@ -754,6 +890,7 @@ export function createNotificationsRuntime(
     orgDirectory,
     permissions,
     ensureHydrated,
+    syncControlPlaneEpoch,
   } = ctx;
 
   const domainSlices = domainExtension.slices ?? [];
@@ -763,15 +900,17 @@ export function createNotificationsRuntime(
   const notificationProviderRegistry =
     notificationsOptions?.notificationProviderRegistry ?? defaultNotificationProviderRegistry;
 
+  const effectiveNotificationEnv =
+    notificationsOptions?.notificationEnv ?? reportsOptions?.deliveryEnv;
   const resolvedProviderConfig: NotificationProviderResolveConfig = {
     nowMs,
-    ...(notificationsOptions?.notificationEnv !== undefined
-      ? { env: notificationsOptions.notificationEnv }
-      : reportsOptions?.deliveryEnv !== undefined
-        ? { env: reportsOptions.deliveryEnv }
-        : {}),
+    ...(effectiveNotificationEnv !== undefined ? { env: effectiveNotificationEnv } : {}),
     ...notificationsOptions?.notificationProviderConfig,
   };
+  const configuredSecretsToRedact = collectConfiguredNotificationSecrets(
+    resolvedProviderConfig,
+    effectiveNotificationEnv,
+  );
 
   let notificationProvider: NotificationProvider;
   let notificationService: RuntimeNotificationService;
@@ -788,10 +927,8 @@ export function createNotificationsRuntime(
         resolvedProviderConfig,
       );
     } else {
-      const envForResolve =
-        notificationsOptions?.notificationEnv ?? reportsOptions?.deliveryEnv ?? {};
       notificationProvider = notificationProviderRegistry.resolveFromEnv(
-        envForResolve,
+        effectiveNotificationEnv ?? {},
         resolvedProviderConfig,
       );
     }
@@ -799,6 +936,7 @@ export function createNotificationsRuntime(
       provider: notificationProvider,
       logger,
       nowMs,
+      extraSecretsToRedact: configuredSecretsToRedact,
     });
   }
 
@@ -915,6 +1053,7 @@ export function createNotificationsRuntime(
       });
       return false;
     }
+    const epochState = await syncControlPlaneEpoch();
     const live = await resolveLiveReportIdentity(session.user);
     if (!live.allowed) {
       sendError(
@@ -927,7 +1066,6 @@ export function createNotificationsRuntime(
       );
       return false;
     }
-    const epochState = await controlPlaneStore.getSecurityEpoch();
     const effectivePermissions = await resolveEffectivePermissionsForReportAccess(
       live.identity,
       session,
@@ -1043,10 +1181,18 @@ export function createNotificationsRuntime(
     notificationsOptions?.bridgeNotificationToReportDelivery ??
     notificationProvider.channel === 'email';
   if (shouldBridgeNotificationProvider) {
+    const hasConfiguredSecret = Boolean(
+      resolvedProviderConfig.webhook?.secret ||
+        resolvedProviderConfig.feishu?.secret ||
+        readEnvTrimmed(effectiveNotificationEnv, 'NOTIFICATION_WEBHOOK_SECRET') ||
+        readEnvTrimmed(effectiveNotificationEnv, 'NOTIFICATION_FEISHU_WEBHOOK_SECRET'),
+    );
     const bridgedAdapter = createHardenedNotificationReportDeliveryAdapter(notificationProvider, {
       ...(reportsOptions?.allowPrivateNetworkDeliveryUrls !== undefined
         ? { allowPrivateNetworkUrls: reportsOptions.allowPrivateNetworkDeliveryUrls }
         : {}),
+      hasProviderDefaultSecret: hasConfiguredSecret,
+      extraSecretsToRedact: configuredSecretsToRedact,
       nowMs,
       ...notificationsOptions?.bridgeAdapterOptions,
     });
@@ -1081,7 +1227,9 @@ export function createNotificationsRuntime(
     }
     inFlightRuns.add(routine.id);
     try {
-      await ensureHydrated();
+      // Sync latest epoch, org directory, and declarative policies across replicas
+      // before evaluating owner identity, kill-switch, and report data authorization.
+      const epochState = await syncControlPlaneEpoch();
 
       const recordRejectedRun = async (
         reason: string,
@@ -1132,7 +1280,6 @@ export function createNotificationsRuntime(
         };
       };
 
-      const epochState = await controlPlaneStore.getSecurityEpoch();
       const ownerSession = await resolveOwnerSessionForReport(
         routine.ownerUserId,
         epochState,
@@ -1336,7 +1483,7 @@ export function createNotificationsRuntime(
     });
 
   const runScheduledReportsTick = async (): Promise<ReportTickSummary> => {
-    await ensureHydrated();
+    await syncControlPlaneEpoch();
     const tickOwnerId = `${reportSchedulerOwnerId}:${randomUUID().replace(/-/g, '').slice(0, 8)}`;
     return runReportScheduleTick({
       domainId: domainExtension.domainId,

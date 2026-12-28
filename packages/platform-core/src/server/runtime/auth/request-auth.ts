@@ -151,7 +151,7 @@ export interface CreateRequestAuthContext {
   readonly sessionBridge: ControlPlaneSessionStoreBridge | null;
   readonly orgDirectory: AuthOrgDirectoryPort;
   readonly permissions: AuthPermissionsPort;
-  readonly pdp?: AuthPdpPort;
+  readonly pdp: AuthPdpPort;
   readonly ensureHydrated: () => Promise<void>;
   readonly syncControlPlaneEpoch: () => Promise<SecurityEpochState>;
   readonly buildClearSessionCookie: () => string;
@@ -212,6 +212,14 @@ export function toPlatformSessionFromPersisted(record: PersistedSessionRecord): 
     createdAtMs: record.createdAtMs,
     expiresAtMs: record.expiresAtMs,
   };
+}
+
+function safePathname(rawUrl: string | undefined): string {
+  try {
+    return new URL(rawUrl ?? '/', 'http://localhost').pathname;
+  } catch {
+    return (rawUrl ?? '/').split('?')[0] || '/';
+  }
 }
 
 /**
@@ -317,15 +325,32 @@ export function createRequestAuthRuntime(ctx: CreateRequestAuthContext): Request
     const effOrg = isGuest
       ? { allowed: true as const, identity: rawAuth.session.user }
       : orgSyncService.resolveEffectiveIdentity(rawAuth.session.user);
+    if (!isGuest && !effOrg.allowed) {
+      sessionStore.revokeUserSessions(rawAuth.session.user.userId);
+      await controlPlaneStore.revokeUserSessions(
+        rawAuth.session.user.userId,
+        'ORG_USER_INACTIVE',
+      );
+      await sessionBridge?.flush();
+      return {
+        epochState,
+        auth: {
+          ok: false,
+          statusCode: 403,
+          code: 'SESSION_REVOKED',
+          message: 'User account is inactive in organization directory',
+          action: 'PURGE_LOCAL_CACHE',
+          session: rawAuth.session,
+        },
+      };
+    }
+    const liveIdentity = effOrg.identity;
     const rbacResolved = isGuest
       ? { identity: rawAuth.session.user, isAdmin: false, isAssignedAdmin: false }
-      : await permissions.resolveIdentityWithRbacAdmin(
-          effOrg.allowed ? effOrg.identity : rawAuth.session.user,
-        );
-    const baseIdentityForPermHash = effOrg.allowed ? effOrg.identity : rawAuth.session.user;
+      : await permissions.resolveIdentityWithRbacAdmin(liveIdentity);
     const rbacRoleChanged =
       rbacResolved.isAdmin !== rawAuth.session.user.roles.includes('platform_admin');
-    const permHashUser = rbacResolved.isAdmin ? rbacResolved.identity : baseIdentityForPermHash;
+    const permHashUser = rbacResolved.isAdmin ? rbacResolved.identity : liveIdentity;
     const permHash = isGuest
       ? rawAuth.session.permHash
       : rbacRoleChanged
@@ -365,17 +390,41 @@ export function createRequestAuthRuntime(ctx: CreateRequestAuthContext): Request
   async function authenticateWithControlPlane(
     req: IncomingMessage,
   ): Promise<AuthenticatedControlPlaneResult> {
-    const epochState = await syncControlPlaneEpoch();
+    let epochState = await syncControlPlaneEpoch();
     const rawAuth = authenticate(req);
     if (rawAuth.ok) {
       return finalizeAuthenticatedWebRequest(rawAuth, epochState);
     }
 
     const auth: AuthenticateRequestResult = rawAuth;
+    if (!auth.ok && auth.statusCode === 403 && auth.code === 'SESSION_REVOKED' && epochState.killSwitchActive) {
+      let isRbacOrConfiguredAdmin = false;
+      if (auth.session?.user && !isGuestSession(auth.session)) {
+        const effOrg = orgSyncService.resolveEffectiveIdentity(auth.session.user);
+        if (effOrg.allowed) {
+          const resolvedAdmin = await permissions.resolveIdentityWithRbacAdmin(effOrg.identity);
+          isRbacOrConfiguredAdmin = resolvedAdmin.isAdmin;
+        }
+      }
+      if (!isRbacOrConfiguredAdmin) {
+        return {
+          epochState,
+          auth: {
+            ...auth,
+            code: 'KILL_SWITCH_ACTIVE',
+            message: 'Emergency kill-switch is active',
+            action: 'PURGE_LOCAL_CACHE',
+          },
+        };
+      }
+      return { auth, epochState };
+    }
+
     if (!auth.ok && auth.statusCode === 401) {
       const creds = extractVerifiedWebCredentials(req, Math.floor(nowMs() / 1000));
       if (creds) {
-        const persisted = await controlPlaneStore.getSession(creds.sessionId);
+        const revBefore = sessionBridge?.hydratedSessionRevision ?? 0;
+        let persisted = await controlPlaneStore.getSession(creds.sessionId);
         if (
           persisted?.clientType === 'MCP' ||
           persisted?.user.isGuest === true ||
@@ -391,11 +440,13 @@ export function createRequestAuthRuntime(ctx: CreateRequestAuthContext): Request
 
         if (persistedRevoked || persistedStale || jwtStale) {
           const epochMismatch = persistedStale || jwtStale;
-          const roles = persisted?.user.roles ?? creds.jwtClaims?.roles ?? [];
-          let isRbacOrConfiguredAdmin = roles.includes('platform_admin');
-          if (epochState.killSwitchActive && !isRbacOrConfiguredAdmin && persisted?.user) {
-            const resolvedAdmin = await permissions.resolveIdentityWithRbacAdmin(persisted.user);
-            isRbacOrConfiguredAdmin = resolvedAdmin.isAdmin;
+          let isRbacOrConfiguredAdmin = false;
+          if (epochState.killSwitchActive && persisted?.user) {
+            const effOrg = orgSyncService.resolveEffectiveIdentity(persisted.user);
+            if (effOrg.allowed) {
+              const resolvedAdmin = await permissions.resolveIdentityWithRbacAdmin(effOrg.identity);
+              isRbacOrConfiguredAdmin = resolvedAdmin.isAdmin;
+            }
           }
           const killSwitchBlocks = epochState.killSwitchActive && !isRbacOrConfiguredAdmin;
           return {
@@ -423,7 +474,86 @@ export function createRequestAuthRuntime(ctx: CreateRequestAuthContext): Request
           persisted.expiresAtMs > nowMs() &&
           sessionBridge
         ) {
+          // Guard against TOCTOU L1 cache poisoning when another replica revokes the session
+          // between `getSession` and `hydrateSession`.
+          const epochRevBefore = epochState.sessionRevision ?? 1;
+          const latestEpoch = await controlPlaneStore.getSecurityEpoch();
+          const revAdvanced =
+            sessionBridge.hydratedSessionRevision !== revBefore ||
+            (latestEpoch.sessionRevision ?? 1) > epochRevBefore ||
+            latestEpoch.globalEpoch !== epochState.globalEpoch ||
+            latestEpoch.killSwitchActive !== epochState.killSwitchActive;
+          if (revAdvanced) {
+            epochState = await syncControlPlaneEpoch();
+            persisted = await controlPlaneStore.getSession(creds.sessionId);
+            if (
+              !persisted ||
+              persisted.clientType === 'MCP' ||
+              persisted.user.isGuest === true ||
+              persisted.user.userId === GUEST_USER_ID
+            ) {
+              return { auth, epochState };
+            }
+            const refreshedRevoked = persisted.status === 'revoked';
+            const refreshedStale = persisted.securityEpoch < epochState.globalEpoch;
+            const refreshedJwtStale =
+              creds.jwtClaims !== undefined && creds.jwtClaims.ep !== epochState.globalEpoch;
+            if (refreshedRevoked || refreshedStale || refreshedJwtStale) {
+              let isAdmin = false;
+              if (epochState.killSwitchActive) {
+                const effOrg = orgSyncService.resolveEffectiveIdentity(persisted.user);
+                if (effOrg.allowed) {
+                  isAdmin = (await permissions.resolveIdentityWithRbacAdmin(effOrg.identity)).isAdmin;
+                }
+              }
+              const killSwitchBlocks = epochState.killSwitchActive && !isAdmin;
+              return {
+                epochState,
+                auth: {
+                  ok: false,
+                  statusCode: 403,
+                  code: killSwitchBlocks ? 'KILL_SWITCH_ACTIVE' : 'SESSION_REVOKED',
+                  message: killSwitchBlocks
+                    ? 'Emergency kill-switch is active'
+                    : refreshedStale || refreshedJwtStale
+                      ? 'Security epoch mismatch'
+                      : 'Session has been revoked',
+                  action: 'PURGE_LOCAL_CACHE',
+                  epochMismatch: refreshedStale || refreshedJwtStale,
+                  session: toPlatformSessionFromPersisted(persisted),
+                },
+              };
+            }
+            if (persisted.status !== 'active' || persisted.expiresAtMs <= nowMs()) {
+              return { auth, epochState };
+            }
+          }
+
+          const preHydrateBridgeRev = sessionBridge.hydratedSessionRevision;
+          const preHydrateEpochRev = epochState.sessionRevision ?? 1;
           await sessionBridge.hydrateSession(persisted);
+          const postHydrateEpoch = await controlPlaneStore.getSecurityEpoch();
+          if (
+            (postHydrateEpoch.sessionRevision ?? 1) > preHydrateEpochRev ||
+            sessionBridge.hydratedSessionRevision !== preHydrateBridgeRev
+          ) {
+            await sessionBridge.invalidateCacheForRevision(
+              postHydrateEpoch.sessionRevision ?? preHydrateEpochRev + 1,
+            );
+            epochState = postHydrateEpoch;
+            return {
+              epochState,
+              auth: {
+                ok: false,
+                statusCode: 403,
+                code: postHydrateEpoch.killSwitchActive ? 'KILL_SWITCH_ACTIVE' : 'SESSION_REVOKED',
+                message: postHydrateEpoch.killSwitchActive
+                  ? 'Emergency kill-switch is active'
+                  : 'Session has been revoked',
+                action: 'PURGE_LOCAL_CACHE',
+              },
+            };
+          }
           const reAuth = authenticate(req);
           if (reAuth.ok) {
             return finalizeAuthenticatedWebRequest(reAuth, epochState);
@@ -445,6 +575,36 @@ export function createRequestAuthRuntime(ctx: CreateRequestAuthContext): Request
       return true;
     }
     await ensureHydrated();
+    const isMcpSession = session.clientType === 'MCP';
+    const effectiveIdentity = orgSyncService.resolveEffectiveIdentity(session.user);
+    if (!effectiveIdentity.allowed) {
+      sessionStore.revokeUserSessions(session.user.userId);
+      await controlPlaneStore.revokeUserSessions(session.user.userId, 'ORG_USER_INACTIVE');
+      await sessionBridge?.flush();
+      await auditLogger.logEvent({
+        actorUserId: session.user.userId,
+        eventAction: 'LOGIN_ALLOWLIST_DENIED',
+        channel: isMcpSession ? 'MCP' : 'WEB',
+        resourceKind: 'auth_org_status',
+        permHash: session.permHash,
+        decision: 'DENY',
+        detail: { reason: effectiveIdentity.reason ?? 'user_inactive' },
+      });
+      sendError(
+        res,
+        403,
+        'SESSION_REVOKED',
+        'User account is inactive in organization directory',
+        'PURGE_LOCAL_CACHE',
+        extraHeaders ??
+          (isMcpSession
+            ? undefined
+            : { 'set-cookie': [buildClearSessionCookie(), buildClearOauthTxCookie()] }),
+      );
+      return false;
+    }
+    const identity = effectiveIdentity.identity;
+
     const rawMeta = await controlPlaneStore.getPermissionsPolicyMetadata(domainExtension.domainId);
     const catalog = permissions.getPermissionsCatalog();
     const enforcementMeta = rawMeta
@@ -455,12 +615,12 @@ export function createRequestAuthRuntime(ctx: CreateRequestAuthContext): Request
     if (!enforcementMeta) {
       return true;
     }
-    const effectiveIdentity = orgSyncService.resolveEffectiveIdentity(session.user);
-    const identity = effectiveIdentity.allowed ? effectiveIdentity.identity : session.user;
 
-    // Fast-path O(1) allowlist evaluation without hydrating all N rows of user_role_assignments / login_allowlist
+    // Fast-path O(1) allowlist evaluation using live org/configured/assigned admin status
+    // (never trusting stale session role snapshots when an org user was demoted).
+    const resolvedAdmin = await permissions.resolveIdentityWithRbacAdmin(identity);
     if (
-      identity.roles.includes('platform_admin') ||
+      resolvedAdmin.isAdmin ||
       permissions.isIdentityConfiguredAdmin(identity, orgStore) ||
       (await permissions.hasAssignedPlatformAdminRoleForIdentity(
         identity,
@@ -558,7 +718,7 @@ export function createRequestAuthRuntime(ctx: CreateRequestAuthContext): Request
     await auditLogger.logEvent({
       actorUserId: session.user.userId,
       eventAction: 'LOGIN_ALLOWLIST_DENIED',
-      channel: 'WEB',
+      channel: isMcpSession ? 'MCP' : 'WEB',
       resourceKind: 'auth_login_allowlist',
       permHash: session.permHash,
       decision: 'DENY',
@@ -570,7 +730,10 @@ export function createRequestAuthRuntime(ctx: CreateRequestAuthContext): Request
       'LOGIN_NOT_ALLOWED',
       'Your account is not in the permitted login allowlist',
       'PURGE_LOCAL_CACHE',
-      extraHeaders ?? { 'set-cookie': [buildClearSessionCookie(), buildClearOauthTxCookie()] },
+      extraHeaders ??
+        (isMcpSession
+          ? undefined
+          : { 'set-cookie': [buildClearSessionCookie(), buildClearOauthTxCookie()] }),
     );
     return false;
   }
@@ -581,16 +744,6 @@ export function createRequestAuthRuntime(ctx: CreateRequestAuthContext): Request
   ): Promise<AuthenticatedRequestContext | null> {
     const { auth, epochState } = await authenticateWithControlPlane(req);
     if (!auth.ok) {
-      if (epochState.killSwitchActive && auth.code === 'SESSION_REVOKED') {
-        sendError(
-          res,
-          403,
-          'KILL_SWITCH_ACTIVE',
-          'Emergency kill-switch is active',
-          'PURGE_LOCAL_CACHE',
-        );
-        return null;
-      }
       sendAuthFailure(res, auth);
       return null;
     }
@@ -633,7 +786,7 @@ export function createRequestAuthRuntime(ctx: CreateRequestAuthContext): Request
       return null;
     }
     if (isGuestSession(authed.session)) {
-      const requestPath = new URL(req.url ?? '/', 'http://localhost').pathname;
+      const requestPath = safePathname(req.url);
       await auditLogger.logEvent({
         actorUserId: authed.session.user.userId,
         eventAction: 'ADMIN_ACCESS_DENIED',
@@ -653,7 +806,7 @@ export function createRequestAuthRuntime(ctx: CreateRequestAuthContext): Request
     }
     const effectiveIdentity = orgSyncService.resolveEffectiveIdentity(authed.session.user);
     if (!effectiveIdentity.allowed) {
-      const requestPath = new URL(req.url ?? '/', 'http://localhost').pathname;
+      const requestPath = safePathname(req.url);
       sessionStore.revokeUserSessions(authed.session.user.userId);
       await controlPlaneStore.revokeUserSessions(
         authed.session.user.userId,
@@ -688,7 +841,7 @@ export function createRequestAuthRuntime(ctx: CreateRequestAuthContext): Request
     );
     const isPlatformAdmin = resolvedAdmin.isAdmin;
     if (!isPlatformAdmin) {
-      const requestPath = new URL(req.url ?? '/', 'http://localhost').pathname;
+      const requestPath = safePathname(req.url);
       await auditLogger.logEvent({
         actorUserId: authed.session.user.userId,
         eventAction: 'ADMIN_ACCESS_DENIED',
@@ -715,16 +868,6 @@ export function createRequestAuthRuntime(ctx: CreateRequestAuthContext): Request
   ): Promise<AuthenticatedDomainRouteContext | null> {
     const { auth, epochState } = await authenticateWithControlPlane(req);
     if (!auth.ok) {
-      if (epochState.killSwitchActive && auth.code === 'SESSION_REVOKED') {
-        sendError(
-          res,
-          403,
-          'KILL_SWITCH_ACTIVE',
-          'Emergency kill-switch is active',
-          'PURGE_LOCAL_CACHE',
-        );
-        return null;
-      }
       sendAuthFailure(res, auth);
       return null;
     }
@@ -754,7 +897,7 @@ export function createRequestAuthRuntime(ctx: CreateRequestAuthContext): Request
     });
     let principal: CerbosPrincipal | undefined;
     let externalActionAllowMap: ReadonlyMap<string, ReadonlySet<string>> | undefined;
-    if (pdp?.mode === 'http') {
+    if (pdp.mode === 'http') {
       const built = await permissions.buildEffectivePrincipal(auth.session, {
         preloadedPermissionsConfig: permConfig,
         policyRevision: epochState.policyRevision,
