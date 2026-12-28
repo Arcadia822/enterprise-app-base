@@ -22,6 +22,7 @@ import {
   createPlatformRequestContext,
   DomainRouteHttpError,
 } from './request-context.ts';
+import { resolveRuntimeEnv } from './runtime-env.ts';
 
 export class DomainRouteShadowingError extends Error {
   readonly code = 'DOMAIN_ROUTE_SHADOW_REJECTED' as const;
@@ -580,6 +581,16 @@ export function createDomainRouter(domainId: string): MountedDomainRouter {
           }
           return true;
         }
+        console.error(
+          JSON.stringify({
+            event: 'domain_route_error',
+            env: resolveRuntimeEnv(process.env),
+            domainId: deps.domainId,
+            method,
+            path,
+            errorName: err instanceof Error ? err.name : 'UnknownError',
+          }),
+        );
         await ctx.auditLog({
           eventAction: matchedRoute.options.auditAction ?? 'DOMAIN_ROUTE_ERROR',
           resourceKind: matchedRoute.options.resourceKind ?? `domain:${deps.domainId}`,

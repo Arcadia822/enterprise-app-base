@@ -7,6 +7,7 @@ import {
   resolveAuthConfigFromEnv,
   resolveDcdnConfigFromEnv,
   resolvePlatformAiEnabled,
+  resolveRuntimeEnv,
 } from '@local-bi/platform-core';
 import { resolveActiveApiDomainId, resolveApiDomainExtensionAsync } from './domain-registry.ts';
 
@@ -24,6 +25,9 @@ if (args.includes('--help') || args.includes('-h')) {
     JSON.stringify({
       usage: 'bun apps/api/src/server.ts [--domain <id>] [--lake-root <dir>] [--port <num>]',
       env: [
+        'APP_ENV',
+        'BI_ENV',
+        'SENTRY_ENVIRONMENT',
         'BI_ACTIVE_DOMAIN',
         'BI_DOMAINS_DIR',
         'LAKE_ROOT',
@@ -226,6 +230,7 @@ server.listen(port, '127.0.0.1', () => {
   console.log(
     JSON.stringify({
       event: 'api_listening',
+      env: resolveRuntimeEnv(process.env),
       domainId,
       lakeRoot,
       port: boundPort,

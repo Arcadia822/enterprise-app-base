@@ -36,6 +36,7 @@ import { verifyAccessJwt } from '../../auth/jwt.ts';
 import {
   verifySameOriginPost,
 } from '../../auth/middleware.ts';
+import { resolveRuntimeEnv } from '../runtime-env.ts';
 
 import {
   deriveCodeChallengeS256,
@@ -792,6 +793,7 @@ export async function handleAuthSessionRoutes(input: PlatformRouteRequest): Prom
           console.info(
             JSON.stringify({
               event: 'auth_callback_timing',
+              env: resolveRuntimeEnv(process.env),
               provider: targetProvider,
               outcome: outcomeLabel,
               stagesMs,

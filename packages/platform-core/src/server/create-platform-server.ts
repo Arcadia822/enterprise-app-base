@@ -15,6 +15,7 @@ import {
   resolveAiEnabledFromEnv,
   resolvePlatformAiEnabled,
 } from './runtime.ts';
+import { resolveRuntimeEnv } from './runtime-env.ts';
 import {
   slimDirectoryUserItem,
   slimOrgDirectorySnapshotForHttp,
@@ -54,6 +55,7 @@ export {
   negotiateResponseEncoding,
   resolveAiEnabledFromEnv,
   resolvePlatformAiEnabled,
+  resolveRuntimeEnv,
   slimDirectoryUserItem,
   slimOrgDirectorySnapshotForHttp,
 };
@@ -191,7 +193,17 @@ function buildPlatformRuntimeAndHandler(options: PlatformServerOptions) {
       }
 
       sendError(res, 404, 'SLICE_NOT_FOUND', `Route ${method} ${path} not found`);
-    } catch {
+    } catch (err) {
+      const safePath = (req.url ?? '/').split(/[?#]/, 1)[0] ?? '/';
+      console.error(
+        JSON.stringify({
+          event: 'platform_unhandled_error',
+          env: resolveRuntimeEnv(process.env),
+          method: req.method ?? 'GET',
+          path: safePath,
+          errorName: err instanceof Error ? err.name : 'UnknownError',
+        }),
+      );
       if (!res.headersSent) {
         sendError(res, 503, 'CONTROL_PLANE_UNAVAILABLE', 'Internal platform error');
       } else if (!res.writableEnded) {
