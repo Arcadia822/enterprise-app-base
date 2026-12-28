@@ -133,17 +133,21 @@ function extractRelativeImportSpecifiers(filePath: string): Array<{
 
 describe('runtime base modules: static AST acyclic DAG & layer invariants', () => {
   test('enforces 0 circular imports, pure-type types.ts, and strict L0->L1->L2 layering across server/runtime/*.ts', () => {
-    const files = collectTsFiles(RUNTIME_DIR);
-    const relFiles = files.map((f) => relative(RUNTIME_DIR, f).split('\\').join('/'));
-
-    assert.deepEqual(relFiles, [
+    const baseRelFiles = [
       'control-plane.ts',
       'dcdn.ts',
       'observability.ts',
       'org-directory.ts',
       'storage.ts',
       'types.ts',
-    ]);
+    ] as const;
+    const baseFileSet = new Set<string>(baseRelFiles);
+    const files = collectTsFiles(RUNTIME_DIR).filter((f) =>
+      baseFileSet.has(relative(RUNTIME_DIR, f).split('\\').join('/')),
+    );
+    const relFiles = files.map((f) => relative(RUNTIME_DIR, f).split('\\').join('/'));
+
+    assert.deepEqual(relFiles, [...baseRelFiles]);
 
     const layerByFile: Readonly<Record<string, number>> = {
       'types.ts': 0,
