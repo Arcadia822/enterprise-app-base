@@ -587,7 +587,7 @@ export function createDomainRouter(domainId: string): MountedDomainRouter {
             env: resolveRuntimeEnv(process.env),
             domainId: deps.domainId,
             method,
-            path,
+            route: matchedRoute.subpath,
             errorName: err instanceof Error ? err.name : 'UnknownError',
           }),
         );

@@ -6,6 +6,7 @@ import { describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { resolveAuthConfigFromEnv } from '../src/auth/config.ts';
 import { resolveCerbosConfigFromEnv } from '../src/cerbos/config.ts';
+import { resolveRuntimeEnv } from '../src/server/runtime-env.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -205,6 +206,13 @@ describe('deploy K8s ConfigMaps and Dockerfiles contract (CARBON-S2-005)', () =>
         OBJECT_STORAGE_SECRET_ACCESS_KEY: 'sk-test',
       });
       assert.equal(auth.cerbos.runtimeEnv, 'production');
+      if (label === 'preview' || label === 'prod') {
+        assert.equal(
+          resolveRuntimeEnv(merged),
+          label,
+          `${label} ConfigMap must resolve runtime env to "${label}"`,
+        );
+      }
     }
   });
 
@@ -239,6 +247,12 @@ describe('deploy K8s ConfigMaps and Dockerfiles contract (CARBON-S2-005)', () =>
       assert.ok(
         cerbos.runtimeEnv === 'production' || cerbos.runtimeEnv === 'ops-staging',
         `${overlay} rendered invalid CERBOS_RUNTIME_ENV: ${cerbos.runtimeEnv}`,
+      );
+      const expectedEnv = overlay.includes('/preview') ? 'preview' : 'prod';
+      assert.equal(
+        resolveRuntimeEnv(appConfig),
+        expectedEnv,
+        `${overlay} rendered runtime env must resolve to "${expectedEnv}"`,
       );
     }
   });

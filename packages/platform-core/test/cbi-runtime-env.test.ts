@@ -49,7 +49,7 @@ describe('resolveRuntimeEnv', () => {
     }
   });
 
-  test('platform_unhandled_error log includes env and strips query params', async () => {
+  test('domain_route_error log includes env, matched route pattern, and strips query/path params', async () => {
     const tmpLake = mkdtempSync(join(tmpdir(), 'cbi-runtime-env-'));
     const prevAppEnv = process.env.APP_ENV;
     const origError = console.error;
@@ -64,7 +64,7 @@ describe('resolveRuntimeEnv', () => {
         domainId: 'test-env-domain',
         slices: [],
         registerRoutes(router) {
-          router.get('/boom', () => {
+          router.get('/items/:itemId/boom', () => {
             throw new Error('synthetic boom');
           });
         },
@@ -101,9 +101,10 @@ describe('resolveRuntimeEnv', () => {
       assert.equal(loginResp.status, 200);
       const cookie = (loginResp.headers.getSetCookie()[0] ?? '').split(';', 1)[0] ?? '';
       assert.ok(cookie.length > 0, 'Expected mock login session cookie');
-      const resp = await fetch(`http://127.0.0.1:${addr.port}/api/domains/test-env-domain/boom?token=secret123`, {
-        headers: { cookie },
-      });
+      const resp = await fetch(
+        `http://127.0.0.1:${addr.port}/api/domains/test-env-domain/items/user@example.com/boom?token=secret123`,
+        { headers: { cookie } },
+      );
       assert.equal(resp.status, 500);
       const errLog = captured
         .map((line) => {
@@ -118,8 +119,106 @@ describe('resolveRuntimeEnv', () => {
       assert.equal(errLog.env, 'preview');
       assert.equal(errLog.domainId, 'test-env-domain');
       assert.equal(errLog.method, 'GET');
+      assert.equal(errLog.route, '/items/:itemId/boom');
+      const serialized = JSON.stringify(errLog);
+      assert.equal(serialized.includes('secret123'), false);
+      assert.equal(serialized.includes('user@example.com'), false);
+    } finally {
+      console.error = origError;
+      if (prevAppEnv === undefined) {
+        delete process.env.APP_ENV;
+      } else {
+        process.env.APP_ENV = prevAppEnv;
+      }
+      await new Promise<void>((res) => server.close(() => res()));
+      rmSync(tmpLake, { recursive: true, force: true });
+    }
+  });
+
+  test('platform_unhandled_error log includes env and strips query params', async () => {
+    const tmpLake = mkdtempSync(join(tmpdir(), 'cbi-runtime-env-unhandled-'));
+    const prevAppEnv = process.env.APP_ENV;
+    const origError = console.error;
+    const captured: string[] = [];
+    process.env.APP_ENV = 'preview';
+    console.error = (...args: unknown[]) => {
+      captured.push(args.map(String).join(' '));
+    };
+
+    const server = createPlatformServer({
+      domainExtension: {
+        domainId: 'test-env-domain',
+        slices: [],
+        registerRoutes(router) {
+          router.get('/boom', () => {
+            throw new Error('synthetic boom');
+          });
+        },
+      },
+      lakeRoot: tmpLake,
+      auth: {
+        config: resolveAuthConfigFromEnv({
+          AUTH_PROVIDER: 'mock',
+          AUTH_ALLOW_MOCK_LOGIN: 'true',
+          AUTH_ALLOW_GUEST: 'true',
+          AUTH_SESSION_SECRET: 'test-secret-runtime-env-1234567890',
+        }),
+      },
+      controlPlane: {
+        auditLogger: {
+          async record() {
+            throw new Error('audit sink down');
+          },
+          async log() {
+            throw new Error('audit sink down');
+          },
+          async list() {
+            return [];
+          },
+        } as never,
+      },
+    });
+
+    try {
+      await new Promise<void>((res) => server.listen(0, '127.0.0.1', res));
+      const addr = server.address();
+      assert.ok(addr && typeof addr !== 'string');
+      const providersResp = await fetch(`http://127.0.0.1:${addr.port}/api/auth/providers`);
+      assert.equal(providersResp.status, 200);
+      const providersBody = (await providersResp.json()) as {
+        readonly mockPersonas?: readonly { readonly id: string }[];
+      };
+      const personaId = providersBody.mockPersonas?.[0]?.id ?? 'synth-admin';
+      const loginResp = await fetch(`http://127.0.0.1:${addr.port}/api/auth/mock/login`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          origin: `http://127.0.0.1:${addr.port}`,
+        },
+        body: JSON.stringify({ personaId }),
+      });
+      assert.equal(loginResp.status, 200);
+      const cookie = (loginResp.headers.getSetCookie()[0] ?? '').split(';', 1)[0] ?? '';
+      assert.ok(cookie.length > 0, 'Expected mock login session cookie');
+      const resp = await fetch(
+        `http://127.0.0.1:${addr.port}/api/domains/test-env-domain/boom?token=secret456`,
+        { headers: { cookie } },
+      );
+      assert.equal(resp.status, 503);
+      const errLog = captured
+        .map((line) => {
+          try {
+            return JSON.parse(line) as Record<string, unknown>;
+          } catch {
+            return null;
+          }
+        })
+        .find((entry) => entry?.event === 'platform_unhandled_error');
+      assert.ok(errLog, 'Expected platform_unhandled_error JSON log');
+      assert.equal(errLog.env, 'preview');
+      assert.equal(errLog.method, 'GET');
       assert.equal(errLog.path, '/api/domains/test-env-domain/boom');
-      assert.equal(JSON.stringify(errLog).includes('secret123'), false);
+      assert.equal(JSON.stringify(errLog).includes('secret456'), false);
     } finally {
       console.error = origError;
       if (prevAppEnv === undefined) {

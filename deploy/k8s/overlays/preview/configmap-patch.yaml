@@ -3,6 +3,9 @@ kind: ConfigMap
 metadata:
   name: app-base-config
 data:
+  APP_ENV: "preview"
+  BI_ENV: "preview"
+  SENTRY_ENVIRONMENT: "preview"
   CERBOS_RUNTIME_ENV: "production"
   AUTH_ALLOWED_ORIGINS: "https://preview.example.internal"
   FEISHU_REDIRECT_URI: "https://preview.example.internal/api/auth/feishu/callback"
