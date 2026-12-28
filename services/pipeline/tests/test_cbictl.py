@@ -3147,7 +3147,15 @@ class TestCbictlAndOpsDeliverables(unittest.TestCase):
         docs = _load_yaml_docs(raw)
         self.assertEqual(len(docs), 1)
         ci = docs[0]
+        self.assertNotIn("tags", ci.get("default", {}), "default must not assign privileged deploy tags to MR jobs")
         self.assertIn("lint-and-test", ci)
+        self.assertEqual(ci["lint-and-test"].get("extends"), ".ci_runner")
+        ci_tags = set(ci.get(".ci_runner", {}).get("tags", []))
+        self.assertNotIn("local-deploy", ci_tags)
+        self.assertNotIn("k8s", ci_tags)
+        deploy_tags = set(ci.get(".deploy_runner", {}).get("tags", []))
+        self.assertIn("local-deploy", deploy_tags)
+        self.assertNotIn("/tmp/", ci["variables"]["CBICTL_HOME"], "CBICTL_HOME must not use shared /tmp/")
         lint_env = ci["lint-and-test"]["variables"]
         self.assertEqual(lint_env["KUBECONFIG"], "/dev/null")
         self.assertEqual(lint_env["CONTROL_PLANE_DRIVER"], "memory")

@@ -313,6 +313,77 @@ class ParquetCompressionAndDedupTests(unittest.TestCase):
         self.assertEqual(pub_report.artifact_count, 1)
         self.assertTrue(pub.verify_published_version("demo-bi", "v20261228-pub"))
 
+    def test_gzip_parquet_encoding_is_deterministic_across_seconds(self) -> None:
+        from unittest.mock import patch
+
+        rows = _generate_synthetic_record_rows(120)
+        with patch("time.time", return_value=1700000001.25):
+            raw_t1 = encode_parquet_table(rows, compression="gzip")
+        with patch("time.time", return_value=1700000099.75):
+            raw_t2 = encode_parquet_table(rows, compression="gzip")
+        self.assertEqual(raw_t1, raw_t2, "gzip Parquet bytes must be deterministic across wall-clock seconds (mtime=0)")
+
+        # Simulate crash after artifact upload (at t1) before release-manifest.json write,
+        # then retry publish_rows for the same data_version at a later wall-clock second (t2).
+        storage = InMemoryObjectStorageAdapter()
+        with patch("time.time", return_value=1700000001.0):
+            _, _, pre_objects = build_version_artifact_payloads(
+                "demo-bi",
+                "v20261228-retry",
+                {"dwd/demo_record_fact": rows},
+                formats=("parquet",),
+            )
+            for rel_path, raw_bytes, content_type, _, _ in pre_objects:
+                storage.put_object(
+                    f"demo-bi/lake/v=v20261228-retry/{rel_path}",
+                    raw_bytes,
+                    content_type=content_type,
+                    if_none_match=True,
+                )
+        pub = LakePublisher(storage=storage)
+        with patch("time.time", return_value=1700000050.0):
+            r2 = pub.publish_rows(
+                "demo-bi",
+                "v20261228-retry",
+                {"dwd/demo_record_fact": rows},
+                is_synthetic=True,
+                source_mode="local-synthetic",
+                formats=("parquet",),
+                promote=False,
+            )
+        self.assertEqual(r2.artifact_count, 1)
+        self.assertTrue(pub.verify_published_version("demo-bi", "v20261228-retry"))
+
+    def test_omit_deprecated_legacy_fails_closed_when_replacement_missing(self) -> None:
+        rows = _generate_synthetic_record_rows(20)
+        with self.assertRaises(ValueError):
+            build_version_artifact_payloads(
+                "demo-bi",
+                "v20261228-missing-canon",
+                {"ads/demo_records_legacy": rows},
+                formats=("parquet",),
+                artifact_metadata={
+                    "ads/demo_records_legacy": {
+                        "deprecatedLegacy": True,
+                        "canonicalSliceName": "demo_record_fact",
+                    }
+                },
+                omit_deprecated_legacy_artifacts=True,
+            )
+        with self.assertRaises(ValueError):
+            build_version_artifact_payloads(
+                "demo-bi",
+                "v20261228-empty-canon",
+                {"ads/demo_records_legacy": rows},
+                formats=("parquet",),
+                artifact_metadata={
+                    "ads/demo_records_legacy": {
+                        "deprecatedLegacy": True,
+                    }
+                },
+                omit_deprecated_legacy_artifacts=True,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

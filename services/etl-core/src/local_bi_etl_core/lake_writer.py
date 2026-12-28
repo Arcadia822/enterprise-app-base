@@ -164,14 +164,37 @@ def build_version_artifact_payloads(
     active_artifacts_for_partitions: dict[str, list[dict[str, Any]]] = {}
     omitted_legacy_aliases: dict[str, dict[str, Any]] = {}
 
+    non_deprecated_stems: set[str] = set()
+    non_deprecated_basenames: set[str] = set()
+    for rel_name in artifacts:
+        stem = _strip_artifact_extension(rel_name)
+        art_meta = _resolve_artifact_metadata(rel_name, stem, artifact_metadata)
+        if art_meta.get("deprecatedLegacy") is not True:
+            non_deprecated_stems.add(stem)
+            non_deprecated_basenames.add(stem.rsplit("/", 1)[-1])
+
     for rel_name, rows in artifacts.items():
         stem = _strip_artifact_extension(rel_name)
         art_meta = _resolve_artifact_metadata(rel_name, stem, artifact_metadata)
         if omit_deprecated_legacy_artifacts and art_meta.get("deprecatedLegacy") is True:
+            canonical_name = art_meta.get("canonicalSliceName")
+            if not isinstance(canonical_name, str) or not canonical_name.strip():
+                raise ValueError(
+                    f"Cannot omit deprecated legacy artifact {stem!r}: missing canonicalSliceName"
+                )
+            canonical_clean = _strip_artifact_extension(canonical_name.strip())
+            if (
+                canonical_clean not in non_deprecated_stems
+                and canonical_clean not in non_deprecated_basenames
+            ):
+                raise ValueError(
+                    f"Cannot omit deprecated legacy artifact {stem!r}: replacement canonical slice "
+                    f"{canonical_clean!r} is missing from non-deprecated artifacts"
+                )
             omitted_legacy_aliases[stem] = {
                 "sliceRole": art_meta.get("sliceRole", "legacy_detail_alias"),
                 "deprecatedLegacy": True,
-                "canonicalSliceName": art_meta.get("canonicalSliceName"),
+                "canonicalSliceName": canonical_name.strip(),
                 "rowCount": len(rows),
             }
             continue

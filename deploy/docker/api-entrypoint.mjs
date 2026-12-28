@@ -19,6 +19,7 @@ import { pathToFileURL } from 'node:url';
 
 const SAFE_ENV_RE = /^[a-zA-Z0-9_.-]+$/;
 const SENTRY_RATE_LIMIT_MS = 60_000;
+const MAX_SENTRY_RATE_LIMIT_KEYS = 256;
 const SENTRY_TIMEOUT_MS = 3_000;
 
 export function resolveRuntimeEnv(env = process.env) {
@@ -170,6 +171,18 @@ function startEntrypoint() {
     const now = Date.now();
     const prev = lastSentByKey.get(category) ?? 0;
     if (now - prev < SENTRY_RATE_LIMIT_MS) return;
+    if (lastSentByKey.size >= MAX_SENTRY_RATE_LIMIT_KEYS) {
+      for (const [k, ts] of lastSentByKey) {
+        if (now - ts >= SENTRY_RATE_LIMIT_MS) {
+          lastSentByKey.delete(k);
+        }
+      }
+      while (lastSentByKey.size >= MAX_SENTRY_RATE_LIMIT_KEYS) {
+        const oldestKey = lastSentByKey.keys().next().value;
+        if (oldestKey === undefined) break;
+        lastSentByKey.delete(oldestKey);
+      }
+    }
     lastSentByKey.set(category, now);
     const body = buildSentryEnvelope({
       message,

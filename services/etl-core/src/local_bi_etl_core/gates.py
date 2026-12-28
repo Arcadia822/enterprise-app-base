@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import math
 import os
 from dataclasses import dataclass, replace
 from typing import Any, Iterable, Mapping, Sequence
@@ -57,10 +58,19 @@ class Gate3DriftConfig:
     def __post_init__(self) -> None:
         if isinstance(self.min_baseline_rows, bool) or self.min_baseline_rows < 1:
             raise ValueError("min_baseline_rows must be an integer >= 1")
-        if self.max_drop_ratio < 0.0 or self.max_drop_ratio > 1.0:
-            raise ValueError("max_drop_ratio must be within [0.0, 1.0]")
-        if self.max_spike_multiplier <= 0.0:
-            raise ValueError("max_spike_multiplier must be > 0.0")
+        if (
+            isinstance(self.max_drop_ratio, bool)
+            or not math.isfinite(self.max_drop_ratio)
+            or self.max_drop_ratio < 0.0
+            or self.max_drop_ratio > 1.0
+        ):
+            raise ValueError("max_drop_ratio must be a finite float within [0.0, 1.0]")
+        if (
+            isinstance(self.max_spike_multiplier, bool)
+            or not math.isfinite(self.max_spike_multiplier)
+            or self.max_spike_multiplier <= 0.0
+        ):
+            raise ValueError("max_spike_multiplier must be a finite float > 0.0")
 
 
 @dataclass(frozen=True)

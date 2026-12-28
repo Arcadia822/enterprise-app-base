@@ -585,6 +585,13 @@ class TestP007Gate3LowBaselineFloorAndCutoverReset(unittest.TestCase):
                 )
             self.assertTrue(r_onb.gates_passed, msg=str(r_onb.gates))
 
+    def test_gate3_rejects_nan_and_inf_drift_thresholds(self) -> None:
+        for bad in (float("nan"), float("inf"), float("-inf")):
+            with self.assertRaises(ValueError):
+                Gate3DriftConfig(max_drop_ratio=bad)
+            with self.assertRaises(ValueError):
+                Gate3DriftConfig(max_spike_multiplier=bad)
+
 
 if __name__ == "__main__":
     unittest.main()

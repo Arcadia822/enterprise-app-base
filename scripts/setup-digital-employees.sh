@@ -11,9 +11,13 @@ DRY_RUN=0
 NO_AMG=0
 REQUIRE_TMUX=0
 
-AMG_REPO="${AMG_REPO:-your-org/amg}"
+# Security invariant: NEVER default AMG_REPO to an unowned namespace.
+# Callers installing AMG MUST supply an explicit trusted AMG_REPO or AMG_MIRROR_URL
+# AND pin AMG_SHA256 (64-hex SHA-256 checksum of the archive) before extraction.
+AMG_REPO="${AMG_REPO:-}"
 AMG_MIRROR_URL="${AMG_MIRROR_URL:-}"
 AMG_VERSION="${AMG_VERSION:-latest}"
+AMG_SHA256="${AMG_SHA256:-}"
 
 MISSING_REQUIRED=()
 WARNINGS=()
@@ -42,10 +46,11 @@ Options:
   --require-tmux   Require tmux binary even if tern is already installed
   -h, --help       Show this help message
 
-Environment overrides:
-  AMG_REPO         GitHub owner/repo for AMG releases (default: your-org/amg)
+Environment overrides (required when installing amg without --no-amg):
+  AMG_REPO         Trusted GitHub owner/repo for AMG releases (no default; must be set unless AMG_MIRROR_URL is set)
   AMG_MIRROR_URL   Custom base URL for AMG release tarballs (overrides GitHub Releases)
   AMG_VERSION      Release tag or "latest" (default: latest)
+  AMG_SHA256       Required 64-hex SHA-256 digest of the downloaded amg tarball (verified fail-closed before extraction)
 EOF
 }
 
@@ -117,6 +122,28 @@ ARCH="$(detect_arch)"
 
 have_cmd() {
   command -v "$1" >/dev/null 2>&1
+}
+
+compute_sha256() {
+  local file_path="$1"
+  if have_cmd sha256sum; then
+    sha256sum "$file_path" | awk '{print tolower($1)}'
+    return 0
+  fi
+  if have_cmd shasum; then
+    shasum -a 256 "$file_path" | awk '{print tolower($1)}'
+    return 0
+  fi
+  if have_cmd openssl; then
+    openssl dgst -sha256 "$file_path" | awk '{print tolower($NF)}'
+    return 0
+  fi
+  return 1
+}
+
+is_valid_sha256() {
+  local value="$1"
+  [[ "$value" =~ ^[0-9a-fA-F]{64}$ ]]
 }
 
 ensure_bun() {
@@ -264,28 +291,44 @@ ensure_amg() {
   local download_url=""
   if [[ -n "$AMG_MIRROR_URL" ]]; then
     download_url="${AMG_MIRROR_URL%/}/${asset_name}"
-  elif [[ "$AMG_VERSION" == "latest" ]]; then
-    download_url="https://github.com/${AMG_REPO}/releases/latest/download/${asset_name}"
-  else
-    download_url="https://github.com/${AMG_REPO}/releases/download/${AMG_VERSION}/${asset_name}"
+  elif [[ -n "$AMG_REPO" ]]; then
+    if [[ "$AMG_VERSION" == "latest" ]]; then
+      download_url="https://github.com/${AMG_REPO}/releases/latest/download/${asset_name}"
+    else
+      download_url="https://github.com/${AMG_REPO}/releases/download/${AMG_VERSION}/${asset_name}"
+    fi
   fi
 
   if [[ "$CHECK_ONLY" -eq 1 ]]; then
     if [[ "$has_amg" -eq 0 ]]; then
-      log_miss "amg (download from ${download_url} or set AMG_MIRROR_URL / use --no-amg)"
+      if [[ -n "$download_url" ]]; then
+        log_miss "amg (set AMG_SHA256=<64-hex> and run setup to install from ${download_url}, or use --no-amg)"
+      else
+        log_miss "amg (set trusted AMG_REPO or AMG_MIRROR_URL + AMG_SHA256=<64-hex>, or use --no-amg)"
+      fi
     fi
     if [[ "$has_plugin" -eq 0 ]]; then
-      log_miss "agy-amg plugin (~/.gemini/config/plugins/amg missing; install from ${AMG_REPO} releases or use --no-amg)"
+      log_miss "agy-amg plugin (~/.gemini/config/plugins/amg missing; install via 'amg plugin install agy' or use --no-amg)"
     fi
     return 0
   fi
 
   if [[ "$has_amg" -eq 0 ]]; then
+    if [[ -z "$download_url" ]]; then
+      log_miss "amg download source not configured: set explicit AMG_REPO=<owner/repo> or AMG_MIRROR_URL=<base-url> and AMG_SHA256=<64-hex> (or pass --no-amg)"
+      return 0
+    fi
+    if ! is_valid_sha256 "$AMG_SHA256"; then
+      log_miss "amg integrity pin missing/invalid: set AMG_SHA256=<64-hex sha256 of ${asset_name}> before downloading from ${download_url} (or pass --no-amg)"
+      return 0
+    fi
+    local expected_sha256
+    expected_sha256="$(printf '%s' "$AMG_SHA256" | tr '[:upper:]' '[:lower:]')"
     local install_bin="${HOME}/.local/bin"
-    log_info "Installing amg from ${download_url}..."
+    log_info "Installing amg from ${download_url} (pinned sha256=${expected_sha256})..."
     if [[ "$DRY_RUN" -eq 1 ]]; then
       printf '  [DRY]  mkdir -p "%s"\n' "$install_bin"
-      printf '  [DRY]  curl -fsSL "%s" -o <tmp>/%s && tar -xzf <tmp>/%s -C "%s"\n' "$download_url" "$asset_name" "$asset_name" "$install_bin"
+      printf '  [DRY]  curl -fsSL "%s" -o <tmp>/%s && verify sha256==%s && tar -xzf <tmp>/%s -C "%s"\n' "$download_url" "$asset_name" "$expected_sha256" "$asset_name" "$install_bin"
     else
       local tmpdir
       tmpdir="$(mktemp -d)"
@@ -310,6 +353,15 @@ ensure_amg() {
         fi
       fi
       if [[ "$downloaded" -eq 1 && -f "${tmpdir}/${asset_name}" ]]; then
+        local actual_sha256=""
+        if ! actual_sha256="$(compute_sha256 "${tmpdir}/${asset_name}")" || [[ -z "$actual_sha256" ]]; then
+          log_miss "amg sha256 verification failed: no sha256sum/shasum/openssl available on PATH"
+          return 0
+        fi
+        if [[ "$actual_sha256" != "$expected_sha256" ]]; then
+          log_miss "amg sha256 mismatch for ${asset_name}: expected ${expected_sha256}, got ${actual_sha256} (refusing to extract untrusted archive)"
+          return 0
+        fi
         tar -xzf "${tmpdir}/${asset_name}" -C "$tmpdir"
         local found_bin
         found_bin="$(find "$tmpdir" -type f -name amg -perm -u+x 2>/dev/null | head -n 1 || true)"
@@ -317,12 +369,12 @@ ensure_amg() {
           cp "$found_bin" "${install_bin}/amg"
           chmod +x "${install_bin}/amg"
           export PATH="${install_bin}:${PATH}"
-          log_ok "amg installed to ${install_bin}/amg"
+          log_ok "amg installed to ${install_bin}/amg (sha256 verified)"
         else
           log_miss "amg archive extracted from ${download_url} did not contain executable 'amg'"
         fi
       else
-        log_miss "amg download failed from ${download_url} (authenticate gh CLI, set AMG_MIRROR_URL, or re-run with --no-amg)"
+        log_miss "amg download failed from ${download_url} (authenticate gh CLI, verify AMG_MIRROR_URL, or re-run with --no-amg)"
       fi
     fi
   fi
@@ -333,7 +385,7 @@ ensure_amg() {
     elif have_cmd amg && amg plugin install agy >/dev/null 2>&1; then
       log_ok "agy-amg plugin installed via amg plugin install agy"
     else
-      log_warn "agy-amg plugin not found in ~/.gemini/config/plugins/amg; install plugin from ${AMG_REPO} release or run --no-amg for Path A"
+      log_warn "agy-amg plugin not found in ~/.gemini/config/plugins/amg; install plugin via 'amg plugin install agy' or run --no-amg for Path A"
     fi
   fi
 }

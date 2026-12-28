@@ -45,19 +45,21 @@
 #### 第 1 步：一键安装前置依赖
 
 ```bash
-# 先预览安装动作（不修改环境）
-./scripts/setup-digital-employees.sh --dry-run
+# 安全铁律：脚本不默认下载任何第三方命名空间二进制；安装 AMG 必须显式指定可信源与 64 位 SHA-256 校验值。
+# 先预览安装动作（不修改环境）：
+AMG_MIRROR_URL="https://mirrors.example.internal/amg" \
+AMG_SHA256="<64-hex-sha256-of-amg_os_arch.tar.gz>" \
+  ./scripts/setup-digital-employees.sh --dry-run
 
-# 正式执行（检查/安装 bun、wt、tmux、amg + agy-amg 插件并校验 assign-skills）
-./scripts/setup-digital-employees.sh
+# 正式执行（检查/安装 bun、wt、tmux，并校验 SHA-256 后安装 amg + agy-amg 插件与校验 assign-skills）：
+AMG_MIRROR_URL="https://mirrors.example.internal/amg" \
+AMG_SHA256="<64-hex-sha256-of-amg_os_arch.tar.gz>" \
+  ./scripts/setup-digital-employees.sh
+
+# 如通过自建 GitHub Release 仓库安装，改用 AMG_REPO + AMG_VERSION + AMG_SHA256：
+AMG_REPO="your-trusted-org/amg" AMG_VERSION="v1.0.0" AMG_SHA256="<64-hex-sha256>" \
+  ./scripts/setup-digital-employees.sh
 ```
-
-> **内网 / 自定义镜像支持**：如果公司网络访问 GitHub Releases 受限，可通过环境变量指定镜像或仓库：
-> ```bash
-> AMG_MIRROR_URL="https://mirrors.example.internal/amg" ./scripts/setup-digital-employees.sh
-> # 或指定自建仓库与版本：
-> AMG_REPO="your-org/amg" AMG_VERSION="v1.0.0" ./scripts/setup-digital-employees.sh
-> ```
 
 #### 第 2 步：创建本机覆盖配置 `.factory/local.yaml`
 

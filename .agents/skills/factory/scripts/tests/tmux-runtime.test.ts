@@ -921,4 +921,41 @@ describe('engine runtime.mjs + config overlay + onboarding inspect integration',
       rmSync(tmp, { recursive: true, force: true });
     }
   }, 20_000);
+
+  test('CR Round 2 regressions: trailing semicolon escaping and dot-free tmux session names', async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'cbi-tmux-cr2-'));
+    try {
+      const { exec, state } = createMockExecutor(tmp);
+      const adapter = createAdapter({ exec, requireIsolatedWorktree: () => {} });
+      const started = await adapter.handle({
+        protocol: 1,
+        object: 'runtime',
+        verb: 'start',
+        project: join(tmp, 'repo'),
+        factory: { name: 'app.base.v2' },
+        config: {
+          session: 'factory.app.base',
+          targets: [{ id: 'local', host: 'local', root: tmp }],
+        },
+        input: {
+          run: { provider: 'tmux', target: 'local', id: 'semicolon-run' },
+          session_launch: {
+            cwd: join(tmp, 'wt-semicolon'),
+            repo: join(tmp, 'repo'),
+            command: 'agy',
+            args: ['--note', 'item;'],
+            prompt: 'Finish step 1;',
+          },
+        },
+      });
+      expect(started.status).toBe('created');
+      expect(started.session).toBe('factory-app-base');
+      expect(String(started.session)).not.toContain('.');
+      const createCall = state.calls.find((c) => c.includes('new-session'))!;
+      expect(createCall).toContain('item\\;');
+      expect(createCall).toContain('Finish step 1\\;');
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });

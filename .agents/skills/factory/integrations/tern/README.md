@@ -8,7 +8,7 @@ Tern 运行时提供方：经本机统一执行函数操作目标机的 `tern` C
 
 - `targets`: 目标机列表，每项包含：
   - `id`: 目标机标识（如 `host-c1`）
-  - `host`: 执行通道（`local` 表示本机；否则为 ssh 目标，如 `root@100.123.118.1`）
+  - `host`: 执行通道（`local` 表示本机；否则为 ssh 目标，如 `user@host.example`）
   - `root`: 运行记录根目录，只承载 `<root>/.factory-state/tern/<id>/`。显式值原样保留，不做覆盖或清理；省略时按目标机自己的 home 生成 `<目标机 home>/.factoryio/<项目名>`（项目名取配置 `name`，是项目身份而非带 worktree 后缀的目录名）。生成规则只接受单个路径段，结果不会逃出 `<目标机 home>/.factoryio`；远端 home 从远端读取，不用协调机的 home 冒充。worker 检出目录仍由 `ExecutionInput.output.dir` 决定，与本项无关。
   - `tern_host`: 远端 target 必填——本机 `tern remote hosts` 第二列的 Tern host 名（如 `root@host-c1`），用于生成入口命令
   - `tern_socket`: 可选，执行 target 上的绝对 daemon socket 路径。远端值属于远端机器，经 SSH 命令内部 `env TERN_DAEMON_SOCKET=...` 设置；不会转发调用方本机的环境 socket。
@@ -34,7 +34,7 @@ integrations:
   tern:
     targets:
       - id: host-c1
-        host: root@100.123.118.1
+        host: user@host.example
         # 省略 root：默认使用目标机的 <home>/.factoryio/<项目名>
         tern_host: root@host-c1
     # 依赖哈希根（目标机路径）；只在 workflow 声明了该 root 时才需要

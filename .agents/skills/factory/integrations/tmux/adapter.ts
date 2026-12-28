@@ -104,7 +104,7 @@ const RUN_DIR_NAME = '.factory-state/tmux';
 const DEFAULT_ROOT_DIR_NAME = '.factoryio';
 const LOCK_DIR_NAME = 'lifecycle.lock';
 const RUN_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
-const SESSION_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const SESSION_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 const TARGET_PANE_RE = /^%[0-9]+$/;
 const TARGET_WINDOW_RE = /^@[0-9]+$/;
 
@@ -143,7 +143,7 @@ function validateRunId(id: string): void {
 }
 
 function sanitizeSessionName(raw: string): string {
-  const cleaned = raw.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 64);
+  const cleaned = raw.replace(/[^A-Za-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 64);
   if (!cleaned || !SESSION_NAME_RE.test(cleaned)) {
     return 'factory-session';
   }
@@ -643,9 +643,11 @@ function buildAttachCmd(cfg: TmuxConfig, target: TmuxTarget, session: string, wi
   return tmuxArgv(cfg, target, ['attach-session', '-t', `=${session}`]);
 }
 
-/** Escape literal standalone ";" tokens so tmux argv parsing never splits them as command separators. */
+/** Escape standalone ";" and trailing-";" tokens so tmux argv parsing never splits them as command separators. */
 function escapeTmuxArg(arg: string): string {
-  return arg === ';' ? '\\;' : arg;
+  if (arg === ';') return '\\;';
+  if (arg.endsWith(';')) return `${arg.slice(0, -1)}\\;`;
+  return arg;
 }
 
 function resolveLaunchSpec(input: Obj, cfg: TmuxConfig): {

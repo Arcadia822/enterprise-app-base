@@ -1,21 +1,29 @@
 # Cross-platform self-hosted GitLab CI/CD template for enterprise-app-base.
-# Runs on Linux or macOS GitLab Runner (shell executor); zero hardcoded machine paths
+# Runs on Linux or macOS GitLab Runner; zero hardcoded machine paths
 # (always parameterize backup root via ${CBI_PG_BACKUP_DIR:-${HOME}/.app-base/db-backups}).
+# Security boundary: untrusted merge-request lint/test jobs run ONLY on unprivileged CI runners
+# (`app-base-ci`), NEVER on the privileged `local-deploy` runner holding cluster/DB credentials.
 # Replace registry.example.internal / app-base / template-demo in downstream domain repos.
 
 default:
+  interruptible: true
+
+.ci_runner:
+  tags:
+    - app-base-ci
+
+.deploy_runner:
   tags:
     - k8s
     - app-base
     - local-deploy
-  interruptible: true
 
 variables:
   CBI_REGISTRY: "registry.example.internal"
   CBI_HARBOR_REGISTRY: "registry.example.internal/app-base"
   CBI_HARBOR_PROJECT_ID: "1"
   CBI_IMAGE_REPO_PREFIX: "app-base"
-  CBICTL_HOME: "/tmp/cbictl-home-${CI_JOB_ID}"
+  CBICTL_HOME: "${CI_PROJECT_DIR}/.ci-cbictl-home-${CI_JOB_ID}"
   VITE_BI_DOMAIN: "template-demo"
 
 stages:
@@ -34,6 +42,7 @@ stages:
   - publish-harbor
 
 lint-and-test:
+  extends: .ci_runner
   stage: lint-and-test
   variables:
     LANG: "en_US.UTF-8"
@@ -54,6 +63,7 @@ lint-and-test:
     - pnpm run verify:foundation
 
 build-images:
+  extends: .deploy_runner
   stage: build-images
   interruptible: false
   needs:
@@ -63,7 +73,7 @@ build-images:
     - if: '$CI_COMMIT_BRANCH =~ /^release\/.*/'
   script:
     - chmod +x ./scripts/cbictl
-    - mkdir -p .ci-receipts
+    - mkdir -p .ci-receipts "${CBICTL_HOME}" && chmod 700 "${CBICTL_HOME}"
     - ./scripts/cbictl --home "${CBICTL_HOME}" build
         --env preview
         --component all
@@ -82,6 +92,7 @@ build-images:
       - .ci-receipts/build-*.json
 
 db-backup-preview:
+  extends: .deploy_runner
   stage: db-backup-preview
   interruptible: false
   resource_group: preview
@@ -93,7 +104,7 @@ db-backup-preview:
     - if: '$CI_COMMIT_BRANCH =~ /^release\/.*/'
   script:
     - test -f "${CBI_PREVIEW_ENV_FILE:?CBI_PREVIEW_ENV_FILE is required}"
-    - mkdir -p .ci-receipts
+    - mkdir -p .ci-receipts "${CBICTL_HOME}" && chmod 700 "${CBICTL_HOME}"
     - ./scripts/cbictl --home "${CBICTL_HOME}" env create --env preview --file "${CBI_PREVIEW_ENV_FILE}" --json
     - ./scripts/cbictl --home "${CBICTL_HOME}" --env preview db backup
         --backup-id "pg-preview-p${CI_PIPELINE_ID}-${CI_COMMIT_SHORT_SHA}"
@@ -111,6 +122,7 @@ db-backup-preview:
       - .ci-receipts/db-backup-preview-*.json
 
 db-migrate-preview:
+  extends: .deploy_runner
   stage: db-migrate-preview
   interruptible: false
   resource_group: preview
@@ -122,7 +134,7 @@ db-migrate-preview:
     - if: '$CI_COMMIT_BRANCH =~ /^release\/.*/'
   script:
     - test -f "${CBI_PREVIEW_ENV_FILE:?CBI_PREVIEW_ENV_FILE is required}"
-    - mkdir -p .ci-receipts
+    - mkdir -p .ci-receipts "${CBICTL_HOME}" && chmod 700 "${CBICTL_HOME}"
     - ./scripts/cbictl --home "${CBICTL_HOME}" env create --env preview --file "${CBI_PREVIEW_ENV_FILE}" --json
     - ./scripts/cbictl --home "${CBICTL_HOME}" --env preview db migrate
         --backup-id "pg-preview-p${CI_PIPELINE_ID}-${CI_COMMIT_SHORT_SHA}"
@@ -140,6 +152,7 @@ db-migrate-preview:
       - .ci-receipts/db-migrate-preview-*.json
 
 deploy-preview:
+  extends: .deploy_runner
   stage: deploy-preview
   interruptible: false
   resource_group: preview
@@ -156,7 +169,7 @@ deploy-preview:
     - if: '$CI_COMMIT_BRANCH =~ /^release\/.*/'
   script:
     - test -f "${CBI_PREVIEW_ENV_FILE:?CBI_PREVIEW_ENV_FILE is required}"
-    - mkdir -p .ci-receipts
+    - mkdir -p .ci-receipts "${CBICTL_HOME}" && chmod 700 "${CBICTL_HOME}"
     - ./scripts/cbictl --home "${CBICTL_HOME}" env create --env preview --file "${CBI_PREVIEW_ENV_FILE}" --json
     - ./scripts/cbictl --home "${CBICTL_HOME}" --env preview upgrade
         --image-tag "sha-${CI_COMMIT_SHORT_SHA}"
@@ -175,6 +188,7 @@ deploy-preview:
       - .ci-receipts/preview-*-deployment-receipt-v1.json
 
 verify-preview:
+  extends: .deploy_runner
   stage: verify-preview
   interruptible: false
   resource_group: preview
@@ -188,6 +202,7 @@ verify-preview:
     - if: '$CI_COMMIT_BRANCH =~ /^release\/.*/'
   script:
     - test -f "${CBI_PREVIEW_ENV_FILE:?CBI_PREVIEW_ENV_FILE is required}"
+    - mkdir -p "${CBICTL_HOME}" && chmod 700 "${CBICTL_HOME}"
     - ./scripts/cbictl --home "${CBICTL_HOME}" env create --env preview --file "${CBI_PREVIEW_ENV_FILE}" --json
     - ./scripts/cbictl --home "${CBICTL_HOME}" --env preview status --json
     - ./scripts/cbictl --home "${CBICTL_HOME}" --env preview verify
@@ -197,6 +212,7 @@ verify-preview:
     - rm -rf "${CBICTL_HOME}"
 
 rollback-preview-on-failure:
+  extends: .deploy_runner
   stage: rollback-preview
   interruptible: false
   resource_group: preview
@@ -214,7 +230,7 @@ rollback-preview-on-failure:
         echo "No deploy-preview receipt found (failure occurred before deploy-preview); skipping auto-rollback.";
         exit 0;
       fi
-    - mkdir -p .ci-receipts "${CBICTL_HOME}/receipts"
+    - mkdir -p .ci-receipts "${CBICTL_HOME}/receipts" && chmod 700 "${CBICTL_HOME}"
     - cp "${DEPLOY_RECEIPT}" "${CBICTL_HOME}/receipts/latest-preview-app-deployment-receipt-v1.json"
     - cp "${DEPLOY_RECEIPT}" "${CBICTL_HOME}/receipts/latest-preview-deployment-receipt-v1.json"
     - ./scripts/cbictl --home "${CBICTL_HOME}" env create --env preview --file "${CBI_PREVIEW_ENV_FILE}" --json
@@ -232,6 +248,7 @@ rollback-preview-on-failure:
       - .ci-receipts/preview-rollback-*-deployment-receipt-v1.json
 
 db-backup-prod:
+  extends: .deploy_runner
   stage: db-backup-prod
   interruptible: false
   resource_group: prod
@@ -244,7 +261,7 @@ db-backup-prod:
       allow_failure: false
   script:
     - test -f "${CBI_PROD_ENV_FILE:?CBI_PROD_ENV_FILE is required}"
-    - mkdir -p .ci-receipts
+    - mkdir -p .ci-receipts "${CBICTL_HOME}" && chmod 700 "${CBICTL_HOME}"
     - ./scripts/cbictl --home "${CBICTL_HOME}" env create --env prod --file "${CBI_PROD_ENV_FILE}" --json
     - ./scripts/cbictl --home "${CBICTL_HOME}" --env prod db backup
         --backup-id "pg-prod-p${CI_PIPELINE_ID}-${CI_COMMIT_SHORT_SHA}"
@@ -262,6 +279,7 @@ db-backup-prod:
       - .ci-receipts/db-backup-prod-*.json
 
 db-migrate-prod:
+  extends: .deploy_runner
   stage: db-migrate-prod
   interruptible: false
   resource_group: prod
@@ -272,7 +290,7 @@ db-migrate-prod:
     - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
   script:
     - test -f "${CBI_PROD_ENV_FILE:?CBI_PROD_ENV_FILE is required}"
-    - mkdir -p .ci-receipts
+    - mkdir -p .ci-receipts "${CBICTL_HOME}" && chmod 700 "${CBICTL_HOME}"
     - ./scripts/cbictl --home "${CBICTL_HOME}" env create --env prod --file "${CBI_PROD_ENV_FILE}" --json
     - ./scripts/cbictl --home "${CBICTL_HOME}" --env prod db migrate
         --backup-id "pg-prod-p${CI_PIPELINE_ID}-${CI_COMMIT_SHORT_SHA}"
@@ -290,6 +308,7 @@ db-migrate-prod:
       - .ci-receipts/db-migrate-prod-*.json
 
 deploy-prod:
+  extends: .deploy_runner
   stage: deploy-prod
   interruptible: false
   resource_group: prod
@@ -307,7 +326,7 @@ deploy-prod:
       allow_failure: false
   script:
     - test -f "${CBI_PROD_ENV_FILE:?CBI_PROD_ENV_FILE is required}"
-    - mkdir -p .ci-receipts
+    - mkdir -p .ci-receipts "${CBICTL_HOME}" && chmod 700 "${CBICTL_HOME}"
     - ./scripts/cbictl --home "${CBICTL_HOME}" env create --env prod --file "${CBI_PROD_ENV_FILE}" --json
     - ./scripts/cbictl --home "${CBICTL_HOME}" --env prod upgrade
         --image-tag "sha-${CI_COMMIT_SHORT_SHA}"
@@ -326,6 +345,7 @@ deploy-prod:
       - .ci-receipts/prod-*-deployment-receipt-v1.json
 
 verify-prod:
+  extends: .deploy_runner
   stage: verify-prod
   interruptible: false
   resource_group: prod
@@ -338,6 +358,7 @@ verify-prod:
     - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
   script:
     - test -f "${CBI_PROD_ENV_FILE:?CBI_PROD_ENV_FILE is required}"
+    - mkdir -p "${CBICTL_HOME}" && chmod 700 "${CBICTL_HOME}"
     - ./scripts/cbictl --home "${CBICTL_HOME}" env create --env prod --file "${CBI_PROD_ENV_FILE}" --json
     - ./scripts/cbictl --home "${CBICTL_HOME}" --env prod status --json
     - ./scripts/cbictl --home "${CBICTL_HOME}" --env prod verify
@@ -347,6 +368,7 @@ verify-prod:
     - rm -rf "${CBICTL_HOME}"
 
 rollback-prod-on-failure:
+  extends: .deploy_runner
   stage: rollback-prod
   interruptible: false
   resource_group: prod
@@ -362,7 +384,7 @@ rollback-prod-on-failure:
         echo "No deploy-prod receipt found (failure occurred before deploy-prod); skipping auto-rollback.";
         exit 0;
       fi
-    - mkdir -p .ci-receipts "${CBICTL_HOME}/receipts"
+    - mkdir -p .ci-receipts "${CBICTL_HOME}/receipts" && chmod 700 "${CBICTL_HOME}"
     - cp "${DEPLOY_RECEIPT}" "${CBICTL_HOME}/receipts/latest-prod-app-deployment-receipt-v1.json"
     - cp "${DEPLOY_RECEIPT}" "${CBICTL_HOME}/receipts/latest-prod-deployment-receipt-v1.json"
     - ./scripts/cbictl --home "${CBICTL_HOME}" env create --env prod --file "${CBI_PROD_ENV_FILE}" --json
@@ -380,6 +402,7 @@ rollback-prod-on-failure:
       - .ci-receipts/prod-rollback-*-deployment-receipt-v1.json
 
 publish-harbor:
+  extends: .deploy_runner
   stage: publish-harbor
   interruptible: false
   needs:
@@ -392,7 +415,7 @@ publish-harbor:
       when: manual
       allow_failure: true
   script:
-    - mkdir -p .ci-receipts
+    - mkdir -p .ci-receipts "${CBICTL_HOME}" && chmod 700 "${CBICTL_HOME}"
     - ./scripts/cbictl --home "${CBICTL_HOME}" release
         --env prod
         --build-manifest ".ci-receipts/build-${CI_PIPELINE_ID}.json"

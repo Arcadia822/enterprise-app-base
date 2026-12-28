@@ -2380,12 +2380,23 @@ def _main_impl(
             incremental_kwargs = _resolve_incremental_cli_args(args)
             pack = resolve_domain_pack(clean_domain)
         except ValueError as exc:
+            sanitized_err = _sanitize_error_message(str(exc), extra_secrets=all_extra_secrets)
             _print_json({
                 "ok": False,
                 "command": "daily-run",
+                **({"env": runtime_env} if runtime_env else {}),
                 "stage": "schedule-config",
-                "error": _sanitize_error_message(str(exc), extra_secrets=all_extra_secrets),
+                "error": sanitized_err,
             })
+            emit_etl_observability(
+                command="daily-run",
+                domain_id=domain_id,
+                ok=False,
+                gates_passed=False,
+                dry_run=bool(args.dry_run),
+                duration_seconds=time.monotonic() - daily_started_at,
+                error_message=sanitized_err,
+            )
             return 1
 
         with contextlib.ExitStack() as source_stack:
@@ -2457,12 +2468,23 @@ def _main_impl(
                         lake_root=lake_root,
                     )
             except (*_LAKE_PUBLISH_ERRORS, AuthConfigurationError, ReportDeliveryError) as exc:
+                sanitized_err = _sanitize_error_message(str(exc), extra_secrets=all_extra_secrets)
                 _print_json({
                     "ok": False,
                     "command": "daily-run",
+                    **({"env": runtime_env} if runtime_env else {}),
                     "stage": "scheduler-config",
-                    "error": _sanitize_error_message(str(exc), extra_secrets=all_extra_secrets),
+                    "error": sanitized_err,
                 })
+                emit_etl_observability(
+                    command="daily-run",
+                    domain_id=clean_domain,
+                    ok=False,
+                    gates_passed=False,
+                    dry_run=bool(args.dry_run),
+                    duration_seconds=time.monotonic() - daily_started_at,
+                    error_message=sanitized_err,
+                )
                 return 1
 
             effective_daily_org_snapshot_path = (

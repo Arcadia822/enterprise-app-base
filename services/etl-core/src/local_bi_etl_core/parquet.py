@@ -868,7 +868,7 @@ def encode_parquet_table(
 
             raw_page_bytes = bytes(page_payload)
             comp_page_bytes = (
-                gzip.compress(raw_page_bytes) if compression == "gzip" else raw_page_bytes
+                gzip.compress(raw_page_bytes, mtime=0) if compression == "gzip" else raw_page_bytes
             )
 
             page_header_bytes = _encode_page_header(
