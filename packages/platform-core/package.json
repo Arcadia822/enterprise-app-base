@@ -9,6 +9,7 @@
     "./control-plane/schema": "./src/control-plane/schema/index.ts",
     "./permissions": "./src/permissions/index.ts",
     "./providers": "./src/providers/index.ts",
+    "./server/http": "./src/server/http/index.ts",
     "./triple-store": "./src/data/triple-store.ts"
   },
   "scripts": {
@@ -16,10 +17,13 @@
     "lint:ox": "oxlint --config ../../.oxlintrc.json ."
   },
   "dependencies": {
+    "@hono/node-server": "catalog:",
+    "@hono/zod-openapi": "catalog:",
     "@local-bi/contracts": "workspace:*",
     "@local-bi/logs": "workspace:*",
     "drizzle-orm": "catalog:",
     "drizzle-zod": "catalog:",
+    "hono": "catalog:",
     "pg": "catalog:",
     "zod": "catalog:"
   },
