@@ -34,8 +34,11 @@ catalog:
   "@radix-ui/react-tooltip": ^1.1.0
   # Data & Storage
   "@duckdb/duckdb-wasm": 1.28.0
+  drizzle-orm: ^0.45.4
+  drizzle-zod: ^0.8.3
   pg: ^8.23.1
   "@types/pg": ^8.23.1
+  zod: ^3.25.76
   # Engineering Base Toolchain (root devDependencies)
   turbo: ^2.5.0
   oxlint: ^1.0.0

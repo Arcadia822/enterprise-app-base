@@ -1,0 +1,107 @@
+{
+  "schemaVersion": 1,
+  "algorithm": "sha256",
+  "encoding": "utf-8",
+  "frozenCount": 14,
+  "policy": "IMMUTABLE FROZEN BASELINE: Never modify a single byte of any migration listed in this manifest. CNPG control.schema_migrations verifies exact SHA-256 checksums on every release and fails closed on drift. All future schema changes MUST be additive sequential migrations (0013_*.sql in db/migrations/ or 0003_*.sql in db/domain-migrations/).",
+  "migrations": [
+    {
+      "scope": "control",
+      "version": "0001_extensions_and_schemas",
+      "path": "db/migrations/0001_extensions_and_schemas.sql",
+      "bytes": 412,
+      "sha256": "6d955bc4788623d999044d48da460056c1a1d003337925f250853811a6d6a748"
+    },
+    {
+      "scope": "control",
+      "version": "0002_auth_and_org",
+      "path": "db/migrations/0002_auth_and_org.sql",
+      "bytes": 5216,
+      "sha256": "283b2f78d9b4184488fe4e63bb493f7184bba510ac5f5dd0a515acdbb303ba77"
+    },
+    {
+      "scope": "control",
+      "version": "0003_cerbos_and_control",
+      "path": "db/migrations/0003_cerbos_and_control.sql",
+      "bytes": 3383,
+      "sha256": "e38be1cc8a2aa7ca88966559d9411b41c1b81449deb3bcce09bcd04ed91d4c19"
+    },
+    {
+      "scope": "control",
+      "version": "0004_roles_and_grants",
+      "path": "db/migrations/0004_roles_and_grants.sql",
+      "bytes": 1301,
+      "sha256": "6c9bb6f815848632187bfe2aa6fa764d1cce6675027e0fb11c5c3963a4223feb"
+    },
+    {
+      "scope": "control",
+      "version": "0005_lake_release_history",
+      "path": "db/migrations/0005_lake_release_history.sql",
+      "bytes": 2594,
+      "sha256": "08cd5bb5053dc268d0850b170624d23f239f95829a6bd9a06c4046aa6a677b0e"
+    },
+    {
+      "scope": "control",
+      "version": "0006_permissions_policy",
+      "path": "db/migrations/0006_permissions_policy.sql",
+      "bytes": 451,
+      "sha256": "ef1cfa7ab4b99b8365ebbec334986d5c9a5408e137f441ad17e008aeb369a435"
+    },
+    {
+      "scope": "control",
+      "version": "0007_saved_views",
+      "path": "db/migrations/0007_saved_views.sql",
+      "bytes": 632,
+      "sha256": "1261e3cdc870d95ccd2b7f43fd47ef3b400da50b483469ab3c1779e7f857fb96"
+    },
+    {
+      "scope": "control",
+      "version": "0008_report_routines",
+      "path": "db/migrations/0008_report_routines.sql",
+      "bytes": 2137,
+      "sha256": "200da5734afc9c7fec59a0a3dc8c772fa58a369783232ae97bd078c72efb6fc8"
+    },
+    {
+      "scope": "control",
+      "version": "0009_org_department_tenant_id",
+      "path": "db/migrations/0009_org_department_tenant_id.sql",
+      "bytes": 332,
+      "sha256": "5aabe9c1ef4815e7c028fceee5842b14bfcb92c858974a6e9a42a5357d674741"
+    },
+    {
+      "scope": "control",
+      "version": "0010_roles_saved_views_domain_and_normalize_permissions",
+      "path": "db/migrations/0010_roles_saved_views_domain_and_normalize_permissions.sql",
+      "bytes": 10645,
+      "sha256": "d3228a90f0e064e5df2aff63120ad1ade0f24ec0303fd73fc17be4287d3b550f"
+    },
+    {
+      "scope": "control",
+      "version": "0011_report_schedule_leases",
+      "path": "db/migrations/0011_report_schedule_leases.sql",
+      "bytes": 2287,
+      "sha256": "9422c7c02a4ca04f66871f27a9bc69ac16586c459fa2940841cb44bdfd84daf8"
+    },
+    {
+      "scope": "control",
+      "version": "0012_multi_replica_state_sync",
+      "path": "db/migrations/0012_multi_replica_state_sync.sql",
+      "bytes": 1991,
+      "sha256": "fa0f701c07e034d597fef5e8a53194bc346a9d63980590d76f5ed02fb0b8bd59"
+    },
+    {
+      "scope": "domain",
+      "version": "domain:0001_domain_triples",
+      "path": "db/domain-migrations/0001_domain_triples.sql",
+      "bytes": 2681,
+      "sha256": "5258dc61c54fa5072c0176576f8ee304fdee9c522397c716d67e8872d40810a1"
+    },
+    {
+      "scope": "domain",
+      "version": "domain:0002_domain_triples_grants",
+      "path": "db/domain-migrations/0002_domain_triples_grants.sql",
+      "bytes": 1585,
+      "sha256": "6835186ab1c13db33f33c8b9c3b01621d25dd5887f147fec25499dbe9aa9b7e5"
+    }
+  ]
+}

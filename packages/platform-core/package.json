@@ -6,8 +6,9 @@
   "exports": {
     ".": "./src/index.ts",
     "./config": "./src/config/index.ts",
-    "./providers": "./src/providers/index.ts",
+    "./control-plane/schema": "./src/control-plane/schema/index.ts",
     "./permissions": "./src/permissions/index.ts",
+    "./providers": "./src/providers/index.ts",
     "./triple-store": "./src/data/triple-store.ts"
   },
   "scripts": {
@@ -17,7 +18,10 @@
   "dependencies": {
     "@local-bi/contracts": "workspace:*",
     "@local-bi/logs": "workspace:*",
-    "pg": "catalog:"
+    "drizzle-orm": "catalog:",
+    "drizzle-zod": "catalog:",
+    "pg": "catalog:",
+    "zod": "catalog:"
   },
   "devDependencies": {
     "@types/node": "catalog:",
