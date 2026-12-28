@@ -9,8 +9,8 @@ import {
   ErrorBoundary,
   createRootErrorHandlers,
   installChunkRecovery,
+  setShellBasePath,
 } from '@local-bi/app-shell/shell';
-import { setShellBasePath } from '@local-bi/bi-shell/shell';
 import { activeDomainId, resolveDomainPlugin } from './domain-registry.ts';
 import { LOCAL_DUCKDB_BUNDLES } from './duckdb-bundles.ts';
 
