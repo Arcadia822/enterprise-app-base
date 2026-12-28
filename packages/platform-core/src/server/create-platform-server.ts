@@ -194,13 +194,15 @@ function buildPlatformRuntimeAndHandler(options: PlatformServerOptions) {
 
       sendError(res, 404, 'SLICE_NOT_FOUND', `Route ${method} ${path} not found`);
     } catch (err) {
-      const safePath = (req.url ?? '/').split(/[?#]/, 1)[0] ?? '/';
+      const rawPath = (req.url ?? '/').split(/[?#]/, 1)[0] ?? '/';
+      const segments = rawPath.split('/').filter(Boolean);
+      const routeGroup = segments.length > 0 ? `/${segments.slice(0, 2).join('/')}` : '/';
       console.error(
         JSON.stringify({
           event: 'platform_unhandled_error',
           env: resolveRuntimeEnv(process.env),
           method: req.method ?? 'GET',
-          path: safePath,
+          routeGroup,
           errorName: err instanceof Error ? err.name : 'UnknownError',
         }),
       );

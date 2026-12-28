@@ -2,9 +2,12 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { describe, test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { createPlatformServer, resolveAuthConfigFromEnv, resolveRuntimeEnv } from '../src/index.ts';
+
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
 
 describe('resolveRuntimeEnv', () => {
   test('prefers APP_ENV > BI_ENV > SENTRY_ENVIRONMENT > NODE_ENV > development', () => {
@@ -40,7 +43,7 @@ describe('resolveRuntimeEnv', () => {
   test('apps/api/src/server.ts --help documents APP_ENV, BI_ENV, and SENTRY_ENVIRONMENT', () => {
     const stdout = execFileSync(
       'bun',
-      [resolve(process.cwd(), 'apps/api/src/server.ts'), '--help'],
+      [resolve(REPO_ROOT, 'apps/api/src/server.ts'), '--help'],
       { encoding: 'utf8' },
     );
     const help = JSON.parse(stdout.trim()) as { readonly env: readonly string[] };
@@ -135,7 +138,7 @@ describe('resolveRuntimeEnv', () => {
     }
   });
 
-  test('platform_unhandled_error log includes env and strips query params', async () => {
+  test('platform_unhandled_error log includes env and coarse routeGroup without leaking path params or query', async () => {
     const tmpLake = mkdtempSync(join(tmpdir(), 'cbi-runtime-env-unhandled-'));
     const prevAppEnv = process.env.APP_ENV;
     const origError = console.error;
@@ -150,7 +153,7 @@ describe('resolveRuntimeEnv', () => {
         domainId: 'test-env-domain',
         slices: [],
         registerRoutes(router) {
-          router.get('/boom', () => {
+          router.get('/items/:itemId/boom', () => {
             throw new Error('synthetic boom');
           });
         },
@@ -166,13 +169,10 @@ describe('resolveRuntimeEnv', () => {
       },
       controlPlane: {
         auditLogger: {
-          async record() {
+          async logEvent() {
             throw new Error('audit sink down');
           },
-          async log() {
-            throw new Error('audit sink down');
-          },
-          async list() {
+          async listEvents() {
             return [];
           },
         } as never,
@@ -201,7 +201,7 @@ describe('resolveRuntimeEnv', () => {
       const cookie = (loginResp.headers.getSetCookie()[0] ?? '').split(';', 1)[0] ?? '';
       assert.ok(cookie.length > 0, 'Expected mock login session cookie');
       const resp = await fetch(
-        `http://127.0.0.1:${addr.port}/api/domains/test-env-domain/boom?token=secret456`,
+        `http://127.0.0.1:${addr.port}/api/domains/test-env-domain/items/user@example.com/boom?token=secret456`,
         { headers: { cookie } },
       );
       assert.equal(resp.status, 503);
@@ -217,8 +217,11 @@ describe('resolveRuntimeEnv', () => {
       assert.ok(errLog, 'Expected platform_unhandled_error JSON log');
       assert.equal(errLog.env, 'preview');
       assert.equal(errLog.method, 'GET');
-      assert.equal(errLog.path, '/api/domains/test-env-domain/boom');
-      assert.equal(JSON.stringify(errLog).includes('secret456'), false);
+      assert.equal(errLog.routeGroup, '/api/domains');
+      assert.equal(errLog.errorName, 'Error');
+      const serialized = JSON.stringify(errLog);
+      assert.equal(serialized.includes('secret456'), false);
+      assert.equal(serialized.includes('user@example.com'), false);
     } finally {
       console.error = origError;
       if (prevAppEnv === undefined) {
