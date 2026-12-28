@@ -77,4 +77,40 @@ describe('StandardDataTablePageLayout tableKind/dateRangePolicy & Header Slot Di
     assert.equal(HEADER_SLOT_DISCIPLINE.titleHeaderRightSlot, 'title_chrome_generic');
     assert.equal(HEADER_SLOT_DISCIPLINE.customHeaderSlot, 'custom_header_business');
   });
+
+  test('event table infers date column when omitted and exposes mobile filter drawer trigger in mobile card mode', () => {
+    const inferredHtml = renderToStaticMarkup(
+      React.createElement(StandardDataTablePageLayout<SampleRecordRow>, {
+        tableKind: 'event',
+        latestBusinessDay: '2026-12-28',
+        rows: SAMPLE_ROWS,
+        columns: [
+          { key: 'biz_date', label: 'Date' },
+          { key: 'label', label: 'Label' },
+        ],
+        rowKey: 'id',
+        locale: 'en',
+      }),
+    );
+    assert.match(inferredHtml, /Latest Business Day Row/);
+    assert.doesNotMatch(inferredHtml, /Historical Jan Row/);
+
+    const mobileHtml = renderToStaticMarkup(
+      React.createElement(StandardDataTablePageLayout<SampleRecordRow>, {
+        tableKind: 'record',
+        latestBusinessDay: '2026-12-28',
+        rows: SAMPLE_ROWS,
+        columns: [
+          { key: 'biz_date', label: 'Date' },
+          { key: 'label', label: 'Label' },
+        ],
+        rowKey: 'id',
+        locale: 'en',
+        forceMobileMode: true,
+        mobileCardRenderer: (row) => React.createElement('div', null, row.label),
+      }),
+    );
+    assert.match(mobileHtml, /data-testid="data-table-mobile-filter-trigger"/);
+    assert.match(mobileHtml, /Latest Business Day Row/);
+  });
 });

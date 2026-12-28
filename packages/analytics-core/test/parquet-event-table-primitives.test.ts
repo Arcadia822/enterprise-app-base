@@ -447,9 +447,33 @@ describe('DuckDB-WASM paginated table, SQL pivot (GROUPING SETS), SQL funnel & f
       assert.equal(capturedRequests[0]!.url, '/api/analytics/drilldown');
       assert.equal(capturedRequests[0]!.body.startDate, '2025-01-01');
       assert.equal(capturedRequests[0]!.body.endDate, '2026-12-28');
-      assert.equal(capturedRequests[0]!.body.offset, 50);
+      assert.equal(capturedRequests[0]!.body.page, 2);
+      assert.equal(capturedRequests[0]!.body.pageSize, 50);
+      assert.equal(capturedRequests[0]!.body.offset, undefined);
 
-      // Fail-closed on HTTP 403
+      // H1: Refuses to silently drop non-trivial spec.where when serverFallback.plan is missing
+      await assert.rejects(
+        () =>
+          executePaginatedTableQuery({
+            engine: fx.queryable,
+            spec: {
+              viewName: 'ledger_records',
+              targetKind: 'ledger_records',
+              select: ['record_id'],
+              where: { allowed: true, sql: 'dept_id = $1', params: ['dept_a'] },
+              dateRange: { column: 'biz_date', startDate: '2025-01-01', endDate: '2026-12-28' },
+              page: 1,
+              pageSize: 50,
+            },
+            columnWhitelists: LEDGER_WHITELISTS,
+            allowedViews: ALLOWED_VIEWS,
+            tableKind: 'record',
+            serverFallback: { fetchImpl: mockFetch },
+          }),
+        /structured serverFallback\.plan/,
+      );
+
+      // Fail-closed on HTTP 403 (with explicit denied: true flag)
       const deniedRes = await executePaginatedTableQuery({
         engine: fx.queryable,
         spec: {
@@ -468,6 +492,7 @@ describe('DuckDB-WASM paginated table, SQL pivot (GROUPING SETS), SQL funnel & f
         },
       });
       assert.equal(deniedRes.source, 'server_drilldown');
+      assert.equal(deniedRes.denied, true);
       assert.equal(deniedRes.total, 0);
       assert.deepEqual(deniedRes.rows, []);
     } finally {
@@ -634,34 +659,55 @@ describe('DuckDB-WASM paginated table, SQL pivot (GROUPING SETS), SQL funnel & f
       // Initial boot downloads ONLY Wave 1 summary — NEVER full-history detail or legacy alias!
       assert.deepEqual(fetchedUrls, ['/api/datasets/manifest?format=parquet', '/slices/summary_cube.parquet']);
 
-      // Opening latestBusinessDay fetches ONLY the 2026-12 partition!
-      await loader.ensureDateRangeSlices({
+      // Opening latestBusinessDay fetches ONLY the 2026-12 partition into a range-isolated view (never overwriting full view!)
+      const decEnsured = await loader.ensureDateRangeSlices({
         sliceName: 'ledger_records',
         startDate: '2026-12-28',
         endDate: '2026-12-28',
       });
+      assert.equal(decEnsured.loaded, true);
+      assert.equal(decEnsured.empty, undefined);
+      assert.equal(decEnsured.viewName, 'ledger_records__part_2026_12');
+      assert.equal(registeredViews.has('ledger_records'), false);
       assert.deepEqual(fetchedUrls, [
         '/api/datasets/manifest?format=parquet',
         '/slices/summary_cube.parquet',
         '/slices/part-2026-12.parquet',
       ]);
       assert.equal(registeredPartitionCalls.length, 1);
+      assert.equal(registeredPartitionCalls[0]!.viewName, 'ledger_records__part_2026_12');
       assert.deepEqual(registeredPartitionCalls[0]!.files, ['ledger_records__m_2026_12.parquet']);
 
       // Repeating same range is a cache/view no-op
-      await loader.ensureDateRangeSlices({
+      const decRepeat = await loader.ensureDateRangeSlices({
         sliceName: 'ledger_records',
         startDate: '2026-12-28',
         endDate: '2026-12-28',
       });
+      assert.equal(decRepeat.viewName, 'ledger_records__part_2026_12');
       assert.equal(registeredPartitionCalls.length, 1);
 
+      // M3: Unmatched month on a partitioned slice returns empty WITHOUT downloading full-history slice
+      const emptyMonth = await loader.ensureDateRangeSlices({
+        sliceName: 'ledger_records',
+        startDate: '2026-01-01',
+        endDate: '2026-01-31',
+      });
+      assert.equal(emptyMonth.loaded, true);
+      assert.equal(emptyMonth.empty, true);
+      assert.deepEqual(fetchedUrls, [
+        '/api/datasets/manifest?format=parquet',
+        '/slices/summary_cube.parquet',
+        '/slices/part-2026-12.parquet',
+      ]);
+
       // Expanding to Nov..Dec fetches ONLY 2026-11 (2026-12 hits cache) and NEVER fetches 2026-10 or legacy_expenses!
-      await loader.ensureDateRangeSlices({
+      const novDecEnsured = await loader.ensureDateRangeSlices({
         sliceName: 'ledger_records',
         startDate: '2026-11-10',
         endDate: '2026-12-28',
       });
+      assert.equal(novDecEnsured.viewName, 'ledger_records__part_2026_11__2026_12__n2');
       assert.deepEqual(fetchedUrls, [
         '/api/datasets/manifest?format=parquet',
         '/slices/summary_cube.parquet',
@@ -678,7 +724,24 @@ describe('DuckDB-WASM paginated table, SQL pivot (GROUPING SETS), SQL funnel & f
     }
   });
 
-  test('compilePaginatedDetailQuery rejects unsafe identifiers and invalid date literals', () => {
+  test('compilePaginatedDetailQuery rejects unsafe identifiers, invalid dates, and appends tie-breakers', () => {
+    const ordered = compilePaginatedDetailQuery(
+      {
+        viewName: 'ledger_records',
+        targetKind: 'ledger_records',
+        select: ['record_id', 'biz_date', 'amount'],
+        orderBy: [{ column: 'biz_date', direction: 'DESC' }],
+        page: 1,
+        pageSize: 20,
+      },
+      LEDGER_WHITELISTS,
+      ALLOWED_VIEWS,
+    );
+    assert.match(
+      ordered.pageQuery.sql,
+      /ORDER BY "biz_date" DESC NULLS LAST, "record_id" ASC NULLS LAST, "amount" ASC NULLS LAST/,
+    );
+
     assert.throws(() =>
       compilePaginatedDetailQuery(
         {

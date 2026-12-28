@@ -137,7 +137,7 @@ export function stripArtifactExtension(artifactPath: string): string {
   return artifactPath.replace(/\.(parquet|json)$/i, '');
 }
 
-const MONTHLY_PARTITION_PATH_RE = /^partitions\/(.+)\/month=(\d{4}-\d{2}|__null__)\.parquet$/;
+const MONTHLY_PARTITION_PATH_RE = /^partitions\/(.+)\/month=(\d{4}-(?:0[1-9]|1[0-2])|__null__)\.parquet$/;
 
 /**
  * Extracts the parent artifact stem from a monthly partition path

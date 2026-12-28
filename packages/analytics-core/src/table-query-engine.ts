@@ -34,13 +34,19 @@ export interface DuckDbQueryable {
   getRegisteredViews?(): readonly string[];
 }
 
+export interface SliceDateRangeEnsureResult {
+  readonly loaded: boolean;
+  readonly viewName: string;
+  readonly empty?: boolean;
+}
+
 export interface SliceDateRangeEnsureAdapter {
   ensureDateRangeSlices?(options: {
     readonly sliceName: string;
     readonly startDate?: string;
     readonly endDate?: string;
     readonly signal?: AbortSignal;
-  }): Promise<boolean>;
+  }): Promise<boolean | SliceDateRangeEnsureResult>;
   ensureSlice?(sliceName: string, signal?: AbortSignal): Promise<boolean>;
 }
 
@@ -598,6 +604,7 @@ export function compilePaginatedDetailQuery(
 
   let orderBySql = '';
   if (spec.orderBy && spec.orderBy.length > 0) {
+    const orderedCols = new Set<string>();
     const terms = spec.orderBy.map((item) => {
       const safeCol = assertSafeIdentifier(item.column, 'orderBy column');
       const colSpec = lookupColumn(whitelist, safeCol);
@@ -608,8 +615,17 @@ export function compilePaginatedDetailQuery(
       if (dir !== 'ASC' && dir !== 'DESC') {
         throw new AnalyticsEngineError('INVALID_QUERY', `Invalid ORDER BY direction "${String(item.direction)}"`);
       }
+      orderedCols.add(colSpec.col);
       return `"${colSpec.col}" ${dir} NULLS LAST`;
     });
+    // Append deterministic tie-breaker columns from select so multi-threaded DuckDB pages never repeat/skip tied rows.
+    for (const colName of spec.select) {
+      const colSpec = lookupColumn(whitelist, colName);
+      if (colSpec && !orderedCols.has(colSpec.col)) {
+        orderedCols.add(colSpec.col);
+        terms.push(`"${colSpec.col}" ASC NULLS LAST`);
+      }
+    }
     orderBySql = ` ORDER BY ${terms.join(', ')}`;
   }
 
@@ -1072,21 +1088,42 @@ export async function executePaginatedTableQuery<TRow = Record<string, unknown>>
 
   let route = initialDecision.route;
   let fallbackReason: PaginatedQueryFallbackReason | undefined = initialDecision.reason;
+  let effectiveLocalViewName = spec.viewName;
 
   if (route === 'local_duckdb') {
     const registeredViews = engine.getRegisteredViews?.();
     const isRegistered = registeredViews ? registeredViews.includes(spec.viewName) : true;
     const hasDateRangeBounds = Boolean(spec.dateRange?.startDate || spec.dateRange?.endDate);
     if (sliceLoader?.ensureDateRangeSlices && (hasDateRangeBounds || !isRegistered)) {
-      const loaded = await sliceLoader.ensureDateRangeSlices({
+      const ensured = await sliceLoader.ensureDateRangeSlices({
         sliceName: effectiveSliceName,
         startDate: spec.dateRange?.startDate,
         endDate: spec.dateRange?.endDate,
         signal: queryOptions?.signal,
       });
-      if (!loaded && !isRegistered) {
-        route = 'server_drilldown';
-        fallbackReason = 'slice_not_local';
+      if (typeof ensured === 'boolean') {
+        if (!ensured && !isRegistered) {
+          route = 'server_drilldown';
+          fallbackReason = 'slice_not_local';
+        }
+      } else {
+        if (ensured.empty) {
+          return {
+            rows: [],
+            total: 0,
+            page: compiled.page,
+            pageSize: compiled.pageSize,
+            source: 'local_duckdb',
+            truncated: false,
+            latencyMs: Math.max(0, performance.now() - startMs),
+          };
+        }
+        if (ensured.loaded) {
+          effectiveLocalViewName = ensured.viewName;
+        } else if (!isRegistered) {
+          route = 'server_drilldown';
+          fallbackReason = 'slice_not_local';
+        }
       }
     } else if (!isRegistered && sliceLoader?.ensureSlice) {
       const loaded = await sliceLoader.ensureSlice(effectiveSliceName, queryOptions?.signal);
@@ -1101,6 +1138,16 @@ export async function executePaginatedTableQuery<TRow = Record<string, unknown>>
   }
 
   if (route === 'server_drilldown') {
+    const hasNonTrivialWhere =
+      spec.where !== undefined &&
+      !(spec.where.sql.trim() === '1 = 1' && spec.where.params.length === 0);
+    if (hasNonTrivialWhere && !serverFallback?.plan) {
+      throw new AnalyticsEngineError(
+        'INVALID_QUERY',
+        'Server drilldown fallback requires structured serverFallback.plan when non-trivial spec.where filters are present (refusing to silently drop filters)',
+      );
+    }
+
     const fetchImpl = serverFallback?.fetchImpl ?? globalThis.fetch;
     if (typeof fetchImpl !== 'function') {
       throw new AnalyticsEngineError(
@@ -1108,19 +1155,26 @@ export async function executePaginatedTableQuery<TRow = Record<string, unknown>>
         'Server drilldown fallback requires fetch implementation',
       );
     }
+    const whitelist = resolveWhitelist(spec.targetKind, columnWhitelists);
+    const physicalDateColumn = spec.dateRange?.column
+      ? (lookupColumn(whitelist, spec.dateRange.column)?.col ?? spec.dateRange.column)
+      : undefined;
+    const physicalOrderBy = spec.orderBy?.map((item) => ({
+      column: lookupColumn(whitelist, item.column)?.col ?? item.column,
+      ...(item.direction ? { direction: item.direction } : {}),
+    }));
+
     const url = buildServerDrilldownUrl(serverFallback);
     const payload: Record<string, unknown> = {
       sliceName: serverFallback?.sliceName ?? effectiveSliceName,
       targetKind: serverFallback?.targetKind ?? spec.targetKind,
       page: compiled.page,
       pageSize: compiled.pageSize,
-      limit: compiled.pageSize,
-      offset: compiled.offset,
       includeRows: true,
-      ...(spec.dateRange?.column ? { dateColumn: spec.dateRange.column } : {}),
+      ...(physicalDateColumn ? { dateColumn: physicalDateColumn } : {}),
       ...(spec.dateRange?.startDate ? { startDate: spec.dateRange.startDate } : {}),
       ...(spec.dateRange?.endDate ? { endDate: spec.dateRange.endDate } : {}),
-      ...(spec.orderBy && spec.orderBy.length > 0 ? { orderBy: spec.orderBy } : {}),
+      ...(physicalOrderBy && physicalOrderBy.length > 0 ? { orderBy: physicalOrderBy } : {}),
       ...(serverFallback?.plan ? { plan: serverFallback.plan } : {}),
     };
 
@@ -1140,6 +1194,7 @@ export async function executePaginatedTableQuery<TRow = Record<string, unknown>>
         page: compiled.page,
         pageSize: compiled.pageSize,
         source: 'server_drilldown',
+        denied: true,
         ...(fallbackReason ? { fallbackReason } : {}),
         truncated: false,
         latencyMs: Math.max(0, performance.now() - startMs),
@@ -1161,6 +1216,7 @@ export async function executePaginatedTableQuery<TRow = Record<string, unknown>>
         page: compiled.page,
         pageSize: compiled.pageSize,
         source: 'server_drilldown',
+        denied: true,
         ...(fallbackReason ? { fallbackReason } : {}),
         truncated: false,
         latencyMs: Math.max(0, performance.now() - startMs),
@@ -1184,14 +1240,26 @@ export async function executePaginatedTableQuery<TRow = Record<string, unknown>>
       pageSize: resolvedPageSize,
       source: 'server_drilldown',
       ...(fallbackReason ? { fallbackReason } : {}),
-      truncated: body.truncated ?? compiled.offset + rows.length < total,
+      truncated: body.truncated ?? (resolvedPage - 1) * resolvedPageSize + rows.length < total,
       latencyMs: Math.max(0, performance.now() - startMs),
     };
   }
 
+  const effectiveCompiled =
+    effectiveLocalViewName === spec.viewName
+      ? compiled
+      : compilePaginatedDetailQuery(
+          { ...spec, viewName: effectiveLocalViewName },
+          columnWhitelists,
+          new Set([
+            ...(allowedViews instanceof Set ? Array.from(allowedViews) : allowedViews),
+            effectiveLocalViewName,
+          ]),
+        );
+
   const countRes = await engine.query<{ readonly total_count?: unknown }>(
-    compiled.countQuery.sql,
-    compiled.countQuery.params,
+    effectiveCompiled.countQuery.sql,
+    effectiveCompiled.countQuery.params,
     queryOptions,
   );
   const rawTotal = countRes.rows[0]?.total_count;
@@ -1201,8 +1269,8 @@ export async function executePaginatedTableQuery<TRow = Record<string, unknown>>
     return {
       rows: [],
       total: 0,
-      page: compiled.page,
-      pageSize: compiled.pageSize,
+      page: effectiveCompiled.page,
+      pageSize: effectiveCompiled.pageSize,
       source: 'local_duckdb',
       truncated: false,
       latencyMs: Math.max(0, performance.now() - startMs),
@@ -1210,18 +1278,18 @@ export async function executePaginatedTableQuery<TRow = Record<string, unknown>>
   }
 
   const pageRes = await engine.query<TRow>(
-    compiled.pageQuery.sql,
-    compiled.pageQuery.params,
+    effectiveCompiled.pageQuery.sql,
+    effectiveCompiled.pageQuery.params,
     queryOptions,
   );
 
   return {
     rows: pageRes.rows,
     total,
-    page: compiled.page,
-    pageSize: compiled.pageSize,
+    page: effectiveCompiled.page,
+    pageSize: effectiveCompiled.pageSize,
     source: 'local_duckdb',
-    truncated: compiled.offset + pageRes.rows.length < total,
+    truncated: effectiveCompiled.offset + pageRes.rows.length < total,
     latencyMs: Math.max(0, performance.now() - startMs),
   };
 }

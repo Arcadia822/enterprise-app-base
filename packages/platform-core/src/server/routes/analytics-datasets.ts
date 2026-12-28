@@ -2633,13 +2633,29 @@ export async function handleAnalyticsDatasetRoutes(input: PlatformRouteRequest):
         }
 
         const hardLimit = sliceDesc?.maxRowsHardLimit ?? 200;
+        const MAX_DRILLDOWN_PAGE = 1_000_000;
+        const MAX_DRILLDOWN_OFFSET = 10_000_000;
         let limit = Math.min(200, hardLimit);
         if (body.pageSize !== undefined) {
-          if (typeof body.pageSize !== 'number' || !Number.isFinite(body.pageSize) || body.pageSize < 1) {
+          if (
+            typeof body.pageSize !== 'number' ||
+            !Number.isFinite(body.pageSize) ||
+            !Number.isInteger(body.pageSize) ||
+            body.pageSize < 1
+          ) {
             sendError(res, 400, 'INVALID_DRILLDOWN_FILTER', 'Invalid drilldown pageSize');
             return;
           }
-          limit = Math.min(Math.max(1, Math.floor(body.pageSize)), hardLimit);
+          if (body.pageSize > hardLimit) {
+            sendError(
+              res,
+              400,
+              'INVALID_DRILLDOWN_FILTER',
+              `Drilldown pageSize (${body.pageSize}) exceeds slice maxRowsHardLimit (${hardLimit})`,
+            );
+            return;
+          }
+          limit = body.pageSize;
         } else if (body.limit !== undefined) {
           if (typeof body.limit !== 'number' || !Number.isFinite(body.limit)) {
             sendError(res, 400, 'INVALID_DRILLDOWN_FILTER', 'Invalid drilldown limit');
@@ -2651,7 +2667,12 @@ export async function handleAnalyticsDatasetRoutes(input: PlatformRouteRequest):
         let offset = 0;
         let effectivePage = 1;
         if (body.offset !== undefined) {
-          if (typeof body.offset !== 'number' || !Number.isFinite(body.offset) || body.offset < 0) {
+          if (
+            typeof body.offset !== 'number' ||
+            !Number.isFinite(body.offset) ||
+            body.offset < 0 ||
+            body.offset > MAX_DRILLDOWN_OFFSET
+          ) {
             sendError(res, 400, 'INVALID_DRILLDOWN_FILTER', 'Invalid drilldown offset');
             return;
           }
@@ -2662,13 +2683,18 @@ export async function handleAnalyticsDatasetRoutes(input: PlatformRouteRequest):
             typeof body.page !== 'number' ||
             !Number.isFinite(body.page) ||
             !Number.isInteger(body.page) ||
-            body.page < 1
+            body.page < 1 ||
+            body.page > MAX_DRILLDOWN_PAGE
           ) {
             sendError(res, 400, 'INVALID_DRILLDOWN_FILTER', 'Invalid drilldown page');
             return;
           }
           effectivePage = body.page;
           offset = (effectivePage - 1) * limit;
+          if (offset > MAX_DRILLDOWN_OFFSET) {
+            sendError(res, 400, 'INVALID_DRILLDOWN_FILTER', 'Drilldown page offset exceeds maximum allowed range');
+            return;
+          }
         }
 
         let drilldownDateFilter: ParsedDrilldownDateRange | null = null;
@@ -3344,6 +3370,16 @@ export async function handleAnalyticsDatasetRoutes(input: PlatformRouteRequest):
                   } catch (error) {
                     if (error instanceof InvalidDrilldownFilterError) {
                       throw error;
+                    }
+                    if (
+                      error &&
+                      typeof error === 'object' &&
+                      'code' in error &&
+                      (error as { code?: unknown }).code === 'INVALID_QUERY'
+                    ) {
+                      throw new InvalidDrilldownFilterError(
+                        error instanceof Error ? error.message : 'Invalid drilldown query',
+                      );
                     }
                     throw new SlicePrunerUnavailableError('Failed to execute Parquet drilldown query');
                   }

@@ -166,6 +166,20 @@ export function resolveMonthsInDateRange(
 }
 
 /**
+ * Returns true when the manifest declares at least one signed partition for `sliceName`.
+ */
+export function hasPartitionsForSlice(
+  manifest: DatasetManifestResponse,
+  sliceName: string,
+): boolean {
+  const items = manifest.partitions?.items;
+  if (!items || items.length === 0) {
+    return false;
+  }
+  return items.some((item) => item.sliceName === sliceName && Boolean(item.url));
+}
+
+/**
  * Selects ONLY the monthly partition slice items matching `sliceName` and overlapping
  * `[startDate, endDate]` (for `latestBusinessDay`, strictly the single active month partition).
  */

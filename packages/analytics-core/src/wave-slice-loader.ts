@@ -6,7 +6,11 @@ import type {
 import type { DuckDbWorkerEngine } from './duckdb-worker-engine.ts';
 import { AnalyticsEngineError } from './errors.ts';
 import { verifySliceSha256 } from './integrity.ts';
-import { planSliceLoadWaves, selectDateRangePartitions } from './manifest-loader.ts';
+import {
+  hasPartitionsForSlice,
+  planSliceLoadWaves,
+  selectDateRangePartitions,
+} from './manifest-loader.ts';
 import type { SliceCacheKey, SliceCacheStore, SliceCacheTier } from './slice-cache.ts';
 
 export type WaveLoaderPhase =
@@ -172,7 +176,11 @@ export class WaveSliceLoader {
   private readonly cacheMisses = new Set<string>();
   private readonly failedSlices = new Set<string>();
   private readonly inFlightSlices = new Map<string, Promise<boolean>>();
-  private readonly activePartitionViewKeys = new Map<string, string>();
+  private readonly inFlightPartitionViews = new Map<
+    string,
+    Promise<{ readonly loaded: boolean; readonly viewName: string; readonly empty?: boolean }>
+  >();
+  private readonly registeredPartitionViewKeys = new Map<string, string>();
 
   constructor(options: WaveSliceLoaderOptions) {
     this.engine = options.engine;
@@ -342,7 +350,8 @@ export class WaveSliceLoader {
     this.cacheMisses.clear();
     this.failedSlices.clear();
     this.inFlightSlices.clear();
-    this.activePartitionViewKeys.clear();
+    this.inFlightPartitionViews.clear();
+    this.registeredPartitionViewKeys.clear();
     this.wave2Promise = null;
     this.policyRevisionStale = false;
 
@@ -558,15 +567,20 @@ export class WaveSliceLoader {
   /**
    * Loads ONLY the date-range partition slice(s) overlapping `[startDate, endDate]` when
    * partition metadata is present in the manifest (for `latestBusinessDay`, strictly the active
-   * month partition), mounting them as a unified DuckDB view without triggering eager full-history
-   * Wave 2 download. Falls back cleanly to on-demand `ensureSlice(sliceName)` when unpartitioned.
+   * month partition), mounting them under a range-isolated DuckDB view name so the full-history
+   * slice view (`sliceName`) is NEVER overwritten.
+   *
+   * - If the slice IS partitioned and no partitions overlap the requested range, returns
+   *   `{ loaded: true, viewName: sliceName, empty: true }` WITHOUT falling back to eager
+   *   full-history download.
+   * - Only falls back to on-demand `ensureSlice(sliceName)` when the slice has NO partitions.
    */
   async ensureDateRangeSlices(options: {
     readonly sliceName: string;
     readonly startDate?: string;
     readonly endDate?: string;
     readonly signal?: AbortSignal;
-  }): Promise<boolean> {
+  }): Promise<{ readonly loaded: boolean; readonly viewName: string; readonly empty?: boolean }> {
     if (this.phase === 'purged' || this.engine.isTerminated()) {
       throw new AnalyticsEngineError('ENGINE_TERMINATED', 'Slice loader has been purged');
     }
@@ -576,7 +590,12 @@ export class WaveSliceLoader {
     }
     const manifest = this.activeManifest;
     if (!manifest) {
-      return false;
+      return { loaded: false, viewName: options.sliceName };
+    }
+
+    if (!hasPartitionsForSlice(manifest, options.sliceName)) {
+      const ok = await this.ensureSlice(options.sliceName, signal);
+      return { loaded: ok, viewName: options.sliceName };
     }
 
     const partitions = selectDateRangePartitions(manifest, {
@@ -585,32 +604,55 @@ export class WaveSliceLoader {
       endDate: options.endDate,
     });
     if (partitions.length === 0) {
-      return this.ensureSlice(options.sliceName, signal);
+      return { loaded: true, viewName: options.sliceName, empty: true };
     }
 
+    const sortedMonths = partitions
+      .map((p) => p.month.replace(/[^a-zA-Z0-9_]/g, '_'))
+      .sort();
+    const rangeTag =
+      sortedMonths.length === 1
+        ? sortedMonths[0]!
+        : `${sortedMonths[0]!}__${sortedMonths[sortedMonths.length - 1]!}__n${sortedMonths.length}`;
+    const partitionedViewName = `${options.sliceName}__part_${rangeTag}`;
     const partitionViewKey = partitions.map((p) => `${p.month}:${p.sha256}`).join('|');
+
     if (
-      this.activePartitionViewKeys.get(options.sliceName) === partitionViewKey &&
-      this.engine.getRegisteredViews().includes(options.sliceName)
+      this.registeredPartitionViewKeys.get(partitionedViewName) === partitionViewKey &&
+      this.engine.getRegisteredViews().includes(partitionedViewName)
     ) {
-      return true;
+      return { loaded: true, viewName: partitionedViewName };
+    }
+
+    const existingInFlight = this.inFlightPartitionViews.get(partitionedViewName);
+    if (existingInFlight) {
+      return existingInFlight;
     }
 
     const expectedEpoch = this.runEpoch;
-    const loadedFiles = await Promise.all(
-      partitions.map((part) =>
-        this.fetchAndCachePartitionBytes(part, manifest, expectedEpoch, signal),
-      ),
-    );
-    this.assertActiveRun(expectedEpoch, signal);
-    await this.engine.registerParquetPartitionedView(options.sliceName, loadedFiles);
-    this.assertActiveRun(expectedEpoch, signal);
-    this.activePartitionViewKeys.set(options.sliceName, partitionViewKey);
-    for (const part of partitions) {
-      this.loadedSlices.add(`${part.sliceName}__m_${part.month.replace(/[^a-zA-Z0-9_]/g, '_')}`);
-    }
-    this.emitProgress();
-    return true;
+    const task = (async () => {
+      try {
+        const loadedFiles = await Promise.all(
+          partitions.map((part) =>
+            this.fetchAndCachePartitionBytes(part, manifest, expectedEpoch, signal),
+          ),
+        );
+        this.assertActiveRun(expectedEpoch, signal);
+        await this.engine.registerParquetPartitionedView(partitionedViewName, loadedFiles);
+        this.assertActiveRun(expectedEpoch, signal);
+        this.registeredPartitionViewKeys.set(partitionedViewName, partitionViewKey);
+        for (const part of partitions) {
+          this.loadedSlices.add(`${part.sliceName}__m_${part.month.replace(/[^a-zA-Z0-9_]/g, '_')}`);
+        }
+        this.emitProgress();
+        return { loaded: true, viewName: partitionedViewName };
+      } finally {
+        this.inFlightPartitionViews.delete(partitionedViewName);
+      }
+    })();
+
+    this.inFlightPartitionViews.set(partitionedViewName, task);
+    return task;
   }
 
   async ensureSlices(
@@ -638,7 +680,8 @@ export class WaveSliceLoader {
     this.abortController = null;
 
     this.inFlightSlices.clear();
-    this.activePartitionViewKeys.clear();
+    this.inFlightPartitionViews.clear();
+    this.registeredPartitionViewKeys.clear();
     this.loadedSlices.clear();
     this.cacheHits.clear();
     this.cacheMisses.clear();

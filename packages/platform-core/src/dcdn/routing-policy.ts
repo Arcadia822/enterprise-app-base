@@ -449,7 +449,7 @@ export function parseEdgeSlicePath(rawPath: string): ParseEdgeSlicePathResult {
     };
   }
 
-  const MONTHLY_PARTITION_FILE_RE = /^month=(\d{4}-\d{2}|__null__)\.parquet$/;
+  const MONTHLY_PARTITION_FILE_RE = /^month=(\d{4}-(?:0[1-9]|1[0-2])|__null__)\.parquet$/;
   for (let idx = 0; idx < rest.length; idx += 1) {
     const seg = rest[idx]!;
     const isAllowedPartitionLeaf =

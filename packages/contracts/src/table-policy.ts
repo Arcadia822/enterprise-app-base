@@ -55,6 +55,8 @@ export interface PaginatedAnalyticsQueryResult<TRow = Record<string, unknown>> {
   readonly pageSize: number;
   readonly source: PaginatedQuerySource;
   readonly fallbackReason?: PaginatedQueryFallbackReason;
+  /** Set true when server-side authorization denied access (distinguishes 403 denied from 0 matching rows). */
+  readonly denied?: boolean;
   readonly truncated?: boolean;
   readonly latencyMs?: number;
 }

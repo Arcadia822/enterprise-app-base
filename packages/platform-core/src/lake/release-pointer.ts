@@ -215,6 +215,13 @@ export function findExpectedManifestArtifact(
       };
     }
   }
+  if (Array.isArray(manifest.partitions?.items)) {
+    for (const part of manifest.partitions!.items) {
+      if (part && part.path === artifactRelPath) {
+        return { byteSize: part.byteSize, sha256: part.sha256 };
+      }
+    }
+  }
   return null;
 }
 

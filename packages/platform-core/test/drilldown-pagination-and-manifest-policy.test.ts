@@ -15,8 +15,12 @@ import type {
 import { createDuckDbNodeSlicePruner } from '../../analytics-core/src/server-slice-pruner.ts';
 import {
   createPlatformServer,
+  findExpectedManifestArtifact,
   InMemoryControlPlaneStore,
+  InMemoryObjectStorageAdapter,
+  parseEdgeSlicePath,
   resolveAuthConfigFromEnv,
+  type ReleaseManifestRecord,
 } from '../src/index.ts';
 
 const TEST_SECRET = 'stage5a-drilldown-pagination-secret-at-least-32-bytes';
@@ -489,6 +493,199 @@ describe('Platform server manifest metadata, canonicalOnly, partition signing, a
         }),
       });
       assert.equal(badColRes.status, 400);
+
+      // M1 + L1: Reject pageSize > maxRowsHardLimit and huge page overflow with 400 (never silent page skew or 503)
+      const overCapRes = await fetch(`${baseUrl}/api/analytics/drilldown`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          cookie: adminCookie,
+          origin: baseUrl,
+        },
+        body: JSON.stringify({
+          sliceName: 'canonical_ledger',
+          targetKind: 'ledger_row',
+          page: 1,
+          pageSize: 500,
+        }),
+      });
+      assert.equal(overCapRes.status, 400);
+
+      const hugePageRes = await fetch(`${baseUrl}/api/analytics/drilldown`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          cookie: adminCookie,
+          origin: baseUrl,
+        },
+        body: JSON.stringify({
+          sliceName: 'canonical_ledger',
+          targetKind: 'ledger_row',
+          page: 1e20,
+          pageSize: 10,
+        }),
+      });
+      assert.equal(hugePageRes.status, 400);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      rmSync(lakeRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('H3 & parseEdgeSlicePath: object-storage partition verification succeeds and invalid partition paths fail closed', async () => {
+    // 1. parseEdgeSlicePath accepts valid monthly partition leaf and rejects invalid/smuggled paths
+    const okPart = parseEdgeSlicePath('/slices/demo/v1/partitions/dwd/canonical_ledger/month=2026-12.parquet');
+    assert.equal(okPart.ok, true);
+
+    const badMonth13 = parseEdgeSlicePath('/slices/demo/v1/partitions/dwd/canonical_ledger/month=2026-13.parquet');
+    assert.equal(badMonth13.ok, false);
+
+    const badPrefix = parseEdgeSlicePath('/slices/demo/v1/dwd/canonical_ledger/month=2026-12.parquet');
+    assert.equal(badPrefix.ok, false);
+
+    const badMiddle = parseEdgeSlicePath('/slices/demo/v1/partitions/month=2026-12.parquet/leaf.parquet');
+    assert.equal(badMiddle.ok, false);
+
+    // 2. findExpectedManifestArtifact resolves partitions.items[] (fixing object-storage 503!)
+    const { full, decPart } = await createLedgerParquetBytes();
+    const manifestObj: ReleaseManifestRecord = {
+      domainId: 'demo-stage5a',
+      dataVersion: 'v1',
+      generatedAt: '2026-12-28T00:00:00Z',
+      isSynthetic: true,
+      sourceMode: 'local-synthetic',
+      artifacts: [
+        {
+          name: 'canonical_ledger',
+          path: 'dwd/canonical_ledger.parquet',
+          rowCount: 6,
+          byteSize: full.byteLength,
+          sha256: sha256Hex(full),
+          format: 'parquet',
+        },
+      ],
+      partitions: {
+        schemaVersion: 1,
+        partitionBy: 'month',
+        items: [
+          {
+            artifact: 'dwd/canonical_ledger',
+            month: '2026-12',
+            path: 'partitions/dwd/canonical_ledger/month=2026-12.parquet',
+            rowCount: 3,
+            byteSize: decPart.byteLength,
+            sha256: sha256Hex(decPart),
+          },
+        ],
+      },
+    };
+    const foundPart = findExpectedManifestArtifact(
+      manifestObj,
+      'partitions/dwd/canonical_ledger/month=2026-12.parquet',
+    );
+    assert.deepEqual(foundPart, {
+      byteSize: decPart.byteLength,
+      sha256: sha256Hex(decPart),
+    });
+
+    // 3. End-to-end object-storage server serves verified partition bytes with HTTP 200
+    const storage = new InMemoryObjectStorageAdapter();
+    const manifestBytes = Buffer.from(JSON.stringify(manifestObj), 'utf-8');
+    await storage.putObject('demo-stage5a/lake/v=v1/dwd/canonical_ledger.parquet', full, {
+      contentType: 'application/vnd.apache.parquet',
+    });
+    await storage.putObject(
+      'demo-stage5a/lake/v=v1/partitions/dwd/canonical_ledger/month=2026-12.parquet',
+      decPart,
+      { contentType: 'application/vnd.apache.parquet' },
+    );
+    await storage.putObject('demo-stage5a/lake/v=v1/release-manifest.json', manifestBytes, {
+      contentType: 'application/json',
+    });
+
+    const store = new InMemoryControlPlaneStore();
+    await store.registerLakeReleaseVersion({
+      domainId: 'demo-stage5a',
+      dataVersion: 'v1',
+      manifestPath: 'lake/v=v1/release-manifest.json',
+      manifestSha256: sha256Hex(manifestBytes),
+      artifactCount: 1,
+      totalByteSize: full.byteLength,
+      storageBackend: 's3',
+      storageBucket: 'demo-bucket',
+      storagePrefix: '',
+      isSynthetic: true,
+      sourceMode: 'local-synthetic',
+      manifestJson: manifestObj as unknown as Record<string, unknown>,
+      publishedBy: 'TEST',
+      publishedAt: '2026-12-28T00:00:00Z',
+      verifiedAt: '2026-12-28T00:00:00Z',
+    });
+    await store.promoteReleasePointer({
+      domainId: 'demo-stage5a',
+      targetVersion: 'v1',
+      manifestPath: 'lake/v=v1/release-manifest.json',
+      manifestSha256: sha256Hex(manifestBytes),
+      storageBackend: 's3',
+      storageBucket: 'demo-bucket',
+      storagePrefix: '',
+      isSynthetic: true,
+      sourceMode: 'local-synthetic',
+      switchedBy: 'TEST',
+      reason: 'seed',
+    });
+
+    const lakeRoot = mkdtempSync(join(tmpdir(), 'stage5a-obj-'));
+    const server = createPlatformServer({
+      lakeRoot,
+      objectStorage: storage,
+      domainExtension: {
+        domainId: 'demo-stage5a',
+        cerbos: POLICIES,
+        columnWhitelists: WHITELISTS,
+        slices: [
+          {
+            name: 'canonical_ledger',
+            lakeArtifact: 'dwd/canonical_ledger.parquet',
+            wave: 2,
+            layer: 'layer2_row',
+            cerbosResource: 'ledger_row',
+            cerbosAction: 'view_detail',
+            targetKind: 'ledger_row',
+            orderBy: ['biz_date DESC'],
+            maxRowsHardLimit: 200,
+          },
+        ],
+      },
+      auth: {
+        config: resolveAuthConfigFromEnv({
+          AUTH_PROVIDER: 'mock',
+          AUTH_SESSION_SECRET: TEST_SECRET,
+          COOKIE_SECURE: 'false',
+        }),
+      },
+      controlPlane: { store },
+      slicePruner: createDuckDbNodeSlicePruner(),
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const addr = server.address();
+    const port = typeof addr === 'object' && addr ? addr.port : 0;
+    const baseUrl = `http://127.0.0.1:${port}`;
+    try {
+      const adminCookie = await loginAs(baseUrl, 'synth-admin');
+      const manifestRes = await fetch(`${baseUrl}/api/datasets/manifest?format=parquet`, {
+        headers: { cookie: adminCookie },
+      });
+      assert.equal(manifestRes.status, 200);
+      const manifestBody = (await manifestRes.json()) as DatasetManifestResponse;
+      assert.equal(manifestBody.partitions?.items.length, 1);
+
+      const partRes = await fetch(`${baseUrl}${manifestBody.partitions!.items[0]!.url!}`, {
+        headers: { cookie: adminCookie },
+      });
+      assert.equal(partRes.status, 200);
+      assert.equal(sha256Hex(new Uint8Array(await partRes.arrayBuffer())), sha256Hex(decPart));
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
       rmSync(lakeRoot, { recursive: true, force: true });

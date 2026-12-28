@@ -380,9 +380,19 @@ export function StandardDataTablePageLayout<T extends Record<string, unknown>>({
     activeRouteDescriptor?.layout === 'table' || activeRouteDescriptor?.fullBleed,
   );
 
+  const inferredDateField = useMemo(() => {
+    if (dateRangePolicy?.dateColumn?.trim()) return dateRangePolicy.dateColumn.trim();
+    if (tableKind === 'event' || tableKind === 'record') {
+      const match = columns.find((col) => /(?:^|_)date$|Date$/.test(col.key));
+      if (match) return match.key;
+    }
+    return undefined;
+  }, [columns, dateRangePolicy?.dateColumn, tableKind]);
+
   const dateRangeCtrl = useTableDateRangePolicy({
     tableKind,
     dateRangePolicy,
+    defaultDateField: inferredDateField,
     latestBusinessDay,
     minDate: dateRangeMinDate,
     maxDate: dateRangeMaxDate,
@@ -391,6 +401,28 @@ export function StandardDataTablePageLayout<T extends Record<string, unknown>>({
     presets: dateRangePresets ?? ALL_TIME_DATE_RANGE_PRESETS,
   });
   const autoMountDateRangePicker = dateRangeCtrl.policy.autoMountDateRangePicker;
+
+  // Notify externalFilter consumers of the enforced initial default range (e.g. latest_business_day) once on mount.
+  const notifiedExternalDefaultRef = useRef(false);
+  useEffect(() => {
+    if (
+      externalFilter &&
+      autoMountDateRangePicker &&
+      controlledDateRange === undefined &&
+      onDateRangeChange &&
+      !notifiedExternalDefaultRef.current
+    ) {
+      notifiedExternalDefaultRef.current = true;
+      onDateRangeChange(dateRangeCtrl.range, dateRangeCtrl.presetId);
+    }
+  }, [
+    autoMountDateRangePicker,
+    controlledDateRange,
+    dateRangeCtrl.presetId,
+    dateRangeCtrl.range,
+    externalFilter,
+    onDateRangeChange,
+  ]);
 
   const useHelperHeader = Boolean(
     savedViews ||
@@ -842,6 +874,7 @@ export function StandardDataTablePageLayout<T extends Record<string, unknown>>({
 
   const hasDrawerTools = Boolean(
     savedViews ||
+      autoMountDateRangePicker ||
       (filterFields && filterFields.length > 0) ||
       primary ||
       tabs ||
@@ -949,6 +982,14 @@ export function StandardDataTablePageLayout<T extends Record<string, unknown>>({
             }
           >
             <div className={mobileStyles.mobileSheetBody}>
+              {dateRangePickerNode && !filterBarNode ? (
+                <div className={mobileStyles.mobileSheetSection}>
+                  <h4 className={mobileStyles.mobileSheetHeading}>
+                    {isZh ? '日期范围' : 'Date Range'}
+                  </h4>
+                  {dateRangePickerNode}
+                </div>
+              ) : null}
               {resolvedSavedViews ? (
                 <div className={mobileStyles.mobileSheetSection}>
                   <h4 className={mobileStyles.mobileSheetHeading}>

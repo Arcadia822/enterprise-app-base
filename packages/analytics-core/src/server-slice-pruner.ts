@@ -993,6 +993,7 @@ export function createDuckDbNodeSlicePruner(
               : 'ORDER BY ALL';
           if (input.orderBy && input.orderBy.length > 0) {
             const safeOrderTerms: string[] = [];
+            const seenCols = new Set<string>();
             for (const entry of input.orderBy) {
               if (
                 typeof entry.column !== 'string' ||
@@ -1012,9 +1013,19 @@ export function createDuckDbNodeSlicePruner(
                   `Invalid ORDER BY direction "${String(entry.direction)}"`,
                 );
               }
-              safeOrderTerms.push(`"${entry.column}" ${dir} NULLS LAST`);
+              if (!seenCols.has(entry.column)) {
+                seenCols.add(entry.column);
+                safeOrderTerms.push(`"${entry.column}" ${dir} NULLS LAST`);
+              }
             }
             if (safeOrderTerms.length > 0) {
+              // Append deterministic tie-breaker columns so paginated queries over tied sort keys never repeat/skip rows.
+              for (const col of projectedCols) {
+                if (SQL_IDENTIFIER_PATTERN.test(col) && !seenCols.has(col)) {
+                  seenCols.add(col);
+                  safeOrderTerms.push(`"${col}" ASC NULLS LAST`);
+                }
+              }
               orderBySql = `ORDER BY ${safeOrderTerms.join(', ')}`;
             }
           }
