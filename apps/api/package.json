@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "typecheck": "tsc --noEmit",
+    "lint:ox": "oxlint --config ../../.oxlintrc.json .",
     "start": "bun src/server.ts"
   },
   "dependencies": {

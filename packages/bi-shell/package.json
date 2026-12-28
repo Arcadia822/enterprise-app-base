@@ -26,7 +26,8 @@
     "./shell.css": "./src/shell.css"
   },
   "scripts": {
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "lint:ox": "oxlint --config ../../.oxlintrc.json ."
   },
   "dependencies": {
     "@local-bi/analytics-core": "workspace:*",

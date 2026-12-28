@@ -9,7 +9,8 @@
     "./triple-store": "./src/data/triple-store.ts"
   },
   "scripts": {
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "lint:ox": "oxlint --config ../../.oxlintrc.json ."
   },
   "dependencies": {
     "@local-bi/contracts": "workspace:*",

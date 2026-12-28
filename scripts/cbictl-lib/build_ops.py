@@ -159,6 +159,17 @@ def _build_and_push_component(
         )
     except FileNotFoundError as exc:
         raise OperationalError(f"未找到容器构建工具: {builder_bin}") from exc
+    except subprocess.TimeoutExpired as exc:
+        raw_out = (exc.stderr or exc.stdout or "")
+        if isinstance(raw_out, bytes):
+            raw_out = raw_out.decode("utf-8", errors="replace")
+        raise OperationalError(
+            f"构建 {comp} 镜像超时 ({exc.timeout}s): {redact_text(str(raw_out).strip(), known_secrets)}"
+        ) from exc
+    except OSError as exc:
+        raise OperationalError(
+            f"启动容器构建工具失败 ({builder_bin}): {redact_text(str(exc), known_secrets)}"
+        ) from exc
     if bproc.returncode != 0:
         raise OperationalError(
             f"构建 {comp} 镜像失败 (exit {bproc.returncode}): "
@@ -167,15 +178,31 @@ def _build_and_push_component(
 
     digest: str | None = None
     for pcmd in push_cmds:
-        pproc = subprocess.run(
-            pcmd,
-            cwd=str(repo_root),
-            capture_output=True,
-            text=True,
-            env=subprocess_env,
-            timeout=600,
-            check=False,
-        )
+        try:
+            pproc = subprocess.run(
+                pcmd,
+                cwd=str(repo_root),
+                capture_output=True,
+                text=True,
+                env=subprocess_env,
+                timeout=600,
+                check=False,
+            )
+        except FileNotFoundError as exc:
+            raise OperationalError(f"未找到容器构建工具: {builder_bin}") from exc
+        except subprocess.TimeoutExpired as exc:
+            raw_out = (exc.stderr or exc.stdout or "")
+            if isinstance(raw_out, bytes):
+                raw_out = raw_out.decode("utf-8", errors="replace")
+            raise OperationalError(
+                f"推送 {comp} 镜像至私有仓库 {resolved_registry} 超时 ({exc.timeout}s): "
+                f"{redact_text(str(raw_out).strip(), known_secrets)}"
+            ) from exc
+        except OSError as exc:
+            raise OperationalError(
+                f"推送 {comp} 镜像至私有仓库 {resolved_registry} 启动失败: "
+                f"{redact_text(str(exc), known_secrets)}"
+            ) from exc
         if pproc.returncode != 0:
             raise OperationalError(
                 f"推送 {comp} 镜像至私有仓库 {resolved_registry} 失败 (exit {pproc.returncode}): "
@@ -346,21 +373,24 @@ def run_build(
 
         if parallelism == 1 or len(component_specs) == 1:
             for spec in component_specs:
-                results_by_comp[spec["comp"]] = _build_and_push_component(
-                    comp=spec["comp"],
-                    dockerfile_rel=spec["dockerfile_rel"],
-                    repo_root=repo_root,
-                    builder_bin=builder_bin,
-                    build_cmd=spec["build_cmd"],
-                    push_cmds=spec["push_cmds"],
-                    resolved_registry=resolved_registry,
-                    image_repo=spec["image_repo"],
-                    primary_tag=primary_tag,
-                    primary_ref=spec["primary_ref"],
-                    sha_ref=spec["sha_ref"],
-                    known_secrets=known_secrets,
-                    subprocess_env=subprocess_env,
-                )
+                try:
+                    results_by_comp[spec["comp"]] = _build_and_push_component(
+                        comp=spec["comp"],
+                        dockerfile_rel=spec["dockerfile_rel"],
+                        repo_root=repo_root,
+                        builder_bin=builder_bin,
+                        build_cmd=spec["build_cmd"],
+                        push_cmds=spec["push_cmds"],
+                        resolved_registry=resolved_registry,
+                        image_repo=spec["image_repo"],
+                        primary_tag=primary_tag,
+                        primary_ref=spec["primary_ref"],
+                        sha_ref=spec["sha_ref"],
+                        known_secrets=known_secrets,
+                        subprocess_env=subprocess_env,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    errors_by_comp[spec["comp"]] = redact_text(str(exc), known_secrets)
         else:
             with concurrent.futures.ThreadPoolExecutor(max_workers=parallelism) as executor:
                 future_by_comp = {
@@ -390,13 +420,16 @@ def run_build(
                         errors_by_comp[comp] = redact_text(str(exc), known_secrets)
 
         if errors_by_comp:
+            if len(components) == 1:
+                raise OperationalError(errors_by_comp[components[0]])
             ordered_errors = [
                 f"[{comp}] {errors_by_comp[comp]}"
                 for comp in components
                 if comp in errors_by_comp
             ]
+            mode_label = "并行构建失败" if parallelism > 1 else "构建失败"
             raise OperationalError(
-                f"并行构建失败 ({len(ordered_errors)}/{len(components)} 组件失败): "
+                f"{mode_label} ({len(ordered_errors)}/{len(components)} 组件失败): "
                 + "; ".join(ordered_errors)
             )
 

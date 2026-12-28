@@ -1,3 +1,4 @@
+# syntax=docker/dockerfile:1
 # app-base Web frontend multi-stage container (native-arch Vite build -> target-arch unprivileged Nginx with SPA fallback & .wasm MIME)
 FROM --platform=$BUILDPLATFORM node:22-alpine AS builder
 WORKDIR /app
@@ -16,7 +17,7 @@ COPY packages/ui-kit/package.json ./packages/ui-kit/package.json
 COPY apps/api/package.json ./apps/api/package.json
 COPY apps/web/package.json ./apps/web/package.json
 COPY apps/status-page/package.json ./apps/status-page/package.json
-COPY domains/_template/package.json ./domains/_template/package.json
+COPY --parents domains/*/package.json ./
 
 RUN --mount=type=cache,id=pnpm-store-web,target=/root/.local/share/pnpm/store,sharing=locked pnpm install --frozen-lockfile --filter @local-bi/web...
 

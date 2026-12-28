@@ -158,6 +158,17 @@ function isPathCoveredByCopies(relFilePath: string, copySources: readonly string
     if (normalizedTarget.startsWith(`${src}/`)) {
       return true;
     }
+    if (src.includes('*')) {
+      const pattern = new RegExp(
+        `^${src
+          .split('*')
+          .map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+          .join('[^/]+')}$`,
+      );
+      if (pattern.test(normalizedTarget)) {
+        return true;
+      }
+    }
   }
   return false;
 }
@@ -276,11 +287,15 @@ describe('deploy K8s ConfigMaps and Dockerfiles contract (CARBON-S2-005)', () =>
     );
 
     const requiredRootFiles = ['package.json', 'pnpm-lock.yaml', 'pnpm-workspace.yaml'];
-    const requiredWorkspaceManifests = workspaceMembers.map((member) => `${member}/package.json`);
+    const requiredWorkspaceManifests = [
+      ...workspaceMembers.map((member) => `${member}/package.json`),
+      'domains/sample-domain/package.json',
+    ];
 
     for (const relDockerfile of [
       'deploy/docker/Dockerfile.api',
       'deploy/docker/Dockerfile.web',
+      'deploy/docker/Dockerfile.pipeline',
       'deploy/docker/Dockerfile.status-page',
     ]) {
       const absDockerfile = join(REPO_ROOT, relDockerfile);

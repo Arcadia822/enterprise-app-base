@@ -1356,7 +1356,7 @@ class TestCbictlAndOpsDeliverables(unittest.TestCase):
         self.assertIn("oven/bun", pipeline_df)
         self.assertIn("packages/platform-core", pipeline_df)
         self.assertIn("packages/contracts", pipeline_df)
-        self.assertIn("COPY db ./db", pipeline_df)
+        self.assertIn("COPY --chown=10001:10001 db ./db", pipeline_df)
         if shutil.which("node"):
             self.assertEqual(
                 subprocess.run(["node", "--check", str(DOCKER_ROOT / "api-entrypoint.mjs")], check=False).returncode,
@@ -3156,6 +3156,17 @@ class TestCbictlAndOpsDeliverables(unittest.TestCase):
         deploy_tags = set(ci.get(".deploy_runner", {}).get("tags", []))
         self.assertIn("local-deploy", deploy_tags)
         self.assertNotIn("/tmp/", ci["variables"]["CBICTL_HOME"], "CBICTL_HOME must not use shared /tmp/")
+        sys.path.insert(0, str(REPO_ROOT / "scripts" / "cbictl-lib"))
+        from profile import resolve_home
+
+        expanded_ci_home = (
+            str(ci["variables"]["CBICTL_HOME"])
+            .replace("${CI_PROJECT_DIR}", str(REPO_ROOT))
+            .replace("${CI_JOB_ID}", "99999")
+        )
+        resolved_ci_home = resolve_home(Path(expanded_ci_home), repo_root=REPO_ROOT)
+        self.assertNotIn(REPO_ROOT.resolve(), resolved_ci_home.parents)
+        self.assertNotEqual(REPO_ROOT.resolve(), resolved_ci_home)
         lint_env = ci["lint-and-test"]["variables"]
         self.assertEqual(lint_env["KUBECONFIG"], "/dev/null")
         self.assertEqual(lint_env["CONTROL_PLANE_DRIVER"], "memory")
@@ -3218,6 +3229,8 @@ class TestCbictlAndOpsDeliverables(unittest.TestCase):
             ".ci-receipts",
             ".env",
             ".env.*",
+            "*.env.k8s",
+            ".ci-cbictl-home-*",
             "docs",
             "**/*.md",
             "deploy/k8s",
@@ -3553,6 +3566,64 @@ sys.exit(0)
                 self.assertIn("[REDACTED]", fail_res.stderr)
                 self.assertFalse(fail_manifest_out.exists())
                 self.assertFalse((fail_home / "builds" / "latest-preview.json").exists())
+
+                # 7) Sequential (--jobs 1) multi-component build also aggregates all errors with secret redaction
+                seq_fail_res = self._run_cli(
+                    [
+                        "build", "--env", "preview", "--component", "all", "--jobs", "1",
+                        "--builder", "docker", "--registry", f"127.0.0.1:{mock_registry.port}",
+                        "--tag", "seq-fail-test", "--manifest-out", str(fail_manifest_out),
+                        "--yes", "--reason", "sequential failure aggregation test", "--json",
+                    ],
+                    home=fail_home,
+                    extra_env={"CBICTL_DOCKER_BIN": str(failing_stub)},
+                )
+                self.assertEqual(seq_fail_res.returncode, 1)
+                self.assertIn("[web]", seq_fail_res.stderr)
+                self.assertIn("[pipeline]", seq_fail_res.stderr)
+                self.assertNotIn(secret_token, seq_fail_res.stderr)
+                self.assertNotIn(secret_token, seq_fail_res.stdout)
+                self.assertIn("[REDACTED]", seq_fail_res.stderr)
+                self.assertFalse(fail_manifest_out.exists())
+
+            # 8) Subprocess TimeoutExpired is wrapped into redacted OperationalError cleanly
+            sys.path.insert(0, str(REPO_ROOT / "scripts" / "cbictl-lib"))
+            import build_ops
+            from k8s import OperationalError
+
+            orig_run = build_ops.subprocess.run
+
+            def _fake_timeout(*args, **kwargs):
+                raise subprocess.TimeoutExpired(
+                    cmd=args[0],
+                    timeout=1800,
+                    output=f"partial leaked={secret_token}",
+                    stderr=f"timeout stderr leaked={secret_token}",
+                )
+
+            build_ops.subprocess.run = _fake_timeout
+            try:
+                with self.assertRaises(OperationalError) as ctx:
+                    build_ops._build_and_push_component(
+                        comp="api",
+                        dockerfile_rel="deploy/docker/Dockerfile.api",
+                        repo_root=REPO_ROOT,
+                        builder_bin="docker",
+                        build_cmd=["docker", "build", "."],
+                        push_cmds=[["docker", "push", "registry.example.internal/app-base/api:test"]],
+                        resolved_registry="registry.example.internal",
+                        image_repo="registry.example.internal/app-base/api",
+                        primary_tag="test",
+                        primary_ref="registry.example.internal/app-base/api:test",
+                        sha_ref="registry.example.internal/app-base/api:test",
+                        known_secrets=[secret_token],
+                        subprocess_env={"DOCKER_BUILDKIT": "1"},
+                    )
+                self.assertIn("超时", str(ctx.exception))
+                self.assertNotIn(secret_token, str(ctx.exception))
+                self.assertIn("[REDACTED]", str(ctx.exception))
+            finally:
+                build_ops.subprocess.run = orig_run
 
 
 if __name__ == "__main__":

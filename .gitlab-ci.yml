@@ -23,7 +23,7 @@ variables:
   CBI_HARBOR_REGISTRY: "registry.example.internal/app-base"
   CBI_HARBOR_PROJECT_ID: "1"
   CBI_IMAGE_REPO_PREFIX: "app-base"
-  CBICTL_HOME: "${CI_PROJECT_DIR}/.ci-cbictl-home-${CI_JOB_ID}"
+  CBICTL_HOME: "${CI_PROJECT_DIR}-cbictl-home-${CI_JOB_ID}"
   VITE_BI_DOMAIN: "template-demo"
 
 stages:
@@ -59,6 +59,9 @@ lint-and-test:
     - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
     - if: '$CI_COMMIT_BRANCH =~ /^release\/.*/'
   script:
+    - if [ "$(pnpm --version 2>/dev/null || true)" != "12.16.1" ] && command -v corepack >/dev/null 2>&1; then
+        corepack enable && corepack prepare pnpm@12.16.1 --activate;
+      fi
     - pnpm install --frozen-lockfile
     - pnpm run verify:foundation
 

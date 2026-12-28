@@ -43,7 +43,8 @@
     "./arc/*": "./src/arc/*"
   },
   "scripts": {
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "lint:ox": "oxlint --config ../../.oxlintrc.json ."
   },
   "dependencies": {
     "@radix-ui/react-checkbox": "catalog:",
