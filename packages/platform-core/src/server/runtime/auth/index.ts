@@ -266,9 +266,11 @@ export function createAuthCoreRuntime(ctx: CreateAuthCoreRuntimeContext): AuthCo
       const schemeAllowed = authConfig.cookieSecure
         ? parsed.protocol === 'https:'
         : parsed.protocol === 'http:' || parsed.protocol === 'https:';
+      const hasAllowlist =
+        authConfig.allowedOrigins.length > 0 || trustedRedirectOrigins.size > 0;
       if (
         schemeAllowed &&
-        (authConfig.allowedOrigins.length === 0 ||
+        ((!hasAllowlist && !authConfig.cookieSecure) ||
           authConfig.allowedOrigins.includes(parsed.origin) ||
           trustedRedirectOrigins.has(parsed.origin))
       ) {

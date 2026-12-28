@@ -771,6 +771,8 @@ export interface CreateNotificationsRuntimeContext {
   readonly aiEnabled: boolean;
   /** Optional feature flag toggle; when `false`, disables report scheduler startup. Default: `true`. */
   readonly reportsEnabled?: boolean;
+  /** Optional feature flag toggle; when `false`, forces noop notification delivery and disables report-delivery bridging. Default: `true`. */
+  readonly notificationsEnabled?: boolean;
   readonly slicePruner?: ServerSlicePruner;
   readonly nowMs: () => number;
   readonly hasExplicitNowMs?: boolean;
@@ -881,6 +883,7 @@ export function createNotificationsRuntime(
     notificationsOptions,
     aiEnabled,
     reportsEnabled = true,
+    notificationsEnabled = true,
     slicePruner,
     nowMs,
     hasExplicitNowMs = false,
@@ -915,7 +918,17 @@ export function createNotificationsRuntime(
   let notificationProvider: NotificationProvider;
   let notificationService: RuntimeNotificationService;
 
-  if (notificationsOptions?.notificationService) {
+  if (!notificationsEnabled) {
+    notificationProvider = notificationProviderRegistry.has('noop')
+      ? notificationProviderRegistry.resolve('noop', resolvedProviderConfig)
+      : defaultNotificationProviderRegistry.resolve('noop', resolvedProviderConfig);
+    notificationService = createRuntimeNotificationService({
+      provider: notificationProvider,
+      logger,
+      nowMs,
+      extraSecretsToRedact: configuredSecretsToRedact,
+    });
+  } else if (notificationsOptions?.notificationService) {
     notificationService = notificationsOptions.notificationService;
     notificationProvider = notificationService.provider;
   } else {
@@ -1178,8 +1191,9 @@ export function createNotificationsRuntime(
   }
 
   const shouldBridgeNotificationProvider =
-    notificationsOptions?.bridgeNotificationToReportDelivery ??
-    notificationProvider.channel === 'email';
+    notificationsEnabled &&
+    (notificationsOptions?.bridgeNotificationToReportDelivery ??
+      notificationProvider.channel === 'email');
   if (shouldBridgeNotificationProvider) {
     const hasConfiguredSecret = Boolean(
       resolvedProviderConfig.webhook?.secret ||

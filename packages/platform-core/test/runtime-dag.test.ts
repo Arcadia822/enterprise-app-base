@@ -274,6 +274,27 @@ describe('W2-T6: Acyclic Runtime DAG, Thin runtime.ts Facade & Declarative Enter
         dfs(node);
       }
     }
+
+    // Prevent indirect 2-hop cycles through sibling server/*.ts helper modules (P2-5)
+    const allowedRuntimeImporters = new Set(['create-platform-server.ts', 'runtime.ts']);
+    for (const entry of readdirSync(SERVER_DIR)) {
+      if (!entry.endsWith('.ts') || entry.endsWith('.d.ts') || allowedRuntimeImporters.has(entry)) {
+        continue;
+      }
+      const siblingPath = join(SERVER_DIR, entry);
+      if (!statSync(siblingPath).isFile()) {
+        continue;
+      }
+      const specs = extractRelativeImportSpecifiers(readFileSync(siblingPath, 'utf8'));
+      for (const spec of specs) {
+        const resolved = resolveImportTarget(siblingPath, spec);
+        if (resolved && knownSet.has(resolved)) {
+          assert.fail(
+            `Indirect cycle risk: server/${entry} must not import ${toRelServerPath(resolved)}`,
+          );
+        }
+      }
+    }
   });
 
   test('packages/platform-core/src/server/runtime.ts is a thin facade (< 500 lines, down from 4,682 lines)', () => {
@@ -657,6 +678,62 @@ describe('W2-T6: Acyclic Runtime DAG, Thin runtime.ts Facade & Declarative Enter
       assert.equal(sendResult.ok, true);
       assert.deepEqual(sentSubjects, ['Facade Provider Smoke Test']);
       await rt.close();
+
+      // Explicit features.notifications=false forces noop provider (P2-1) and custom storageRegistry overrides 'local' (P2-2)
+      const localOverrideStorage = new InMemoryObjectStorageAdapter();
+      const localStorageRegistry = createStorageProviderRegistry({ includeBuiltins: true });
+      localStorageRegistry.register('local', () => localOverrideStorage);
+
+      const rtNotifDisabled = createPlatformServerRuntime({
+        domainExtension: makeBiDomainExtension(),
+        lakeRoot,
+        controlPlane: { statePath: null },
+        appConfig: {
+          features: { notifications: false },
+          providers: { notifications: 'custom-notif' },
+        },
+        providers: {
+          storage: localStorageRegistry,
+          notifications: notifRegistry,
+        },
+      });
+      assert.equal(rtNotifDisabled.notificationProvider.id, 'noop');
+      assert.equal(rtNotifDisabled.objectStorage, localOverrideStorage);
+      await rtNotifDisabled.close();
+
+      // Empty allowedOrigins with feishu.redirectUri restricts callback origin strictly to trustedRedirectOrigins (P2-3)
+      const rtCallbackGuard = createPlatformServerRuntime({
+        domainExtension: makeBiDomainExtension(),
+        lakeRoot,
+        controlPlane: { statePath: null },
+        auth: {
+          config: resolveAuthConfigFromEnv({
+            AUTH_PROVIDER: 'feishu',
+            FEISHU_APP_ID: 'cli_cb_guard',
+            FEISHU_APP_SECRET: 'sec_cb_guard',
+            FEISHU_REDIRECT_URI: 'https://trusted.example.com/api/auth/feishu/callback',
+            AUTH_SESSION_SECRET: TEST_SECRET,
+            AUTH_ALLOWED_ORIGINS: '',
+            COOKIE_SECURE: 'true',
+          }),
+        },
+      });
+      const fakeReq = { headers: {} } as unknown as import('node:http').IncomingMessage;
+      assert.equal(
+        rtCallbackGuard.resolveFrontendOriginFromCallback(
+          fakeReq,
+          'https://trusted.example.com/api/auth/feishu/callback',
+        ),
+        'https://trusted.example.com',
+      );
+      assert.equal(
+        rtCallbackGuard.resolveFrontendOriginFromCallback(
+          fakeReq,
+          'https://attacker.evil.tld/api/auth/feishu/callback',
+        ),
+        '',
+      );
+      await rtCallbackGuard.close();
     } finally {
       rmSync(lakeRoot, { recursive: true, force: true });
     }

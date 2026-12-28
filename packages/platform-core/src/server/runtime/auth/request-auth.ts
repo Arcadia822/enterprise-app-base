@@ -738,6 +738,16 @@ export function createRequestAuthRuntime(ctx: CreateRequestAuthContext): Request
     return false;
   }
 
+  function sendSessionRevokedWithCookieClear(
+    res: ServerResponse,
+    message: string,
+    statusCode: 401 | 403 = 403,
+  ): void {
+    sendError(res, statusCode, 'SESSION_REVOKED', message, 'PURGE_LOCAL_CACHE', {
+      'set-cookie': [buildClearSessionCookie(), buildClearOauthTxCookie()],
+    });
+  }
+
   async function requireAuth(
     req: IncomingMessage,
     res: ServerResponse,
@@ -745,9 +755,11 @@ export function createRequestAuthRuntime(ctx: CreateRequestAuthContext): Request
     const { auth, epochState } = await authenticateWithControlPlane(req);
     if (!auth.ok) {
       if (auth.code === 'SESSION_REVOKED') {
-        sendError(res, auth.statusCode, auth.code, auth.message, auth.action, {
-          'set-cookie': [buildClearSessionCookie(), buildClearOauthTxCookie()],
-        });
+        sendSessionRevokedWithCookieClear(
+          res,
+          auth.message,
+          auth.statusCode === 401 ? 401 : 403,
+        );
         return null;
       }
       sendAuthFailure(res, auth);
@@ -833,13 +845,7 @@ export function createRequestAuthRuntime(ctx: CreateRequestAuthContext): Request
           roles: authed.session.user.roles,
         },
       });
-      sendError(
-        res,
-        403,
-        'SESSION_REVOKED',
-        'User account is inactive in organization directory',
-        'PURGE_LOCAL_CACHE',
-      );
+      sendSessionRevokedWithCookieClear(res, 'User account is inactive in organization directory');
       return null;
     }
     const resolvedAdmin = await permissions.resolveIdentityWithRbacAdmin(
@@ -875,9 +881,11 @@ export function createRequestAuthRuntime(ctx: CreateRequestAuthContext): Request
     const { auth, epochState } = await authenticateWithControlPlane(req);
     if (!auth.ok) {
       if (auth.code === 'SESSION_REVOKED') {
-        sendError(res, auth.statusCode, auth.code, auth.message, auth.action, {
-          'set-cookie': [buildClearSessionCookie(), buildClearOauthTxCookie()],
-        });
+        sendSessionRevokedWithCookieClear(
+          res,
+          auth.message,
+          auth.statusCode === 401 ? 401 : 403,
+        );
         return null;
       }
       sendAuthFailure(res, auth);
@@ -888,7 +896,7 @@ export function createRequestAuthRuntime(ctx: CreateRequestAuthContext): Request
     }
     const effectiveIdentity = orgSyncService.resolveEffectiveIdentity(auth.session.user);
     if (!effectiveIdentity.allowed) {
-      sendError(res, 403, 'FORBIDDEN', 'User account is inactive in organization directory');
+      sendSessionRevokedWithCookieClear(res, 'User account is inactive in organization directory');
       return null;
     }
     const resolvedAdmin = await permissions.resolveIdentityWithRbacAdmin(
@@ -915,7 +923,7 @@ export function createRequestAuthRuntime(ctx: CreateRequestAuthContext): Request
         policyRevision: epochState.policyRevision,
       });
       if (!built.allowed) {
-        sendError(res, 403, 'FORBIDDEN', 'User account is inactive in organization directory');
+        sendSessionRevokedWithCookieClear(res, 'User account is inactive in organization directory');
         return null;
       }
       principal = built.principal;

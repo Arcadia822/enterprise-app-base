@@ -92,28 +92,27 @@ export function createPlatformServerRuntime(options: PlatformServerOptions) {
   if (!resolvedObjectStorage) {
     const storageRegistry = options.providers?.storage;
     const storageFromAppConfig = resolvedAppConfig.sources.providers.storage.source !== 'default';
-    if (storageRegistry && storageFromAppConfig) {
-      resolvedObjectStorage = storageRegistry.resolve(appConfig.providers.storage, {
-        env: options.env,
+    const targetStorageDriver = storageFromAppConfig
+      ? appConfig.providers.storage
+      : effectiveAuthConfig.objectStorage.driver;
+    const matchingRuntimeConfig =
+      effectiveAuthConfig.objectStorage.driver === targetStorageDriver
+        ? effectiveAuthConfig.objectStorage
+        : undefined;
+    if (storageRegistry) {
+      resolvedObjectStorage = storageRegistry.resolve(targetStorageDriver, {
+        ...(matchingRuntimeConfig !== undefined ? { runtimeConfig: matchingRuntimeConfig } : {}),
+        ...(options.env !== undefined ? { env: options.env } : {}),
         deps: { lakeRoot },
       });
     } else if (
-      storageRegistry &&
-      (effectiveAuthConfig.objectStorage.driver !== 'local' ||
-        effectiveAuthConfig.objectStorage.prefix.length > 0)
-    ) {
-      resolvedObjectStorage = storageRegistry.resolve(effectiveAuthConfig.objectStorage.driver, {
-        runtimeConfig: effectiveAuthConfig.objectStorage,
-        deps: { lakeRoot },
-      });
-    } else if (
-      !storageRegistry &&
       storageFromAppConfig &&
       appConfig.providers.storage !== 'local' &&
       effectiveAuthConfig.objectStorage.driver === 'local'
     ) {
       resolvedObjectStorage = defaultStorageProviderRegistry.resolve(appConfig.providers.storage, {
-        env: options.env,
+        ...(matchingRuntimeConfig !== undefined ? { runtimeConfig: matchingRuntimeConfig } : {}),
+        ...(options.env !== undefined ? { env: options.env } : {}),
         deps: { lakeRoot },
       });
     }
@@ -242,6 +241,11 @@ export function createPlatformServerRuntime(options: PlatformServerOptions) {
         }
       : undefined;
 
+  const notificationsEnabled =
+    resolvedAppConfig.sources.features.notifications.source === 'default'
+      ? true
+      : appConfig.features.notifications;
+
   const notifications = createNotificationsRuntime({
     domainExtension: domainSpi,
     authConfig: effectiveAuthConfig,
@@ -249,6 +253,7 @@ export function createPlatformServerRuntime(options: PlatformServerOptions) {
     notificationsOptions,
     aiEnabled,
     reportsEnabled: appConfig.features.reports,
+    notificationsEnabled,
     slicePruner: options.slicePruner,
     nowMs: observability.nowMs,
     hasExplicitNowMs: options.auth?.nowMs !== undefined,
