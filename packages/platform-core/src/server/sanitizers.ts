@@ -137,6 +137,17 @@ export function stripArtifactExtension(artifactPath: string): string {
   return artifactPath.replace(/\.(parquet|json)$/i, '');
 }
 
+const MONTHLY_PARTITION_PATH_RE = /^partitions\/(.+)\/month=(\d{4}-\d{2}|__null__)\.parquet$/;
+
+/**
+ * Extracts the parent artifact stem from a monthly partition path
+ * (`partitions/<stem>/month=<YYYY-MM|__null__>.parquet`), or `null` for non-partition paths.
+ */
+export function resolvePartitionParentStem(artifactPath: string): string | null {
+  const match = MONTHLY_PARTITION_PATH_RE.exec(artifactPath);
+  return match ? match[1]! : null;
+}
+
 export function isLayer2SliceDescriptor(
   desc: NonNullable<ApiDomainExtension['slices']>[number],
 ): boolean {

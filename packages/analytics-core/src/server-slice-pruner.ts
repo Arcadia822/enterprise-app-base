@@ -23,11 +23,17 @@ export interface PruneParquetBufferResult {
   readonly rowCount: number;
 }
 
+export interface QueryParquetOrderBySpec {
+  readonly column: string;
+  readonly direction?: 'ASC' | 'DESC';
+}
+
 export interface QueryParquetRowsInput {
   readonly bytes: Uint8Array;
   readonly compiledWhere: CompiledDuckDbWhere;
   readonly limit: number;
   readonly offset: number;
+  readonly orderBy?: readonly QueryParquetOrderBySpec[];
   readonly optionalColumns?: readonly string[];
   readonly allowedColumns?: readonly string[];
   readonly excludedColumns?: readonly string[];
@@ -981,10 +987,37 @@ export function createDuckDbNodeSlicePruner(
           );
           const totalCount = readSingleNumericCount(countTable);
 
-          const orderBySql =
+          let orderBySql =
             projectedCols.has('biz_date') && projectedCols.has('source_id')
               ? 'ORDER BY biz_date DESC NULLS LAST, source_id ASC NULLS LAST'
               : 'ORDER BY ALL';
+          if (input.orderBy && input.orderBy.length > 0) {
+            const safeOrderTerms: string[] = [];
+            for (const entry of input.orderBy) {
+              if (
+                typeof entry.column !== 'string' ||
+                !SQL_IDENTIFIER_PATTERN.test(entry.column) ||
+                !projectedCols.has(entry.column)
+              ) {
+                throw new AnalyticsEngineError(
+                  'INVALID_QUERY',
+                  `Unsafe or unavailable ORDER BY column "${String(entry.column)}"`,
+                );
+              }
+              const dir =
+                entry.direction === undefined ? 'ASC' : String(entry.direction).toUpperCase();
+              if (dir !== 'ASC' && dir !== 'DESC') {
+                throw new AnalyticsEngineError(
+                  'INVALID_QUERY',
+                  `Invalid ORDER BY direction "${String(entry.direction)}"`,
+                );
+              }
+              safeOrderTerms.push(`"${entry.column}" ${dir} NULLS LAST`);
+            }
+            if (safeOrderTerms.length > 0) {
+              orderBySql = `ORDER BY ${safeOrderTerms.join(', ')}`;
+            }
+          }
           const rowsTable = conn.query(
             `SELECT * FROM ${tempTableName} ${orderBySql} LIMIT ${limit} OFFSET ${offset}`,
           );

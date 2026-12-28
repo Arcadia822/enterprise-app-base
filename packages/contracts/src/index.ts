@@ -13,4 +13,5 @@ export * from './mcp.ts';
 export * from './permissions.ts';
 export * from './plugin.ts';
 export * from './reports.ts';
+export * from './table-policy.ts';
 export * from './spi-validator.ts';

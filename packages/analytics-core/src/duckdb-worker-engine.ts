@@ -452,6 +452,50 @@ export class DuckDbWorkerEngine {
     });
   }
 
+  async registerParquetPartitionedView(
+    viewName: string,
+    partitions: readonly { readonly fileName: string; readonly bytes: Uint8Array }[],
+  ): Promise<void> {
+    const safeName = validateIdentifier(viewName, 'viewName');
+    if (partitions.length === 0) {
+      throw new AnalyticsEngineError(
+        'INVALID_QUERY',
+        `registerParquetPartitionedView("${safeName}") requires at least one partition`,
+      );
+    }
+    const safeFiles = partitions.map((part) => {
+      if (!/^[a-zA-Z0-9._-]+\.parquet$/.test(part.fileName)) {
+        throw new AnalyticsEngineError(
+          'INVALID_QUERY',
+          `Unsafe partition fileName "${String(part.fileName)}"`,
+        );
+      }
+      const copy = new Uint8Array(part.bytes.byteLength);
+      copy.set(part.bytes);
+      return { fileName: part.fileName, bytes: copy };
+    });
+
+    await this.enqueue(async (db, conn) => {
+      for (const file of safeFiles) {
+        await db.registerFileBuffer(file.fileName, file.bytes);
+      }
+      const fileListSql =
+        safeFiles.length === 1
+          ? `'${safeFiles[0]!.fileName}'`
+          : `[${safeFiles.map((f) => `'${f.fileName}'`).join(', ')}]`;
+      await conn.query(
+        `CREATE OR REPLACE VIEW "${safeName}" AS SELECT * FROM read_parquet(${fileListSql}, union_by_name=true)`,
+      );
+      const describeTable = await conn.query(`DESCRIBE SELECT * FROM "${safeName}"`);
+      const { rows } = extractRows<{ readonly column_name?: unknown }>(describeTable);
+      const cols = rows
+        .map((r) => (typeof r.column_name === 'string' ? r.column_name : null))
+        .filter((c): c is string => c !== null);
+      this.registeredViews.add(safeName);
+      this.viewColumnsCache.set(safeName, cols);
+    });
+  }
+
   async getViewColumns(viewName: string): Promise<readonly string[]> {
     const safeName = validateIdentifier(viewName, 'viewName');
     if (this.terminated) {

@@ -227,6 +227,11 @@ export interface AuthPermissionsResponse {
   readonly slices: readonly SliceAuthzSummary[];
 }
 
+export interface DrilldownOrderBySpec {
+  readonly column: string;
+  readonly direction?: 'ASC' | 'DESC';
+}
+
 export interface DrilldownRequest {
   readonly targetKind?: string;
   readonly isPublicDashboard?: boolean;
@@ -235,6 +240,12 @@ export interface DrilldownRequest {
   readonly sliceName?: string;
   readonly limit?: number;
   readonly offset?: number;
+  readonly page?: number;
+  readonly pageSize?: number;
+  readonly dateColumn?: string;
+  readonly startDate?: string;
+  readonly endDate?: string;
+  readonly orderBy?: readonly DrilldownOrderBySpec[];
   readonly includeRows?: boolean;
 }
 
@@ -249,6 +260,10 @@ export interface DrilldownResponse {
   readonly permHash?: string;
   readonly rows: readonly unknown[];
   readonly totalCount?: number;
+  readonly total?: number;
+  readonly page?: number;
+  readonly pageSize?: number;
+  readonly source?: 'server_drilldown';
   readonly truncated?: boolean;
   readonly scopeMode?: DetailDrilldownScope;
   readonly reason?: 'policy_denied' | 'public_drilldown_blocked';

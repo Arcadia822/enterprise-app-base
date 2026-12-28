@@ -1,4 +1,5 @@
 export * from './lib/privacy-obfuscation.ts';
+export * from './lib/table-date-range-policy.ts';
 export * from './lib/table-schema.ts';
 export * from './lib/filter-evaluator.ts';
 export * from './lib/timezone.ts';

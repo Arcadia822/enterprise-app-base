@@ -1,6 +1,7 @@
 import type { BitableDataSourceMode } from './bitable.ts';
 import type { UiPermissionsSummary } from './cerbos.ts';
 import type { ObjectStorageDriver } from './control-plane.ts';
+import type { SliceRole, TableDateRangePolicy, TableKind } from './table-policy.ts';
 
 export interface SliceManifestItem {
   readonly name: string;
@@ -14,6 +15,35 @@ export interface SliceManifestItem {
   readonly expiresAt?: string;
   readonly warmupTier?: 1 | 2 | 3;
   readonly edgeCacheable?: boolean;
+  /** Optional declarative table kind ('entity' | 'event' | 'record'). */
+  readonly tableKind?: TableKind;
+  /** Optional date range & local/server window policy for event/record tables. */
+  readonly dateRangePolicy?: TableDateRangePolicy;
+  /** Optional semantic role enabling canonical vs legacy alias deduplication. */
+  readonly sliceRole?: SliceRole;
+  /** When true, marks a legacy alias superseded by `canonicalSliceName` (skipped in canonical-only loads). */
+  readonly deprecatedLegacy?: boolean;
+  /** Canonical slice name superseding this legacy alias slice. */
+  readonly canonicalSliceName?: string;
+  /** When true, this slice is loaded on demand rather than eagerly in background Wave 2. */
+  readonly lazyLoad?: boolean;
+}
+
+export interface SlicePartitionManifestItem {
+  readonly sliceName: string;
+  readonly artifact: string;
+  readonly month: string;
+  readonly path: string;
+  readonly rowCount: number;
+  readonly byteSize: number;
+  readonly sha256: string;
+  readonly url?: string;
+}
+
+export interface DatasetManifestPartitions {
+  readonly schemaVersion: 1;
+  readonly partitionBy: 'month' | 'day';
+  readonly items: readonly SlicePartitionManifestItem[];
 }
 
 export interface TaxonomyManifestRef {
@@ -106,4 +136,5 @@ export interface DatasetManifestResponse {
   readonly sourceMode?: BitableDataSourceMode;
   readonly taxonomyUrl?: string;
   readonly taxonomySha256?: string;
+  readonly partitions?: DatasetManifestPartitions;
 }

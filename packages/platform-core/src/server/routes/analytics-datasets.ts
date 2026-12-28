@@ -15,15 +15,18 @@ import {
   ApiDomainExtension,
   AuthUserIdentity,
   CerbosPrincipal,
+  DatasetManifestPartitions,
   DatasetManifestResponse,
   DatasetTaxonomyManifest,
   DetailDrilldownScope,
+  DrilldownOrderBySpec,
   DrilldownResponse,
   EffectiveDataSourcePermission,
   EffectivePermissionsResponse,
   ErrorCode,
   type DataSourcePolicySet,
   SliceManifestItem,
+  SlicePartitionManifestItem,
 } from '@local-bi/contracts';
 
 import {
@@ -101,10 +104,220 @@ import {
   isLayer2SliceDescriptor,
   parseJsonSliceRows,
   resolveManifestSliceArtifact,
+  resolvePartitionParentStem,
   SlicePrunerUnavailableError,
   stripArtifactExtension,
 } from '../sanitizers.ts';
 import type { PlatformRouteRequest } from './types.ts';
+
+const SAFE_DRILLDOWN_IDENT_RE = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
+const STRICT_ISO_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+
+interface ParsedDrilldownDateRange {
+  readonly column: string;
+  readonly startDate?: string;
+  readonly endDate?: string;
+}
+
+function parseStrictIsoDate(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  const match = STRICT_ISO_DATE_RE.exec(trimmed);
+  if (!match) return null;
+  const y = Number(match[1]);
+  const m = Number(match[2]);
+  const d = Number(match[3]);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== m - 1 || dt.getUTCDate() !== d) {
+    return null;
+  }
+  return trimmed;
+}
+
+function parseDrilldownDateRangeFilter(
+  body: Record<string, unknown>,
+  defaultDateColumn?: string,
+): ParsedDrilldownDateRange | null {
+  const hasStart = body.startDate !== undefined && body.startDate !== null && body.startDate !== '';
+  const hasEnd = body.endDate !== undefined && body.endDate !== null && body.endDate !== '';
+  if (!hasStart && !hasEnd) {
+    return null;
+  }
+  const rawCol =
+    typeof body.dateColumn === 'string' && body.dateColumn.trim().length > 0
+      ? body.dateColumn.trim()
+      : defaultDateColumn?.trim() || 'biz_date';
+  if (!SAFE_DRILLDOWN_IDENT_RE.test(rawCol)) {
+    throw new InvalidDrilldownFilterError(`Invalid drilldown dateColumn "${String(body.dateColumn)}"`);
+  }
+  const startDate = hasStart ? parseStrictIsoDate(body.startDate) : undefined;
+  if (hasStart && !startDate) {
+    throw new InvalidDrilldownFilterError(`Invalid drilldown startDate "${String(body.startDate)}"`);
+  }
+  const endDate = hasEnd ? parseStrictIsoDate(body.endDate) : undefined;
+  if (hasEnd && !endDate) {
+    throw new InvalidDrilldownFilterError(`Invalid drilldown endDate "${String(body.endDate)}"`);
+  }
+  if (startDate && endDate && startDate > endDate) {
+    throw new InvalidDrilldownFilterError(
+      `Invalid drilldown date range: startDate "${startDate}" exceeds endDate "${endDate}"`,
+    );
+  }
+  return {
+    column: rawCol,
+    ...(startDate ? { startDate } : {}),
+    ...(endDate ? { endDate } : {}),
+  };
+}
+
+function parseDrilldownOrderBySpecs(
+  body: Record<string, unknown>,
+): readonly DrilldownOrderBySpec[] | undefined {
+  if (body.orderBy === undefined) {
+    return undefined;
+  }
+  if (!Array.isArray(body.orderBy) || body.orderBy.length > 8) {
+    throw new InvalidDrilldownFilterError('Invalid drilldown orderBy');
+  }
+  const parsed: DrilldownOrderBySpec[] = [];
+  for (const item of body.orderBy) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      throw new InvalidDrilldownFilterError('Invalid drilldown orderBy item');
+    }
+    const rec = item as Record<string, unknown>;
+    if (typeof rec.column !== 'string' || !SAFE_DRILLDOWN_IDENT_RE.test(rec.column)) {
+      throw new InvalidDrilldownFilterError(
+        `Invalid drilldown orderBy column "${String(rec.column)}"`,
+      );
+    }
+    const rawDir = rec.direction === undefined ? 'ASC' : String(rec.direction).toUpperCase();
+    if (rawDir !== 'ASC' && rawDir !== 'DESC') {
+      throw new InvalidDrilldownFilterError(
+        `Invalid drilldown orderBy direction "${String(rec.direction)}"`,
+      );
+    }
+    parsed.push({ column: rec.column, direction: rawDir });
+  }
+  return parsed.length > 0 ? parsed : undefined;
+}
+
+function isColumnAllowedByPermissions(
+  column: string,
+  colPerms: {
+    readonly allowedColumns?: readonly string[] | null;
+    readonly excludedColumns?: readonly string[] | null;
+  },
+): boolean {
+  const lower = column.toLowerCase();
+  if (
+    colPerms.excludedColumns &&
+    colPerms.excludedColumns.some((c) => c.toLowerCase() === lower)
+  ) {
+    return false;
+  }
+  if (
+    colPerms.allowedColumns &&
+    !colPerms.allowedColumns.some((c) => c.toLowerCase() === lower)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function buildDrilldownDateRangeWhere(filter: ParsedDrilldownDateRange): CompiledDuckDbWhere {
+  const colExpr = `SUBSTR(CAST("${filter.column}" AS VARCHAR), 1, 10)`;
+  const clauses: string[] = [];
+  const params: unknown[] = [];
+  if (filter.startDate) {
+    params.push(filter.startDate);
+    clauses.push(`${colExpr} >= $${params.length}`);
+  }
+  if (filter.endDate) {
+    params.push(filter.endDate);
+    clauses.push(`${colExpr} <= $${params.length}`);
+  }
+  return {
+    allowed: true,
+    sql: clauses.join(' AND '),
+    params,
+  };
+}
+
+function filterJsonRowsByDateRange(
+  rows: readonly Record<string, unknown>[],
+  filter: ParsedDrilldownDateRange,
+): Record<string, unknown>[] {
+  return rows.filter((row) => {
+    const raw = row[filter.column];
+    const iso =
+      typeof raw === 'string'
+        ? raw.trim().slice(0, 10)
+        : raw instanceof Date
+          ? raw.toISOString().slice(0, 10)
+          : '';
+    if (!iso || !STRICT_ISO_DATE_RE.test(iso)) {
+      return false;
+    }
+    if (filter.startDate && iso < filter.startDate) return false;
+    if (filter.endDate && iso > filter.endDate) return false;
+    return true;
+  });
+}
+
+function sortJsonRowsByOrderBy(
+  rows: readonly Record<string, unknown>[],
+  orderBy: readonly DrilldownOrderBySpec[],
+): Record<string, unknown>[] {
+  return [...rows].sort((a, b) => {
+    for (const term of orderBy) {
+      const av = a[term.column];
+      const bv = b[term.column];
+      const aEmpty = av === null || av === undefined || av === '';
+      const bEmpty = bv === null || bv === undefined || bv === '';
+      if (aEmpty && bEmpty) continue;
+      if (aEmpty) return 1;
+      if (bEmpty) return -1;
+      let cmp = 0;
+      if (typeof av === 'number' && typeof bv === 'number') {
+        cmp = av - bv;
+      } else {
+        cmp = String(av).localeCompare(String(bv));
+      }
+      if (cmp !== 0) {
+        return term.direction === 'DESC' ? -cmp : cmp;
+      }
+    }
+    return 0;
+  });
+}
+
+function buildManifestSliceMetadata(
+  desc: NonNullable<ApiDomainExtension['slices']>[number],
+  lakeArtifact?: LakeArtifactEntry,
+): Pick<
+  SliceManifestItem,
+  | 'tableKind'
+  | 'dateRangePolicy'
+  | 'sliceRole'
+  | 'deprecatedLegacy'
+  | 'canonicalSliceName'
+  | 'lazyLoad'
+> {
+  const tableKind = desc.tableKind ?? lakeArtifact?.tableKind;
+  const dateRangePolicy = desc.dateRangePolicy ?? lakeArtifact?.dateRangePolicy;
+  const sliceRole = desc.sliceRole ?? lakeArtifact?.sliceRole;
+  const deprecatedLegacy = desc.deprecatedLegacy ?? lakeArtifact?.deprecatedLegacy;
+  const canonicalSliceName = desc.canonicalSliceName ?? lakeArtifact?.canonicalSliceName;
+  const lazyLoad = desc.lazyLoad;
+  return {
+    ...(tableKind !== undefined ? { tableKind } : {}),
+    ...(dateRangePolicy !== undefined ? { dateRangePolicy } : {}),
+    ...(sliceRole !== undefined ? { sliceRole } : {}),
+    ...(deprecatedLegacy !== undefined ? { deprecatedLegacy } : {}),
+    ...(canonicalSliceName !== undefined ? { canonicalSliceName } : {}),
+    ...(lazyLoad !== undefined ? { lazyLoad } : {}),
+  };
+}
 
 export async function handleAnalyticsDatasetRoutes(input: PlatformRouteRequest): Promise<boolean> {
   const { rt, req, res, method, path, parsedUrl, rawUrl } = input;
@@ -205,6 +418,8 @@ export async function handleAnalyticsDatasetRoutes(input: PlatformRouteRequest):
         }
         requestedFormat = normalizedFormat;
       }
+      const rawCanonicalOnly = parsedUrl.searchParams.get('canonicalOnly')?.trim().toLowerCase();
+      const canonicalOnly = rawCanonicalOnly === '1' || rawCanonicalOnly === 'true';
 
       const pointer = await readActivePointer();
       const manifest = await pointerAdapter.readActiveManifestAsync(domainExtension.domainId);
@@ -260,8 +475,16 @@ export async function handleAnalyticsDatasetRoutes(input: PlatformRouteRequest):
             built.principal.attr.custom?.isGuest !== true;
           const authzBySlice = new Map(authzResult.slices.map((item) => [item.name, item]));
           const slices: SliceManifestItem[] = [];
+          const unconditionalSliceStemToName = new Map<string, string>();
           const cacheExpiresAtMs = nowMs() + edgeSignatureTtlSeconds * 1000;
           for (const desc of domainSlices) {
+            const lakeArtifactPreview = findLakeArtifact(desc);
+            if (
+              canonicalOnly &&
+              (desc.deprecatedLegacy === true || lakeArtifactPreview?.deprecatedLegacy === true)
+            ) {
+              continue;
+            }
             const sliceAuthz = authzBySlice.get(desc.name);
             if (
               !sliceAuthz ||
@@ -353,6 +576,7 @@ export async function handleAnalyticsDatasetRoutes(input: PlatformRouteRequest):
               ) ||
               catalogHookDenied;
 
+            let sliceIsConditional = false;
             if (
               sliceAuthz.layer === 'layer2_row' ||
               hasActiveExpr ||
@@ -419,6 +643,7 @@ export async function handleAnalyticsDatasetRoutes(input: PlatformRouteRequest):
                 hasHookFilter ||
                 sqlTrimmed !== '1 = 1' ||
                 effectiveWhere.params.length > 0;
+              sliceIsConditional = isConditional;
               const dsExprHash = computeSlicePolicyHash({
                 dsPerms,
                 hasActiveExpr,
@@ -572,6 +797,12 @@ export async function handleAnalyticsDatasetRoutes(input: PlatformRouteRequest):
               nowSec: currentSec,
               pathStyle: dcdnConfig.edgeSlicePathStyle,
             });
+            if (!sliceIsConditional) {
+              unconditionalSliceStemToName.set(
+                stripArtifactExtension(resolved.artifactPath),
+                desc.name,
+              );
+            }
             slices.push({
               name: desc.name,
               wave: desc.wave,
@@ -584,7 +815,49 @@ export async function handleAnalyticsDatasetRoutes(input: PlatformRouteRequest):
               expiresAt: signed.expiresAt,
               ...(desc.warmupTier !== undefined ? { warmupTier: desc.warmupTier } : {}),
               ...(desc.edgeCacheable !== undefined ? { edgeCacheable: desc.edgeCacheable } : {}),
+              ...buildManifestSliceMetadata(desc, lakeArtifact),
             });
+          }
+
+          let signedPartitions: DatasetManifestPartitions | undefined;
+          if (manifest?.partitions?.items && manifest.partitions.items.length > 0) {
+            const partitionItems: SlicePartitionManifestItem[] = [];
+            for (const part of manifest.partitions.items) {
+              const partStem = stripArtifactExtension(part.artifact);
+              const sliceName = unconditionalSliceStemToName.get(partStem);
+              if (!sliceName) {
+                continue;
+              }
+              const signedPart = signEdgeSliceUrl({
+                domainId: domainExtension.domainId,
+                dataVersion,
+                artifactPath: part.path,
+                securityEpoch: authed.session.securityEpoch,
+                permHash: manifestPermHash,
+                policyRevision: manifestPolicyRevision,
+                ttlSeconds: edgeSignatureTtlSeconds,
+                signingKey: edgeSigningKey,
+                nowSec: currentSec,
+                pathStyle: dcdnConfig.edgeSlicePathStyle,
+              });
+              partitionItems.push({
+                sliceName,
+                artifact: part.artifact,
+                month: part.month,
+                path: part.path,
+                rowCount: part.rowCount,
+                byteSize: part.byteSize,
+                sha256: part.sha256,
+                url: signedPart.url,
+              });
+            }
+            if (partitionItems.length > 0) {
+              signedPartitions = {
+                schemaVersion: 1,
+                partitionBy: manifest.partitions.partitionBy,
+                items: partitionItems,
+              };
+            }
           }
 
           await auditLogger.logEvent({
@@ -622,6 +895,7 @@ export async function handleAnalyticsDatasetRoutes(input: PlatformRouteRequest):
                   taxonomySha256: manifest.taxonomyManifest.sha256,
                 }
               : {}),
+            ...(signedPartitions ? { partitions: signedPartitions } : {}),
           };
           const sigWindow = Math.floor(
             currentSec / Math.max(1, Math.floor(edgeSignatureTtlSeconds / 2)),
@@ -640,6 +914,7 @@ export async function handleAnalyticsDatasetRoutes(input: PlatformRouteRequest):
               isSynthetic: response.isSynthetic ?? null,
               sourceMode: response.sourceMode ?? null,
               requestedFormat: requestedFormat ?? '',
+              canonicalOnly,
               storageBackend: response.storageBackend,
               taxonomySha256: response.taxonomySha256 ?? '',
               sigWindow,
@@ -651,7 +926,10 @@ export async function handleAnalyticsDatasetRoutes(input: PlatformRouteRequest):
                 s.byteSize,
                 s.rowCount,
                 s.format,
+                s.deprecatedLegacy ?? false,
+                s.lazyLoad ?? false,
               ]),
+              partitions: signedPartitions?.items.map((p) => [p.sliceName, p.month, p.sha256]) ?? [],
             }),
           );
           sendJsonWithEtag(req, res, 200, response, manifestEtag);
@@ -673,37 +951,85 @@ export async function handleAnalyticsDatasetRoutes(input: PlatformRouteRequest):
         }
       }
 
-      const slices: SliceManifestItem[] = domainSlices.map((desc) => {
-        const resolved = resolveManifestSliceArtifact(
-          desc,
-          findLakeArtifact(desc),
-          requestedFormat,
-        );
-        const signed = signEdgeSliceUrl({
-          domainId: domainExtension.domainId,
-          dataVersion,
-          artifactPath: resolved.artifactPath,
-          securityEpoch: authed.session.securityEpoch,
-          permHash: manifestPermHash,
-          policyRevision: manifestPolicyRevision,
-          ttlSeconds: edgeSignatureTtlSeconds,
-          signingKey: edgeSigningKey,
-          nowSec: currentSec,
-          pathStyle: dcdnConfig.edgeSlicePathStyle,
+      const plainStemToSliceName = new Map<string, string>();
+      const slices: SliceManifestItem[] = domainSlices
+        .filter((desc) => {
+          if (!canonicalOnly) return true;
+          const art = findLakeArtifact(desc);
+          return desc.deprecatedLegacy !== true && art?.deprecatedLegacy !== true;
+        })
+        .map((desc) => {
+          const lakeArtifact = findLakeArtifact(desc);
+          const resolved = resolveManifestSliceArtifact(
+            desc,
+            lakeArtifact,
+            requestedFormat,
+          );
+          plainStemToSliceName.set(stripArtifactExtension(resolved.artifactPath), desc.name);
+          const signed = signEdgeSliceUrl({
+            domainId: domainExtension.domainId,
+            dataVersion,
+            artifactPath: resolved.artifactPath,
+            securityEpoch: authed.session.securityEpoch,
+            permHash: manifestPermHash,
+            policyRevision: manifestPolicyRevision,
+            ttlSeconds: edgeSignatureTtlSeconds,
+            signingKey: edgeSigningKey,
+            nowSec: currentSec,
+            pathStyle: dcdnConfig.edgeSlicePathStyle,
+          });
+          return {
+            name: desc.name,
+            wave: desc.wave,
+            rowCount: resolved.rowCount,
+            byteSize: resolved.byteSize,
+            sha256: resolved.sha256,
+            url: signed.url,
+            format: resolved.format,
+            expiresAt: signed.expiresAt,
+            ...(desc.warmupTier !== undefined ? { warmupTier: desc.warmupTier } : {}),
+            ...(desc.edgeCacheable !== undefined ? { edgeCacheable: desc.edgeCacheable } : {}),
+            ...buildManifestSliceMetadata(desc, lakeArtifact),
+          };
         });
-        return {
-          name: desc.name,
-          wave: desc.wave,
-          rowCount: resolved.rowCount,
-          byteSize: resolved.byteSize,
-          sha256: resolved.sha256,
-          url: signed.url,
-          format: resolved.format,
-          expiresAt: signed.expiresAt,
-          ...(desc.warmupTier !== undefined ? { warmupTier: desc.warmupTier } : {}),
-          ...(desc.edgeCacheable !== undefined ? { edgeCacheable: desc.edgeCacheable } : {}),
-        };
-      });
+
+      let plainPartitions: DatasetManifestPartitions | undefined;
+      if (manifest?.partitions?.items && manifest.partitions.items.length > 0) {
+        const items: SlicePartitionManifestItem[] = [];
+        for (const part of manifest.partitions.items) {
+          const sliceName = plainStemToSliceName.get(stripArtifactExtension(part.artifact));
+          if (!sliceName) continue;
+          const signedPart = signEdgeSliceUrl({
+            domainId: domainExtension.domainId,
+            dataVersion,
+            artifactPath: part.path,
+            securityEpoch: authed.session.securityEpoch,
+            permHash: manifestPermHash,
+            policyRevision: manifestPolicyRevision,
+            ttlSeconds: edgeSignatureTtlSeconds,
+            signingKey: edgeSigningKey,
+            nowSec: currentSec,
+            pathStyle: dcdnConfig.edgeSlicePathStyle,
+          });
+          items.push({
+            sliceName,
+            artifact: part.artifact,
+            month: part.month,
+            path: part.path,
+            rowCount: part.rowCount,
+            byteSize: part.byteSize,
+            sha256: part.sha256,
+            url: signedPart.url,
+          });
+        }
+        if (items.length > 0) {
+          plainPartitions = {
+            schemaVersion: 1,
+            partitionBy: manifest.partitions.partitionBy,
+            items,
+          };
+        }
+      }
 
       const resolvedIsSynthetic = manifest?.isSynthetic ?? pointer?.isSynthetic;
       const resolvedSourceMode = manifest?.sourceMode ?? pointer?.sourceMode;
@@ -724,6 +1050,7 @@ export async function handleAnalyticsDatasetRoutes(input: PlatformRouteRequest):
               taxonomySha256: manifest.taxonomyManifest.sha256,
             }
           : {}),
+        ...(plainPartitions ? { partitions: plainPartitions } : {}),
       };
       const sigWindow = Math.floor(
         currentSec / Math.max(1, Math.floor(edgeSignatureTtlSeconds / 2)),
@@ -740,6 +1067,7 @@ export async function handleAnalyticsDatasetRoutes(input: PlatformRouteRequest):
           isSynthetic: response.isSynthetic ?? null,
           sourceMode: response.sourceMode ?? null,
           requestedFormat: requestedFormat ?? '',
+          canonicalOnly,
           storageBackend: response.storageBackend,
           taxonomySha256: response.taxonomySha256 ?? '',
           sigWindow,
@@ -750,7 +1078,10 @@ export async function handleAnalyticsDatasetRoutes(input: PlatformRouteRequest):
             s.byteSize,
             s.rowCount,
             s.format,
+            s.deprecatedLegacy ?? false,
+            s.lazyLoad ?? false,
           ]),
+          partitions: plainPartitions?.items.map((p) => [p.sliceName, p.month, p.sha256]) ?? [],
         }),
       );
       sendJsonWithEtag(req, res, 200, response, manifestEtag);
@@ -924,6 +1255,30 @@ export async function handleAnalyticsDatasetRoutes(input: PlatformRouteRequest):
       const epochState = await syncControlPlaneEpoch();
       const effectiveEpoch = Math.max(epochState.globalEpoch, sessionStore.currentSecurityEpoch);
       const registeredArtifacts = buildStemPairedArtifacts(domainSlices);
+      if (rawUrl.includes('/partitions/')) {
+        try {
+          const activeManifestForPartitions = await pointerAdapter.readActiveManifestAsync(
+            domainExtension.domainId,
+          );
+          if (activeManifestForPartitions?.partitions?.items) {
+            const registeredStems = new Set(
+              domainSlices.map((s) => stripArtifactExtension(s.lakeArtifact)),
+            );
+            for (const part of activeManifestForPartitions.partitions.items) {
+              const parentStem = resolvePartitionParentStem(part.path);
+              if (parentStem && registeredStems.has(parentStem)) {
+                registeredArtifacts.add(part.path);
+              }
+            }
+          }
+        } catch (err) {
+          if (err instanceof ManifestIntegrityError) {
+            sendError(res, 503, 'MANIFEST_INTEGRITY_ERROR', err.message);
+            return;
+          }
+          throw err;
+        }
+      }
       const activePointer = dcdnConfig.enforceActiveVersion
         ? await readActivePointer()
         : null;
@@ -1278,7 +1633,8 @@ export async function handleAnalyticsDatasetRoutes(input: PlatformRouteRequest):
         return;
       }
 
-      const targetStem = stripArtifactExtension(artifactRelPath);
+      const targetStem =
+        resolvePartitionParentStem(artifactRelPath) ?? stripArtifactExtension(artifactRelPath);
       const matchingDescriptors = domainSlices.filter(
         (s) =>
           s.lakeArtifact === artifactRelPath || stripArtifactExtension(s.lakeArtifact) === targetStem,
@@ -2278,7 +2634,13 @@ export async function handleAnalyticsDatasetRoutes(input: PlatformRouteRequest):
 
         const hardLimit = sliceDesc?.maxRowsHardLimit ?? 200;
         let limit = Math.min(200, hardLimit);
-        if (body.limit !== undefined) {
+        if (body.pageSize !== undefined) {
+          if (typeof body.pageSize !== 'number' || !Number.isFinite(body.pageSize) || body.pageSize < 1) {
+            sendError(res, 400, 'INVALID_DRILLDOWN_FILTER', 'Invalid drilldown pageSize');
+            return;
+          }
+          limit = Math.min(Math.max(1, Math.floor(body.pageSize)), hardLimit);
+        } else if (body.limit !== undefined) {
           if (typeof body.limit !== 'number' || !Number.isFinite(body.limit)) {
             sendError(res, 400, 'INVALID_DRILLDOWN_FILTER', 'Invalid drilldown limit');
             return;
@@ -2287,12 +2649,44 @@ export async function handleAnalyticsDatasetRoutes(input: PlatformRouteRequest):
         }
 
         let offset = 0;
+        let effectivePage = 1;
         if (body.offset !== undefined) {
           if (typeof body.offset !== 'number' || !Number.isFinite(body.offset) || body.offset < 0) {
             sendError(res, 400, 'INVALID_DRILLDOWN_FILTER', 'Invalid drilldown offset');
             return;
           }
           offset = Math.floor(body.offset);
+          effectivePage = Math.floor(offset / limit) + 1;
+        } else if (body.page !== undefined) {
+          if (
+            typeof body.page !== 'number' ||
+            !Number.isFinite(body.page) ||
+            !Number.isInteger(body.page) ||
+            body.page < 1
+          ) {
+            sendError(res, 400, 'INVALID_DRILLDOWN_FILTER', 'Invalid drilldown page');
+            return;
+          }
+          effectivePage = body.page;
+          offset = (effectivePage - 1) * limit;
+        }
+
+        let drilldownDateFilter: ParsedDrilldownDateRange | null = null;
+        let drilldownOrderBy: readonly DrilldownOrderBySpec[] | undefined;
+        try {
+          drilldownDateFilter = parseDrilldownDateRangeFilter(
+            body,
+            sliceDesc?.dateRangePolicy?.dateColumn,
+          );
+          drilldownOrderBy = parseDrilldownOrderBySpecs(body);
+        } catch (err) {
+          sendError(
+            res,
+            400,
+            'INVALID_DRILLDOWN_FILTER',
+            err instanceof Error ? err.message : 'Invalid drilldown filter',
+          );
+          return;
         }
 
         const includeRows = body.includeRows !== false;
@@ -2860,19 +3254,37 @@ export async function handleAnalyticsDatasetRoutes(input: PlatformRouteRequest):
                   continue;
                 }
 
+                if (drilldownDateFilter && !isColumnAllowedByPermissions(drilldownDateFilter.column, candidateColPerms)) {
+                  throw new InvalidDrilldownFilterError(
+                    `Date filter column "${drilldownDateFilter.column}" is not permitted`,
+                  );
+                }
+                if (drilldownOrderBy) {
+                  for (const term of drilldownOrderBy) {
+                    if (!isColumnAllowedByPermissions(term.column, candidateColPerms)) {
+                      throw new InvalidDrilldownFilterError(
+                        `Order-by column "${term.column}" is not permitted`,
+                      );
+                    }
+                  }
+                }
+
                 if (candidatePath.endsWith('.parquet')) {
                   if (!options.slicePruner) {
                     sawParquetWithoutPruner = true;
                     continue;
                   }
                   let parquetWhere = candidateWhere;
+                  let availableParquetColumns: readonly string[] | undefined;
                   if (
-                    candidateHasActiveExpr &&
+                    (candidateHasActiveExpr || drilldownDateFilter || drilldownOrderBy) &&
                     typeof options.slicePruner.inspectParquetColumns === 'function'
                   ) {
-                    const availableColumns = await options.slicePruner.inspectParquetColumns(
+                    availableParquetColumns = await options.slicePruner.inspectParquetColumns(
                       readRes.bytes,
                     );
+                  }
+                  if (candidateHasActiveExpr && availableParquetColumns) {
                     parquetWhere = compileEffectiveWhereWithDataSourceExpressions({
                       baseWhere: drilldownBaseWhere,
                       targetKind,
@@ -2880,11 +3292,34 @@ export async function handleAnalyticsDatasetRoutes(input: PlatformRouteRequest):
                       layer: 'layer2_row',
                       activeDataSourceKey: candidateActiveDataSourceKey,
                       principal: built.principal,
-                      availableColumns,
+                      availableColumns: availableParquetColumns,
                     });
                     if (!parquetWhere.allowed || parquetWhere.sql.trim() === '1 = 0') {
                       sawDeniedCandidate = true;
                       continue;
+                    }
+                  }
+                  if (drilldownDateFilter) {
+                    if (
+                      availableParquetColumns &&
+                      !availableParquetColumns.includes(drilldownDateFilter.column)
+                    ) {
+                      throw new InvalidDrilldownFilterError(
+                        `Unknown drilldown dateColumn "${drilldownDateFilter.column}"`,
+                      );
+                    }
+                    parquetWhere = intersectCompiledWhere(
+                      parquetWhere,
+                      buildDrilldownDateRangeWhere(drilldownDateFilter),
+                    );
+                  }
+                  if (drilldownOrderBy && availableParquetColumns) {
+                    for (const term of drilldownOrderBy) {
+                      if (!availableParquetColumns.includes(term.column)) {
+                        throw new InvalidDrilldownFilterError(
+                          `Unknown drilldown orderBy column "${term.column}"`,
+                        );
+                      }
                     }
                   }
                   let queryRes: {
@@ -2897,6 +3332,7 @@ export async function handleAnalyticsDatasetRoutes(input: PlatformRouteRequest):
                       compiledWhere: parquetWhere,
                       limit,
                       offset,
+                      ...(drilldownOrderBy ? { orderBy: drilldownOrderBy } : {}),
                       ...(candidateColPerms.allowedColumns
                         ? { allowedColumns: candidateColPerms.allowedColumns }
                         : {}),
@@ -2969,13 +3405,16 @@ export async function handleAnalyticsDatasetRoutes(input: PlatformRouteRequest):
                       dataSourcePermissions: extractedDsPerms ?? undefined,
                     })
                   : cerbosFiltered;
+                const dateFiltered = drilldownDateFilter
+                  ? filterJsonRowsByDateRange(filtered, drilldownDateFilter)
+                  : filtered;
                 let projected = candidateColPerms.allowedColumns
-                  ? filtered
+                  ? dateFiltered
                       .map((row) =>
                         projectRowToAllowedColumns(row, candidateColPerms.allowedColumns!),
                       )
                       .filter((row) => Object.keys(row).length > 0)
-                  : filtered;
+                  : dateFiltered;
                 if (
                   candidateColPerms.excludedColumns &&
                   candidateColPerms.excludedColumns.length > 0
@@ -2984,10 +3423,18 @@ export async function handleAnalyticsDatasetRoutes(input: PlatformRouteRequest):
                     excludeRowColumns(row, candidateColPerms.excludedColumns!),
                   );
                 }
+                if (drilldownOrderBy && drilldownOrderBy.length > 0) {
+                  projected = sortJsonRowsByOrderBy(projected, drilldownOrderBy);
+                }
                 if (candidateHasActiveExpr) {
                   scopeMode = 'scoped';
                 }
-                effectiveWhere = candidateWhere;
+                effectiveWhere = drilldownDateFilter
+                  ? intersectCompiledWhere(
+                      candidateWhere,
+                      buildDrilldownDateRangeWhere(drilldownDateFilter),
+                    )
+                  : candidateWhere;
                 totalCount = projected.length;
                 rows = projected.slice(offset, offset + limit);
                 truncated = offset + rows.length < totalCount;
@@ -3052,6 +3499,10 @@ export async function handleAnalyticsDatasetRoutes(input: PlatformRouteRequest):
             permHash: authed.session.permHash,
             rows,
             totalCount,
+            total: totalCount,
+            page: effectivePage,
+            pageSize: limit,
+            source: 'server_drilldown',
             truncated,
             scopeMode,
           };

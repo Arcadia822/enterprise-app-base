@@ -10,3 +10,4 @@ export * from './heartbeat-guard.ts';
 export * from './coordinator.ts';
 export * from './purge-coordinator.ts';
 export * from './saved-views-client.ts';
+export * from './table-query-engine.ts';

@@ -7,6 +7,17 @@ import {
   type FilterEvaluationContext,
   type FilterFieldDef,
 } from '@local-bi/ui-kit/filters';
+import {
+  ALL_TIME_DATE_RANGE_PRESETS,
+  DateRangePicker,
+  type DateRangePresetId,
+  type DateRangeValue,
+} from '@local-bi/ui-kit/arc/date-range-picker';
+import {
+  useTableDateRangePolicy,
+  type TableDateRangePolicy,
+  type TableKind,
+} from '@local-bi/ui-kit/table-schema';
 import { Button } from '@local-bi/ui-kit/arc/button/button.tsx';
 import { Dialog, DialogContent } from '@local-bi/ui-kit/arc/dialog/dialog.tsx';
 import { EmptyState } from '@local-bi/ui-kit/arc/empty-state/empty-state.tsx';
@@ -118,10 +129,31 @@ export interface StandardDataTablePageLayoutProps<T extends Record<string, unkno
     UiKitDataTablePageLayoutProps<T>,
     'filterBar' | 'search' | 'density' | 'showGridlines' | 'groupBy' | 'columnOrder' | 'visibleColumns'
   > {
-  /** Left-side primary slot in FilterBar (e.g. SegmentedControl or Ghost NavTabs). */
+  /** Left-side primary slot in FilterBar (`custom_header_business`), e.g. SegmentedControl or Ghost NavTabs. */
   readonly primary?: ReactNode;
-  /** Optional extra row inside FilterBar (FilterBar.custom). */
+  /** Optional Custom Header business controls row inside FilterBar (`custom_header_business`, e.g. cost-mode toggle). */
   readonly filterBarCustom?: ReactNode;
+  /**
+   * Declarative table kind ('entity' | 'event' | 'record').
+   * When `'event'` or `'record'`, automatically mounts the unified `DateRangePicker` in the Bitable toolbar
+   * and enforces default `latest_business_day` (today only — never eager full history on initial paint).
+   */
+  readonly tableKind?: TableKind;
+  /** Declarative date-range & local/server window policy synced with the auto-mounted DateRangePicker. */
+  readonly dateRangePolicy?: Partial<TableDateRangePolicy>;
+  /** Reference latest business day (ISO `YYYY-MM-DD`) used as the default range for `event`/`record` tables. */
+  readonly latestBusinessDay?: string;
+  /** Controlled date range value synced with the auto-mounted DateRangePicker. */
+  readonly dateRange?: DateRangeValue;
+  /** Callback fired when the user expands or changes the date range. */
+  readonly onDateRangeChange?: (
+    next: DateRangeValue,
+    presetId: DateRangePresetId | 'custom',
+  ) => void;
+  readonly dateRangeMinDate?: string;
+  readonly dateRangeMaxDate?: string;
+  readonly dateRangePresets?: readonly DateRangePresetId[];
+  readonly dateRangeTestId?: string;
   /** Search configuration integrated into FilterBar (or legacy ReactNode for backwards compatibility). */
   readonly search?: DataTableSearchConfig<T> | ReactNode;
   /** Advanced FilterBar field definitions (enum, number, date, org_hierarchy). */
@@ -261,6 +293,15 @@ export function StandardDataTablePageLayout<T extends Record<string, unknown>>({
   savedViews,
   primary,
   filterBarCustom,
+  tableKind,
+  dateRangePolicy,
+  latestBusinessDay,
+  dateRange: controlledDateRange,
+  onDateRangeChange,
+  dateRangeMinDate,
+  dateRangeMaxDate,
+  dateRangePresets,
+  dateRangeTestId,
   tabs,
   search,
   actions,
@@ -339,10 +380,23 @@ export function StandardDataTablePageLayout<T extends Record<string, unknown>>({
     activeRouteDescriptor?.layout === 'table' || activeRouteDescriptor?.fullBleed,
   );
 
+  const dateRangeCtrl = useTableDateRangePolicy({
+    tableKind,
+    dateRangePolicy,
+    latestBusinessDay,
+    minDate: dateRangeMinDate,
+    maxDate: dateRangeMaxDate,
+    value: controlledDateRange,
+    onChange: onDateRangeChange,
+    presets: dateRangePresets ?? ALL_TIME_DATE_RANGE_PRESETS,
+  });
+  const autoMountDateRangePicker = dateRangeCtrl.policy.autoMountDateRangePicker;
+
   const useHelperHeader = Boolean(
     savedViews ||
       primary ||
       filterBarCustom ||
+      autoMountDateRangePicker ||
       searchCfg ||
       filterFields ||
       saveView ||
@@ -509,8 +563,28 @@ export function StandardDataTablePageLayout<T extends Record<string, unknown>>({
     if (externalFilter) return rows;
     const normalizedQuery = searchValue.trim().toLowerCase();
     const hasConditions = activeConditions.length > 0;
-    if (!normalizedQuery && !hasConditions) return rows;
+    const dateCol = autoMountDateRangePicker ? dateRangeCtrl.policy.dateColumn : undefined;
+    const hasDateBound = Boolean(
+      dateCol && dateRangeCtrl.range.startDate && dateRangeCtrl.range.endDate,
+    );
+    if (!normalizedQuery && !hasConditions && !hasDateBound) return rows;
     return rows.filter((row) => {
+      if (hasDateBound && dateCol) {
+        const rawDate = row[dateCol];
+        const isoDate =
+          typeof rawDate === 'string'
+            ? rawDate.trim().slice(0, 10)
+            : rawDate instanceof Date
+              ? rawDate.toISOString().slice(0, 10)
+              : '';
+        if (
+          !isoDate ||
+          isoDate < dateRangeCtrl.range.startDate ||
+          isoDate > dateRangeCtrl.range.endDate
+        ) {
+          return false;
+        }
+      }
       if (normalizedQuery) {
         const matched = searchCfg?.matchRow
           ? searchCfg.matchRow(row, normalizedQuery)
@@ -526,7 +600,11 @@ export function StandardDataTablePageLayout<T extends Record<string, unknown>>({
     });
   }, [
     activeConditions,
+    autoMountDateRangePicker,
     columns,
+    dateRangeCtrl.policy.dateColumn,
+    dateRangeCtrl.range.endDate,
+    dateRangeCtrl.range.startDate,
     externalFilter,
     filterContext,
     getFilterValue,
@@ -653,9 +731,28 @@ export function StandardDataTablePageLayout<T extends Record<string, unknown>>({
       </>
     ) : undefined;
 
+  const dateRangePickerNode = autoMountDateRangePicker ? (
+    <DateRangePicker
+      value={dateRangeCtrl.range}
+      onChange={dateRangeCtrl.setDateRange}
+      referenceDate={dateRangeCtrl.referenceDate}
+      minDate={dateRangeMinDate}
+      maxDate={dateRangeMaxDate}
+      presets={dateRangePresets ?? ALL_TIME_DATE_RANGE_PRESETS}
+      activePreset={dateRangeCtrl.presetId}
+      showCustomInputs
+      clearable
+      onClear={dateRangeCtrl.resetToDefault}
+      locale={locale}
+      align="end"
+      data-testid={dateRangeTestId ?? 'table-date-range-picker'}
+    />
+  ) : null;
+
   const helperRightNode =
-    legacySearchNode || displayMenuNode || actions ? (
+    dateRangePickerNode || legacySearchNode || displayMenuNode || actions ? (
       <>
+        {dateRangePickerNode}
         {legacySearchNode}
         {displayMenuNode}
         {actions}
@@ -942,6 +1039,7 @@ export function StandardDataTablePageLayout<T extends Record<string, unknown>>({
   return (
     <UiKitDataTablePageLayout
       {...rest}
+      tableKind={tableKind}
       title={useHelperHeader || isMobileCardMode ? undefined : title}
       savedViews={isMobileCardMode ? undefined : resolvedSavedViews}
       filterBar={isMobileCardMode ? mobileCompactToolbar : filterBarNode}

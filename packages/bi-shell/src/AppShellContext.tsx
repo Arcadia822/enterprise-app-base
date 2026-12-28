@@ -14,12 +14,16 @@ import {
   type ReactElement,
   type ReactNode,
 } from 'react';
-import type {
-  BiDomainPlugin,
-  BiShellRuntimeContext,
-  DomainShellConfig,
-  DomainShellNotificationsConfig,
+import {
+  HEADER_SLOT_DISCIPLINE,
+  type BiDomainPlugin,
+  type BiShellRuntimeContext,
+  type DomainShellConfig,
+  type DomainShellNotificationsConfig,
+  type HeaderSlotRole,
 } from '@local-bi/contracts';
+
+export { HEADER_SLOT_DISCIPLINE, type HeaderSlotRole };
 import { TimezoneProvider } from '@local-bi/ui-kit/arc/localized-timestamp';
 import {
   buildRememberedAccountProfile,
@@ -63,9 +67,16 @@ export interface AppShellHeaderConfig {
   readonly breadcrumbAriaLabel?: string;
   /** Optional quiet metadata rendered beside the title. */
   readonly meta?: ReactNode;
-  /** Optional right-aligned page actions rendered in the AppShell header before shell controls. */
+  /**
+   * Optional right-aligned generic chrome actions rendered in the AppShell Title Header before shell controls.
+   * CONTRACT (`title_chrome_generic`): strictly reserved for generic non-business actions (e.g. export, share, favorite, panel toggle).
+   * Business controls (e.g. cost-mode toggle, date range picker, business filters) MUST mount in Custom Header (`FilterBar.custom` / `StandardDataTablePageLayout.filterBarCustom`).
+   */
   readonly actions?: ReactNode;
-  /** Optional secondary actions that stay inline on desktop and overflow into a `...` menu on phone (<640px). */
+  /**
+   * Optional secondary generic chrome actions (`title_chrome_generic`) that stay inline on desktop and overflow into a `...` menu on phone (<640px).
+   * Do NOT mount business controls here; use Custom Header instead.
+   */
   readonly secondaryActions?: ReactNode;
   /** Optional page-scoped in-app notification inbox bell config overriding shell.notifications. */
   readonly notifications?: DomainShellNotificationsConfig | null;

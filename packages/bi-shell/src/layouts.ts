@@ -75,3 +75,22 @@ export {
   type DateRangePresetId,
   type DateRangeValue,
 } from '@local-bi/ui-kit/arc/date-range-picker';
+export {
+  DEFAULT_LOCAL_MAX_ROWS,
+  DEFAULT_LOCAL_WINDOW_DAYS,
+  countCalendarDaysInclusive,
+  isEventOrRecordTable,
+  resolveEffectiveDateRangePolicy,
+  resolveInitialTableDateRange,
+  shouldUseServerDrilldownFallback,
+  useTableDateRangePolicy,
+  type ResolvedInitialTableDateRange,
+  type ResolvedTableDateRangePolicy,
+  type ResolveInitialTableDateRangeInput,
+  type ServerDrilldownFallbackDecision,
+  type TableDateRangeDefaultPreset,
+  type TableDateRangePolicy,
+  type TableKind,
+  type UseTableDateRangePolicyOptions,
+  type UseTableDateRangePolicyResult,
+} from '@local-bi/ui-kit/table-schema';

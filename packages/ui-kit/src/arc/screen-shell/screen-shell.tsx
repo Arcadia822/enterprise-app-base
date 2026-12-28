@@ -138,6 +138,20 @@ export interface ScreenShellCrumb {
   testId?: string;
 }
 
+export type ScreenShellHeaderSlotRole = "title_chrome_generic" | "custom_header_business";
+
+/**
+ * Header Slot Contract Discipline:
+ * - Title Header right slot (`actions`, `pinnedActions`, `secondaryActions`) is strictly reserved
+ *   for generic non-business chrome actions (e.g. privacy mask, notifications, favorites, share/export, panel toggle).
+ * - Business controls (e.g. cost-mode toggle, date range picker, business filters, metric/currency switchers)
+ *   MUST mount in Custom Header (`below`, `FilterBar.custom`, or page-level custom header bar).
+ */
+export const SCREEN_SHELL_HEADER_SLOT_CONTRACT = {
+  titleRightSlot: "title_chrome_generic" as ScreenShellHeaderSlotRole,
+  customHeaderSlot: "custom_header_business" as ScreenShellHeaderSlotRole,
+} as const;
+
 export interface ScreenShellHeader {
   /** The current page. The last thing in the trail. */
   title: ReactNode;
@@ -152,15 +166,25 @@ export interface ScreenShellHeader {
   breadcrumbAriaLabel?: string;
   /** Quiet text after the title, such as "12 issues". */
   meta?: ReactNode;
-  /** Right aligned controls. ScreenShellButton fits the header height. */
+  /**
+   * Right-aligned generic chrome controls (Title Header right slot — `title_chrome_generic`).
+   * Strictly reserved for generic non-business actions (e.g. privacy mask, notifications, favorite, export, panel toggle).
+   * Do NOT mount business controls here; use `below` or `FilterBar.custom` (Custom Header) instead.
+   */
   actions?: ReactNode;
-  /** Persistent controls (such as notification bell popover triggers) kept visible inline on phone (<640px). */
+  /**
+   * Persistent generic chrome controls (such as notification bell popover triggers) kept visible inline on phone (<640px).
+   * Strictly reserved for non-business shell chrome (`title_chrome_generic`).
+   */
   pinnedActions?: ReactNode;
-  /** Optional secondary actions that render inline on desktop and automatically overflow into a `...` menu on mobile (<640px). */
+  /**
+   * Optional secondary generic chrome actions that render inline on desktop and automatically overflow into a `...` menu on mobile (<640px).
+   * Strictly reserved for non-business shell chrome (`title_chrome_generic`).
+   */
   secondaryActions?: ReactNode;
   /** Maximum number of action elements kept visible inline on phone (<640px) before overflowing the rest into `...` (default 1). */
   mobileMaxVisibleActions?: number;
-  /** A row under the bar, for tabs or filters. */
+  /** Custom Header row under the title bar (`custom_header_business`), for tabs, business controls, or filters. */
   below?: ReactNode;
   /** Whether to draw the bottom hairline divider under the header bar (default false). */
   divider?: boolean;
@@ -1176,7 +1200,7 @@ function HeaderBar({ header, isZh, isPhone, panelToggle }: { header: ScreenShell
           {header.meta && <span className={styles.meta}>{header.meta}</span>}
         </div>
       )}
-      {hasActionsBlock && <div className={styles.headerActions}>
+      {hasActionsBlock && <div className={styles.headerActions} data-header-slot="title-chrome">
         {isPhone ? (
           <>
             {visiblePhoneActions}
@@ -1239,7 +1263,7 @@ function HeaderBar({ header, isZh, isPhone, panelToggle }: { header: ScreenShell
         {panelToggle && <button type="button" className={styles.iconButton} aria-label={panelToggle.open ? `Hide ${panelToggle.label.toLowerCase()}` : `Show ${panelToggle.label.toLowerCase()}`} aria-pressed={panelToggle.open} onClick={panelToggle.onToggle}><PanelRight size={16} strokeWidth={1.75} aria-hidden="true" /></button>}
       </div>}
     </div>
-    {header.below && <div className={styles.headerBelow}>{header.below}</div>}
+    {header.below && <div className={styles.headerBelow} data-header-slot="custom-business">{header.below}</div>}
   </header>;
 }
 

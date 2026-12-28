@@ -32,7 +32,7 @@ import {
   type SortState,
   type SortableDataTableProps,
 } from "../sortable-data-table/sortable-data-table.tsx";
-import { extractRowEntityRelation } from "../../lib/table-schema";
+import { extractRowEntityRelation, type TableKind } from "../../lib/table-schema";
 import styles from "./data-table-page-layout.module.css";
 
 export type DataTableDensity = "compact" | "standard" | "comfortable";
@@ -163,6 +163,8 @@ export interface DataTablePageLayoutProps<T extends Record<string, unknown>> {
   readonly footer?: ReactNode;
   readonly className?: string;
   readonly testId?: string;
+  /** Optional declarative table kind ('entity' | 'event' | 'record') stamped on layout root. */
+  readonly tableKind?: TableKind;
 }
 
 function isSavedViewTabsConfig(value: unknown): value is SavedViewTabsProps {
@@ -256,6 +258,7 @@ export function DataTablePageLayout<T extends Record<string, unknown>>({
   footer,
   className,
   testId,
+  tableKind,
 }: DataTablePageLayoutProps<T>) {
   const isZh = locale === "zh";
   const useBitable =
@@ -583,6 +586,7 @@ export function DataTablePageLayout<T extends Record<string, unknown>>({
       data-bitable={useBitable ? "true" : undefined}
       data-full-bleed={isFullBleed ? "true" : undefined}
       data-single-line-cells="true"
+      data-table-kind={tableKind}
       data-testid={testId}
     >
       {hasHelperHeader ? (

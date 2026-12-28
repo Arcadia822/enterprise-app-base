@@ -25,6 +25,9 @@ import {
   type RollbackDrillReceipt,
   type SchedulerLedgerRecord,
   type SchedulerLedgerStatus,
+  type SliceRole,
+  type TableDateRangePolicy,
+  type TableKind,
   type TaxonomyManifestRef,
   type WarmupReceiptSummary,
   type WarmupTierTelemetrySummary,
@@ -65,10 +68,33 @@ export interface LakeArtifactEntry {
   readonly byteSize: number;
   readonly sha256: string;
   readonly format: 'parquet' | 'json';
+  readonly compression?: 'uncompressed' | 'gzip';
+  readonly sliceRole?: SliceRole;
+  readonly deprecatedLegacy?: boolean;
+  readonly canonicalSliceName?: string;
+  readonly tableKind?: TableKind;
+  readonly dateRangePolicy?: TableDateRangePolicy;
   readonly alternates?: {
     readonly json?: LakeArtifactAlternate;
     readonly parquet?: LakeArtifactAlternate;
   };
+}
+
+export interface LakePartitionManifestItem {
+  readonly artifact: string;
+  readonly month: string;
+  readonly path: string;
+  readonly rowCount: number;
+  readonly byteSize: number;
+  readonly sha256: string;
+  readonly contentHash?: string;
+  readonly carriedForwardFromVersion?: string | null;
+}
+
+export interface ReleaseManifestPartitions {
+  readonly schemaVersion: 1;
+  readonly partitionBy: 'month' | 'day';
+  readonly items: readonly LakePartitionManifestItem[];
 }
 
 export interface ReleaseManifestRecord {
@@ -80,6 +106,7 @@ export interface ReleaseManifestRecord {
   readonly storageBackend?: ObjectStorageDriver;
   readonly manifestSha256?: string;
   readonly taxonomyManifest?: TaxonomyManifestRef;
+  readonly partitions?: ReleaseManifestPartitions;
   readonly artifacts: readonly LakeArtifactEntry[];
 }
 

@@ -27,6 +27,7 @@ import type {
   EffectivePermissionsResponse,
 } from './permissions.ts';
 import type { DomainReportSnapshotProvider } from './reports.ts';
+import type { SliceRole, TableDateRangePolicy, TableKind } from './table-policy.ts';
 
 export type BiShellAuthPhase = 'checking' | 'unauthenticated' | 'authenticated';
 
@@ -330,6 +331,12 @@ export interface SliceDescriptor {
   readonly warmupPriority?: number;
   readonly edgeCacheable?: boolean;
   readonly optionalInLegacyManifest?: boolean;
+  readonly tableKind?: TableKind;
+  readonly dateRangePolicy?: TableDateRangePolicy;
+  readonly sliceRole?: SliceRole;
+  readonly deprecatedLegacy?: boolean;
+  readonly canonicalSliceName?: string;
+  readonly lazyLoad?: boolean;
 }
 
 export type ColumnWhitelist = Record<

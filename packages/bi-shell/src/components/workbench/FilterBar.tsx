@@ -148,7 +148,13 @@ export interface FilterBarSaveViewConfig {
 }
 
 export interface FilterBarProps {
+  /** Left-side primary slot in the Custom Header row (`custom_header_business`), e.g. SegmentedControl or NavTabs. */
   primary?: ReactNode;
+  /**
+   * Custom Header business-controls slot (`custom_header_business`).
+   * Mount domain/business controls here (e.g. cost-mode toggle, currency switcher, business toggles)
+   * rather than in ScreenShell/AppShell Title Header right actions.
+   */
   custom?: ReactNode;
   search?: {
     value: string;
@@ -1743,6 +1749,7 @@ export function FilterBar({
         <div
           className={styles.customRow}
           data-filter-custom=""
+          data-header-slot="custom-business"
           data-has-bar={hasUniversalBar ? 'true' : undefined}
         >
           {primary}

@@ -449,8 +449,14 @@ export function parseEdgeSlicePath(rawPath: string): ParseEdgeSlicePathResult {
     };
   }
 
-  for (const seg of rest) {
-    if (!SAFE_SEGMENT_PATTERN.test(seg) || seg === '.' || seg === '..') {
+  const MONTHLY_PARTITION_FILE_RE = /^month=(\d{4}-\d{2}|__null__)\.parquet$/;
+  for (let idx = 0; idx < rest.length; idx += 1) {
+    const seg = rest[idx]!;
+    const isAllowedPartitionLeaf =
+      rest[0] === 'partitions' &&
+      idx === rest.length - 1 &&
+      MONTHLY_PARTITION_FILE_RE.test(seg);
+    if ((!SAFE_SEGMENT_PATTERN.test(seg) && !isAllowedPartitionLeaf) || seg === '.' || seg === '..') {
       return {
         ok: false,
         statusCode: 403,

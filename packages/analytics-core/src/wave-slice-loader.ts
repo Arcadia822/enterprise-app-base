@@ -1,8 +1,12 @@
-import type { DatasetManifestResponse, SliceManifestItem } from '@local-bi/contracts';
+import type {
+  DatasetManifestResponse,
+  SliceManifestItem,
+  SlicePartitionManifestItem,
+} from '@local-bi/contracts';
 import type { DuckDbWorkerEngine } from './duckdb-worker-engine.ts';
 import { AnalyticsEngineError } from './errors.ts';
 import { verifySliceSha256 } from './integrity.ts';
-import { planSliceLoadWaves } from './manifest-loader.ts';
+import { planSliceLoadWaves, selectDateRangePartitions } from './manifest-loader.ts';
 import type { SliceCacheKey, SliceCacheStore, SliceCacheTier } from './slice-cache.ts';
 
 export type WaveLoaderPhase =
@@ -38,6 +42,15 @@ export interface LoadManifestAndWavesOptions {
   readonly manifestUrl?: string;
   readonly signal?: AbortSignal;
   readonly loadWave2InBackground?: boolean;
+  /**
+   * Controls whether Wave 2 slices are eagerly downloaded after Wave 1 (`'eager'`, default)
+   * or deferred strictly until explicitly requested via `ensureSlice` / `ensureDateRangeSlices` (`'on_demand'`).
+   */
+  readonly loadWave2Mode?: 'eager' | 'on_demand';
+  /** Exclude slices tagged `deprecatedLegacy: true` from eager Wave 1/2 planning (default true). */
+  readonly excludeDeprecatedLegacy?: boolean;
+  /** Defer slices tagged `lazyLoad: true` from eager Wave 1/2 planning (default true). */
+  readonly skipLazySlices?: boolean;
   readonly prioritySliceNames?: readonly string[];
   readonly wave2DelayStrategy?: 'microtask' | 'idle';
 }
@@ -159,6 +172,7 @@ export class WaveSliceLoader {
   private readonly cacheMisses = new Set<string>();
   private readonly failedSlices = new Set<string>();
   private readonly inFlightSlices = new Map<string, Promise<boolean>>();
+  private readonly activePartitionViewKeys = new Map<string, string>();
 
   constructor(options: WaveSliceLoaderOptions) {
     this.engine = options.engine;
@@ -328,6 +342,7 @@ export class WaveSliceLoader {
     this.cacheMisses.clear();
     this.failedSlices.clear();
     this.inFlightSlices.clear();
+    this.activePartitionViewKeys.clear();
     this.wave2Promise = null;
     this.policyRevisionStale = false;
 
@@ -367,6 +382,9 @@ export class WaveSliceLoader {
 
       const waves = planSliceLoadWaves(manifest, {
         prioritySliceNames: options.prioritySliceNames,
+        includeWave2: options.loadWave2Mode !== 'on_demand',
+        excludeDeprecatedLegacy: options.excludeDeprecatedLegacy,
+        skipLazySlices: options.skipLazySlices,
       });
       await this.engine.init();
       this.assertActiveRun(expectedEpoch, controller.signal);
@@ -483,6 +501,118 @@ export class WaveSliceLoader {
     return this.loadSingleSlice(slice, manifest, this.runEpoch, signal ?? this.abortController?.signal);
   }
 
+  private async fetchAndCachePartitionBytes(
+    part: SlicePartitionManifestItem,
+    manifest: DatasetManifestResponse,
+    expectedEpoch: number,
+    signal?: AbortSignal,
+  ): Promise<{ readonly fileName: string; readonly bytes: Uint8Array }> {
+    this.assertActiveRun(expectedEpoch, signal);
+    const cacheSliceName = `${part.sliceName}__m_${part.month.replace(/[^a-zA-Z0-9_]/g, '_')}`;
+    const fileName = `${cacheSliceName}.parquet`;
+    const key: SliceCacheKey = {
+      domainId: manifest.domainId,
+      dataVersion: manifest.dataVersion,
+      permHash: manifest.permHash,
+      sliceName: cacheSliceName,
+      format: 'parquet',
+    };
+
+    let bytes = await this.cache.get(key, part.sha256);
+    this.assertActiveRun(expectedEpoch, signal);
+
+    if (bytes !== null) {
+      this.cacheHits.add(cacheSliceName);
+      this.cacheTier = this.cache.activeTier();
+    } else {
+      if (!part.url) {
+        throw new AnalyticsEngineError(
+          'SLICE_FETCH_FAILED',
+          `Partition "${cacheSliceName}" is missing signed url`,
+        );
+      }
+      this.cacheMisses.add(cacheSliceName);
+      const response = await this.fetchImpl(
+        part.url,
+        signal ? { signal, credentials: 'include' } : { credentials: 'include' },
+      );
+      this.assertActiveRun(expectedEpoch, signal);
+      if (response.status !== 200) {
+        throw new AnalyticsEngineError(
+          'SLICE_FETCH_FAILED',
+          `Failed to fetch partition "${cacheSliceName}": HTTP ${response.status}`,
+        );
+      }
+      const buffer = await response.arrayBuffer();
+      this.assertActiveRun(expectedEpoch, signal);
+      bytes = new Uint8Array(buffer);
+      await verifySliceSha256(bytes, part.sha256, cacheSliceName);
+      this.assertActiveRun(expectedEpoch, signal);
+      this.cacheTier = await this.cache.put(key, bytes, part.sha256);
+      this.assertActiveRun(expectedEpoch, signal);
+    }
+
+    return { fileName, bytes };
+  }
+
+  /**
+   * Loads ONLY the date-range partition slice(s) overlapping `[startDate, endDate]` when
+   * partition metadata is present in the manifest (for `latestBusinessDay`, strictly the active
+   * month partition), mounting them as a unified DuckDB view without triggering eager full-history
+   * Wave 2 download. Falls back cleanly to on-demand `ensureSlice(sliceName)` when unpartitioned.
+   */
+  async ensureDateRangeSlices(options: {
+    readonly sliceName: string;
+    readonly startDate?: string;
+    readonly endDate?: string;
+    readonly signal?: AbortSignal;
+  }): Promise<boolean> {
+    if (this.phase === 'purged' || this.engine.isTerminated()) {
+      throw new AnalyticsEngineError('ENGINE_TERMINATED', 'Slice loader has been purged');
+    }
+    const signal = options.signal ?? this.abortController?.signal;
+    if (signal?.aborted) {
+      throw new AnalyticsEngineError('QUERY_ABORTED', 'ensureDateRangeSlices aborted');
+    }
+    const manifest = this.activeManifest;
+    if (!manifest) {
+      return false;
+    }
+
+    const partitions = selectDateRangePartitions(manifest, {
+      sliceName: options.sliceName,
+      startDate: options.startDate,
+      endDate: options.endDate,
+    });
+    if (partitions.length === 0) {
+      return this.ensureSlice(options.sliceName, signal);
+    }
+
+    const partitionViewKey = partitions.map((p) => `${p.month}:${p.sha256}`).join('|');
+    if (
+      this.activePartitionViewKeys.get(options.sliceName) === partitionViewKey &&
+      this.engine.getRegisteredViews().includes(options.sliceName)
+    ) {
+      return true;
+    }
+
+    const expectedEpoch = this.runEpoch;
+    const loadedFiles = await Promise.all(
+      partitions.map((part) =>
+        this.fetchAndCachePartitionBytes(part, manifest, expectedEpoch, signal),
+      ),
+    );
+    this.assertActiveRun(expectedEpoch, signal);
+    await this.engine.registerParquetPartitionedView(options.sliceName, loadedFiles);
+    this.assertActiveRun(expectedEpoch, signal);
+    this.activePartitionViewKeys.set(options.sliceName, partitionViewKey);
+    for (const part of partitions) {
+      this.loadedSlices.add(`${part.sliceName}__m_${part.month.replace(/[^a-zA-Z0-9_]/g, '_')}`);
+    }
+    this.emitProgress();
+    return true;
+  }
+
   async ensureSlices(
     sliceNames: readonly string[],
     signal?: AbortSignal,
@@ -508,6 +638,7 @@ export class WaveSliceLoader {
     this.abortController = null;
 
     this.inFlightSlices.clear();
+    this.activePartitionViewKeys.clear();
     this.loadedSlices.clear();
     this.cacheHits.clear();
     this.cacheMisses.clear();

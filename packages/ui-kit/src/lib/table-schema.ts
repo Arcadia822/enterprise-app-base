@@ -1,4 +1,25 @@
 import type { Agg, FieldFormat, PivotField } from "../arc/blocks/pivot-builder/pivot-builder-data";
+import type { TableDateRangePolicy, TableKind } from "./table-date-range-policy";
+
+export {
+  DEFAULT_LOCAL_MAX_ROWS,
+  DEFAULT_LOCAL_WINDOW_DAYS,
+  countCalendarDaysInclusive,
+  isEventOrRecordTable,
+  resolveEffectiveDateRangePolicy,
+  resolveInitialTableDateRange,
+  shouldUseServerDrilldownFallback,
+  useTableDateRangePolicy,
+  type ResolvedInitialTableDateRange,
+  type ResolvedTableDateRangePolicy,
+  type ResolveInitialTableDateRangeInput,
+  type ServerDrilldownFallbackDecision,
+  type TableDateRangeDefaultPreset,
+  type TableDateRangePolicy,
+  type TableKind,
+  type UseTableDateRangePolicyOptions,
+  type UseTableDateRangePolicyResult,
+} from "./table-date-range-policy";
 
 export type GenericColumnType =
   | "string"
@@ -101,6 +122,10 @@ export interface TableDataset<TRow extends Record<string, unknown> = Record<stri
   readonly schema: readonly TableColumnSchema[];
   /** Optional top-level entity type represented by rows of this dataset (1:1 Data Table <-> Detail Page contract). */
   readonly entityType?: EntityType;
+  /** Declarative table kind ('entity' | 'event' | 'record'). Event/record tables default strictly to latest_business_day. */
+  readonly tableKind?: TableKind;
+  /** Declarative date-range & local/server window policy synced with the Bitable toolbar date picker. */
+  readonly dateRangePolicy?: TableDateRangePolicy;
   readonly defaultDateField?: string;
   readonly defaultEntityKey?: string;
   readonly defaultValueField?: string;
