@@ -1,0 +1,180 @@
+import assert from 'node:assert/strict';
+import { describe, test } from 'node:test';
+import React, { act } from 'react';
+import { createRoot } from 'react-dom/client';
+import { renderToStaticMarkup } from 'react-dom/server';
+import type { BiDomainPlugin, BiShellRuntimeContext } from '@local-bi/contracts';
+import {
+  AppShellProvider,
+  useAppShellHeaderConfig,
+  type AppShellHeaderConfig,
+} from '../src/AppShellContext.tsx';
+import { DataViewLayoutBlock } from '../src/layouts.ts';
+import { installMinimalDom } from './dom-harness.ts';
+
+function createStubPlugin(): BiDomainPlugin {
+  return {
+    domainId: 'sample-domain',
+    displayName: { zh: '示例应用', en: 'Sample App' },
+    navigation: {
+      defaultRoute: 'records',
+      items: [{ id: 'records', label: { zh: '台账', en: 'Records' } }],
+    },
+    getPageTitle: () => 'Records',
+  } as unknown as BiDomainPlugin;
+}
+
+function createStubRuntime(): BiShellRuntimeContext {
+  const storageMap = new Map<string, string>();
+  return {
+    locale: 'en',
+    setLocale: () => {},
+    privacyMask: false,
+    setPrivacyMask: () => {},
+    authEnabled: false,
+    authPhase: 'authenticated',
+    user: null,
+    session: null,
+    providers: null,
+    apiBaseUrl: '',
+    storage: {
+      getItem: (k: string) => storageMap.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        storageMap.set(k, v);
+      },
+      removeItem: (k: string) => {
+        storageMap.delete(k);
+      },
+    },
+  } as unknown as BiShellRuntimeContext;
+}
+
+describe('Shell-connected DataViewLayoutBlock (@local-bi/bi-shell/layouts)', () => {
+  test('renders standalone header cleanly when mounted outside AppShellProvider', () => {
+    const html = renderToStaticMarkup(
+      React.createElement(
+        DataViewLayoutBlock,
+        {
+          title: 'Standalone Ledger',
+          subtitle: '10 rows',
+          headerActions: React.createElement('button', { type: 'button' }, 'Export'),
+          toolbar: React.createElement('div', null, 'Filters'),
+        },
+        React.createElement('div', null, 'Grid Body'),
+      ),
+    );
+
+    assert.match(html, /data-slot="header"/);
+    assert.match(html, /Standalone Ledger/);
+    assert.match(html, /data-header-slot="title-chrome"/);
+    assert.match(html, /data-header-slot="custom-business"/);
+  });
+
+  test('auto-enables fullBleed at priority 0 when no header chrome is hoisted, and hoists chrome at priority 10 without duplicate inner header', async () => {
+    const dom = installMinimalDom({ lang: 'en' });
+    const root = createRoot(dom.rootContainer as unknown as Element);
+    let capturedHeader: AppShellHeaderConfig | null = null;
+
+    function HeaderSpy() {
+      capturedHeader = useAppShellHeaderConfig();
+      return null;
+    }
+
+    const plugin = createStubPlugin();
+    const runtime = createStubRuntime();
+
+    try {
+      // 1. No title/headerActions -> fullBleed: true at priority 0 (never overrides page-level title)
+      await act(async () => {
+        root.render(
+          React.createElement(AppShellProvider, {
+            plugin,
+            runtime,
+            children: [
+              React.createElement(HeaderSpy, { key: 'spy' }),
+              React.createElement(
+                DataViewLayoutBlock,
+                {
+                  key: 'layout',
+                  variant: 'table',
+                  shellHeaderDivider: true,
+                  toolbar: React.createElement('div', null, 'FilterBar'),
+                },
+                React.createElement('div', null, 'Table Content'),
+              ),
+            ],
+          }),
+        );
+      });
+
+      assert.ok(capturedHeader !== null);
+      assert.equal((capturedHeader as AppShellHeaderConfig).fullBleed, true);
+      assert.equal((capturedHeader as AppShellHeaderConfig).divider, true);
+      assert.equal((capturedHeader as AppShellHeaderConfig).title, undefined);
+      assert.equal((capturedHeader as AppShellHeaderConfig).actions, undefined);
+
+      // 2. With title, badge, subtitle, and generic headerActions -> hoisted into AppShell header, zero inner header
+      let backCalled = false;
+      await act(async () => {
+        root.render(
+          React.createElement(AppShellProvider, {
+            plugin,
+            runtime,
+            children: [
+              React.createElement(HeaderSpy, { key: 'spy' }),
+              React.createElement(
+                DataViewLayoutBlock,
+                {
+                  key: 'layout',
+                  variant: 'tool',
+                  title: 'Pivot Explorer',
+                  badge: React.createElement('span', null, 'Live'),
+                  subtitle: '3 datasets',
+                  headerActions: React.createElement('button', { type: 'button' }, 'Export'),
+                  headerSecondaryActions: React.createElement('button', { type: 'button' }, 'Share'),
+                  onHeaderBack: () => {
+                    backCalled = true;
+                  },
+                  headerBackLabel: 'Back to list',
+                },
+                React.createElement('div', null, 'Pivot Canvas'),
+              ),
+            ],
+          }),
+        );
+      });
+
+      assert.ok(capturedHeader !== null);
+      const hoisted = capturedHeader as AppShellHeaderConfig;
+      assert.equal(hoisted.fullBleed, true);
+      assert.equal(hoisted.title, 'Pivot Explorer');
+      assert.ok(hoisted.meta !== undefined);
+      assert.ok(hoisted.actions !== undefined);
+      assert.ok(hoisted.secondaryActions !== undefined);
+      assert.equal(hoisted.backLabel, 'Back to list');
+      hoisted.onBack?.();
+      assert.equal(backCalled, true);
+
+      // Inner standalone header MUST NOT render when hoisted into AppShell
+      assert.equal(dom.rootContainer.querySelector('[data-slot="header"]'), null);
+      assert.ok(dom.rootContainer.querySelector('[data-layout="data-view"]') !== null);
+
+      // 3. Unmounting DataViewLayoutBlock cleans up header override
+      await act(async () => {
+        root.render(
+          React.createElement(AppShellProvider, {
+            plugin,
+            runtime,
+            children: React.createElement(HeaderSpy),
+          }),
+        );
+      });
+      assert.equal(capturedHeader, null);
+    } finally {
+      await act(async () => {
+        root.unmount();
+      });
+      dom.cleanup();
+    }
+  });
+});

@@ -8,9 +8,12 @@ export {
   type StandardDataTablePageLayoutProps,
 } from './components/workbench/StandardDataTablePageLayout.tsx';
 export {
+  DataViewLayoutBlock,
   EntityDetailPageLayout,
   InboxListItem,
   InboxPageLayout,
+  type ShellDataViewLayoutBlockProps as DataViewLayoutBlockProps,
+  type ShellDataViewLayoutBlockProps,
   type ShellInboxPageLayoutProps as InboxPageLayoutProps,
 } from './components/workbench/ShellPageLayouts.tsx';
 export {
@@ -24,6 +27,11 @@ export {
   type DataTableDensity,
   type DataTableRowGroup,
   type DataTableSummaryItem,
+  type DataViewBodyScroll,
+  type DataViewFooterTone,
+  type DataViewLayoutVariant,
+  type DataViewSecondaryToolbarPosition,
+  type DataViewSummaryItem,
   type EntityBreadcrumbItem,
   type EntityDetailPageLayoutProps,
   type EntityPropertyItem,

@@ -1,14 +1,17 @@
-import { useMemo } from 'react';
+import { useMemo, type ReactNode } from 'react';
 import {
+  DataViewLayoutBlock as UiKitDataViewLayoutBlock,
   EntityDetailPageLayout as UiKitEntityDetailPageLayout,
   InboxListItem,
   InboxPageLayout as UiKitInboxPageLayout,
+  type DataViewLayoutBlockProps as UiKitDataViewLayoutBlockProps,
   type EntityDetailPageLayoutProps,
   type InboxPageLayoutProps as UiKitInboxPageLayoutProps,
 } from '@local-bi/ui-kit/arc/page-layouts';
 import {
   useAppShellHeader,
   useOptionalAppShell,
+  type AppShellBreadcrumbItem,
   type AppShellHeaderConfig,
 } from '../../AppShellContext.tsx';
 
@@ -139,6 +142,127 @@ export function EntityDetailPageLayout({
       actions={actions}
       propertiesHeading={propertiesHeading}
       propertiesAriaLabel={resolvedPropertiesAriaLabel}
+      headerHoisted={headerHoisted}
+      {...rest}
+    />
+  );
+}
+
+export interface ShellDataViewLayoutBlockProps extends UiKitDataViewLayoutBlockProps {
+  /**
+   * Optional secondary generic chrome actions (`title_chrome_generic`) hoisted into AppShell's
+   * single-line header (inline on desktop, overflow `...` on mobile).
+   */
+  readonly headerSecondaryActions?: ReactNode;
+  /** Optional parent breadcrumbs hoisted into AppShell's single-line header. */
+  readonly headerBreadcrumbs?: readonly AppShellBreadcrumbItem[];
+  /** Optional back handler hoisted into AppShell's single-line header. */
+  readonly onHeaderBack?: () => void;
+  /** Optional accessible label for the hoisted back button. */
+  readonly headerBackLabel?: string;
+  /**
+   * Controls whether the enclosing AppShell main header displays a bottom hairline divider.
+   * When omitted, preserves the route/AppShell default.
+   */
+  readonly shellHeaderDivider?: boolean;
+  /**
+   * Controls whether AppShell promotes the main content container to full-bleed (`padding: 0, height: 100%`).
+   * Defaults to `true` so DataViewLayoutBlock owns the exact horizontal padding (`--data-view-pad-x`)
+   * with zero ad-hoc outer page margins.
+   */
+  readonly shellFullBleed?: boolean;
+}
+
+/**
+ * Shell-connected DataViewLayoutBlock:
+ * - Automatically promotes enclosing AppShell content to `fullBleed: true` so every data-table
+ *   and analytical tool surface shares identical horizontal rhythm (`--data-view-pad-x`) with zero
+ *   ad-hoc outer page padding.
+ * - Hoists single-line header chrome (`title`, `subtitle`/`badge` as `meta`, generic `headerActions`,
+ *   `headerSecondaryActions`, `headerBreadcrumbs`, `onHeaderBack`) into AppShell's native header
+ *   following Stage 5A `HEADER_SLOT_DISCIPLINE` (`title_chrome_generic` vs `custom_header_business`),
+ *   preventing duplicate two-line headers.
+ */
+export function DataViewLayoutBlock({
+  title,
+  subtitle,
+  badge,
+  headerActions,
+  headerSecondaryActions,
+  headerBreadcrumbs,
+  onHeaderBack,
+  headerBackLabel,
+  headerHoisted: explicitHeaderHoisted,
+  shellHeaderDivider,
+  shellFullBleed = true,
+  ...rest
+}: ShellDataViewLayoutBlockProps) {
+  const appShell = useOptionalAppShell();
+  const headerHoisted =
+    explicitHeaderHoisted ?? Boolean(appShell && !appShell.shell?.renderWorkspaceShell);
+
+  const hoistedMeta = useMemo<ReactNode>(() => {
+    if (!badge && !subtitle) return undefined;
+    if (badge && subtitle) {
+      return (
+        <>
+          {badge}
+          <span>{subtitle}</span>
+        </>
+      );
+    }
+    return badge ?? subtitle;
+  }, [badge, subtitle]);
+
+  const headerConfig = useMemo<AppShellHeaderConfig | null>(() => {
+    if (!headerHoisted) {
+      return null;
+    }
+    const hasHoistedChrome = Boolean(
+      title !== undefined ||
+        hoistedMeta !== undefined ||
+        headerActions !== undefined ||
+        headerSecondaryActions !== undefined ||
+        (headerBreadcrumbs && headerBreadcrumbs.length > 0) ||
+        onHeaderBack !== undefined,
+    );
+    return {
+      ...(title !== undefined ? { title } : null),
+      ...(hoistedMeta !== undefined ? { meta: hoistedMeta } : null),
+      ...(headerActions !== undefined ? { actions: headerActions } : null),
+      ...(headerSecondaryActions !== undefined
+        ? { secondaryActions: headerSecondaryActions }
+        : null),
+      ...(headerBreadcrumbs && headerBreadcrumbs.length > 0
+        ? { breadcrumbs: headerBreadcrumbs }
+        : null),
+      ...(onHeaderBack !== undefined ? { onBack: onHeaderBack } : null),
+      ...(headerBackLabel !== undefined ? { backLabel: headerBackLabel } : null),
+      ...(shellHeaderDivider !== undefined ? { divider: shellHeaderDivider } : null),
+      fullBleed: shellFullBleed,
+      priority: hasHoistedChrome ? 10 : 0,
+    };
+  }, [
+    headerActions,
+    headerBackLabel,
+    headerBreadcrumbs,
+    headerHoisted,
+    headerSecondaryActions,
+    hoistedMeta,
+    onHeaderBack,
+    shellFullBleed,
+    shellHeaderDivider,
+    title,
+  ]);
+
+  useAppShellHeader(headerConfig);
+
+  return (
+    <UiKitDataViewLayoutBlock
+      title={title}
+      subtitle={subtitle}
+      badge={badge}
+      headerActions={headerActions}
       headerHoisted={headerHoisted}
       {...rest}
     />

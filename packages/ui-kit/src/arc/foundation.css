@@ -77,6 +77,20 @@
   --z-popover: 60;
   --z-toast: 70;
   --shell-pad-x: 20px;
+  /* Unified DataViewLayoutBlock semantic layout tokens (locked to ProjectsPage rhythm). */
+  --data-view-pad-x: var(--shell-pad-x, 20px);
+  --data-view-header-min-height: 44px;
+  --data-view-toolbar-min-height: 44px;
+  --data-view-toolbar-pad-y: var(--space-2);
+  --data-view-secondary-toolbar-min-height: 40px;
+  --data-view-secondary-toolbar-pad-y: var(--space-2);
+  --data-view-divider: var(--border-subtle);
+  --data-view-footer-min-height: 38px;
+  --data-view-footer-pad-y: var(--space-2);
+  --data-view-footer-border: var(--border);
+  --data-view-footer-bg: var(--surface-muted);
+  --data-view-tool-gap: var(--space-3);
+  --data-view-drawer-width: clamp(280px, 28vw, 380px);
   /* Brand gradient: soft lavender to warm peach. Light enough for dark text (--arc-gradient-foreground, >12:1). */
   --arc-gradient-from: oklch(90% .045 300);
   --arc-gradient-to: oklch(92% .045 65);
@@ -319,6 +333,20 @@
   --panel-scroll-hover-border: var(--foreground);
   --panel-scroll-hover-ring: var(--foreground);
   --panel-scroll-hover-shadow: 0 0 0 2px var(--foreground);
+  --data-view-divider: var(--foreground);
+  --data-view-footer-border: var(--foreground);
+}
+
+:root[data-palette$="-high-contrast"] {
+  --data-view-divider: var(--border-strong);
+  --data-view-footer-border: var(--border-strong);
+}
+
+@media (prefers-contrast: more) {
+  :root {
+    --data-view-divider: var(--border-strong);
+    --data-view-footer-border: var(--border-strong);
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {

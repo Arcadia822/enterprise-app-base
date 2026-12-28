@@ -1,0 +1,406 @@
+/* Unified DataViewLayoutBlock
+ * Single visual benchmark: full-bleed edge-to-edge data view with locked
+ * horizontal rhythm (--data-view-pad-x), toolbar/divider geometry, optional
+ * right detail panel, and 38px summary/status footer bar.
+ * Zero raw native scrollbars: all scrollable regions use <ScrollArea>.
+ */
+
+.root {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0;
+  height: 100%;
+  min-height: 0;
+  width: 100%;
+  min-width: 0;
+  overflow: hidden;
+  background: var(--surface);
+  color: var(--foreground);
+  font-family: var(--font-body);
+  font-size: var(--text-sm);
+  line-height: var(--leading-body);
+}
+
+/* ------------------------------------------------------------------ Standalone Header */
+
+.header {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  min-height: var(--data-view-header-min-height, 44px);
+  padding: var(--space-2) var(--data-view-pad-x, var(--shell-pad-x, 20px));
+  background: var(--surface);
+  min-width: 0;
+}
+
+.header[data-divider="true"] {
+  border-bottom: 1px solid var(--data-view-divider, var(--border-subtle));
+}
+
+.headerMain {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.title {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: var(--text-base);
+  font-weight: 500;
+  line-height: var(--leading-body);
+  color: var(--foreground);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.badge {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  white-space: nowrap;
+}
+
+.subtitle {
+  min-width: 0;
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+  line-height: var(--leading-body);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.headerActions {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex: none;
+  min-width: 0;
+}
+
+/* ------------------------------------------------------------------ Primary Toolbar */
+
+.toolbar {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  min-height: var(--data-view-toolbar-min-height, 44px);
+  width: 100%;
+  min-width: 0;
+  background: var(--surface);
+}
+
+.toolbar[data-flush="false"] {
+  padding: var(--data-view-toolbar-pad-y, var(--space-2))
+    var(--data-view-pad-x, var(--shell-pad-x, 20px));
+}
+
+.toolbar[data-flush="true"] {
+  padding: 0;
+}
+
+.toolbar[data-divider="true"] {
+  border-bottom: 1px solid var(--data-view-divider, var(--border-subtle));
+}
+
+.toolbarInner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2) var(--space-3);
+  min-height: 36px;
+  min-width: 0;
+  width: 100%;
+}
+
+.toolbarLeft {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-3);
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.toolbarViewSwitcher {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.toolbarFilters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.toolbarRight {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  flex: 0 1 auto;
+  margin-left: auto;
+  min-width: 0;
+}
+
+/* ------------------------------------------------------------------ Secondary Toolbar */
+
+.secondaryToolbar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2) var(--space-3);
+  min-height: var(--data-view-secondary-toolbar-min-height, 40px);
+  width: 100%;
+  min-width: 0;
+  background: var(--surface);
+}
+
+.secondaryToolbar[data-flush="false"] {
+  padding: var(--data-view-secondary-toolbar-pad-y, var(--space-2))
+    var(--data-view-pad-x, var(--shell-pad-x, 20px));
+}
+
+.secondaryToolbar[data-flush="true"] {
+  padding: 0;
+}
+
+.secondaryToolbar[data-divider="true"] {
+  border-bottom: 1px solid var(--data-view-divider, var(--border-subtle));
+}
+
+/* ------------------------------------------------------------------ Banners */
+
+.banners {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  width: 100%;
+  min-width: 0;
+  background: var(--surface);
+}
+
+.banners[data-flush="false"] {
+  padding: var(--space-2) var(--data-view-pad-x, var(--shell-pad-x, 20px));
+  border-bottom: 1px solid var(--data-view-divider, var(--border-subtle));
+}
+
+.banners[data-flush="true"] {
+  padding: 0;
+}
+
+/* ------------------------------------------------------------------ Main Workspace & Detail Split */
+
+.workspace {
+  flex: 1 1 0;
+  min-height: 0;
+  width: 100%;
+  min-width: 0;
+  display: flex;
+  flex-direction: row;
+  overflow: hidden;
+  background: var(--surface);
+}
+
+.body {
+  flex: 1 1 0;
+  min-height: 0;
+  min-width: 0;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: transparent;
+}
+
+.body[data-flush-body="false"][data-body-scroll="none"] {
+  padding: var(--space-3) var(--data-view-pad-x, var(--shell-pad-x, 20px)) var(--space-4);
+  gap: var(--data-view-tool-gap, var(--space-3));
+}
+
+.bodyScrollWrap {
+  flex: 1 1 0;
+  min-height: 0;
+  width: 100%;
+  min-width: 0;
+}
+
+.bodyScrollViewport {
+  width: 100%;
+}
+
+.bodyScrollInner {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  min-width: 0;
+  min-height: 100%;
+}
+
+.bodyScrollInner[data-flush-body="false"] {
+  padding: var(--space-3) var(--data-view-pad-x, var(--shell-pad-x, 20px)) var(--space-6);
+  gap: var(--data-view-tool-gap, var(--space-3));
+}
+
+.bodyScrollInner[data-flush-body="true"] {
+  padding: 0;
+}
+
+/* Optional right-hand detail / inspector side slot */
+
+.detailPane {
+  flex: none;
+  width: var(--data-view-drawer-width, clamp(280px, 28vw, 380px));
+  max-width: 100%;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border-left: 1px solid var(--data-view-divider, var(--border-subtle));
+  background: var(--surface);
+}
+
+.detailScrollWrap {
+  flex: 1 1 0;
+  min-height: 0;
+  width: 100%;
+  min-width: 0;
+}
+
+.detailInner {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-4);
+  min-width: 0;
+}
+
+/* ------------------------------------------------------------------ Footer Summary / Status Bar */
+
+.footer {
+  flex: none;
+  min-height: var(--data-view-footer-min-height, 38px);
+  border-top: 1px solid var(--data-view-footer-border, var(--border));
+  color: var(--text-secondary);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2) var(--space-4);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.footer[data-tone="muted"] {
+  background: var(--data-view-footer-bg, var(--surface-muted));
+}
+
+.footer[data-tone="surface"] {
+  background: var(--surface);
+}
+
+.footer[data-flush="false"] {
+  padding: var(--data-view-footer-pad-y, var(--space-2))
+    var(--data-view-pad-x, var(--shell-pad-x, 20px));
+}
+
+.footer[data-flush="true"] {
+  padding: 0;
+}
+
+.footerStart {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  color: var(--text-secondary);
+  font-weight: 500;
+  min-width: 0;
+}
+
+.footerEnd {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-5);
+  margin-left: auto;
+  min-width: 0;
+}
+
+.summaryMetrics {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-5);
+  min-width: 0;
+}
+
+.summaryItem {
+  display: inline-flex;
+  align-items: baseline;
+  gap: var(--space-2);
+  white-space: nowrap;
+}
+
+.summaryLabel {
+  color: var(--text-muted);
+}
+
+.summaryValue {
+  color: var(--foreground);
+  font-weight: 500;
+}
+
+.summaryValue[data-tone="success"] {
+  color: color-mix(in oklab, var(--success) 78%, var(--foreground));
+}
+
+.summaryValue[data-tone="warning"] {
+  color: color-mix(in oklab, var(--warning) 78%, var(--foreground));
+}
+
+.summaryValue[data-tone="danger"] {
+  color: color-mix(in oklab, var(--danger) 80%, var(--foreground));
+}
+
+.summarySub {
+  color: var(--text-muted);
+}
+
+/* ------------------------------------------------------------------ Responsive */
+
+@media (max-width: 768px) {
+  .workspace[data-detail-open="true"] {
+    flex-direction: column;
+  }
+
+  .detailPane {
+    width: 100%;
+    max-height: 45%;
+    border-left: 0;
+    border-top: 1px solid var(--data-view-divider, var(--border-subtle));
+  }
+}
+
+@media (max-width: 640px) {
+  .root {
+    --data-view-pad-x: var(--space-4);
+  }
+}

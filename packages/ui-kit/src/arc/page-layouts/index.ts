@@ -18,5 +18,14 @@ export {
   type EntityDetailPageLayoutProps,
   type EntityPropertyItem,
 } from "./entity-detail-page-layout.tsx";
+export {
+  DataViewLayoutBlock,
+  type DataViewBodyScroll,
+  type DataViewFooterTone,
+  type DataViewLayoutBlockProps,
+  type DataViewLayoutVariant,
+  type DataViewSecondaryToolbarPosition,
+  type DataViewSummaryItem,
+} from "./data-view-layout-block.tsx";
 export { NavTabs, type NavTabItem, type NavTabsProps } from "../nav-tabs/index.ts";
 export { Tabs, TabsContent, TabsList, TabsTrigger } from "../tabs/tabs.tsx";
