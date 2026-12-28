@@ -20,7 +20,14 @@ import {
   invalidateQueryKeys,
   type PlatformMutationKind,
 } from './invalidation-map.ts';
-import { QueryHttpError, normalizeAbortError } from './query-client.ts';
+import {
+  QueryHttpError,
+  extractHttpStatus,
+  isAbortError,
+  isNonRetryableHttpStatus,
+  normalizeAbortError,
+  shouldRetryPlatformQuery,
+} from './query-client.ts';
 
 interface PolicyRevisionCarrier {
   readonly permHash?: unknown;
@@ -251,8 +258,33 @@ export function usePlatformQuery<
 >(
   options: UsePlatformQueryOptions<TQueryFnData, TError, TData, TQueryKey>,
 ): UseQueryResult<TData, TError> {
+  const queryClient = useQueryClient();
   const { runtime: contextRuntime, purged } = useShellQueryContext();
   const effectiveRuntime = options.runtime ?? contextRuntime;
+
+  const clientDefaultRetry = queryClient.getDefaultOptions().queries?.retry;
+  const guardedDefaultRetry: UseQueryOptions<TQueryFnData, TError, TData, TQueryKey>['retry'] = (
+    failureCount,
+    error,
+  ) => {
+    if (isAbortError(error)) {
+      return false;
+    }
+    const status = extractHttpStatus(error);
+    if (status !== null && isNonRetryableHttpStatus(status)) {
+      return false;
+    }
+    if (typeof clientDefaultRetry === 'function') {
+      return clientDefaultRetry(failureCount, error as Error);
+    }
+    if (typeof clientDefaultRetry === 'number') {
+      return failureCount < clientDefaultRetry;
+    }
+    if (typeof clientDefaultRetry === 'boolean') {
+      return clientDefaultRetry;
+    }
+    return shouldRetryPlatformQuery(failureCount, error);
+  };
 
   let resolvedOptions: UseQueryOptions<TQueryFnData, TError, TData, TQueryKey>;
   if (typeof options.path === 'string') {
@@ -264,6 +296,7 @@ export function usePlatformQuery<
       });
     resolvedOptions = {
       ...rest,
+      retry: rest.retry !== undefined ? rest.retry : guardedDefaultRetry,
       enabled: purged ? false : rest.enabled,
       queryFn,
     };
@@ -272,6 +305,7 @@ export function usePlatformQuery<
       options;
     resolvedOptions = {
       ...rest,
+      retry: rest.retry !== undefined ? rest.retry : guardedDefaultRetry,
       enabled: purged ? false : rest.enabled,
     };
   }
@@ -387,6 +421,9 @@ export function useInvalidatingMutation<
 
   return useMutation<TData, TError, TVariables, TOnMutateResult>({
     ...mutationOptions,
+    // Always default to `retry: false` even when running under a caller-managed QueryClient
+    // with custom global mutation defaults, preventing 401/403 retry amplification.
+    retry: mutationOptions.retry ?? false,
     onMutate: async (variables, context) => {
       const latest = latestGuardRef.current;
       snapshotsRef.current.set(context, {

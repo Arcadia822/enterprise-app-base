@@ -35,16 +35,23 @@ export type ShellQueryRuntime = Pick<
 };
 
 export interface ShellQueryContextValue {
+  readonly mounted: boolean;
   readonly runtime: ShellQueryRuntime | null;
   readonly purged: boolean;
   readonly getPurgeEpoch: () => number;
+  readonly getPolicyRevisionSeq: () => number;
 }
 
 const ShellQueryContext = createContext<ShellQueryContextValue>({
+  mounted: false,
   runtime: null,
   purged: false,
   getPurgeEpoch: () => 0,
+  getPolicyRevisionSeq: () => 0,
 });
+
+/** Tracks the last authenticated/anonymous userId that owned a caller-provided QueryClient. */
+const lastOwnerByQueryClient = new WeakMap<QueryClient, string | null>();
 
 export function useShellQueryRuntime(): ShellQueryRuntime | null {
   return useContext(ShellQueryContext).runtime;
@@ -128,16 +135,30 @@ export function AppQueryProvider({
   );
   const activeQueryClient = providedQueryClient ?? internalQueryClient;
 
+  // Cancel any pending GC timers owned by the internal QueryClient when unmounting.
+  useEffect(() => {
+    return () => {
+      internalQueryClient.clear();
+    };
+  }, [internalQueryClient]);
+
   const currentUserId = runtime?.user?.userId ?? null;
   const purgeEpochRef = useRef<number>(0);
+  const policyRevisionSeqRef = useRef<number>(0);
   const [purged, setPurged] = useState<boolean>(false);
   const [sessionScope, setSessionScope] = useState<{
     readonly userId: string | null;
     readonly epoch: number;
-  }>(() => ({
-    userId: currentUserId,
-    epoch: 0,
-  }));
+  }>(() => {
+    // If a caller-provided QueryClient was previously owned by a different user,
+    // start from that prior userId so the first frame withholds children and the
+    // layout effect scrubs the client before mounting the new user's subtree.
+    const previousOwner = lastOwnerByQueryClient.get(activeQueryClient);
+    if (previousOwner !== undefined && previousOwner !== currentUserId) {
+      return { userId: previousOwner, epoch: 0 };
+    }
+    return { userId: currentUserId, epoch: 0 };
+  });
 
   const isUserTransitionPending = sessionScope.userId !== currentUserId;
 
@@ -145,6 +166,7 @@ export function AppQueryProvider({
   // while withholding children during the pending transition frame so zero cross-user data renders.
   useIsomorphicLayoutEffect(() => {
     if (sessionScope.userId === currentUserId) {
+      lastOwnerByQueryClient.set(activeQueryClient, currentUserId);
       return;
     }
     purgeEpochRef.current += 1;
@@ -153,6 +175,7 @@ export function AppQueryProvider({
     // with the newly mounted user's queries).
     void activeQueryClient.cancelQueries();
     scrubCachedQueryStates(activeQueryClient);
+    lastOwnerByQueryClient.set(activeQueryClient, currentUserId);
     setPurged(false);
     setSessionScope((prev) => ({
       userId: currentUserId,
@@ -161,10 +184,12 @@ export function AppQueryProvider({
   }, [activeQueryClient, currentUserId, sessionScope.userId]);
 
   const getPurgeEpoch = useCallback(() => purgeEpochRef.current, []);
+  const getPolicyRevisionSeq = useCallback(() => policyRevisionSeqRef.current, []);
 
   const purgeQueryCache = useCallback(async (): Promise<void> => {
     purgeEpochRef.current += 1;
     const epochAtPurge = purgeEpochRef.current;
+    lastOwnerByQueryClient.delete(activeQueryClient);
     setPurged(true);
     await scrubAndClearQueryClient(
       activeQueryClient,
@@ -191,11 +216,15 @@ export function AppQueryProvider({
   }, [purgeQueryCache, runtime]);
 
   // Zero-unmount SWR invalidation on `bi:policy-revision` events.
+  // Bump `policyRevisionSeqRef` synchronously BEFORE `invalidateQueries` so queryFns
+  // (e.g. ETag-aware admin config fetches) immediately see the new revision sequence
+  // regardless of event listener registration order.
   useEffect(() => {
     if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') {
       return;
     }
     const onPolicyRevision = () => {
+      policyRevisionSeqRef.current += 1;
       void activeQueryClient.invalidateQueries({
         queryKey: platformQueryKeys.permissions.all,
       });
@@ -208,11 +237,13 @@ export function AppQueryProvider({
 
   const contextValue = useMemo<ShellQueryContextValue>(
     () => ({
+      mounted: true,
       runtime: runtime ?? null,
       purged,
       getPurgeEpoch,
+      getPolicyRevisionSeq,
     }),
-    [getPurgeEpoch, purged, runtime],
+    [getPolicyRevisionSeq, getPurgeEpoch, purged, runtime],
   );
 
   return (

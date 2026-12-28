@@ -33,6 +33,12 @@ import {
   AppSidebarFooterCollapsed,
 } from './components/AppSidebarFooter.tsx';
 import { DomainPluginProvider } from './domain-context.tsx';
+import {
+  fetchPlatformJson,
+  platformQueryKeys,
+  usePlatformQuery,
+  type QueryClient,
+} from './query/index.ts';
 import { AppDeviceVerifyPage } from './pages/DeviceVerifyPage.tsx';
 import { AppLoginPage } from './pages/LoginPage.tsx';
 import { AppStatusPage } from './pages/StatusPage.tsx';
@@ -200,16 +206,6 @@ export function formatShellDocumentTitle(params: {
   return page || brand;
 }
 
-function buildEffectivePermissionsUrl(runtime: BiShellRuntimeContext): string {
-  // runtime.fetchProtected already prepends runtime.apiBaseUrl for relative paths;
-  // only prepend apiBaseUrl manually when falling back to raw fetchImpl.
-  if (runtime.fetchProtected) {
-    return '/api/permissions/effective';
-  }
-  const base = runtime.apiBaseUrl ? runtime.apiBaseUrl.trim().replace(/\/+$/, '') : '';
-  return `${base === '/' ? '' : base}/api/permissions/effective`;
-}
-
 function useShellEffectivePermissions(
   runtime: BiShellRuntimeContext,
 ): ShellEffectivePermissionsState {
@@ -220,96 +216,40 @@ function useShellEffectivePermissions(
   const needsFetch = Boolean(
     isAuthenticated && !isRoleAdmin && fetchClient && typeof window !== 'undefined',
   );
-  const [reloadTick, setReloadTick] = useState(0);
-  const [settled, setSettled] = useState<{
-    readonly userId: string | null;
-    readonly reloadTick: number;
-    readonly status: 'loaded' | 'error';
-    readonly permissions: EffectivePermissionsResponse | null;
-  } | null>(null);
+  const domainId = runtime.plugin.domainId;
 
-  useEffect(() => {
-    if (!needsFetch) {
-      setSettled(null);
-    }
-  }, [needsFetch]);
-
-  useEffect(() => {
-    const unregister = runtime.registerCachePurgeHook?.(() => {
-      setSettled(null);
-    });
-    return () => {
-      unregister?.();
-    };
-  }, [runtime]);
-
-  useEffect(() => {
-    if (typeof window === 'undefined' || !needsFetch) return;
-    const onPolicyRevision = () => {
-      setReloadTick((prev) => prev + 1);
-    };
-    window.addEventListener('bi:policy-revision', onPolicyRevision);
-    return () => {
-      window.removeEventListener('bi:policy-revision', onPolicyRevision);
-    };
-  }, [needsFetch]);
-
-  const effectiveUrl = buildEffectivePermissionsUrl(runtime);
-
-  useEffect(() => {
-    if (!needsFetch || !fetchClient) {
-      return;
-    }
-    let cancelled = false;
-    void fetchClient(effectiveUrl, { credentials: 'include' })
-      .then(async (res) => {
-        if (!res.ok) {
-          throw new Error(`HTTP ${res.status}`);
-        }
-        return (await res.json()) as EffectivePermissionsResponse;
-      })
-      .then((data) => {
-        if (cancelled) return;
-        if (data && Array.isArray(data.allowedPages)) {
-          setSettled({
-            userId: currentUserId,
-            reloadTick,
-            status: 'loaded',
-            permissions: data,
-          });
-        } else {
-          setSettled({
-            userId: currentUserId,
-            reloadTick,
-            status: 'error',
-            permissions: null,
-          });
-        }
-      })
-      .catch(() => {
-        if (!cancelled) {
-          setSettled({
-            userId: currentUserId,
-            reloadTick,
-            status: 'error',
-            permissions: null,
-          });
-        }
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [currentUserId, effectiveUrl, fetchClient, needsFetch, reloadTick]);
+  const effectiveQuery = usePlatformQuery<EffectivePermissionsResponse>({
+    queryKey: platformQueryKeys.permissions.effective(domainId, currentUserId),
+    enabled: needsFetch,
+    runtime,
+    // Fail closed promptly on malformed payloads / server errors without stalling route gating;
+    // 401/403/404/422/AbortError are already non-retryable by createShellQueryClient.
+    retry: false,
+    queryFn: async ({ signal }) => {
+      const data = await fetchPlatformJson<EffectivePermissionsResponse>(
+        runtime,
+        '/api/permissions/effective',
+        { signal },
+      );
+      if (!data || !Array.isArray(data.allowedPages)) {
+        throw new Error('Invalid effective permissions payload');
+      }
+      return data;
+    },
+  });
 
   // Synchronously derive loading state during render whenever authPhase transitions
   // to 'authenticated' or userId changes, preventing stale 'bypass' or cross-user frames.
-  // For same-user policy-revision refreshes (reloadTick increments), keep the settled
-  // permissions stale-while-revalidate so active domain pages stay mounted without data loss.
+  // For same-user policy-revision refreshes, AppQueryProvider invalidates via SWR so
+  // `effectiveQuery.data` stays populated while refetching and active domain pages stay mounted.
   if (!needsFetch) {
     return { status: 'bypass', permissions: null };
   }
-  if (settled && settled.userId === currentUserId) {
-    return { status: settled.status, permissions: settled.permissions };
+  if (effectiveQuery.isError) {
+    return { status: 'error', permissions: null };
+  }
+  if (effectiveQuery.data) {
+    return { status: 'loaded', permissions: effectiveQuery.data };
   }
   return { status: 'loading', permissions: null };
 }
@@ -339,32 +279,29 @@ function BuiltInPermissionsRouteView({
   const roleAdmin = Boolean(
     effectiveAdminOverride || runtime.user?.roles.includes('platform_admin'),
   );
-  const [effectiveAdmin, setEffectiveAdmin] = useState<boolean>(roleAdmin);
+  const needsAdminCheck = Boolean(
+    !roleAdmin &&
+      effectiveAdminOverride === undefined &&
+      fetchClient &&
+      typeof window !== 'undefined',
+  );
 
-  useEffect(() => {
-    setEffectiveAdmin(roleAdmin);
-    if (
-      roleAdmin ||
-      effectiveAdminOverride !== undefined ||
-      !fetchClient ||
-      typeof window === 'undefined'
-    ) {
-      return;
-    }
-    let cancelled = false;
-    const url = buildEffectivePermissionsUrl(runtime);
-    void fetchClient(url, { credentials: 'include' })
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data: { readonly isAdmin?: boolean } | null) => {
-        if (!cancelled && data?.isAdmin === true) {
-          setEffectiveAdmin(true);
-        }
-      })
-      .catch(() => undefined);
-    return () => {
-      cancelled = true;
-    };
-  }, [effectiveAdminOverride, fetchClient, roleAdmin, runtime.apiBaseUrl, runtime.user?.userId]);
+  const adminCheckQuery = usePlatformQuery<EffectivePermissionsResponse>({
+    queryKey: platformQueryKeys.permissions.effective(
+      runtime.plugin.domainId,
+      runtime.user?.userId ?? null,
+    ),
+    path: '/api/permissions/effective',
+    runtime,
+    enabled: needsAdminCheck,
+    retry: false,
+  });
+
+  const effectiveAdmin = Boolean(roleAdmin || adminCheckQuery.data?.isAdmin === true);
+  const resolvedEffectivePermissions =
+    effectivePermissions !== undefined
+      ? effectivePermissions
+      : (adminCheckQuery.data ?? null);
 
   return (
     <Suspense
@@ -384,7 +321,7 @@ function BuiltInPermissionsRouteView({
         authSession={runtime.session}
         isGuest={runtime.isGuest}
         isAdmin={effectiveAdmin}
-        effectivePermissions={effectivePermissions}
+        effectivePermissions={resolvedEffectivePermissions}
         showBuiltInTabs
       />
     </Suspense>
@@ -1374,9 +1311,11 @@ export interface AppShellHostProps {
   readonly plugin: BiDomainPlugin;
   readonly runtime: BiShellRuntimeContext;
   readonly shell?: DomainShellConfig;
+  /** Optional caller-managed QueryClient forwarded to AppShellProvider. */
+  readonly queryClient?: QueryClient;
 }
 
-export function AppShellHost({ plugin, runtime, shell }: AppShellHostProps) {
+export function AppShellHost({ plugin, runtime, shell, queryClient }: AppShellHostProps) {
   const effectiveShell = shell ?? plugin.shell;
   const routerNode = <AppShellRouterView />;
   const body = effectiveShell?.renderProviders
@@ -1386,7 +1325,12 @@ export function AppShellHost({ plugin, runtime, shell }: AppShellHostProps) {
   return (
     <DomainPluginProvider plugin={plugin}>
       <ArcProvider>
-        <AppShellProvider plugin={plugin} runtime={runtime} shell={effectiveShell}>
+        <AppShellProvider
+          plugin={plugin}
+          runtime={runtime}
+          shell={effectiveShell}
+          queryClient={queryClient}
+        >
           <ToastStackProvider duration={5500} limit={3}>
             {body}
           </ToastStackProvider>

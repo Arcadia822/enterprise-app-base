@@ -14,6 +14,7 @@ import {
   type ReactElement,
   type ReactNode,
 } from 'react';
+import type { QueryClient } from '@tanstack/react-query';
 import {
   HEADER_SLOT_DISCIPLINE,
   type BiDomainPlugin,
@@ -25,6 +26,8 @@ import {
 
 export { HEADER_SLOT_DISCIPLINE, type HeaderSlotRole };
 import { TimezoneProvider } from '@local-bi/ui-kit/arc/localized-timestamp';
+import { AppQueryProvider } from './query/index.ts';
+import { useShellQueryContext } from './query/app-query-provider.tsx';
 import {
   buildRememberedAccountProfile,
   clearRememberedAccount as clearRememberedAccountFromStorage,
@@ -343,6 +346,8 @@ export interface AppShellProviderProps {
   readonly plugin: BiDomainPlugin;
   readonly runtime: BiShellRuntimeContext;
   readonly shell?: DomainShellConfig;
+  /** Optional caller-managed QueryClient forwarded to the shell's AppQueryProvider. */
+  readonly queryClient?: QueryClient;
   readonly children: ReactNode;
 }
 
@@ -350,8 +355,11 @@ export function AppShellProvider({
   plugin,
   runtime,
   shell,
+  queryClient,
   children,
 }: AppShellProviderProps) {
+  const { mounted: hasEnclosingAppQueryProvider, runtime: existingQueryRuntime } =
+    useShellQueryContext();
   const manageAppearance = shell?.manageAppearance !== false;
   const appearanceCtrl = useShellAppearance(runtime.storage, {
     syncDocument: manageAppearance,
@@ -593,7 +601,28 @@ export function AppShellProvider({
     children
   );
 
-  return <AppShellContext.Provider value={value}>{content}</AppShellContext.Provider>;
+  // Mount AppQueryProvider bound to the active shell runtime unless an enclosing
+  // AppQueryProvider is already bound to this runtime (same reference or shallow clone
+  // sharing the same domainId, userId, and purge hook registry) and no explicit
+  // queryClient override was requested.
+  const hasEnclosingSameRuntimeQueryProvider =
+    !queryClient &&
+    hasEnclosingAppQueryProvider &&
+    existingQueryRuntime !== null &&
+    (existingQueryRuntime === runtime ||
+      (existingQueryRuntime.registerCachePurgeHook === runtime.registerCachePurgeHook &&
+        existingQueryRuntime.plugin?.domainId === runtime.plugin.domainId &&
+        (existingQueryRuntime.user?.userId ?? null) === (runtime.user?.userId ?? null)));
+
+  const queryBoundContent = hasEnclosingSameRuntimeQueryProvider ? (
+    content
+  ) : (
+    <AppQueryProvider runtime={runtime} queryClient={queryClient}>
+      {content}
+    </AppQueryProvider>
+  );
+
+  return <AppShellContext.Provider value={value}>{queryBoundContent}</AppShellContext.Provider>;
 }
 
 export function useAppShell(): AppShellContextValue {

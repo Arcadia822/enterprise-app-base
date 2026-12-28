@@ -1,4 +1,4 @@
-import { QueryClient, type DefaultOptions } from '@tanstack/react-query';
+import { QueryClient, notifyManager, type DefaultOptions } from '@tanstack/react-query';
 
 /**
  * Default cache timings for control-plane / OLTP / metadata JSON endpoints.
@@ -195,6 +195,12 @@ export interface ShellQueryClientOptions {
   readonly refetchOnWindowFocus?: boolean;
   readonly refetchOnReconnect?: boolean;
   readonly mutationRetry?: DefaultOptions['mutations'] extends { retry?: infer R } ? R : false;
+  /**
+   * Configure TanStack Query's notification scheduler to use `queueMicrotask` (default `true`),
+   * matching React 19 automatic batching and avoiding macrotask timer lag inside React `act()`.
+   * Set to `false` when a host application manages `notifyManager.setScheduler(...)` itself.
+   */
+  readonly useMicrotaskScheduler?: boolean;
 }
 
 export function defaultPlatformRetryDelay(attemptIndex: number): number {
@@ -204,6 +210,17 @@ export function defaultPlatformRetryDelay(attemptIndex: number): number {
   );
 }
 
+let microtaskNotifySchedulerConfigured = false;
+
+function ensureMicrotaskNotifyScheduler(): void {
+  if (!microtaskNotifySchedulerConfigured && typeof queueMicrotask === 'function') {
+    microtaskNotifySchedulerConfigured = true;
+    notifyManager.setScheduler((cb) => {
+      queueMicrotask(cb);
+    });
+  }
+}
+
 /**
  * Factory creating a `QueryClient` tuned for control-plane / OLTP / metadata JSON endpoints:
  * - Never retries `AbortError` or deterministic `4xx` (`400`/`401`/`403`/`404`/`422`/etc.)
@@ -211,6 +228,9 @@ export function defaultPlatformRetryDelay(attemptIndex: number): number {
  * - Disables aggressive window-focus refetching so heartbeat/policy-revision owns freshness
  */
 export function createShellQueryClient(options: ShellQueryClientOptions = {}): QueryClient {
+  if (options.useMicrotaskScheduler !== false) {
+    ensureMicrotaskNotifyScheduler();
+  }
   const maxRetries = options.maxRetries ?? DEFAULT_QUERY_MAX_RETRIES;
   const retryDelay = options.retryDelay ?? defaultPlatformRetryDelay;
 

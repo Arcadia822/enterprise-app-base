@@ -1,4 +1,12 @@
-import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Suspense,
+  lazy,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import {
   Loader2,
   Lock,
@@ -81,6 +89,18 @@ import {
 } from '../components/permissions/rule-studio-utils.ts';
 import { optimizeFeishuAvatarUrl } from '../components/workbench/AvatarUrl.ts';
 import { maskSensitiveEmail, maskSensitiveName } from '../privacy.ts';
+import {
+  AppQueryProvider,
+  QueryHttpError,
+  fetchPlatformJson,
+  normalizeAbortError,
+  platformQueryKeys,
+  resolvePlatformUrl,
+  usePlatformMutation,
+  usePlatformQuery,
+  type ShellQueryRuntime,
+} from '../query/index.ts';
+import { useShellQueryContext } from '../query/app-query-provider.tsx';
 import styles from './PermissionsPage.module.css';
 
 const RuleStudioEditor = lazy(() =>
@@ -160,6 +180,7 @@ export interface PermissionsSwrCacheEntry {
   readonly generation: number;
   readonly userId: string;
   readonly policyRevision: number;
+  readonly policyRevisionSeq?: number;
   readonly configEtag: string | null;
   readonly orgEtag: string | null;
   readonly configData: AdminPermissionsConfigResponse;
@@ -191,9 +212,41 @@ function ensurePermissionsPurgeListener(): void {
 
 ensurePermissionsPurgeListener();
 
-function resolvePermApiUrl(path: string, apiBaseUrl?: string): string {
-  const base = apiBaseUrl?.trim().replace(/\/+$/, '') ?? '';
-  return base ? `${base}${path}` : path;
+function combineAbortSignals(
+  first?: AbortSignal | null,
+  second?: AbortSignal | null,
+): { readonly signal?: AbortSignal; readonly cleanup?: () => void } {
+  if (!first && !second) return {};
+  if (!first) return { signal: second ?? undefined };
+  if (!second || first === second) return { signal: first };
+  if (first.aborted) return { signal: first };
+  if (second.aborted) return { signal: second };
+  const controller = new AbortController();
+  const onFirst = () => controller.abort(normalizeAbortError(first.reason, 'Request aborted'));
+  const onSecond = () => controller.abort(normalizeAbortError(second.reason, 'Session aborted'));
+  first.addEventListener('abort', onFirst, { once: true });
+  second.addEventListener('abort', onSecond, { once: true });
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      first.removeEventListener('abort', onFirst);
+      second.removeEventListener('abort', onSecond);
+    },
+  };
+}
+
+function clearPermissionsSwrConfigEtag(
+  fetchImpl: typeof fetch | undefined,
+  key: string,
+): void {
+  const existing = readPermissionsSwrCache(fetchImpl, key);
+  if (!existing || existing.configEtag === null) {
+    return;
+  }
+  writePermissionsSwrCache(fetchImpl, key, {
+    ...existing,
+    configEtag: null,
+  });
 }
 
 function buildPermissionsSwrKey(
@@ -350,13 +403,17 @@ const CLOSED_ROLE_EDITOR_MODAL: RoleEditorModalState = {
   role: null,
 };
 
-async function readErrorMessage(res: Response, fallback: string): Promise<string> {
-  try {
-    const body = (await res.json()) as { message?: string; error?: string };
-    return body?.message || body?.error || fallback;
-  } catch {
-    return fallback;
+function extractMutationErrorMessage(error: unknown, fallback: string): string {
+  if (error instanceof QueryHttpError && error.body && typeof error.body === 'object') {
+    const body = error.body as { message?: unknown; error?: unknown };
+    if (typeof body.message === 'string' && body.message.trim().length > 0) {
+      return body.message;
+    }
+    if (typeof body.error === 'string' && body.error.trim().length > 0) {
+      return body.error;
+    }
   }
+  return fallback;
 }
 
 const PERMISSIONS_FULL_BLEED_HEADER: AppShellHeaderConfig = {
@@ -364,7 +421,58 @@ const PERMISSIONS_FULL_BLEED_HEADER: AppShellHeaderConfig = {
   priority: 0,
 };
 
-export function AppPermissionsPage({
+export function AppPermissionsPage(props: AppPermissionsPageProps) {
+  const { mounted: hasEnclosingAppQueryProvider } = useShellQueryContext();
+  const appShell = useOptionalAppShell();
+  const usingRuntimeFetchProtected =
+    Boolean(appShell?.runtime.fetchProtected) &&
+    (!props.fetchProtected || props.fetchProtected === appShell?.runtime.fetchProtected);
+  const resolvedFetch =
+    props.fetchProtected ?? appShell?.runtime.fetchProtected ?? appShell?.runtime.fetchImpl;
+  const resolvedApiBaseUrl = usingRuntimeFetchProtected
+    ? undefined
+    : (props.apiBaseUrl ?? appShell?.runtime.apiBaseUrl);
+  const resolvedDomainId = props.domainId ?? appShell?.plugin.domainId ?? 'default';
+  const resolvedAuthUser =
+    props.authUser !== undefined ? props.authUser : (appShell?.runtime.user ?? null);
+
+  const fallbackRuntime = useMemo<ShellQueryRuntime>(
+    () => ({
+      plugin: { domainId: resolvedDomainId },
+      user: resolvedAuthUser,
+      fetchProtected: usingRuntimeFetchProtected ? resolvedFetch : undefined,
+      fetchImpl: usingRuntimeFetchProtected ? undefined : resolvedFetch,
+      apiBaseUrl: resolvedApiBaseUrl,
+      registerCachePurgeHook: appShell?.runtime.registerCachePurgeHook,
+      syncPolicyRevision: appShell?.runtime.syncPolicyRevision,
+      getSessionAbortSignal: appShell?.runtime.getSessionAbortSignal,
+    }),
+    [
+      appShell?.runtime.getSessionAbortSignal,
+      appShell?.runtime.registerCachePurgeHook,
+      appShell?.runtime.syncPolicyRevision,
+      resolvedApiBaseUrl,
+      resolvedAuthUser,
+      resolvedDomainId,
+      resolvedFetch,
+      usingRuntimeFetchProtected,
+    ],
+  );
+
+  // Always ensure an enclosing AppQueryProvider exists (a raw QueryClientProvider lacks
+  // cache purge hooks, user-switch scrubbing, and bi:policy-revision SWR invalidation).
+  if (!hasEnclosingAppQueryProvider) {
+    return (
+      <AppQueryProvider runtime={fallbackRuntime}>
+        <AppPermissionsPageInner {...props} />
+      </AppQueryProvider>
+    );
+  }
+
+  return <AppPermissionsPageInner {...props} />;
+}
+
+function AppPermissionsPageInner({
   domainId: domainIdProp,
   activeTab: activeTabProp,
   defaultTab = 'allowlist',
@@ -445,33 +553,55 @@ export function AppPermissionsPage({
       ? !isGuest && isAdminProp
       : !isGuest && Boolean(authUser?.roles.includes('platform_admin'));
 
-  const [fetchedEffectivePerms, setFetchedEffectivePerms] =
-    useState<EffectivePermissionsResponse | null>(null);
+  const { getPurgeEpoch, getPolicyRevisionSeq } = useShellQueryContext();
+  const pageQueryRuntime = useMemo<ShellQueryRuntime>(
+    () => ({
+      plugin: { domainId: swrDomainId },
+      user: authUser,
+      fetchProtected: usingRuntimeFetchProtected ? fetchProtected : undefined,
+      fetchImpl: usingRuntimeFetchProtected ? undefined : fetchProtected,
+      apiBaseUrl,
+      registerCachePurgeHook: appShell?.runtime.registerCachePurgeHook,
+      syncPolicyRevision: appShell?.runtime.syncPolicyRevision,
+      getSessionAbortSignal: appShell?.runtime.getSessionAbortSignal,
+    }),
+    [
+      apiBaseUrl,
+      appShell?.runtime.getSessionAbortSignal,
+      appShell?.runtime.registerCachePurgeHook,
+      appShell?.runtime.syncPolicyRevision,
+      authUser,
+      fetchProtected,
+      swrDomainId,
+      usingRuntimeFetchProtected,
+    ],
+  );
 
   useEffect(() => {
-    if (
-      isConfirmedAdmin ||
-      effectivePermissionsProp !== undefined ||
-      typeof fetchProtected !== 'function' ||
-      typeof window === 'undefined'
-    ) {
-      return;
-    }
-    let cancelled = false;
-    void fetchProtected(resolvePermApiUrl('/api/permissions/effective', apiBaseUrl), {
-      credentials: 'include',
-    })
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data: EffectivePermissionsResponse | null) => {
-        if (!cancelled && data && Array.isArray(data.allowedPages)) {
-          setFetchedEffectivePerms(data);
-        }
-      })
-      .catch(() => undefined);
+    const unregister = appShell?.runtime.registerCachePurgeHook?.(() => {
+      clearPermissionsSwrCache();
+    });
     return () => {
-      cancelled = true;
+      unregister?.();
     };
-  }, [apiBaseUrl, effectivePermissionsProp, fetchProtected, isConfirmedAdmin, authUser?.userId]);
+  }, [appShell?.runtime]);
+
+  const effectivePermissionsQuery = usePlatformQuery<EffectivePermissionsResponse>({
+    queryKey: platformQueryKeys.permissions.effective(swrDomainId, authUser?.userId ?? null),
+    path: '/api/permissions/effective',
+    runtime: pageQueryRuntime,
+    enabled:
+      !isConfirmedAdmin &&
+      effectivePermissionsProp === undefined &&
+      typeof fetchProtected === 'function' &&
+      typeof window !== 'undefined',
+    retry: false,
+  });
+
+  const fetchedEffectivePerms =
+    effectivePermissionsQuery.data && Array.isArray(effectivePermissionsQuery.data.allowedPages)
+      ? effectivePermissionsQuery.data
+      : null;
 
   const resolvedEffectivePerms =
     effectivePermissionsProp !== undefined ? effectivePermissionsProp : fetchedEffectivePerms;
@@ -627,261 +757,543 @@ export function AppPermissionsPage({
     [fetchProtected, swrCacheKey],
   );
 
-  const refreshOrgDirectory = useCallback(async () => {
-    if (!isConfirmedAdmin || typeof fetchProtected !== 'function') return;
-    try {
-      const cached = readPermissionsSwrCache(fetchProtected, swrCacheKey);
-      const orgRes = await fetchProtected(
-        resolvePermApiUrl('/api/org/directory', apiBaseUrl),
-        cached?.orgEtag ? { headers: { 'If-None-Match': cached.orgEtag } } : undefined,
-      );
-      if (orgRes.status === 304) {
-        return;
-      }
-      if (orgRes.ok) {
-        const orgData = (await orgRes.json()) as OrgDirectoryResponse;
-        if (orgData?.snapshot) {
-          const compacted = compactSnapshotAvatars(orgData.snapshot);
-          setOrgSnapshot(compacted);
-          onOrgSnapshotLoaded?.(compacted);
-          const nextOrgEtag = orgRes.headers?.get?.('etag') ?? null;
-          if (cached) {
-            writePermissionsSwrCache(fetchProtected, swrCacheKey, {
-              ...cached,
-              orgEtag: nextOrgEtag,
-              orgSnapshot: compacted,
-              updatedAt: Date.now(),
-            });
-          }
-        }
-      } else {
-        toast({
-          type: 'error',
-          title: isZh ? '组织目录刷新失败，当前保留缓存数据' : 'Failed to refresh org directory',
-        });
-      }
-    } catch {
-      toast({
-        type: 'error',
-        title: isZh ? '组织目录刷新失败，请稍后重试' : 'Failed to refresh org directory',
-      });
+  const orgSnapshotRef = useRef<OrgDirectorySnapshot | null>(orgSnapshot);
+  orgSnapshotRef.current = orgSnapshot;
+  const catalogRef = useRef<DomainPermissionsCatalog | null>(catalog);
+  catalogRef.current = catalog;
+  const lastOrgErrorToastAtRef = useRef<number>(0);
+  const swrScopeIdentity = `${swrDomainId}::${swrCacheKey}`;
+  const prevSwrScopeIdentityRef = useRef<string>(swrScopeIdentity);
+
+  useEffect(() => {
+    if (prevSwrScopeIdentityRef.current === swrScopeIdentity) {
+      return;
     }
-  }, [apiBaseUrl, fetchProtected, isConfirmedAdmin, isZh, onOrgSnapshotLoaded, swrCacheKey, toast]);
+    prevSwrScopeIdentityRef.current = swrScopeIdentity;
+    const cachedForScope =
+      isConfirmedAdmin && typeof fetchProtected === 'function'
+        ? readPermissionsSwrCache(fetchProtected, swrCacheKey)
+        : null;
+    reconcileAttemptedRef.current = false;
+    policyRevisionRef.current = cachedForScope?.policyRevision ?? 0;
+    setPolicyRevision(cachedForScope?.policyRevision ?? 0);
+    setCatalog(cachedForScope?.configData.catalog ?? null);
+    setOrgSnapshot(cachedForScope?.orgSnapshot ?? null);
+    setProtectedAdmins(
+      cachedForScope && Array.isArray(cachedForScope.configData.protectedAdmins)
+        ? compactProtectedAdminAvatars(cachedForScope.configData.protectedAdmins)
+        : [],
+    );
+    setEnvAdminSubjectIds(
+      cachedForScope && Array.isArray(cachedForScope.configData.envAdminSubjectIds)
+        ? cachedForScope.configData.envAdminSubjectIds
+        : [],
+    );
+    setEnvAdminEmails(
+      cachedForScope && Array.isArray(cachedForScope.configData.envAdminEmails)
+        ? cachedForScope.configData.envAdminEmails
+        : [],
+    );
+    setCurrentAdminUserId(cachedForScope?.configData.currentAdminUserId ?? authUser?.userId ?? '');
+    setAllowlistDraft(
+      cachedForScope?.configData.config.loginAllowlist
+        ? { ...cachedForScope.configData.config.loginAllowlist, mode: 'allowlist' }
+        : { mode: 'allowlist', allowedUserIds: [], allowedEmails: [], allowedDeptIds: [] },
+    );
+    setRoles(ensureBuiltinRoles(cachedForScope?.configData.config.roles));
+    setUserRoleAssignments(cachedForScope?.configData.config.userRoleAssignments ?? {});
+    setRules(
+      Array.isArray(cachedForScope?.configData.config.rules)
+        ? cachedForScope.configData.config.rules
+        : [],
+    );
+    setLoadError(null);
+    setLoading(isConfirmedAdmin && !cachedForScope);
+  }, [authUser?.userId, fetchProtected, isConfirmedAdmin, swrCacheKey, swrScopeIdentity]);
 
-  const loadConfig = useCallback(
-    async (options?: { readonly forceBlocking?: boolean }) => {
-      if (!isConfirmedAdmin || typeof fetchProtected !== 'function') {
-        setLoading(false);
-        return;
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') {
+      return;
+    }
+    const onPolicyRevision = () => {
+      clearPermissionsSwrConfigEtag(fetchProtected, swrCacheKey);
+    };
+    window.addEventListener('bi:policy-revision', onPolicyRevision);
+    return () => {
+      window.removeEventListener('bi:policy-revision', onPolicyRevision);
+    };
+  }, [fetchProtected, swrCacheKey]);
+
+  const canFetchAdminData =
+    isConfirmedAdmin && typeof fetchProtected === 'function' && typeof window !== 'undefined';
+
+  const adminConfigQuery = usePlatformQuery<AdminPermissionsConfigResponse>({
+    queryKey: platformQueryKeys.permissions.adminConfig(swrDomainId),
+    runtime: pageQueryRuntime,
+    enabled: canFetchAdminData,
+    staleTime: 0,
+    gcTime: swrUserId ? undefined : 0,
+    retry: false,
+    queryFn: async ({ signal }) => {
+      if (typeof fetchProtected !== 'function') {
+        throw new Error('fetchProtected is not available');
       }
-      const cached = options?.forceBlocking
-        ? null
-        : readPermissionsSwrCache(fetchProtected, swrCacheKey);
-      const isBackgroundRevalidation = cached !== null;
-
-      if (cached) {
-        setCatalog(cached.configData.catalog);
-        setProtectedAdmins(
-          Array.isArray(cached.configData.protectedAdmins)
-            ? compactProtectedAdminAvatars(cached.configData.protectedAdmins)
-            : [],
+      const startGeneration = swrCacheGeneration;
+      const requestPolicyRevSeq = getPolicyRevisionSeq();
+      const cached = readPermissionsSwrCache(fetchProtected, swrCacheKey);
+      const canSendConfigEtag =
+        Boolean(cached?.configEtag) &&
+        cached!.policyRevision >= effectivePolicyRevisionRef.current &&
+        (cached!.policyRevisionSeq ?? 0) === requestPolicyRevSeq;
+      const sessionSignal = pageQueryRuntime.getSessionAbortSignal?.() ?? null;
+      const { signal: combinedSignal, cleanup: cleanupSignal } = combineAbortSignals(
+        signal,
+        sessionSignal,
+      );
+      const configUrl = resolvePlatformUrl(
+        pageQueryRuntime,
+        '/api/admin/permissions/config',
+      );
+      if (combinedSignal?.aborted) {
+        cleanupSignal?.();
+        throw normalizeAbortError(
+          combinedSignal.reason,
+          'Permissions config request aborted',
         );
-        setEnvAdminSubjectIds(
-          Array.isArray(cached.configData.envAdminSubjectIds)
-            ? cached.configData.envAdminSubjectIds
-            : [],
-        );
-        setEnvAdminEmails(
-          Array.isArray(cached.configData.envAdminEmails)
-            ? cached.configData.envAdminEmails
-            : [],
-        );
-        setCurrentAdminUserId(cached.configData.currentAdminUserId || authUser?.userId || '');
-        applyConfigSnapshot(cached.configData.config, cached.policyRevision, {
-          force: true,
-          preserveEtag: true,
-        });
-        setOrgSnapshot(cached.orgSnapshot);
-        onOrgSnapshotLoaded?.(cached.orgSnapshot);
-        setLoading(false);
-        setLoadError(null);
-      } else {
-        setLoading(true);
-        setLoadError(null);
       }
-
+      let configRes: Response;
       try {
-        const startGeneration = swrCacheGeneration;
-        const canSendConfigEtag =
-          Boolean(cached?.configEtag) &&
-          cached!.policyRevision >= effectivePolicyRevisionRef.current;
-        const configInit = canSendConfigEtag
-          ? { headers: { 'If-None-Match': cached!.configEtag! } }
-          : undefined;
-        const orgInit = cached?.orgEtag
-          ? { headers: { 'If-None-Match': cached.orgEtag } }
-          : undefined;
-
-        const [configRes, orgRes] = await Promise.all([
-          fetchProtected(resolvePermApiUrl('/api/admin/permissions/config', apiBaseUrl), configInit),
-          fetchProtected(resolvePermApiUrl('/api/org/directory', apiBaseUrl), orgInit).catch(
-            () => null,
-          ),
-        ]);
-
-        if (swrCacheGeneration !== startGeneration) {
-          return;
+        configRes = await fetchProtected(configUrl, {
+          ...(canSendConfigEtag ? { headers: { 'If-None-Match': cached!.configEtag! } } : {}),
+          credentials: 'include',
+          signal: combinedSignal,
+        });
+      } catch (err) {
+        cleanupSignal?.();
+        if (combinedSignal?.aborted) {
+          throw normalizeAbortError(
+            combinedSignal.reason ?? err,
+            'Permissions config request aborted',
+          );
         }
-
-        const latestCached = readPermissionsSwrCache(fetchProtected, swrCacheKey);
-        const currentLiveRev = Math.max(
-          policyRevisionRef.current,
-          latestCached?.policyRevision ?? 0,
+        throw err;
+      }
+      if (combinedSignal?.aborted) {
+        cleanupSignal?.();
+        throw normalizeAbortError(
+          combinedSignal.reason,
+          'Permissions config request aborted',
         );
+      }
+      try {
 
-        let resolvedConfigData: AdminPermissionsConfigResponse | null =
-          latestCached?.configData ?? cached?.configData ?? null;
-        let resolvedConfigEtag: string | null =
-          latestCached !== null ? latestCached.configEtag : (cached?.configEtag ?? null);
-        let resolvedPolicyRev = latestCached?.policyRevision ?? cached?.policyRevision ?? 0;
+      const latestCached = readPermissionsSwrCache(fetchProtected, swrCacheKey);
+      const currentLiveRev = Math.max(
+        policyRevisionRef.current,
+        latestCached?.policyRevision ?? 0,
+      );
 
-        if (configRes.status === 304 && cached) {
-          if (cached.policyRevision >= currentLiveRev) {
-            resolvedConfigData = cached.configData;
-            resolvedConfigEtag = cached.configEtag;
-            resolvedPolicyRev = cached.policyRevision;
-          }
-        } else {
-          if (!configRes.ok) {
-            if (!isBackgroundRevalidation) {
-              setLoadError(tp.loadError);
-              setLoading(false);
-            }
-            return;
-          }
-          const data = (await configRes.json()) as AdminPermissionsConfigResponse;
-          const incomingPolicyRev =
-            typeof data.policyRevision === 'number'
-              ? data.policyRevision
-              : typeof data.config.revision === 'number'
-                ? data.config.revision
-                : 0;
-          const isStaleBackgroundResponse =
-            isBackgroundRevalidation && incomingPolicyRev < currentLiveRev;
-          if (!isStaleBackgroundResponse) {
-            resolvedConfigData = data;
-            resolvedConfigEtag = configRes.headers?.get?.('etag') ?? null;
-            resolvedPolicyRev = incomingPolicyRev;
-            setCatalog(data.catalog);
-            setProtectedAdmins(
-              Array.isArray(data.protectedAdmins)
-                ? compactProtectedAdminAvatars(data.protectedAdmins)
-                : [],
-            );
-            setEnvAdminSubjectIds(
-              Array.isArray(data.envAdminSubjectIds) ? data.envAdminSubjectIds : [],
-            );
-            setEnvAdminEmails(Array.isArray(data.envAdminEmails) ? data.envAdminEmails : []);
-            setCurrentAdminUserId(data.currentAdminUserId || authUser?.userId || '');
-            applyConfigSnapshot(data.config, data.policyRevision, {
-              force: !isBackgroundRevalidation,
-              preserveEtag: true,
-            });
+      if (configRes.status === 304 && cached) {
+        return cached.policyRevision >= currentLiveRev
+          ? cached.configData
+          : (latestCached?.configData ?? cached.configData);
+      }
+      if (!configRes.ok) {
+        throw new QueryHttpError({
+          status: configRes.status,
+          statusText: configRes.statusText,
+          url: configUrl,
+        });
+      }
+
+      const data = (await configRes.json()) as AdminPermissionsConfigResponse;
+      if (combinedSignal?.aborted) {
+        throw normalizeAbortError(
+          combinedSignal.reason,
+          'Permissions config request aborted',
+        );
+      }
+      const incomingPolicyRev =
+        typeof data.policyRevision === 'number'
+          ? data.policyRevision
+          : typeof data.config.revision === 'number'
+            ? data.config.revision
+            : 0;
+      if (swrCacheGeneration === startGeneration && incomingPolicyRev >= currentLiveRev) {
+        writePermissionsSwrCache(fetchProtected, swrCacheKey, {
+          userId: swrUserId,
+          policyRevision: incomingPolicyRev,
+          policyRevisionSeq: requestPolicyRevSeq,
+          configEtag: configRes.headers?.get?.('etag') ?? null,
+          orgEtag: latestCached?.orgEtag ?? cached?.orgEtag ?? null,
+          configData: data,
+          orgSnapshot: latestCached?.orgSnapshot ?? cached?.orgSnapshot ?? orgSnapshotRef.current,
+          updatedAt: Date.now(),
+        });
+      }
+      return data;
+      } finally {
+        cleanupSignal?.();
+      }
+    },
+  });
+
+  const orgDirectoryQuery = usePlatformQuery<OrgDirectorySnapshot | null>({
+    queryKey: platformQueryKeys.orgDirectory.snapshot(swrDomainId),
+    runtime: pageQueryRuntime,
+    enabled: canFetchAdminData,
+    staleTime: 0,
+    gcTime: swrUserId ? undefined : 0,
+    retry: false,
+    queryFn: async ({ signal }) => {
+      if (typeof fetchProtected !== 'function') {
+        return null;
+      }
+      const startGeneration = swrCacheGeneration;
+      const cached = readPermissionsSwrCache(fetchProtected, swrCacheKey);
+      const sessionSignal = pageQueryRuntime.getSessionAbortSignal?.() ?? null;
+      const { signal: combinedSignal, cleanup: cleanupSignal } = combineAbortSignals(
+        signal,
+        sessionSignal,
+      );
+      const orgUrl = resolvePlatformUrl(pageQueryRuntime, '/api/org/directory');
+      if (combinedSignal?.aborted) {
+        cleanupSignal?.();
+        throw normalizeAbortError(
+          combinedSignal.reason,
+          'Org directory request aborted',
+        );
+      }
+      try {
+      let orgRes: Response;
+      try {
+        orgRes = await fetchProtected(orgUrl, {
+          ...(cached?.orgEtag ? { headers: { 'If-None-Match': cached.orgEtag } } : {}),
+          credentials: 'include',
+          signal: combinedSignal,
+        });
+      } catch (err) {
+        if (combinedSignal?.aborted) {
+          throw normalizeAbortError(
+            combinedSignal.reason ?? err,
+            'Org directory request aborted',
+          );
+        }
+        throw err;
+      }
+      if (combinedSignal?.aborted) {
+        throw normalizeAbortError(
+          combinedSignal.reason,
+          'Org directory request aborted',
+        );
+      }
+      if (orgRes.status === 304 && cached) {
+        return cached.orgSnapshot;
+      }
+      if (!orgRes.ok) {
+        throw new QueryHttpError({
+          status: orgRes.status,
+          statusText: orgRes.statusText,
+          url: orgUrl,
+        });
+      }
+
+      const orgData = (await orgRes.json()) as OrgDirectoryResponse;
+      if (combinedSignal?.aborted) {
+        throw normalizeAbortError(
+          combinedSignal.reason,
+          'Org directory request aborted',
+        );
+      }
+      let nextSnapshot = compactSnapshotAvatars(orgData?.snapshot ?? null);
+      let resolvedOrgEtag = orgRes.headers?.get?.('etag') ?? null;
+
+      if (
+        nextSnapshot &&
+        nextSnapshot.cursor === null &&
+        nextSnapshot.departments.length === 0 &&
+        nextSnapshot.users.length === 0 &&
+        !reconcileAttemptedRef.current
+      ) {
+        reconcileAttemptedRef.current = true;
+        const reconcileRes = await fetchProtected(
+          resolvePlatformUrl(pageQueryRuntime, '/api/org/sync/reconcile'),
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: '{}',
+            credentials: 'include',
+            signal: combinedSignal,
+          },
+        ).catch(() => null);
+        if (reconcileRes && reconcileRes.ok && !combinedSignal?.aborted) {
+          const refreshedOrgRes = await fetchProtected(orgUrl, {
+            credentials: 'include',
+            signal: combinedSignal,
+          }).catch(() => null);
+          if (refreshedOrgRes && refreshedOrgRes.ok && !combinedSignal?.aborted) {
+            const refreshedData = (await refreshedOrgRes.json()) as OrgDirectoryResponse;
+            nextSnapshot = compactSnapshotAvatars(refreshedData?.snapshot ?? nextSnapshot);
+            resolvedOrgEtag = refreshedOrgRes.headers?.get?.('etag') ?? resolvedOrgEtag;
           }
         }
+      }
 
-        let resolvedOrgSnapshot: OrgDirectorySnapshot | null =
-          latestCached?.orgSnapshot ?? cached?.orgSnapshot ?? null;
-        let resolvedOrgEtag: string | null =
-          latestCached !== null ? latestCached.orgEtag : (cached?.orgEtag ?? null);
-
-        if (orgRes && orgRes.status === 304 && cached) {
-          // 304 Not Modified: keep cached org snapshot.
-        } else if (orgRes && orgRes.ok) {
-          const orgData = (await orgRes.json()) as OrgDirectoryResponse;
-          let nextSnapshot = compactSnapshotAvatars(orgData?.snapshot ?? null);
-          resolvedOrgEtag = orgRes.headers?.get?.('etag') ?? null;
-          if (
-            nextSnapshot &&
-            nextSnapshot.cursor === null &&
-            nextSnapshot.departments.length === 0 &&
-            nextSnapshot.users.length === 0 &&
-            !reconcileAttemptedRef.current
-          ) {
-            reconcileAttemptedRef.current = true;
-            const reconcileRes = await fetchProtected(
-              resolvePermApiUrl('/api/org/sync/reconcile', apiBaseUrl),
-              {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: '{}',
-              },
-            ).catch(() => null);
-            if (reconcileRes && reconcileRes.ok) {
-              const refreshedOrgRes = await fetchProtected(
-                resolvePermApiUrl('/api/org/directory', apiBaseUrl),
-              ).catch(() => null);
-              if (refreshedOrgRes && refreshedOrgRes.ok) {
-                const refreshedData = (await refreshedOrgRes.json()) as OrgDirectoryResponse;
-                nextSnapshot = compactSnapshotAvatars(refreshedData?.snapshot ?? nextSnapshot);
-                resolvedOrgEtag = refreshedOrgRes.headers?.get?.('etag') ?? resolvedOrgEtag;
-              }
-            }
-          }
-          if (swrCacheGeneration !== startGeneration) {
-            return;
-          }
-          resolvedOrgSnapshot = nextSnapshot;
-          setOrgSnapshot(nextSnapshot);
-          onOrgSnapshotLoaded?.(nextSnapshot);
-        } else if (!isBackgroundRevalidation) {
-          resolvedOrgSnapshot = null;
-          setOrgSnapshot(null);
-          toast({
-            type: 'error',
-            title: isZh
-              ? '组织目录加载失败，部分成员或部门可能暂不可见'
-              : 'Failed to load org directory',
-          });
-        }
-
-        if (resolvedConfigData && swrCacheGeneration === startGeneration) {
+      if (swrCacheGeneration === startGeneration && !combinedSignal?.aborted) {
+        const latestCached = readPermissionsSwrCache(fetchProtected, swrCacheKey);
+        if (latestCached) {
           writePermissionsSwrCache(fetchProtected, swrCacheKey, {
-            userId: swrUserId,
-            policyRevision: resolvedPolicyRev,
-            configEtag: resolvedConfigEtag,
+            ...latestCached,
             orgEtag: resolvedOrgEtag,
-            configData: resolvedConfigData,
-            orgSnapshot: resolvedOrgSnapshot,
+            orgSnapshot: nextSnapshot,
             updatedAt: Date.now(),
           });
         }
-      } catch {
-        if (!isBackgroundRevalidation) {
-          setLoadError(tp.loadError);
-        }
+      }
+      return nextSnapshot;
       } finally {
-        setLoading(false);
+        cleanupSignal?.();
       }
     },
+  });
+
+  useEffect(() => {
+    if (!canFetchAdminData) {
+      setLoading(false);
+      return;
+    }
+    if (adminConfigQuery.data) {
+      const data = adminConfigQuery.data;
+      const incomingPolicyRev =
+        typeof data.policyRevision === 'number'
+          ? data.policyRevision
+          : typeof data.config.revision === 'number'
+            ? data.config.revision
+            : 0;
+      const hasRenderedCatalog = catalogRef.current !== null;
+      if (!hasRenderedCatalog || incomingPolicyRev >= policyRevisionRef.current) {
+        setCatalog(data.catalog);
+        setProtectedAdmins(
+          Array.isArray(data.protectedAdmins)
+            ? compactProtectedAdminAvatars(data.protectedAdmins)
+            : [],
+        );
+        setEnvAdminSubjectIds(
+          Array.isArray(data.envAdminSubjectIds) ? data.envAdminSubjectIds : [],
+        );
+        setEnvAdminEmails(Array.isArray(data.envAdminEmails) ? data.envAdminEmails : []);
+        setCurrentAdminUserId(data.currentAdminUserId || authUser?.userId || '');
+        applyConfigSnapshot(data.config, data.policyRevision, {
+          force: !hasRenderedCatalog,
+          preserveEtag: true,
+        });
+      }
+      setLoadError(null);
+      setLoading(false);
+    } else if (adminConfigQuery.isError) {
+      if (!catalogRef.current) {
+        setLoadError(tp.loadError);
+      }
+      setLoading(false);
+    }
+  }, [
+    adminConfigQuery.data,
+    adminConfigQuery.dataUpdatedAt,
+    adminConfigQuery.isError,
+    applyConfigSnapshot,
+    authUser?.userId,
+    canFetchAdminData,
+    tp.loadError,
+  ]);
+
+  useEffect(() => {
+    if (!canFetchAdminData) {
+      return;
+    }
+    if (orgDirectoryQuery.data !== undefined) {
+      setOrgSnapshot(orgDirectoryQuery.data);
+      onOrgSnapshotLoaded?.(orgDirectoryQuery.data);
+    } else if (
+      orgDirectoryQuery.isError &&
+      orgDirectoryQuery.errorUpdatedAt > lastOrgErrorToastAtRef.current
+    ) {
+      lastOrgErrorToastAtRef.current = orgDirectoryQuery.errorUpdatedAt;
+      if (!orgSnapshotRef.current) {
+        setOrgSnapshot(null);
+        toast({
+          type: 'error',
+          title: isZh
+            ? '组织目录加载失败，部分成员或部门可能暂不可见'
+            : 'Failed to load org directory',
+        });
+      }
+    }
+  }, [
+    canFetchAdminData,
+    isZh,
+    onOrgSnapshotLoaded,
+    orgDirectoryQuery.data,
+    orgDirectoryQuery.dataUpdatedAt,
+    orgDirectoryQuery.errorUpdatedAt,
+    orgDirectoryQuery.isError,
+    toast,
+  ]);
+
+  const loadConfig = useCallback(
+    async (options?: { readonly forceBlocking?: boolean }) => {
+      if (!canFetchAdminData) {
+        setLoading(false);
+        return;
+      }
+      if (options?.forceBlocking) {
+        clearPermissionsSwrConfigEtag(fetchProtected, swrCacheKey);
+        setLoading(true);
+        setLoadError(null);
+      }
+      const [configResult] = await Promise.all([
+        adminConfigQuery.refetch(),
+        orgDirectoryQuery.refetch(),
+      ]);
+      if (configResult.isError && !catalogRef.current) {
+        setLoadError(tp.loadError);
+      }
+      setLoading(false);
+    },
     [
-      apiBaseUrl,
-      applyConfigSnapshot,
-      authUser?.userId,
+      adminConfigQuery,
+      canFetchAdminData,
       fetchProtected,
-      isConfirmedAdmin,
-      isZh,
-      onOrgSnapshotLoaded,
+      orgDirectoryQuery,
       swrCacheKey,
-      swrUserId,
-      toast,
       tp.loadError,
     ],
   );
 
-  useEffect(() => {
-    void loadConfig();
-  }, [loadConfig]);
+  const allowlistMutation = usePlatformMutation<
+    AdminPermissionsUpdateResponse,
+    Error,
+    LoginAllowlistConfig
+  >({
+    mutationKind: 'permissions.mutateAllowlist',
+    domainId: swrDomainId,
+    runtime: pageQueryRuntime,
+    invalidateKeys: [platformQueryKeys.orgDirectory.snapshot(swrDomainId)],
+    mutationFn: async (normalizedPayload) => {
+      const startEpoch = getPurgeEpoch();
+      const data = await fetchPlatformJson<AdminPermissionsUpdateResponse>(
+        pageQueryRuntime,
+        '/api/admin/permissions/login-allowlist',
+        {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(normalizedPayload),
+        },
+      );
+      if (
+        getPurgeEpoch() === startEpoch &&
+        !pageQueryRuntime.getSessionAbortSignal?.()?.aborted
+      ) {
+        applyConfigSnapshot(data.config, data.policyRevision);
+      }
+      return data;
+    },
+  });
+
+  const roleMutation = usePlatformMutation<
+    AdminPermissionsRoleMutationResponse,
+    Error,
+    { readonly path: string; readonly method: 'POST' | 'PUT' | 'DELETE'; readonly body?: unknown }
+  >({
+    mutationKind: 'permissions.mutateRole',
+    domainId: swrDomainId,
+    runtime: pageQueryRuntime,
+    mutationFn: async ({ path, method, body }) => {
+      const startEpoch = getPurgeEpoch();
+      const data = await fetchPlatformJson<AdminPermissionsRoleMutationResponse>(
+        pageQueryRuntime,
+        path,
+        {
+          method,
+          ...(body !== undefined
+            ? {
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(body),
+              }
+            : {}),
+        },
+      );
+      if (
+        getPurgeEpoch() === startEpoch &&
+        !pageQueryRuntime.getSessionAbortSignal?.()?.aborted
+      ) {
+        applyConfigSnapshot(data.config, data.policyRevision);
+      }
+      return data;
+    },
+  });
+
+  const userRolesMutation = usePlatformMutation<
+    AdminPermissionsRoleMutationResponse,
+    Error,
+    | { readonly userId: string; readonly roleIds: readonly string[] }
+    | { readonly assignments: Readonly<Record<string, readonly string[]>> }
+  >({
+    mutationKind: 'permissions.assignUserRoles',
+    domainId: swrDomainId,
+    runtime: pageQueryRuntime,
+    mutationFn: async (payload) => {
+      const startEpoch = getPurgeEpoch();
+      const data = await fetchPlatformJson<AdminPermissionsRoleMutationResponse>(
+        pageQueryRuntime,
+        '/api/admin/permissions/user-roles',
+        {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        },
+      );
+      if (
+        getPurgeEpoch() === startEpoch &&
+        !pageQueryRuntime.getSessionAbortSignal?.()?.aborted
+      ) {
+        applyConfigSnapshot(data.config, data.policyRevision);
+      }
+      return data;
+    },
+  });
+
+  const ruleMutation = usePlatformMutation<
+    AdminPermissionsRuleMutationResponse,
+    Error,
+    { readonly path: string; readonly method: 'POST' | 'PUT' | 'DELETE'; readonly body?: unknown }
+  >({
+    mutationKind: 'permissions.mutateRule',
+    domainId: swrDomainId,
+    runtime: pageQueryRuntime,
+    mutationFn: async ({ path, method, body }) => {
+      const startEpoch = getPurgeEpoch();
+      const data = await fetchPlatformJson<AdminPermissionsRuleMutationResponse>(
+        pageQueryRuntime,
+        path,
+        {
+          method,
+          ...(body !== undefined
+            ? {
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(body),
+              }
+            : {}),
+        },
+      );
+      if (
+        getPurgeEpoch() === startEpoch &&
+        !pageQueryRuntime.getSessionAbortSignal?.()?.aborted
+      ) {
+        applyConfigSnapshot(data.config, data.policyRevision);
+      }
+      return data;
+    },
+  });
 
   const superAdminMatcher = useMemo(
     () => buildSuperAdminMatcher(protectedAdmins, envAdminSubjectIds, envAdminEmails),
@@ -1013,21 +1425,8 @@ export function AppPermissionsPage({
         mode: 'allowlist',
       };
       try {
-        const res = await fetchProtected(
-          resolvePermApiUrl('/api/admin/permissions/login-allowlist', apiBaseUrl),
-          {
-            method: 'PUT',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(normalizedPayload),
-          },
-        );
-        if (!res.ok) {
-          toast({ type: 'error', title: tp.saveFailedToast });
-          return false;
-        }
-        const data = (await res.json()) as AdminPermissionsUpdateResponse;
-        applyConfigSnapshot(data.config, data.policyRevision);
-        await Promise.all([refreshOrgDirectory(), refreshEffectivePermissions()]);
+        await allowlistMutation.mutateAsync(normalizedPayload);
+        await refreshEffectivePermissions();
         toast({ type: 'success', title: successToast ?? tp.savedToast });
         return true;
       } catch {
@@ -1039,11 +1438,9 @@ export function AppPermissionsPage({
       }
     },
     [
-      apiBaseUrl,
-      applyConfigSnapshot,
+      allowlistMutation,
       fetchProtected,
       refreshEffectivePermissions,
-      refreshOrgDirectory,
       toast,
       tp.saveFailedToast,
       tp.savedToast,
@@ -1092,33 +1489,26 @@ export function AppPermissionsPage({
         ? `/api/admin/permissions/roles/${encodeURIComponent(roleEditorModal.role!.id)}`
         : '/api/admin/permissions/roles';
       try {
-        const res = await fetchProtected(resolvePermApiUrl(path, apiBaseUrl), {
+        await roleMutation.mutateAsync({
+          path,
           method: isEdit ? 'PUT' : 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(input),
+          body: input,
         });
-        if (!res.ok) {
-          const msg = await readErrorMessage(res, tp.saveFailedToast);
-          return { ok: false, error: msg };
-        }
-        const data = (await res.json()) as AdminPermissionsRoleMutationResponse;
-        applyConfigSnapshot(data.config, data.policyRevision);
         await refreshEffectivePermissions();
         toast({
           type: 'success',
           title: isEdit ? tp.rolesTab.updateSuccessToast : tp.rolesTab.createSuccessToast,
         });
         return { ok: true };
-      } catch {
-        return { ok: false, error: tp.saveFailedToast };
+      } catch (err) {
+        return { ok: false, error: extractMutationErrorMessage(err, tp.saveFailedToast) };
       }
     },
     [
-      apiBaseUrl,
-      applyConfigSnapshot,
       fetchProtected,
       refreshEffectivePermissions,
       roleEditorModal,
+      roleMutation,
       toast,
       tp.rolesTab.createSuccessToast,
       tp.rolesTab.updateSuccessToast,
@@ -1137,40 +1527,26 @@ export function AppPermissionsPage({
       savingRolesRef.current = true;
       setSavingRoleUserId(userId);
       try {
-        const res = await fetchProtected(
-          resolvePermApiUrl('/api/admin/permissions/user-roles', apiBaseUrl),
-          {
-            method: 'PUT',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ userId, roleIds }),
-          },
-        );
-        if (!res.ok) {
-          const msg = await readErrorMessage(res, tp.allowlist.memberRolesSaveFailedToast);
-          toast({ type: 'error', title: msg });
-          return { ok: false, error: msg };
-        }
-        const data = (await res.json()) as AdminPermissionsRoleMutationResponse;
-        applyConfigSnapshot(data.config, data.policyRevision);
+        await userRolesMutation.mutateAsync({ userId, roleIds });
         await refreshEffectivePermissions();
         toast({ type: 'success', title: tp.allowlist.memberRolesSavedToast });
         return { ok: true };
-      } catch {
-        toast({ type: 'error', title: tp.allowlist.memberRolesSaveFailedToast });
-        return { ok: false, error: tp.allowlist.memberRolesSaveFailedToast };
+      } catch (err) {
+        const msg = extractMutationErrorMessage(err, tp.allowlist.memberRolesSaveFailedToast);
+        toast({ type: 'error', title: msg });
+        return { ok: false, error: msg };
       } finally {
         savingRolesRef.current = false;
         setSavingRoleUserId(null);
       }
     },
     [
-      apiBaseUrl,
-      applyConfigSnapshot,
       fetchProtected,
       refreshEffectivePermissions,
       toast,
       tp.allowlist.memberRolesSaveFailedToast,
       tp.allowlist.memberRolesSavedToast,
+      userRolesMutation,
     ],
   );
 
@@ -1189,40 +1565,26 @@ export function AppPermissionsPage({
       savingRolesRef.current = true;
       setBatchSavingRoles(true);
       try {
-        const res = await fetchProtected(
-          resolvePermApiUrl('/api/admin/permissions/user-roles', apiBaseUrl),
-          {
-            method: 'PUT',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ assignments }),
-          },
-        );
-        if (!res.ok) {
-          const msg = await readErrorMessage(res, tp.allowlist.memberRolesSaveFailedToast);
-          toast({ type: 'error', title: msg });
-          return { ok: false, error: msg };
-        }
-        const data = (await res.json()) as AdminPermissionsRoleMutationResponse;
-        applyConfigSnapshot(data.config, data.policyRevision);
+        await userRolesMutation.mutateAsync({ assignments });
         await refreshEffectivePermissions();
         toast({ type: 'success', title: tp.allowlist.batchRolesSavedToast });
         return { ok: true };
-      } catch {
-        toast({ type: 'error', title: tp.allowlist.memberRolesSaveFailedToast });
-        return { ok: false, error: tp.allowlist.memberRolesSaveFailedToast };
+      } catch (err) {
+        const msg = extractMutationErrorMessage(err, tp.allowlist.memberRolesSaveFailedToast);
+        toast({ type: 'error', title: msg });
+        return { ok: false, error: msg };
       } finally {
         savingRolesRef.current = false;
         setBatchSavingRoles(false);
       }
     },
     [
-      apiBaseUrl,
-      applyConfigSnapshot,
       fetchProtected,
       refreshEffectivePermissions,
       toast,
       tp.allowlist.batchRolesSavedToast,
       tp.allowlist.memberRolesSaveFailedToast,
+      userRolesMutation,
     ],
   );
 
@@ -1239,34 +1601,26 @@ export function AppPermissionsPage({
       deletingRoleRef.current = true;
       setDeletingRoleId(role.id);
       try {
-        const res = await fetchProtected(
-          resolvePermApiUrl(
-            `/api/admin/permissions/roles/${encodeURIComponent(role.id)}`,
-            apiBaseUrl,
-          ),
-          { method: 'DELETE' },
-        );
-        if (!res.ok) {
-          const msg = await readErrorMessage(res, tp.rolesTab.deleteFailedToast);
-          toast({ type: 'error', title: msg });
-          return;
-        }
-        const data = (await res.json()) as AdminPermissionsRoleMutationResponse;
-        applyConfigSnapshot(data.config, data.policyRevision);
+        await roleMutation.mutateAsync({
+          path: `/api/admin/permissions/roles/${encodeURIComponent(role.id)}`,
+          method: 'DELETE',
+        });
         await refreshEffectivePermissions();
         toast({ type: 'success', title: tp.rolesTab.deleteSuccessToast });
-      } catch {
-        toast({ type: 'error', title: tp.rolesTab.deleteFailedToast });
+      } catch (err) {
+        toast({
+          type: 'error',
+          title: extractMutationErrorMessage(err, tp.rolesTab.deleteFailedToast),
+        });
       } finally {
         deletingRoleRef.current = false;
         setDeletingRoleId(null);
       }
     },
     [
-      apiBaseUrl,
-      applyConfigSnapshot,
       fetchProtected,
       refreshEffectivePermissions,
+      roleMutation,
       toast,
       tp.rolesTab.deleteFailedToast,
       tp.rolesTab.deleteSuccessToast,
@@ -1286,18 +1640,11 @@ export function AppPermissionsPage({
         ? `/api/admin/permissions/rules/${encodeURIComponent(ruleId!)}`
         : '/api/admin/permissions/rules';
       try {
-        const res = await fetchProtected(resolvePermApiUrl(path, apiBaseUrl), {
+        await ruleMutation.mutateAsync({
+          path,
           method: isEdit ? 'PUT' : 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(input),
+          body: input,
         });
-        if (!res.ok) {
-          const msg = await readErrorMessage(res, tp.saveFailedToast);
-          toast({ type: 'error', title: msg });
-          return { ok: false, error: msg };
-        }
-        const data = (await res.json()) as AdminPermissionsRuleMutationResponse;
-        applyConfigSnapshot(data.config, data.policyRevision);
         await refreshEffectivePermissions();
         toast({
           type: 'success',
@@ -1305,16 +1652,16 @@ export function AppPermissionsPage({
         });
         setEditingRuleState(null);
         return { ok: true };
-      } catch {
-        toast({ type: 'error', title: tp.saveFailedToast });
-        return { ok: false, error: tp.saveFailedToast };
+      } catch (err) {
+        const msg = extractMutationErrorMessage(err, tp.saveFailedToast);
+        toast({ type: 'error', title: msg });
+        return { ok: false, error: msg };
       }
     },
     [
-      apiBaseUrl,
-      applyConfigSnapshot,
       fetchProtected,
       refreshEffectivePermissions,
+      ruleMutation,
       toast,
       tp.rules.createdToast,
       tp.rules.updatedToast,
@@ -1338,38 +1685,27 @@ export function AppPermissionsPage({
         dataSourcePolicies: rule.dataSourcePolicies,
       };
       try {
-        const res = await fetchProtected(
-          resolvePermApiUrl(
-            `/api/admin/permissions/rules/${encodeURIComponent(rule.id)}`,
-            apiBaseUrl,
-          ),
-          {
-            method: 'PUT',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(payload),
-          },
-        );
-        if (!res.ok) {
-          const msg = await readErrorMessage(res, tp.saveFailedToast);
-          toast({ type: 'error', title: msg });
-          return;
-        }
-        const data = (await res.json()) as AdminPermissionsRuleMutationResponse;
-        applyConfigSnapshot(data.config, data.policyRevision);
+        await ruleMutation.mutateAsync({
+          path: `/api/admin/permissions/rules/${encodeURIComponent(rule.id)}`,
+          method: 'PUT',
+          body: payload,
+        });
         await refreshEffectivePermissions();
         toast({ type: 'success', title: tp.rules.toggledToast });
-      } catch {
-        toast({ type: 'error', title: tp.saveFailedToast });
+      } catch (err) {
+        toast({
+          type: 'error',
+          title: extractMutationErrorMessage(err, tp.saveFailedToast),
+        });
       } finally {
         togglingRuleRef.current = false;
         setTogglingRuleId(null);
       }
     },
     [
-      apiBaseUrl,
-      applyConfigSnapshot,
       fetchProtected,
       refreshEffectivePermissions,
+      ruleMutation,
       toast,
       tp.rules.toggledToast,
       tp.saveFailedToast,
@@ -1382,34 +1718,26 @@ export function AppPermissionsPage({
       deletingRuleRef.current = true;
       setDeletingRuleId(rule.id);
       try {
-        const res = await fetchProtected(
-          resolvePermApiUrl(
-            `/api/admin/permissions/rules/${encodeURIComponent(rule.id)}`,
-            apiBaseUrl,
-          ),
-          { method: 'DELETE' },
-        );
-        if (!res.ok) {
-          const msg = await readErrorMessage(res, tp.rules.deleteFailedToast);
-          toast({ type: 'error', title: msg });
-          return;
-        }
-        const data = (await res.json()) as AdminPermissionsRuleMutationResponse;
-        applyConfigSnapshot(data.config, data.policyRevision);
+        await ruleMutation.mutateAsync({
+          path: `/api/admin/permissions/rules/${encodeURIComponent(rule.id)}`,
+          method: 'DELETE',
+        });
         await refreshEffectivePermissions();
         toast({ type: 'success', title: tp.rules.deletedToast });
-      } catch {
-        toast({ type: 'error', title: tp.rules.deleteFailedToast });
+      } catch (err) {
+        toast({
+          type: 'error',
+          title: extractMutationErrorMessage(err, tp.rules.deleteFailedToast),
+        });
       } finally {
         deletingRuleRef.current = false;
         setDeletingRuleId(null);
       }
     },
     [
-      apiBaseUrl,
-      applyConfigSnapshot,
       fetchProtected,
       refreshEffectivePermissions,
+      ruleMutation,
       toast,
       tp.rules.deleteFailedToast,
       tp.rules.deletedToast,

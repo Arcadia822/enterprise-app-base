@@ -49,6 +49,7 @@ import {
   markAuthRedirectPending,
 } from './auth/auth-pending-redirect.ts';
 import { DomainPluginProvider } from './domain-context.tsx';
+import { AppQueryProvider, type QueryClient } from './query/index.ts';
 import { createDomainStorage } from './storage.ts';
 
 export interface FeishuH5SsoConfig {
@@ -75,6 +76,8 @@ export interface BiShellAuthConfig {
 export interface BiShellAppProps {
   readonly plugin: BiDomainPlugin;
   readonly auth?: BiShellAuthConfig;
+  /** Optional caller-managed QueryClient forwarded to AppQueryProvider. */
+  readonly queryClient?: QueryClient;
 }
 
 type NoticeState =
@@ -439,7 +442,7 @@ function formatNotice(
   }
 }
 
-export function BiShellApp({ plugin, auth }: BiShellAppProps) {
+export function BiShellApp({ plugin, auth, queryClient }: BiShellAppProps) {
   const authEnabled = auth?.enabled ?? true;
   const heartbeatIntervalMs = auth?.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS;
   const clientOptions = useMemo<AuthClientOptions>(
@@ -1791,12 +1794,14 @@ export function BiShellApp({ plugin, auth }: BiShellAppProps) {
   if (plugin.renderApp) {
     return (
       <DomainPluginProvider plugin={plugin}>
-        {plugin.renderApp(runtime) as ReactNode}
+        <AppQueryProvider runtime={runtime} queryClient={queryClient}>
+          {plugin.renderApp(runtime) as ReactNode}
+        </AppQueryProvider>
       </DomainPluginProvider>
     );
   }
 
-  return <AppShellHost plugin={plugin} runtime={runtime} />;
+  return <AppShellHost plugin={plugin} runtime={runtime} queryClient={queryClient} />;
 }
 
 export const AppShell = BiShellApp;
