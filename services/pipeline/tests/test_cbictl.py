@@ -3193,6 +3193,367 @@ class TestCbictlAndOpsDeliverables(unittest.TestCase):
         self.assertNotIn("DCDN_EDGE_CACHE_ENABLED", prod_cm_text)
         self.assertNotIn("DCDN_TARGET_REGIONS", prod_cm_text)
 
+    def test_20_docker_build_speed_dockerignore_layering_and_parallel_build(self) -> None:
+        """Verify .dockerignore, Dockerfile dependency layering/BuildKit cache mounts,
+        zero recursive chown, GitLab CI BuildKit settings, and cbictl parallel build contracts."""
+        # 1) .dockerignore exclusions & preserved build roots
+        dockerignore_path = REPO_ROOT / ".dockerignore"
+        self.assertTrue(dockerignore_path.is_file(), ".dockerignore must exist at repo root")
+        ignore_lines = [
+            line.strip()
+            for line in dockerignore_path.read_text(encoding="utf-8").splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        ]
+        ignore_set = set(ignore_lines)
+        for required_excl in (
+            ".git",
+            "**/node_modules",
+            ".turbo",
+            "apps/*/dist",
+            "api/_lakehouse",
+            "sandbox/feishu-bitable/data",
+            ".factory-state",
+            ".factory",
+            ".agents",
+            ".ci-receipts",
+            ".env",
+            ".env.*",
+            "docs",
+            "**/*.md",
+            "deploy/k8s",
+        ):
+            self.assertIn(required_excl, ignore_set, f".dockerignore missing required exclusion: {required_excl}")
+        for preserved in (
+            "package.json",
+            "pnpm-lock.yaml",
+            "pnpm-workspace.yaml",
+            "tsconfig.base.json",
+            "packages",
+            "packages/",
+            "domains",
+            "domains/",
+            "apps",
+            "apps/",
+            "apps/api",
+            "apps/web",
+            "apps/status-page",
+            "services",
+            "services/",
+            "db",
+            "db/",
+            "policies",
+            "policies/",
+            "deploy",
+            "deploy/",
+            "deploy/docker",
+            "deploy/docker/",
+        ):
+            self.assertNotIn(preserved, ignore_set, f".dockerignore must NOT exclude required build path: {preserved}")
+
+        # 2) All 4 Dockerfiles: manifests-only COPY before pnpm install, BuildKit pnpm cache mount,
+        #    source COPY after pnpm install, zero recursive chown, and GIT_SHA LABEL after heavy layers
+        manifest_allowed = {"package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml"}
+        for name in ("Dockerfile.api", "Dockerfile.web", "Dockerfile.pipeline", "Dockerfile.status-page"):
+            text = (DOCKER_ROOT / name).read_text(encoding="utf-8")
+            self.assertNotRegex(
+                text,
+                r"\bchown\s+(?:-[A-Za-z]*[Rr]|--recursive)\b",
+                f"{name} must not perform slow recursive chown",
+            )
+            lines = [ln.strip() for ln in text.splitlines()]
+            pre_install_sources: list[str] = []
+            post_install_copy_seen = False
+            install_line: str | None = None
+            install_idx = -1
+            for idx, line in enumerate(lines):
+                if re.match(r"^FROM\s+", line, re.I):
+                    if install_idx == -1:
+                        pre_install_sources.clear()
+                    continue
+                if install_idx == -1 and re.match(r"^RUN\b.*pnpm\s+install\b.*--frozen-lockfile", line):
+                    install_line = line
+                    install_idx = idx
+                    continue
+                if re.match(r"^COPY\s+", line, re.I):
+                    toks = [t for t in re.sub(r"^COPY\s+", "", line, flags=re.I).split() if not t.startswith("--")]
+                    if len(toks) >= 2:
+                        if install_idx == -1:
+                            for src in toks[:-1]:
+                                pre_install_sources.append(src.lstrip("./").rstrip("/"))
+                        else:
+                            post_install_copy_seen = True
+
+            self.assertIsNotNone(install_line, f"{name} missing RUN pnpm install --frozen-lockfile")
+            assert install_line is not None
+            self.assertIn(
+                "--mount=type=cache",
+                install_line,
+                f"{name} pnpm install must use BuildKit --mount=type=cache",
+            )
+            self.assertIn(
+                "target=/root/.local/share/pnpm/store",
+                install_line,
+                f"{name} pnpm install cache mount must target /root/.local/share/pnpm/store",
+            )
+            self.assertTrue(pre_install_sources, f"{name} missing manifest COPY before pnpm install")
+            for src in pre_install_sources:
+                is_manifest = src in manifest_allowed or src.endswith("/package.json")
+                self.assertTrue(
+                    is_manifest,
+                    f"{name} must only COPY manifests before pnpm install, found non-manifest source: {src!r}",
+                )
+            self.assertTrue(post_install_copy_seen, f"{name} must COPY source trees after pnpm install")
+
+            # Ensure runtime stage places ARG GIT_SHA / revision LABEL after heavy dependency layers
+            runtime_idx = next(i for i, ln in enumerate(lines) if re.match(r"^FROM\s+.*\bAS\s+runtime\b", ln, re.I))
+            runtime_lines = lines[runtime_idx:]
+            git_sha_idx = next(
+                (i for i, ln in enumerate(runtime_lines) if ln.startswith("ARG GIT_SHA")),
+                -1,
+            )
+            self.assertGreater(git_sha_idx, 0, f"{name} runtime stage missing ARG GIT_SHA")
+            for heavy_marker in ("COPY --from=deps", "COPY --from=org-sync-deps", "apt-get install", "pip install"):
+                for i, ln in enumerate(runtime_lines):
+                    if heavy_marker in ln:
+                        self.assertLess(
+                            i,
+                            git_sha_idx,
+                            f"{name} runtime stage must run {heavy_marker!r} before ARG GIT_SHA to preserve cache",
+                        )
+
+        # 3) .gitlab-ci.yml build-images enables BuildKit & parallel jobs while preserving runner isolation
+        ci_doc = _load_yaml_docs(GITLAB_CI.read_text(encoding="utf-8"))[0]
+        build_job = ci_doc["build-images"]
+        self.assertEqual(build_job.get("extends"), ".deploy_runner")
+        self.assertEqual(str(build_job["variables"]["DOCKER_BUILDKIT"]), "1")
+        self.assertEqual(str(build_job["variables"]["CBI_BUILD_PARALLELISM"]), "4")
+        build_script = "\n".join(str(step) for step in build_job["script"])
+        self.assertIn("--jobs", build_script)
+
+        # 4) cbictl build --jobs / CBI_BUILD_PARALLELISM validation & dry-run determinism
+        with tempfile.TemporaryDirectory() as raw_td:
+            td = Path(raw_td)
+            home = td / "cbictl-home"
+            stub_docker, _ = _make_stub_builder(td)
+
+            # Help text exposes --jobs
+            self.assertIn("--jobs", self._run_cli(["help", "build"], home=home).stdout)
+
+            # Dry-run respects --jobs and clamps above component count
+            dry_clamped = self._run_cli(
+                ["build", "--env", "preview", "--component", "all", "--jobs", "10", "--builder", "docker", "--json"],
+                home=home,
+                extra_env={"CBICTL_DOCKER_BIN": str(stub_docker)},
+            )
+            self.assertEqual(dry_clamped.returncode, 0, dry_clamped.stderr)
+            dry_obj = json.loads(dry_clamped.stdout)
+            self.assertEqual(dry_obj["parallelism"], 4)
+            self.assertTrue(dry_obj["buildkit"])
+            self.assertEqual([c["component"] for c in dry_obj["components"]], ["api", "web", "pipeline", "status-page"])
+
+            # Env var CBI_BUILD_PARALLELISM works and --jobs overrides it
+            dry_env = self._run_cli(
+                ["build", "--env", "preview", "--component", "all", "--builder", "docker", "--json"],
+                home=home,
+                extra_env={"CBICTL_DOCKER_BIN": str(stub_docker), "CBI_BUILD_PARALLELISM": "2"},
+            )
+            self.assertEqual(dry_env.returncode, 0, dry_env.stderr)
+            self.assertEqual(json.loads(dry_env.stdout)["parallelism"], 2)
+
+            dry_override = self._run_cli(
+                ["build", "--env", "preview", "--component", "all", "--jobs", "3", "--builder", "docker", "--json"],
+                home=home,
+                extra_env={"CBICTL_DOCKER_BIN": str(stub_docker), "CBI_BUILD_PARALLELISM": "1"},
+            )
+            self.assertEqual(dry_override.returncode, 0, dry_override.stderr)
+            self.assertEqual(json.loads(dry_override.stdout)["parallelism"], 3)
+
+            # Invalid --jobs or CBI_BUILD_PARALLELISM rejected with exit code 2
+            for bad_args, bad_env in (
+                (["--jobs", "0"], {}),
+                (["--jobs", "-2"], {}),
+                ([], {"CBI_BUILD_PARALLELISM": "0"}),
+                ([], {"CBI_BUILD_PARALLELISM": "not-a-number"}),
+            ):
+                bad_res = self._run_cli(
+                    ["build", "--env", "preview", "--component", "all", "--builder", "docker", "--dry-run", *bad_args],
+                    home=home,
+                    extra_env={"CBICTL_DOCKER_BIN": str(stub_docker), **bad_env},
+                )
+                self.assertEqual(bad_res.returncode, 2, f"Expected exit 2 for args={bad_args} env={bad_env}")
+
+            # 5) Live concurrent 4-image build: proves overlap, DOCKER_BUILDKIT=1 propagation,
+            #    and deterministic component ordering even when workers finish in reverse order
+            events_log = td / "parallel-events.jsonl"
+            active_dir = td / "active-workers"
+            active_dir.mkdir()
+            manifest_bodies = {
+                "api": b'{"schemaVersion":2,"comp":"api"}',
+                "web": b'{"schemaVersion":2,"comp":"web"}',
+                "pipeline": b'{"schemaVersion":2,"comp":"pipeline"}',
+                "status-page": b'{"schemaVersion":2,"comp":"status-page"}',
+            }
+            digests = {
+                comp: f"sha256:{hashlib.sha256(body).hexdigest()}"
+                for comp, body in manifest_bodies.items()
+            }
+            concurrent_stub = _write_executable(
+                td / "stub-docker-parallel",
+                f"""#!{sys.executable}
+import json, os, sys, time
+from pathlib import Path
+
+events_log = Path({str(events_log)!r})
+active_dir = Path({str(active_dir)!r})
+digests = {digests!r}
+delays = {{"api": 0.30, "web": 0.22, "pipeline": 0.14, "status-page": 0.06}}
+argv = sys.argv[1:]
+cmd = argv[0] if argv else ""
+
+def detect_comp(args):
+    for a in args:
+        for c in ("status-page", "pipeline", "web", "api"):
+            if f"/{{c}}:" in a or a.endswith(f"Dockerfile.{{c}}"):
+                return c
+    return "unknown"
+
+comp = detect_comp(argv)
+if cmd == "build":
+    marker = active_dir / f"{{comp}}-{{os.getpid()}}"
+    marker.write_text("1", encoding="utf-8")
+    # Poll briefly so sibling workers also register as in-flight
+    max_concurrent = 1
+    deadline = time.monotonic() + delays.get(comp, 0.05)
+    while time.monotonic() < deadline:
+        max_concurrent = max(max_concurrent, len(list(active_dir.iterdir())))
+        time.sleep(0.01)
+    marker.unlink(missing_ok=True)
+    with events_log.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({{
+            "cmd": "build",
+            "comp": comp,
+            "buildkit": os.environ.get("DOCKER_BUILDKIT"),
+            "max_concurrent": max_concurrent,
+        }}) + "\\n")
+    print(f"built {{comp}}")
+    sys.exit(0)
+
+if cmd == "push":
+    with events_log.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({{
+            "cmd": "push",
+            "comp": comp,
+            "buildkit": os.environ.get("DOCKER_BUILDKIT"),
+        }}) + "\\n")
+    print(f"latest: digest: {{digests[comp]}} size: 1234")
+    sys.exit(0)
+
+sys.exit(0)
+""",
+            )
+            manifest_out = td / "parallel-manifest.json"
+            with _MockRegistryV2Server() as mock_registry:
+                live_par = self._run_cli(
+                    [
+                        "build", "--env", "preview", "--component", "all", "--jobs", "4",
+                        "--builder", "docker", "--registry", f"127.0.0.1:{mock_registry.port}",
+                        "--tag", "par-test", "--manifest-out", str(manifest_out),
+                        "--yes", "--reason", "parallel build test", "--json",
+                    ],
+                    home=home,
+                    # Deliberately pass DOCKER_BUILDKIT=0 in caller env to prove build_ops enforces "1"
+                    extra_env={"CBICTL_DOCKER_BIN": str(concurrent_stub), "DOCKER_BUILDKIT": "0"},
+                )
+                self.assertEqual(live_par.returncode, 0, live_par.stderr)
+                par_obj = json.loads(live_par.stdout)
+                self.assertEqual(par_obj["parallelism"], 4)
+                self.assertTrue(par_obj["buildkit"])
+                self.assertEqual(
+                    [c["component"] for c in par_obj["components"]],
+                    ["api", "web", "pipeline", "status-page"],
+                )
+                for item in par_obj["components"]:
+                    self.assertEqual(item["digest"], digests[item["component"]])
+                written_manifest = json.loads(manifest_out.read_text(encoding="utf-8"))
+                self.assertEqual(
+                    [c["component"] for c in written_manifest["components"]],
+                    ["api", "web", "pipeline", "status-page"],
+                )
+                events = [json.loads(ln) for ln in events_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+                build_events = [e for e in events if e["cmd"] == "build"]
+                self.assertEqual(len(build_events), 4)
+                self.assertTrue(
+                    all(e["buildkit"] == "1" for e in events),
+                    f"DOCKER_BUILDKIT=1 must be propagated to all builder subprocesses: {events}",
+                )
+                self.assertGreaterEqual(
+                    max(e["max_concurrent"] for e in build_events),
+                    2,
+                    f"Expected concurrent execution across workers, got events: {build_events}",
+                )
+
+            # 6) Concurrent error aggregation + secret redaction + zero partial manifest write
+            secret_token = "super-secret-registry-token-xyz987"
+            fail_home = td / "cbictl-home-fail"
+            kc = td / "kc.yaml"
+            kc.write_text("apiVersion: v1\nkind: Config\n", encoding="utf-8")
+            env_file = td / "preview-secret.env.k8s"
+            env_file.write_text(
+                "\n".join(
+                    [
+                        f"CBI_KUBECONFIG={kc}",
+                        "CBI_CONTEXT=k3s-app-base",
+                        "CBI_NAMESPACE=bi-preview",
+                        f"CBI_REGISTRY_TOKEN={secret_token}",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                self._run_cli(["env", "create", "--env", "preview", "--file", str(env_file)], home=fail_home).returncode,
+                0,
+            )
+            failing_stub = _write_executable(
+                td / "stub-docker-fail",
+                f"""#!{sys.executable}
+import sys
+argv = sys.argv[1:]
+cmd = argv[0] if argv else ""
+joined = " ".join(argv)
+if cmd == "build" and "Dockerfile.web" in joined:
+    print("web compile error leaked=" + {secret_token!r}, file=sys.stderr)
+    sys.exit(17)
+if cmd == "push" and "/pipeline:" in joined:
+    print("pipeline push denied token=" + {secret_token!r}, file=sys.stderr)
+    sys.exit(23)
+if cmd == "push":
+    print("latest: digest: " + {SAMPLE_DIGEST_API!r} + " size: 123")
+    sys.exit(0)
+sys.exit(0)
+""",
+            )
+            fail_manifest_out = td / "should-not-exist.json"
+            with _MockRegistryV2Server() as mock_registry:
+                fail_res = self._run_cli(
+                    [
+                        "build", "--env", "preview", "--component", "all", "--jobs", "4",
+                        "--builder", "docker", "--registry", f"127.0.0.1:{mock_registry.port}",
+                        "--tag", "fail-test", "--manifest-out", str(fail_manifest_out),
+                        "--yes", "--reason", "parallel failure aggregation test", "--json",
+                    ],
+                    home=fail_home,
+                    extra_env={"CBICTL_DOCKER_BIN": str(failing_stub)},
+                )
+                self.assertEqual(fail_res.returncode, 1)
+                self.assertIn("[web]", fail_res.stderr)
+                self.assertIn("[pipeline]", fail_res.stderr)
+                self.assertNotIn(secret_token, fail_res.stderr)
+                self.assertNotIn(secret_token, fail_res.stdout)
+                self.assertIn("[REDACTED]", fail_res.stderr)
+                self.assertFalse(fail_manifest_out.exists())
+                self.assertFalse((fail_home / "builds" / "latest-preview.json").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

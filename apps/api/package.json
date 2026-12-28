@@ -12,11 +12,11 @@
     "@local-bi/contracts": "workspace:*",
     "@local-bi/domain-template": "workspace:*",
     "@local-bi/platform-core": "workspace:*",
-    "pg": "^8.23.1"
+    "pg": "catalog:"
   },
   "devDependencies": {
-    "@types/node": "^22.15.0",
-    "@types/pg": "^8.23.1",
-    "typescript": "^5.8.0"
+    "@types/node": "catalog:",
+    "@types/pg": "catalog:",
+    "typescript": "catalog:"
   }
 }

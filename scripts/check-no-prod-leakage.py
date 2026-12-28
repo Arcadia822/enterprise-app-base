@@ -86,7 +86,7 @@ SCAN_NAME_PREFIXES = ("Dockerfile.",)
 JS_TS_EXTS = {".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"}
 PKG_DEP_SECTIONS = ("dependencies", "devDependencies", "peerDependencies", "optionalDependencies")
 
-SKIP_DIRS = frozenset((".git", "node_modules", "dist", ".venv", "__pycache__", ".pytest_cache"))
+SKIP_DIRS = frozenset((".git", "node_modules", "dist", ".turbo", ".venv", "__pycache__", ".pytest_cache"))
 SKIP_REL_DIRS = frozenset(("api/_bundle", "api/_duckdb"))
 FORBIDDEN_TRACKED_DATA_PATHS = (
     "api/_lakehouse",

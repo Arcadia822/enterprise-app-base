@@ -97,7 +97,10 @@ function listWorkspacePackageMembersFromYaml(): string[] {
 
 function listLockfileImporters(): string[] {
   const lockText = readFileSync(join(REPO_ROOT, 'pnpm-lock.yaml'), 'utf8');
-  const importersIdx = lockText.indexOf('\nimporters:\n');
+  // pnpm v12 emits a leading YAML document for packageManagerDependencies when
+  // devEngines.packageManager / packageManager is declared; workspace importers live
+  // in the final document's `importers:` section.
+  const importersIdx = lockText.lastIndexOf('\nimporters:\n');
   assert.ok(importersIdx !== -1, 'pnpm-lock.yaml must contain an importers section');
   const afterImporters = lockText.slice(importersIdx + '\nimporters:\n'.length);
   const packagesIdx = afterImporters.indexOf('\npackages:\n');

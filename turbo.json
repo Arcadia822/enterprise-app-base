@@ -1,0 +1,23 @@
+{
+  "$schema": "https://turbo.build/schema.json",
+  "ui": "stream",
+  "globalDependencies": ["tsconfig.base.json", ".oxlintrc.json"],
+  "globalPassThroughEnv": ["VITE_BI_DOMAIN", "BI_ACTIVE_DOMAIN", "NODE_ENV", "CI"],
+  "tasks": {
+    "typecheck": {
+      "dependsOn": ["^typecheck"],
+      "inputs": ["$TURBO_DEFAULT$", "!dist/**"],
+      "outputs": []
+    },
+    "build": {
+      "dependsOn": ["^build", "typecheck"],
+      "env": ["VITE_*", "BI_ACTIVE_DOMAIN", "BI_DOMAINS_DIR"],
+      "inputs": ["$TURBO_DEFAULT$", "!dist/**"],
+      "outputs": ["dist/**"]
+    },
+    "lint:ox": {
+      "inputs": ["$TURBO_DEFAULT$", "!dist/**"],
+      "outputs": []
+    }
+  }
+}

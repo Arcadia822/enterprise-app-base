@@ -1,0 +1,19 @@
+{
+  "$schema": "./node_modules/oxfmt/configuration_schema.json",
+  "singleQuote": true,
+  "semi": true,
+  "printWidth": 100,
+  "trailingComma": "all",
+  "ignorePatterns": [
+    "dist/**",
+    "**/dist/**",
+    "node_modules/**",
+    "**/node_modules/**",
+    ".turbo/**",
+    ".venv/**",
+    "pnpm-lock.yaml",
+    "api/_bundle/**",
+    "api/_duckdb/**",
+    "packages/ui-kit/src/theme/factory-themes.css"
+  ]
+}

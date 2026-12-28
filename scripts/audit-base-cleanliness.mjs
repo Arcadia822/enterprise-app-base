@@ -29,6 +29,7 @@ const SKIP_DIRS = new Set([
   '.git',
   'node_modules',
   'dist',
+  '.turbo',
   '__pycache__',
   '.venv',
   '.pytest_cache',

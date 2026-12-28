@@ -4,51 +4,65 @@ FROM oven/bun:1.3-slim AS bun-bin
 FROM node:22-bookworm-slim AS org-sync-deps
 WORKDIR /app
 
-RUN corepack enable && corepack prepare pnpm@10 --activate
+RUN corepack enable && corepack prepare pnpm@12.16.1 --activate
 
-COPY package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.base.json ./
-COPY packages ./packages
-COPY domains ./domains
+# Copy workspace manifests only first so pnpm install stays cached across source edits
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+COPY packages/analytics-core/package.json ./packages/analytics-core/package.json
+COPY packages/app-shell/package.json ./packages/app-shell/package.json
+COPY packages/bi-shell/package.json ./packages/bi-shell/package.json
+COPY packages/contracts/package.json ./packages/contracts/package.json
+COPY packages/mcp-bridge/package.json ./packages/mcp-bridge/package.json
+COPY packages/platform-core/package.json ./packages/platform-core/package.json
+COPY packages/ui-kit/package.json ./packages/ui-kit/package.json
 COPY apps/api/package.json ./apps/api/package.json
 COPY apps/web/package.json ./apps/web/package.json
 COPY apps/status-page/package.json ./apps/status-page/package.json
+COPY domains/_template/package.json ./domains/_template/package.json
 
-RUN pnpm install --frozen-lockfile --filter @local-bi/platform-core... --prod
+RUN --mount=type=cache,id=pnpm-store-pipeline,target=/root/.local/share/pnpm/store,sharing=locked pnpm install --frozen-lockfile --filter @local-bi/platform-core... --prod
 
 FROM python:3.12-slim AS runtime
 WORKDIR /app
+
+RUN --mount=type=cache,id=apt-cache-pipeline,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,id=apt-lib-pipeline,target=/var/lib/apt/lists,sharing=locked \
+    apt-get update \
+    && apt-get install -y --no-install-recommends postgresql-client \
+    && groupadd -r -g 10001 app && useradd -r -u 10001 -g app app && chown 10001:10001 /app
+
+RUN --mount=type=cache,id=pip-cache-pipeline,target=/root/.cache/pip,sharing=locked \
+    pip install --default-timeout=120 --retries=5 "psycopg[binary]>=3.2,<4"
+
+COPY --from=bun-bin /usr/local/bin/bun /usr/local/bin/bun
+
+# Copy resolved org-sync node_modules first with non-root ownership (cached when lockfile unchanged)
+COPY --from=org-sync-deps --chown=10001:10001 /app/package.json ./package.json
+COPY --from=org-sync-deps --chown=10001:10001 /app/node_modules ./node_modules
+COPY --from=org-sync-deps --chown=10001:10001 /app/packages/contracts ./packages/contracts
+COPY --from=org-sync-deps --chown=10001:10001 /app/packages/platform-core ./packages/platform-core
+
+# Copy source trees directly with non-root ownership (eliminates slow recursive chown over node_modules)
+COPY --chown=10001:10001 tsconfig.base.json ./tsconfig.base.json
+COPY --chown=10001:10001 packages/contracts ./packages/contracts
+COPY --chown=10001:10001 packages/platform-core ./packages/platform-core
+COPY --chown=10001:10001 packages/feishu-bitable ./packages/feishu-bitable
+COPY --chown=10001:10001 services/etl-core ./services/etl-core
+COPY --chown=10001:10001 services/pipeline ./services/pipeline
+COPY --chown=10001:10001 domains ./domains
+COPY db ./db
+
+USER 10001:10001
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PYTHONPATH=/app/packages/feishu-bitable/src:/app/services/etl-core/src:/app/services/pipeline/src:/app
 
 ARG GIT_SHA=dev
 LABEL org.opencontainers.image.source="https://git.example.internal/platform/enterprise-app-base" \
       org.opencontainers.image.revision="${GIT_SHA}" \
       app.kubernetes.io/part-of="app-base" \
       app.kubernetes.io/component="pipeline"
-
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends postgresql-client \
-    && rm -rf /var/lib/apt/lists/* \
-    && pip install --no-cache-dir "psycopg[binary]>=3.2,<4" \
-    && groupadd -r -g 10001 app && useradd -r -u 10001 -g app app
-
-COPY --from=bun-bin /usr/local/bin/bun /usr/local/bin/bun
-COPY --from=org-sync-deps /app/package.json ./package.json
-COPY --from=org-sync-deps /app/tsconfig.base.json ./tsconfig.base.json
-COPY --from=org-sync-deps /app/node_modules ./node_modules
-COPY --from=org-sync-deps /app/packages/contracts ./packages/contracts
-COPY --from=org-sync-deps /app/packages/platform-core ./packages/platform-core
-
-COPY packages/feishu-bitable ./packages/feishu-bitable
-COPY services/etl-core ./services/etl-core
-COPY services/pipeline ./services/pipeline
-COPY domains ./domains
-COPY db ./db
-
-RUN chown -R 10001:10001 /app
-USER 10001:10001
-
-ENV PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1 \
-    PYTHONPATH=/app/packages/feishu-bitable/src:/app/services/etl-core/src:/app/services/pipeline/src:/app
 
 ENTRYPOINT ["python3", "-m", "pipeline.cli"]
 CMD ["--help"]

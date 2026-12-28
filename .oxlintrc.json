@@ -1,0 +1,33 @@
+{
+  "$schema": "./node_modules/oxlint/configuration_schema.json",
+  "categories": {
+    "correctness": "error",
+    "suspicious": "warn"
+  },
+  "rules": {
+    "typescript/no-explicit-any": "off",
+    "import/no-unassigned-import": "off",
+    "eslint/no-control-regex": "warn",
+    "eslint/no-extra-boolean-cast": "warn",
+    "eslint/no-unsafe-optional-chaining": "warn",
+    "eslint/no-unused-vars": "warn",
+    "eslint/no-useless-escape": "warn",
+    "typescript/no-this-alias": "warn",
+    "unicorn/no-new-array": "warn",
+    "unicorn/no-useless-fallback-in-spread": "warn",
+    "unicorn/no-useless-length-check": "warn",
+    "unicorn/no-useless-spread": "warn",
+    "unicorn/prefer-string-starts-ends-with": "warn"
+  },
+  "ignorePatterns": [
+    "dist/**",
+    "**/dist/**",
+    "node_modules/**",
+    "**/node_modules/**",
+    ".turbo/**",
+    ".venv/**",
+    "api/_bundle/**",
+    "api/_duckdb/**",
+    "packages/ui-kit/src/theme/factory-themes.css"
+  ]
+}

@@ -187,6 +187,12 @@ def build_parser() -> argparse.ArgumentParser:
         default="",
         help="目标镜像架构平台 (默认读取 DOCKER_DEFAULT_PLATFORM 或 linux/amd64, 确保 Apple Silicon 构建适配 x86_64 K3s)",
     )
+    build_p.add_argument(
+        "--jobs",
+        type=int,
+        default=None,
+        help="并行构建组件数量 (默认读取 CBI_BUILD_PARALLELISM 或按主机核数默认 4)",
+    )
     build_p.add_argument("--dry-run", action="store_true", help="仅输出构建与推送计划 (默认)")
     build_p.add_argument("--yes", action="store_true", help="确认执行构建并推送至私有仓库")
     build_p.add_argument("--reason", default="", help="审计原因 (与 --yes 同时必填)")
@@ -597,6 +603,7 @@ def main(argv: list[str] | None = None) -> int:
                 tag=args.tag or None,
                 builder=args.builder,
                 platform=args.platform or None,
+                jobs=args.jobs,
                 yes=args.yes,
                 dry_run=args.dry_run,
                 reason=args.reason,

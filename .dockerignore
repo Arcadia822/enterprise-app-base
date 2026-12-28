@@ -1,0 +1,69 @@
+# Exclude VCS, local caches, build outputs, secrets, docs, tests, and agent state
+# from Docker build contexts to keep context transfers small and prevent cache busting.
+
+# Version control & editor/OS noise
+.git
+.gitignore
+.DS_Store
+*.tsbuildinfo
+npm-debug.log*
+*.log
+
+# Dependencies & compiled artifacts (rebuilt cleanly inside multi-stage Dockerfiles)
+node_modules
+**/node_modules
+.turbo
+**/.turbo
+dist
+**/dist
+apps/*/dist
+.venv
+**/.venv
+**/__pycache__
+**/*.pyc
+**/.pytest_cache
+package-lock.json
+
+# Secrets & environment files (never send to Docker daemon)
+.env
+.env.*
+.env.local
+.env.*.local
+
+# Local lakehouse, sandbox, object storage, and serverless artifacts
+api/
+api/_lakehouse
+api/_bundle
+api/_duckdb
+sandbox/
+sandbox/feishu-bitable/data
+domains/*/etl/data
+.local-lake
+.local-minio
+.vercel
+*.parquet
+
+# CI, agent, factory, and local scratch state
+.agents
+.factory
+.factory-state
+.ci-receipts
+.github
+.gitlab-ci.yml
+.impeccable
+.omp
+coverage
+tmp
+
+# Documentation & non-container ops/manifests (deploy/docker/* is preserved)
+docs
+**/*.md
+infra
+scripts
+deploy/k8s
+
+# Unit tests & test suites (not required inside production container images)
+**/test
+**/tests
+**/*.test.*
+**/*.spec.*

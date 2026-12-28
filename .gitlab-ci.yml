@@ -66,6 +66,9 @@ build-images:
   extends: .deploy_runner
   stage: build-images
   interruptible: false
+  variables:
+    DOCKER_BUILDKIT: "1"
+    CBI_BUILD_PARALLELISM: "4"
   needs:
     - lint-and-test
   rules:
@@ -77,6 +80,7 @@ build-images:
     - ./scripts/cbictl --home "${CBICTL_HOME}" build
         --env preview
         --component all
+        --jobs "${CBI_BUILD_PARALLELISM}"
         --registry "${CBI_REGISTRY}"
         --tag "sha-${CI_COMMIT_SHORT_SHA}"
         --manifest-out ".ci-receipts/build-${CI_PIPELINE_ID}.json"
