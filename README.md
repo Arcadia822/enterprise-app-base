@@ -8,6 +8,7 @@ Build read-heavy analytics workbenches, writable operational apps, or hybrid BI 
 | Layer | Path | Responsibility |
 | --- | --- | --- |
 | **Contracts & SPI** | `packages/contracts` | 3-Tier Domain SPI (`domain.manifest.json`, `BiDomainPlugin` / `CoreAppDomainPlugin`, `ApiDomainExtension`, V3 permissions, writable domain routes & MCP tool contracts). |
+| **Structured Logging** | `packages/logs` | Zero-dependency JSON logger (`@local-bi/logs`) with child bindings, log levels, fail-safe serialization, and mandatory secret/PII redaction. |
 | **Platform Core** | `packages/platform-core` | Auth & SSO (mock, OIDC, Feishu OAuth/H5), org directory sync, control-plane stores (memory / file / PostgreSQL), universal PostgreSQL & in-memory Triple-Store (`EntityTripleStore`), native V3 PDP + optional Cerbos ABAC, generic SQL/JS RLS compiler, writable domain route dispatcher, saved views, report routines + lease locks, Streamable HTTP MCP server, and Agent Guide generator. |
 | **Analytics Core** | `packages/analytics-core` | DuckDB-WASM worker engine, progressive wave slice loader, server-side slice pruner, integrity checks, query compiler, and cache/purge coordination. |
 | **UI Kit & Shells** | `packages/ui-kit`, `packages/bi-shell`, `packages/app-shell` | Accessible Radix-based design system (`ui-kit`), workbench chrome, V3 permissions studio & simulator, report studio, and domain-neutral app shell. |
@@ -98,7 +99,7 @@ New operational domains and custom fields do **not** need hand-written flat tabl
 # Workspace TypeScript typecheck
 pnpm run typecheck:workspace
 
-# TypeScript test suites (contracts, analytics, platform, shells, mcp-bridge, ui-kit, status-page, domains)
+# TypeScript test suites (contracts, logs, analytics, platform, shells, mcp-bridge, ui-kit, api, status-page, domains, scripts)
 pnpm run test:ts
 
 # Python ETL & SPI test suites

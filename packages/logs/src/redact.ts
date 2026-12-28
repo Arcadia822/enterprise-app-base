@@ -1,6 +1,7 @@
 export const REDACTED_VALUE = '[REDACTED]';
 
 const MAX_REDACTION_DEPTH = 12;
+const MAX_STACK_LINES = 10;
 
 const ALWAYS_SENSITIVE_TOKENS = new Set([
   'secret',
@@ -18,6 +19,24 @@ const ALWAYS_SENSITIVE_TOKENS = new Set([
   'sk',
 ]);
 
+const SAFE_METADATA_SUFFIXES = new Set([
+  'policy',
+  'policies',
+  'name',
+  'names',
+  'count',
+  'ttl',
+  'seconds',
+  'ms',
+  'enabled',
+  'configured',
+  'present',
+  'required',
+  'length',
+  'mode',
+  'driver',
+]);
+
 const SENSITIVE_TOKEN_PAIRS: ReadonlyArray<readonly [string, ReadonlySet<string>]> = [
   ['api', new Set(['key', 'keys'])],
   ['access', new Set(['key', 'keys'])],
@@ -25,7 +44,7 @@ const SENSITIVE_TOKEN_PAIRS: ReadonlyArray<readonly [string, ReadonlySet<string>
   ['signing', new Set(['key', 'keys'])],
   ['encrypt', new Set(['key', 'keys'])],
   ['encryption', new Set(['key', 'keys'])],
-  ['session', new Set(['key', 'keys'])],
+  ['session', new Set(['key', 'keys', 'id', 'ids'])],
   ['auth', new Set(['header', 'headers'])],
   ['set', new Set(['cookie', 'cookies'])],
   ['open', new Set(['id', 'ids'])],
@@ -61,21 +80,27 @@ const TOKEN_VALUE_FOLLOWERS = new Set([
 ]);
 
 const URL_CREDENTIALS_RE =
-  /\b((?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps|https?|s3):\/\/)([^/\s?#:]+(?::[^/\s?#]+)?@)/gi;
+  /\b([a-z][a-z0-9+.-]*:\/\/)((?:[^/\s?#:@]*:[^/\s?#]+|[^/\s?#:@]+)@)/gi;
+
+const DIGEST_AUTH_RE =
+  /\b(Digest)\s+(?:[a-z0-9_-]+\s*=\s*(?:"[^"]*"|[^\s,;]+)(?:\s*,\s*)?)+/gi;
+
+const AUTHORIZATION_HEADER_RE = /\b(authorization\s*:\s*)[^\r\n,;]+/gi;
 
 const AUTH_SCHEME_RE = /\b(Bearer|Basic)\s+[A-Za-z0-9\-._~+/=]{6,}/gi;
 
 const JWT_RE = /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g;
 
-const CLOUD_AK_RE = /\b(?:AKIA|ASIA|LTAI|ABIA|ACCA)[0-9A-Z]{12,}\b/g;
+const CLOUD_AK_RE =
+  /\b(?:(?:AKIA|ASIA|LTAI|ABIA|ACCA|AIDA|AROA|AIPA|ANPA|ANVA)[0-9A-Z]{12,}|AKID[A-Za-z0-9]{16,})\b/g;
 
 const COOKIE_HEADER_LINE_RE = /\b(set-cookie|cookie)\s*:\s*[^\r\n]+/gi;
 
 const SESSION_COOKIE_PAIR_RE =
-  /(^|[\s,;])(bi_sid|bi_oauth_tx|session_id|connect\.sid|JSESSIONID)=([^;\s,"']+)/gi;
+  /(^|[\s,;])((?:__Host-|__Secure-)?(?:bi_sid|bi_oauth_tx)|session_id|connect\.sid|JSESSIONID)=([^;\s,"']+)/gi;
 
 const INLINE_KV_SECRET_RE =
-  /\b((?:access_?token|refresh_?token|id_?token|session_?token|auth_?token|csrf_?token|bearer_?token|verification_?token|token|password|passwd|pwd|passphrase|client_?secret|app_?secret|session_?secret|webhook_?secret|secret_?access_?key|secret_?key|secret|api_?key|access_?key_?id|access_?key|private_?key|signing_?key|encrypt_?key|dsn|ak|sk)\s*[=:]\s*)(?:"[^"]*"|'[^']*'|[^\s&;,"'\]})]+)/gi;
+  /(["']?\b(?:x[_-]?api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|session[_-]?token|auth[_-]?token|csrf[_-]?token|bearer[_-]?token|verification[_-]?token|token|password|passwd|passphrase|(?:db|pg|app|user|redis|smtp|auth)[_-]?pass|(?:db|pg|app|user)[_-]?pwd|pass|pwd|client[_-]?secret|app[_-]?secret|session[_-]?secret|webhook[_-]?secret|secret[_-]?access[_-]?key|secret[_-]?key|secret|api[_-]?key|access[_-]?key[_-]?id|access[_-]?key|private[_-]?key|signing[_-]?key|encrypt[_-]?key|dsn|cookie|set[_-]?cookie|session[_-]?id|ak|sk)\b["']?\s*[=:]\s*)(?:"[^"]*"|'[^']*'|[^\s&;,"'\]})]+)/gi;
 
 const OPEN_ID_RE = /\bou_[A-Za-z0-9_-]{6,}\b/g;
 
@@ -87,56 +112,123 @@ export function splitKeyTokens(key: string): readonly string[] {
   return expanded.split(/[^a-z0-9]+/).filter((part) => part.length > 0);
 }
 
-export function isSensitiveKey(key: string): boolean {
+type KeySensitivity = 'none' | 'always' | 'non_metric';
+
+function classifyKeySensitivity(key: string): KeySensitivity {
   const tokens = splitKeyTokens(key);
   if (tokens.length === 0) {
-    return false;
+    return 'none';
   }
+
+  const lastToken = tokens[tokens.length - 1]!;
+  const hasSafeSuffix = tokens.length > 1 && SAFE_METADATA_SUFFIXES.has(lastToken);
 
   for (let i = 0; i < tokens.length; i += 1) {
     const token = tokens[i]!;
-    if (ALWAYS_SENSITIVE_TOKENS.has(token)) {
-      return true;
-    }
-
     const next = tokens[i + 1];
+
     if (next) {
       for (const [first, seconds] of SENSITIVE_TOKEN_PAIRS) {
         if (token === first && seconds.has(next)) {
-          return true;
+          return 'always';
         }
       }
     }
 
+    if (ALWAYS_SENSITIVE_TOKENS.has(token)) {
+      if (hasSafeSuffix && (token === 'secret' || token === 'password' || token === 'passwd' || token === 'pwd')) {
+        continue;
+      }
+      return 'always';
+    }
+
+    if ((token === 'pass' || token === 'sid') && i === tokens.length - 1) {
+      return 'always';
+    }
+
     if (token === 'cookie' || token === 'cookies') {
       if (i === tokens.length - 1 || (next !== undefined && COOKIE_VALUE_FOLLOWERS.has(next))) {
-        return true;
+        return 'always';
       }
     }
 
     if (token === 'token' || token === 'tokens') {
-      if (i === tokens.length - 1 || (next !== undefined && TOKEN_VALUE_FOLLOWERS.has(next))) {
-        return true;
+      if (i === tokens.length - 1) {
+        return 'non_metric';
+      }
+      if (next !== undefined && TOKEN_VALUE_FOLLOWERS.has(next)) {
+        return 'always';
       }
     }
   }
 
-  return false;
+  return 'none';
 }
 
-export function redactString(input: string): string {
-  if (input.length === 0) {
-    return input;
+export function isSensitiveKey(key: string): boolean {
+  return classifyKeySensitivity(key) !== 'none';
+}
+
+function shouldRedactKeyValue(key: string, value: unknown): boolean {
+  const sensitivity = classifyKeySensitivity(key);
+  if (sensitivity === 'none') {
+    return false;
   }
-  return input
+  if (sensitivity === 'non_metric') {
+    // Numeric timing metrics (e.g. stagesMs.feishu_tenant_token = 12.4) and boolean flags
+    // are operational telemetry rather than secret token values.
+    if (typeof value === 'number' || typeof value === 'boolean') {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function redactString(input: unknown): string {
+  const str = typeof input === 'string' ? input : String(input ?? '');
+  if (str.length === 0) {
+    return str;
+  }
+  return str
     .replace(URL_CREDENTIALS_RE, `$1${REDACTED_VALUE}@`)
+    .replace(DIGEST_AUTH_RE, `$1 ${REDACTED_VALUE}`)
+    .replace(AUTHORIZATION_HEADER_RE, `$1${REDACTED_VALUE}`)
     .replace(AUTH_SCHEME_RE, `$1 ${REDACTED_VALUE}`)
     .replace(JWT_RE, REDACTED_VALUE)
     .replace(CLOUD_AK_RE, REDACTED_VALUE)
     .replace(COOKIE_HEADER_LINE_RE, `$1: ${REDACTED_VALUE}`)
     .replace(SESSION_COOKIE_PAIR_RE, `$1$2=${REDACTED_VALUE}`)
-    .replace(INLINE_KV_SECRET_RE, `$1${REDACTED_VALUE}`)
+    .replace(INLINE_KV_SECRET_RE, (fullMatch, prefix: string) => {
+      const valuePart = fullMatch.slice(prefix.length);
+      // Avoid redacting benign shell working directory env var such as PWD=/app.
+      if (/^PWD\s*=$/.test(prefix.trim()) && valuePart.startsWith('/')) {
+        return fullMatch;
+      }
+      if (valuePart.startsWith('"') && valuePart.endsWith('"')) {
+        return `${prefix}"${REDACTED_VALUE}"`;
+      }
+      if (valuePart.startsWith("'") && valuePart.endsWith("'")) {
+        return `${prefix}'${REDACTED_VALUE}'`;
+      }
+      return `${prefix}${REDACTED_VALUE}`;
+    })
     .replace(OPEN_ID_RE, `ou_${REDACTED_VALUE}`);
+}
+
+function safeReadProperty(obj: object, key: string): { readonly ok: true; readonly value: unknown } | { readonly ok: false } {
+  try {
+    return { ok: true, value: (obj as Record<string, unknown>)[key] };
+  } catch {
+    return { ok: false };
+  }
+}
+
+function formatRedactedStack(rawStack: unknown): string | undefined {
+  if (typeof rawStack !== 'string' || rawStack.length === 0) {
+    return undefined;
+  }
+  const lines = rawStack.split(/\r?\n/).slice(0, MAX_STACK_LINES);
+  return redactString(lines.join('\n'));
 }
 
 function serializeError(
@@ -144,20 +236,38 @@ function serializeError(
   depth: number,
   ancestors: WeakSet<object>,
 ): Record<string, unknown> {
+  const nameRead = safeReadProperty(error, 'name');
+  const messageRead = safeReadProperty(error, 'message');
+  const codeRead = safeReadProperty(error, 'code');
+  const stackRead = safeReadProperty(error, 'stack');
+  const causeRead = safeReadProperty(error, 'cause');
+
   const result: Record<string, unknown> = {
-    name: redactString(error.name || 'Error'),
-    message: redactString(error.message || ''),
+    name: nameRead.ok ? redactString(nameRead.value || 'Error') : '[Unreadable]',
+    message: messageRead.ok ? redactString(messageRead.value ?? '') : '[Unreadable]',
   };
 
-  const errRecord = error as unknown as Record<string, unknown>;
-  if (typeof errRecord.code === 'string') {
-    result.code = redactString(errRecord.code);
-  } else if (typeof errRecord.code === 'number') {
-    result.code = errRecord.code;
+  if (codeRead.ok) {
+    if (typeof codeRead.value === 'string') {
+      result.code = redactString(codeRead.value);
+    } else if (typeof codeRead.value === 'number') {
+      result.code = codeRead.value;
+    }
+  } else {
+    result.code = '[Unreadable]';
   }
 
-  if ('cause' in error && error.cause !== undefined && depth < MAX_REDACTION_DEPTH) {
-    result.cause = redactValueInternal(error.cause, depth + 1, ancestors);
+  if (stackRead.ok) {
+    const stack = formatRedactedStack(stackRead.value);
+    if (stack) {
+      result.stack = stack;
+    }
+  }
+
+  if (causeRead.ok && causeRead.value !== undefined && depth < MAX_REDACTION_DEPTH) {
+    result.cause = redactValueInternal(causeRead.value, depth + 1, ancestors);
+  } else if (!causeRead.ok) {
+    result.cause = '[Unreadable]';
   }
 
   return result;
@@ -174,7 +284,7 @@ function redactValueInternal(
 
   const kind = typeof value;
   if (kind === 'string') {
-    return redactString(value as string);
+    return redactString(value);
   }
   if (kind === 'number' || kind === 'boolean') {
     return value;
@@ -234,7 +344,7 @@ function redactValueInternal(
         if (keyStr === '__proto__' || keyStr === 'constructor' || keyStr === 'prototype') {
           continue;
         }
-        if (isSensitiveKey(keyStr)) {
+        if (shouldRedactKeyValue(keyStr, v)) {
           mapped[keyStr] = REDACTED_VALUE;
         } else {
           const redacted = redactValueInternal(v, depth + 1, ancestors);
@@ -246,16 +356,28 @@ function redactValueInternal(
       return mapped;
     }
 
+    let keys: string[];
+    try {
+      keys = Object.keys(obj);
+    } catch {
+      return '[Unreadable]';
+    }
+
     const out: Record<string, unknown> = {};
-    for (const key of Object.keys(obj as Record<string, unknown>)) {
+    for (const key of keys) {
       if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
         continue;
       }
-      const rawVal = (obj as Record<string, unknown>)[key];
+      const prop = safeReadProperty(obj, key);
+      if (!prop.ok) {
+        out[key] = '[Unreadable]';
+        continue;
+      }
+      const rawVal = prop.value;
       if (rawVal === undefined || typeof rawVal === 'function' || typeof rawVal === 'symbol') {
         continue;
       }
-      if (isSensitiveKey(key)) {
+      if (shouldRedactKeyValue(key, rawVal)) {
         out[key] = REDACTED_VALUE;
       } else {
         const redacted = redactValueInternal(rawVal, depth + 1, ancestors);
@@ -275,9 +397,13 @@ export function redactValue(value: unknown): unknown {
 }
 
 export function redactLogFields(input: Readonly<Record<string, unknown>>): Record<string, unknown> {
-  const result = redactValueInternal(input, 0, new WeakSet<object>());
-  if (result && typeof result === 'object' && !Array.isArray(result)) {
-    return result as Record<string, unknown>;
+  try {
+    const result = redactValueInternal(input, 0, new WeakSet<object>());
+    if (result && typeof result === 'object' && !Array.isArray(result)) {
+      return result as Record<string, unknown>;
+    }
+    return {};
+  } catch {
+    return { redactionError: true };
   }
-  return {};
 }

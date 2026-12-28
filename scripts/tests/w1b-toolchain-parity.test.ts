@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { spawnSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -73,10 +73,34 @@ describe('W1b: pnpm catalog, Turborepo, and Oxlint/Oxfmt base toolchain', () => 
       { cwd: REPO_ROOT, encoding: 'utf-8' },
     );
     expect(dryRun.status).toBe(0);
+    const discoveredPkgNames: string[] = [];
+    for (const group of ['packages', 'apps', 'domains'] as const) {
+      const groupDir = path.join(REPO_ROOT, group);
+      if (!existsSync(groupDir)) continue;
+      for (const entry of readdirSync(groupDir, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        const manifestPath = path.join(groupDir, entry.name, 'package.json');
+        if (!existsSync(manifestPath)) continue;
+        const manifest = JSON.parse(readFileSync(manifestPath, 'utf-8')) as {
+          name?: string;
+          scripts?: Record<string, string>;
+        };
+        if (manifest.name && manifest.scripts?.['lint:ox']) {
+          discoveredPkgNames.push(manifest.name);
+        }
+      }
+    }
+
     const parsed = JSON.parse(dryRun.stdout) as {
       tasks: Array<{ taskId: string; command: string }>;
     };
-    expect(parsed.tasks.length).toBeGreaterThanOrEqual(WORKSPACE_PACKAGE_JSONS.length - 1);
+    expect(parsed.tasks.length).toBe(discoveredPkgNames.length);
+    const taskIds = new Set(parsed.tasks.map((task) => task.taskId));
+    for (const pkgName of discoveredPkgNames) {
+      expect(taskIds.has(`${pkgName}#lint:ox`), `Missing Turbo lint:ox task for ${pkgName}`).toBe(
+        true,
+      );
+    }
     for (const task of parsed.tasks) {
       expect(task.command, `Turbo lint:ox task ${task.taskId} must not be <NONEXISTENT>`).not.toBe(
         '<NONEXISTENT>',

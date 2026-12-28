@@ -113,6 +113,7 @@ describe('@local-bi/logs', () => {
     const syntheticJwt =
       'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyLTEyMyJ9.dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk';
     const syntheticAk = ['AKIA', 'IOSFODNN7EXAMPLE'].join('');
+    const syntheticTencentAk = ['AKID', 'z8fbN92kLmPqRsTuVwXy0123'].join('');
 
     logger.error('auth_failure', {
       token: 'tok_secret_value',
@@ -120,6 +121,11 @@ describe('@local-bi/logs', () => {
       refresh_token: 'ref_secret_value',
       password: 'super-secret-password',
       dbPasswd: 'pg-secret-pw',
+      pass: 'short-pass-val',
+      db_pass: 'db-pass-val',
+      sessionId: 'sess-id-secret',
+      sid: 'sid-secret',
+      '__Host-bi_sid': 'host-sid-secret',
       sessionSecret: 'sess-secret-123',
       authorization: 'Bearer topsecretbearer999',
       cookie: 'bi_sid=secret-cookie-val',
@@ -133,12 +139,21 @@ describe('@local-bi/logs', () => {
       openId: syntheticOpenId,
       nested: {
         message: `PG postgres://admin:s3cr3t@10.0.0.1:5432/app_base failed for feishu:${syntheticOpenId}`,
-        headerText: `Authorization: Bearer mysecrettoken123456 and jwt ${syntheticJwt} and ${syntheticAk}`,
+        redisUrl: 'redis://:redisSecretPw@127.0.0.1:6379/0',
+        sqlalchemyUrl: 'postgresql+psycopg://u:saSecretPw@127.0.0.1:5432/bi',
+        clickhouseUrl: 'clickhouse://u:chSecretPw@127.0.0.1:9000/bi',
+        headerText: `Authorization: Digest username="a", response="digestSecret99" and jwt ${syntheticJwt} and ${syntheticAk} and ${syntheticTencentAk}`,
+        hyphenHeaders: 'x-api-key: hyphenKeySecret api-key=eqKeySecret secret-access-key=hypSkSecret pass=hypPassSecret',
+        cookieStrings: '__Host-bi_sid=hostCookieSecret; __Host-bi_oauth_tx=txSecret cookie=eqCookieSecret {"cookie":"jsonCookieSecret"}',
         queryUrl: 'https://example.test/cb?code=1&token=leakme999&client_secret=hidden42',
         cookieHeader: 'cookie: bi_sid=rawsessioncookie123',
-        // Safe operational fields must stay intact.
+        // Safe operational fields & numeric timing stages must stay intact.
         cookieSecure: true,
+        secretName: 'app-base-runtime-secret',
+        passwordPolicy: 'strict-v2',
+        shellDir: 'PWD=/app',
         stagesMs: {
+          feishu_tenant_token: 6.4,
           feishu_token_exchange: 14.5,
           identity_exchange: 8.2,
         },
@@ -156,6 +171,11 @@ describe('@local-bi/logs', () => {
       'ref_secret_value',
       'super-secret-password',
       'pg-secret-pw',
+      'short-pass-val',
+      'db-pass-val',
+      'sess-id-secret',
+      'sid-secret',
+      'host-sid-secret',
       'sess-secret-123',
       'topsecretbearer999',
       'secret-cookie-val',
@@ -163,12 +183,24 @@ describe('@local-bi/logs', () => {
       'publickey@glitchtip',
       'api_key_secret_val',
       syntheticAk,
+      syntheticTencentAk,
       'wJalrXUtnFEMI',
       'raw-ak-val',
       'raw-sk-val',
       syntheticOpenId,
       's3cr3t',
-      'mysecrettoken123456',
+      'redisSecretPw',
+      'saSecretPw',
+      'chSecretPw',
+      'digestSecret99',
+      'hyphenKeySecret',
+      'eqKeySecret',
+      'hypSkSecret',
+      'hypPassSecret',
+      'hostCookieSecret',
+      'txSecret',
+      'eqCookieSecret',
+      'jsonCookieSecret',
       syntheticJwt,
       'leakme999',
       'hidden42',
@@ -180,6 +212,11 @@ describe('@local-bi/logs', () => {
 
     assert.equal(entry.token, REDACTED_VALUE);
     assert.equal(entry.password, REDACTED_VALUE);
+    assert.equal(entry.pass, REDACTED_VALUE);
+    assert.equal(entry.db_pass, REDACTED_VALUE);
+    assert.equal(entry.sessionId, REDACTED_VALUE);
+    assert.equal(entry.sid, REDACTED_VALUE);
+    assert.equal(entry['__Host-bi_sid'], REDACTED_VALUE);
     assert.equal(entry.cookie, REDACTED_VALUE);
     assert.equal(entry['set-cookie'], REDACTED_VALUE);
     assert.equal(entry.sentryDsn, REDACTED_VALUE);
@@ -193,10 +230,20 @@ describe('@local-bi/logs', () => {
 
     const nested = entry.nested as Record<string, unknown>;
     assert.equal(nested.cookieSecure, true);
+    assert.equal(nested.secretName, 'app-base-runtime-secret');
+    assert.equal(nested.passwordPolicy, 'strict-v2');
+    assert.equal(nested.shellDir, 'PWD=/app');
     assert.deepEqual(nested.stagesMs, {
+      feishu_tenant_token: 6.4,
       feishu_token_exchange: 14.5,
       identity_exchange: 8.2,
     });
+    assert.equal(nested.redisUrl, `redis://${REDACTED_VALUE}@127.0.0.1:6379/0`);
+    assert.equal(
+      nested.sqlalchemyUrl,
+      `postgresql+psycopg://${REDACTED_VALUE}@127.0.0.1:5432/bi`,
+    );
+    assert.equal(nested.clickhouseUrl, `clickhouse://${REDACTED_VALUE}@127.0.0.1:9000/bi`);
     assert.ok(String(nested.message).includes(`ou_${REDACTED_VALUE}`));
     assert.ok(String(nested.message).includes(`postgres://${REDACTED_VALUE}@10.0.0.1:5432/app_base`));
   });
@@ -207,6 +254,11 @@ describe('@local-bi/logs', () => {
       'accessToken',
       'refresh_token',
       'password',
+      'pass',
+      'db_pass',
+      'sessionId',
+      'sid',
+      '__Host-bi_sid',
       'secret',
       'clientSecret',
       'authorization',
@@ -231,6 +283,8 @@ describe('@local-bi/logs', () => {
       'cookieSecure',
       'feishu_token_exchange',
       'tokenTtlSeconds',
+      'secretName',
+      'passwordPolicy',
       'lakeRoot',
       'taskId',
       'domainId',
@@ -242,7 +296,7 @@ describe('@local-bi/logs', () => {
     }
   });
 
-  test('handles circular references, Error objects, BigInt, Date, Map, Set, and binary buffers safely', () => {
+  test('handles circular references, Error objects (with sanitized stack), hostile getters, BigInt, Date, Map, Set, and binary buffers safely', () => {
     const cyclic: Record<string, unknown> = { name: 'node-a' };
     cyclic.self = cyclic;
 
@@ -250,9 +304,25 @@ describe('@local-bi/logs', () => {
     const err = new Error('upstream failed with Bearer secret_token_xyz', { cause: rootCause });
     (err as Error & { code?: string }).code = 'ECONNREFUSED';
 
+    const hostileObj: Record<string, unknown> = { safe: 'ok' };
+    Object.defineProperty(hostileObj, 'boom', {
+      enumerable: true,
+      get() {
+        throw new Error('getter crashed');
+      },
+    });
+
+    const malformedErr = new Error('initial');
+    Object.defineProperty(malformedErr, 'message', {
+      value: 404,
+      configurable: true,
+    });
+
     const redacted = redactLogFields({
       cyclic,
       err,
+      hostileObj,
+      malformedErr,
       count: 42n,
       when: new Date('2026-12-28T00:00:00.000Z'),
       tags: new Set(['alpha', 'token=shouldhide']),
@@ -264,6 +334,9 @@ describe('@local-bi/logs', () => {
     });
 
     assert.equal((redacted.cyclic as Record<string, unknown>).self, '[Circular]');
+    assert.equal((redacted.hostileObj as Record<string, unknown>).safe, 'ok');
+    assert.equal((redacted.hostileObj as Record<string, unknown>).boom, '[Unreadable]');
+    assert.equal((redacted.malformedErr as Record<string, unknown>).message, '404');
     assert.equal(redacted.count, '42');
     assert.equal(redacted.when, '2026-12-28T00:00:00.000Z');
     assert.equal(redacted.rawBytes, '[Binary:4B]');
@@ -274,8 +347,20 @@ describe('@local-bi/logs', () => {
     assert.equal(errObj.name, 'Error');
     assert.equal(errObj.code, 'ECONNREFUSED');
     assert.equal(String(errObj.message).includes('secret_token_xyz'), false);
+    assert.equal(typeof errObj.stack, 'string');
+    assert.equal(String(errObj.stack).includes('secret_token_xyz'), false);
     const causeObj = errObj.cause as Record<string, unknown>;
     assert.equal(String(causeObj.message).includes('pw123'), false);
+
+    // Logger must never throw even if the sink throws.
+    const throwingLogger = createLogger({
+      sink: {
+        write() {
+          throw new Error('sink broken');
+        },
+      },
+    });
+    assert.doesNotThrow(() => throwingLogger.error('safe_emit', { hostileObj, malformedErr }));
   });
 
   test('redactString masks standalone URLs, Bearer headers, and open IDs cleanly', () => {
@@ -285,6 +370,7 @@ describe('@local-bi/logs', () => {
       `postgresql://${REDACTED_VALUE}@localhost:5432/db ou_${REDACTED_VALUE}`,
     );
     assert.equal(redactString(''), '');
+    assert.equal(redactString(123), '123');
   });
 
   test('console sink dispatches to matching console methods as valid single-line JSON', () => {

@@ -34,6 +34,31 @@ export function resolveLogLevel(raw?: string | null, fallback: LogLevel = 'info'
   return fallback;
 }
 
+function safeAssignFields(
+  target: Record<string, unknown>,
+  source: Readonly<Record<string, unknown>>,
+): void {
+  let keys: string[];
+  try {
+    keys = Object.keys(source);
+  } catch {
+    return;
+  }
+  for (const key of keys) {
+    if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
+      continue;
+    }
+    try {
+      const val = source[key];
+      if (val !== undefined) {
+        target[key] = val;
+      }
+    } catch {
+      target[key] = '[Unreadable]';
+    }
+  }
+}
+
 function createLoggerInternal(
   level: LogLevel,
   baseBindings: Readonly<Record<string, unknown>>,
@@ -49,12 +74,7 @@ function createLoggerInternal(
 
     const merged: Record<string, unknown> = { ...baseBindings };
     if (fields) {
-      for (const key of Object.keys(fields)) {
-        const val = fields[key];
-        if (val !== undefined) {
-          merged[key] = val;
-        }
-      }
+      safeAssignFields(merged, fields);
     }
 
     const redacted = redactLogFields(merged);
@@ -62,14 +82,25 @@ function createLoggerInternal(
     delete redacted.level;
     delete redacted.event;
 
+    let ts: string;
+    try {
+      ts = now().toISOString();
+    } catch {
+      ts = new Date().toISOString();
+    }
+
     const entry: LogEvent = {
-      ts: now().toISOString(),
+      ts,
       level: msgLevel,
       event: redactString(event),
       ...redacted,
     };
 
-    sink.write(entry);
+    try {
+      sink.write(entry);
+    } catch {
+      // Logging must never crash host request or background handlers.
+    }
   };
 
   return {
@@ -88,12 +119,7 @@ function createLoggerInternal(
     },
     child(bindings) {
       const nextBindings: Record<string, unknown> = { ...baseBindings };
-      for (const key of Object.keys(bindings)) {
-        const val = bindings[key];
-        if (val !== undefined) {
-          nextBindings[key] = val;
-        }
-      }
+      safeAssignFields(nextBindings, bindings);
       return createLoggerInternal(level, nextBindings, sink, now);
     },
   };
@@ -104,13 +130,22 @@ export function createLogger(options: CreateLoggerOptions = {}): Logger {
   const sink = options.sink ?? createConsoleLogSink();
   const now = options.now ?? (() => new Date());
 
-  const baseBindings: Record<string, unknown> = {
-    ...options.bindings,
-    ...(options.service !== undefined ? { service: options.service } : {}),
-    ...(options.env !== undefined ? { env: options.env } : {}),
-    ...(options.requestId !== undefined ? { requestId: options.requestId } : {}),
-    ...(options.domainId !== undefined ? { domainId: options.domainId } : {}),
-  };
+  const baseBindings: Record<string, unknown> = {};
+  if (options.bindings) {
+    safeAssignFields(baseBindings, options.bindings);
+  }
+  if (options.service !== undefined) {
+    baseBindings.service = options.service;
+  }
+  if (options.env !== undefined) {
+    baseBindings.env = options.env;
+  }
+  if (options.requestId !== undefined) {
+    baseBindings.requestId = options.requestId;
+  }
+  if (options.domainId !== undefined) {
+    baseBindings.domainId = options.domainId;
+  }
 
   return createLoggerInternal(level, baseBindings, sink, now);
 }
