@@ -158,12 +158,12 @@ export const ROUTE_FEATURE_REQUIREMENTS: Readonly<
 
 // eslint-disable-next-line no-control-regex
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/g;
-const URL_CREDENTIALS_RE = /([a-z][a-z0-9+.-]*:\/\/)([^@\s/]+)@/gi;
+const URL_CREDENTIALS_RE = /\b([a-z][a-z0-9+.-]{0,31}:\/\/)([^@\s/]+)@/gi;
 const SENSITIVE_QUERY_PARAM_RE =
   /([?&](?:token|key|api_key|apikey|secret|password|passwd|sig|signature|auth|access_token|client_secret)=)([^&#\s]*)/gi;
 const AUTH_SCHEME_RE = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{4,}/gi;
 const SENSITIVE_KV_RE =
-  /(["']?)([A-Za-z0-9_.-]*(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|signing[_-]?key|cookie|authorization|database[_-]?url|dsn)[A-Za-z0-9_.-]*)\1\s*([:=])\s*("[^"]*"|'[^']*'|[^\s,;}]+)/gi;
+  /(?<![A-Za-z0-9_.-])(["']?)([A-Za-z0-9_.-]{0,64}(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|signing[_-]?key|cookie|authorization|database[_-]?url|dsn)[A-Za-z0-9_.-]{0,64})\1\s*([:=])\s*("[^"]*"|'[^']*'|[^\s,;}]+)/gi;
 const OP_REF_RE = /\bop:\/\/[^\s,;]+/gi;
 const KNOWN_SECRET_TOKEN_RE =
   /\b(?:sk-[A-Za-z0-9._-]{8,}|re_[A-Za-z0-9._-]{8,}|ghp_[A-Za-z0-9]{12,}|cli_[A-Za-z0-9._-]{8,}|xox[baprs]-[A-Za-z0-9-]{8,}|AKIA[0-9A-Z]{16})\b/g;

@@ -592,6 +592,30 @@ describe('Notification ProviderRegistry & ReportDelivery bridge', () => {
     assert.equal(dnsRes.ok, false);
     assert.equal(dnsRes.errorCode, 'SSRF_BLOCKED');
 
+    // Pre-aborted signal must short-circuit before DNS lookup.
+    let dnsCalledOnAbort = false;
+    const resendPreAborted = notifications.resolve('resend', {
+      resend: {
+        apiKey: 're_test_1234567890',
+        from: 'alerts@example.com',
+        baseUrl: 'https://api.resend.com',
+        resolveHostname: async () => {
+          dnsCalledOnAbort = true;
+          return ['93.184.216.34'];
+        },
+        fetchImpl: (async () => new Response('{}', { status: 200 })) as typeof fetch,
+      },
+    });
+    const preAbortedCtrl = new AbortController();
+    preAbortedCtrl.abort();
+    const preAbortedRes = await resendPreAborted.send(
+      { to: ['user@example.com'], subject: 'Hello', text: 'Body' },
+      preAbortedCtrl.signal,
+    );
+    assert.equal(preAbortedRes.ok, false);
+    assert.equal(preAbortedRes.errorCode, 'REQUEST_ABORTED');
+    assert.equal(dnsCalledOnAbort, false);
+
     // 3. Resend blocks HTTP 3xx redirects and passes redirect: 'manual'.
     let seenRedirectMode: RequestRedirect | undefined;
     const resendRedirect = notifications.resolve('resend', {

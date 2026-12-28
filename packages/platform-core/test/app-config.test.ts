@@ -387,6 +387,14 @@ describe('EnterpriseAppConfig resolution & precedence', () => {
     assert.equal(redactedJson.includes('opaque-secret'), false);
     assert.equal(redactedJson.includes('"ok":false'), true);
 
+    // Linear-time ReDoS regression guard on 64 KiB repetitive input
+    const largeInput = 'a'.repeat(65_536);
+    const startMs = performance.now();
+    const redactedLarge = redactConfigDiagnosticText(largeInput);
+    const elapsedMs = performance.now() - startMs;
+    assert.equal(redactedLarge.length, 65_536);
+    assert.ok(elapsedMs < 100, `redactConfigDiagnosticText took ${elapsedMs.toFixed(2)}ms on 64 KiB`);
+
     const nullWhitelists = resolveEnterpriseAppConfig({
       env: {},
       domainExtension: {

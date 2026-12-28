@@ -278,10 +278,12 @@ async function readBoundedResponseText(response: Response, maxBytes: number): Pr
   const reader = body.getReader();
   const chunks: Uint8Array[] = [];
   let totalBytes = 0;
+  let reachedEof = false;
   try {
     while (totalBytes < maxBytes) {
       const { done, value } = await reader.read();
       if (done) {
+        reachedEof = true;
         break;
       }
       if (!value || value.byteLength === 0) {
@@ -291,11 +293,13 @@ async function readBoundedResponseText(response: Response, maxBytes: number): Pr
       if (value.byteLength > remaining) {
         chunks.push(value.subarray(0, remaining));
         totalBytes += remaining;
-        await reader.cancel().catch(() => {});
         break;
       }
       chunks.push(value);
       totalBytes += value.byteLength;
+    }
+    if (!reachedEof) {
+      await reader.cancel().catch(() => {});
     }
   } finally {
     reader.releaseLock();
@@ -557,6 +561,15 @@ export function createResendNotificationProvider(
         };
       }
 
+      if (signal?.aborted) {
+        return {
+          ok: false,
+          providerId: 'resend',
+          errorCode: 'REQUEST_ABORTED',
+          errorMessage: 'Notification request aborted',
+          sentAt,
+        };
+      }
       if (!allowPrivateNetworkUrls && (!hasCustomFetch || resendCfg?.resolveHostname !== undefined)) {
         const hostCheck = await assertResolvedHostSafe(parsedUrl.hostname, {
           allowPrivateNetworkUrls: false,
