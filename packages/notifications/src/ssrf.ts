@@ -562,6 +562,11 @@ function validateAndResolvePinnedEntries(
   allowPrivateNetworkUrls: boolean,
 ): readonly { readonly address: string; readonly family: 4 | 6 }[] {
   const bareHostname = normalizeIpLiteral(url.hostname);
+  if (!allowPrivateNetworkUrls && isBlockedNotificationHostname(bareHostname)) {
+    throw new Error(
+      `SSRF guard blocked private, loopback, link-local, or metadata host "${stripControlCharsForLog(bareHostname)}"`,
+    );
+  }
   const hostFamily = isIP(bareHostname);
 
   const normalizedPinned: Array<{ readonly address: string; readonly family: 4 | 6 }> = [];
@@ -714,7 +719,8 @@ async function requestPinnedSocket(input: {
       (res) => {
         const status = res.statusCode ?? 0;
         if (status >= 300 && status < 400) {
-          res.resume();
+          res.destroy();
+          req.destroy();
           finish(new Error(`Redirect response (HTTP ${status}) blocked by SSRF guard`));
           return;
         }
@@ -891,6 +897,7 @@ export async function requestHttpBounded(input: {
             signal: controller.signal,
           });
           if (response.status >= 300 && response.status < 400) {
+            void response.body?.cancel().catch(() => {});
             settle(new Error(`Redirect response (HTTP ${response.status}) blocked by SSRF guard`));
             return;
           }

@@ -358,6 +358,7 @@ describe('webhook & feishu notification providers', () => {
       const provider = createWebhookNotificationProvider({
         defaultUrl: url,
         defaultSecret: secret,
+        defaultHeaders: { 'x-api-key': 'global-default-api-key' },
         allowPrivateNetworkUrls: true,
         nowMs: FIXED_WEBHOOK_NOW_MS,
       });
@@ -375,8 +376,9 @@ describe('webhook & feishu notification providers', () => {
       const expectedSig = computeNotificationWebhookSignature(secret, '1700000000', seenBody);
       assert.equal(seenHeaders['x-notification-signature-256'], expectedSig);
       assert.equal(seenHeaders['x-notification-idempotency-key'], 'wh-idem-1');
+      assert.equal(seenHeaders['x-api-key'], 'global-default-api-key');
 
-      // Caller-supplied URL in message.to MUST NOT inherit defaultSecret.
+      // Caller-supplied URL in message.to MUST NOT inherit defaultSecret or defaultHeaders.
       seenHeaders = {};
       const callerRes = await provider.send({
         to: [url],
@@ -385,6 +387,7 @@ describe('webhook & feishu notification providers', () => {
       });
       assert.equal(callerRes.ok, true);
       assert.equal(seenHeaders['x-notification-signature-256'], undefined);
+      assert.equal(seenHeaders['x-api-key'], undefined);
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }

@@ -97,6 +97,7 @@ export function createWebhookNotificationProvider(
   ): {
     readonly url?: string;
     readonly secret?: string;
+    readonly useDefaultHeaders: boolean;
     readonly recipients: readonly string[];
     readonly error?: string;
   } => {
@@ -105,6 +106,7 @@ export function createWebhookNotificationProvider(
 
     if (urlTargets.length > 1) {
       return {
+        useDefaultHeaders: false,
         recipients: [],
         error: 'Webhook provider accepts at most one explicit target URL per message',
       };
@@ -112,8 +114,9 @@ export function createWebhookNotificationProvider(
     if (urlTargets.length === 1) {
       return {
         url: urlTargets[0],
-        // Never attach global/default secret to a caller-supplied URL in message.to.
+        // Never attach global defaultSecret or defaultHeaders to a caller-supplied URL in message.to.
         secret: undefined,
+        useDefaultHeaders: false,
         recipients: trimmedTargets.filter((t) => !isUrlLike(t)),
       };
     }
@@ -121,10 +124,12 @@ export function createWebhookNotificationProvider(
       return {
         url: options.defaultUrl.trim(),
         secret: options.defaultSecret?.trim() || undefined,
+        useDefaultHeaders: true,
         recipients: trimmedTargets,
       };
     }
     return {
+      useDefaultHeaders: false,
       recipients: trimmedTargets,
       error: 'Webhook notification requires a target http(s) URL in message.to or defaultUrl',
     };
@@ -153,8 +158,11 @@ export function createWebhookNotificationProvider(
       }
 
       const endpoint = resolveEndpoint(message);
+      const effectiveDefaultHeaders = endpoint.useDefaultHeaders
+        ? options.defaultHeaders
+        : undefined;
       const mergedRawHeaders = {
-        ...options.defaultHeaders,
+        ...effectiveDefaultHeaders,
         ...message.headers,
       };
       const secretsToRedact = extractNotificationSecrets(
@@ -197,7 +205,7 @@ export function createWebhookNotificationProvider(
       }
 
       const defaultHeaderCheck = sanitizeNotificationHeaders(
-        options.defaultHeaders,
+        effectiveDefaultHeaders,
         reservedProtocolHeaders,
       );
       if (!defaultHeaderCheck.ok) {

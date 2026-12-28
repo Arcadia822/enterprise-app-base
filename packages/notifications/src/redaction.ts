@@ -43,7 +43,10 @@ function isSensitiveFieldKey(key: string): boolean {
     return true;
   }
   // Split camelCase boundaries before matching compound names (e.g. apiKey -> api_key)
-  const snake = key.replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase();
+  const snake = key
+    .trim()
+    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+    .toLowerCase();
   return SENSITIVE_FIELD_KEY_COMPOUND_RE.test(snake);
 }
 
@@ -186,11 +189,11 @@ export function redactNotificationSecrets(
 
   out = out
     .replace(
-      /\b((?:smtps?|https?|postgres(?:ql)?|redis|amqps?):\/\/)([^:\s/@]+):([^@\s/]+)@/gi,
+      /\b((?:smtps?|https?|postgres(?:ql)?|rediss?|amqps?):\/\/)([^:\s/@]*):([^@\s/]+)@/gi,
       '$1[REDACTED]:[REDACTED]@',
     )
     .replace(
-      /\b((?:smtps?|https?|postgres(?:ql)?|redis|amqps?):\/\/)([^:\s/@]+)@/gi,
+      /\b((?:smtps?|https?|postgres(?:ql)?|rediss?|amqps?):\/\/)([^:\s/@]+)@/gi,
       '$1[REDACTED]@',
     )
     .replace(
