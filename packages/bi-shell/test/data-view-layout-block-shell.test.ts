@@ -6,6 +6,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import type { BiDomainPlugin, BiShellRuntimeContext } from '@local-bi/contracts';
 import {
   AppShellProvider,
+  useAppShellHeader,
   useAppShellHeaderConfig,
   type AppShellHeaderConfig,
 } from '../src/AppShellContext.tsx';
@@ -65,12 +66,12 @@ describe('Shell-connected DataViewLayoutBlock (@local-bi/bi-shell/layouts)', () 
     );
 
     assert.match(html, /data-slot="header"/);
-    assert.match(html, /Standalone Ledger/);
+    assert.match(html, /<h2[^>]*>Standalone Ledger<\/h2>/);
     assert.match(html, /data-header-slot="title-chrome"/);
     assert.match(html, /data-header-slot="custom-business"/);
   });
 
-  test('auto-enables fullBleed at priority 0 when no header chrome is hoisted, and hoists chrome at priority 10 without duplicate inner header', async () => {
+  test('hoists header chrome cleanly, preserves fullBleed when headerHoisted=false, ignores falsy titles, and yields to route headers at priority 0', async () => {
     const dom = installMinimalDom({ lang: 'en' });
     const root = createRoot(dom.rootContainer as unknown as Element);
     let capturedHeader: AppShellHeaderConfig | null = null;
@@ -80,11 +81,16 @@ describe('Shell-connected DataViewLayoutBlock (@local-bi/bi-shell/layouts)', () 
       return null;
     }
 
+    function RouteHeaderHost({ title }: { readonly title: string }) {
+      useAppShellHeader({ title, priority: 10 });
+      return null;
+    }
+
     const plugin = createStubPlugin();
     const runtime = createStubRuntime();
 
     try {
-      // 1. No title/headerActions -> fullBleed: true at priority 0 (never overrides page-level title)
+      // 1. No title/headerActions (and falsy title="") -> fullBleed: true at priority 0, never overrides route title
       await act(async () => {
         root.render(
           React.createElement(AppShellProvider, {
@@ -92,11 +98,13 @@ describe('Shell-connected DataViewLayoutBlock (@local-bi/bi-shell/layouts)', () 
             runtime,
             children: [
               React.createElement(HeaderSpy, { key: 'spy' }),
+              React.createElement(RouteHeaderHost, { key: 'route-hdr', title: 'Route Title' }),
               React.createElement(
                 DataViewLayoutBlock,
                 {
                   key: 'layout',
                   variant: 'table',
+                  title: '   ',
                   shellHeaderDivider: true,
                   toolbar: React.createElement('div', null, 'FilterBar'),
                 },
@@ -110,10 +118,39 @@ describe('Shell-connected DataViewLayoutBlock (@local-bi/bi-shell/layouts)', () 
       assert.ok(capturedHeader !== null);
       assert.equal((capturedHeader as AppShellHeaderConfig).fullBleed, true);
       assert.equal((capturedHeader as AppShellHeaderConfig).divider, true);
-      assert.equal((capturedHeader as AppShellHeaderConfig).title, undefined);
+      assert.equal((capturedHeader as AppShellHeaderConfig).title, 'Route Title');
       assert.equal((capturedHeader as AppShellHeaderConfig).actions, undefined);
 
-      // 2. With title, badge, subtitle, and generic headerActions -> hoisted into AppShell header, zero inner header
+      // 2. Explicit headerHoisted={false} inside default AppShell still registers fullBleed: true (no double padding)
+      //    while rendering the standalone header inside the block.
+      await act(async () => {
+        root.render(
+          React.createElement(AppShellProvider, {
+            plugin,
+            runtime,
+            children: [
+              React.createElement(HeaderSpy, { key: 'spy' }),
+              React.createElement(
+                DataViewLayoutBlock,
+                {
+                  key: 'layout',
+                  variant: 'table',
+                  headerHoisted: false,
+                  title: 'Inline Header',
+                },
+                React.createElement('div', null, 'Table Content'),
+              ),
+            ],
+          }),
+        );
+      });
+
+      assert.ok(capturedHeader !== null);
+      assert.equal((capturedHeader as AppShellHeaderConfig).fullBleed, true);
+      assert.equal((capturedHeader as AppShellHeaderConfig).title, undefined);
+      assert.ok(dom.rootContainer.querySelector('[data-slot="header"]') !== null);
+
+      // 3. With title, badge, subtitle, and generic headerActions -> hoisted into AppShell header at priority 10, zero inner header
       let backCalled = false;
       await act(async () => {
         root.render(
@@ -159,7 +196,7 @@ describe('Shell-connected DataViewLayoutBlock (@local-bi/bi-shell/layouts)', () 
       assert.equal(dom.rootContainer.querySelector('[data-slot="header"]'), null);
       assert.ok(dom.rootContainer.querySelector('[data-layout="data-view"]') !== null);
 
-      // 3. Unmounting DataViewLayoutBlock cleans up header override
+      // 4. Unmounting DataViewLayoutBlock cleans up header override
       await act(async () => {
         root.render(
           React.createElement(AppShellProvider, {

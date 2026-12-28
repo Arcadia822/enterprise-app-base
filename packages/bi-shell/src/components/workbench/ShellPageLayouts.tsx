@@ -183,6 +183,16 @@ export interface ShellDataViewLayoutBlockProps extends UiKitDataViewLayoutBlockP
  *   following Stage 5A `HEADER_SLOT_DISCIPLINE` (`title_chrome_generic` vs `custom_header_business`),
  *   preventing duplicate two-line headers.
  */
+function isRenderableHeaderNode(node: ReactNode): boolean {
+  if (node === undefined || node === null || typeof node === 'boolean') {
+    return false;
+  }
+  if (typeof node === 'string') {
+    return node.trim().length > 0;
+  }
+  return true;
+}
+
 export function DataViewLayoutBlock({
   title,
   subtitle,
@@ -198,12 +208,18 @@ export function DataViewLayoutBlock({
   ...rest
 }: ShellDataViewLayoutBlockProps) {
   const appShell = useOptionalAppShell();
-  const headerHoisted =
-    explicitHeaderHoisted ?? Boolean(appShell && !appShell.shell?.renderWorkspaceShell);
+  const inDefaultShell = Boolean(appShell && !appShell.shell?.renderWorkspaceShell);
+  const headerHoisted = explicitHeaderHoisted ?? inDefaultShell;
+
+  const hasTitle = isRenderableHeaderNode(title);
+  const hasBadge = isRenderableHeaderNode(badge);
+  const hasSubtitle = isRenderableHeaderNode(subtitle);
+  const hasHeaderActions = isRenderableHeaderNode(headerActions);
+  const hasSecondaryActions = isRenderableHeaderNode(headerSecondaryActions);
 
   const hoistedMeta = useMemo<ReactNode>(() => {
-    if (!badge && !subtitle) return undefined;
-    if (badge && subtitle) {
+    if (!hasBadge && !hasSubtitle) return undefined;
+    if (hasBadge && hasSubtitle) {
       return (
         <>
           {badge}
@@ -211,28 +227,39 @@ export function DataViewLayoutBlock({
         </>
       );
     }
-    return badge ?? subtitle;
-  }, [badge, subtitle]);
+    return hasBadge ? badge : subtitle;
+  }, [badge, hasBadge, hasSubtitle, subtitle]);
 
   const headerConfig = useMemo<AppShellHeaderConfig | null>(() => {
-    if (!headerHoisted) {
+    if (!inDefaultShell) {
       return null;
     }
+    // Even when `headerHoisted={false}`, still register fullBleed/divider at priority 0 so AppShell
+    // does not apply outer page padding on top of DataViewLayoutBlock's own horizontal rhythm.
+    if (!headerHoisted) {
+      if (!shellFullBleed && shellHeaderDivider === undefined) {
+        return null;
+      }
+      return {
+        ...(shellHeaderDivider !== undefined ? { divider: shellHeaderDivider } : null),
+        fullBleed: shellFullBleed,
+        priority: 0,
+      };
+    }
+
     const hasHoistedChrome = Boolean(
-      title !== undefined ||
+      hasTitle ||
         hoistedMeta !== undefined ||
-        headerActions !== undefined ||
-        headerSecondaryActions !== undefined ||
+        hasHeaderActions ||
+        hasSecondaryActions ||
         (headerBreadcrumbs && headerBreadcrumbs.length > 0) ||
         onHeaderBack !== undefined,
     );
     return {
-      ...(title !== undefined ? { title } : null),
+      ...(hasTitle ? { title } : null),
       ...(hoistedMeta !== undefined ? { meta: hoistedMeta } : null),
-      ...(headerActions !== undefined ? { actions: headerActions } : null),
-      ...(headerSecondaryActions !== undefined
-        ? { secondaryActions: headerSecondaryActions }
-        : null),
+      ...(hasHeaderActions ? { actions: headerActions } : null),
+      ...(hasSecondaryActions ? { secondaryActions: headerSecondaryActions } : null),
       ...(headerBreadcrumbs && headerBreadcrumbs.length > 0
         ? { breadcrumbs: headerBreadcrumbs }
         : null),
@@ -243,12 +270,16 @@ export function DataViewLayoutBlock({
       priority: hasHoistedChrome ? 10 : 0,
     };
   }, [
+    hasHeaderActions,
+    hasSecondaryActions,
+    hasTitle,
     headerActions,
     headerBackLabel,
     headerBreadcrumbs,
     headerHoisted,
     headerSecondaryActions,
     hoistedMeta,
+    inDefaultShell,
     onHeaderBack,
     shellFullBleed,
     shellHeaderDivider,
@@ -259,10 +290,10 @@ export function DataViewLayoutBlock({
 
   return (
     <UiKitDataViewLayoutBlock
-      title={title}
-      subtitle={subtitle}
-      badge={badge}
-      headerActions={headerActions}
+      title={hasTitle ? title : undefined}
+      subtitle={hasSubtitle ? subtitle : undefined}
+      badge={hasBadge ? badge : undefined}
+      headerActions={hasHeaderActions ? headerActions : undefined}
       headerHoisted={headerHoisted}
       {...rest}
     />

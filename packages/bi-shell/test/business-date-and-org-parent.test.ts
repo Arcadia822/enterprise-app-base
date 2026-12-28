@@ -37,7 +37,7 @@ describe('Business date future-contamination guard helpers (@local-bi/bi-shell)'
     assert.equal(isValidIsoMonth(null), false);
   });
 
-  test('getTodayIsoDate formats UTC, timezone, and fixed offset dates accurately across midnight boundaries', () => {
+  test('getTodayIsoDate formats UTC, timezone, fixed offset, and invalid timezone fallback accurately', () => {
     // 2026-06-15T20:30:00Z -> UTC: 2026-06-15, Asia/Shanghai (+8): 2026-06-16, America/New_York (-4): 2026-06-15
     const instant = new Date('2026-06-15T20:30:00Z');
     assert.equal(getTodayIsoDate({ now: instant, useUtc: true }), '2026-06-15');
@@ -46,6 +46,11 @@ describe('Business date future-contamination guard helpers (@local-bi/bi-shell)'
     assert.equal(getTodayIsoDate({ now: instant, timeZone: 'America/New_York' }), '2026-06-15');
     assert.equal(getTodayIsoDate({ now: instant, utcOffsetMinutes: 480 }), '2026-06-16');
     assert.equal(getTodayIsoDate({ now: instant, utcOffsetMinutes: -300 }), '2026-06-15');
+    // Invalid timezone falls back gracefully to utcOffsetMinutes / useUtc without throwing
+    assert.equal(
+      getTodayIsoDate({ now: instant, timeZone: 'Invalid/No_Such_Zone', useUtc: true }),
+      '2026-06-15',
+    );
     assert.equal(getTodayIsoDate({ now: new Date('invalid') }), '');
   });
 
@@ -59,7 +64,7 @@ describe('Business date future-contamination guard helpers (@local-bi/bi-shell)'
     assert.equal(computeIsoCalendarDaysDiff('2026-06-15', null), null);
   });
 
-  test('clampBusinessDateToToday and isFutureBusinessDate guard against future and invalid business dates', () => {
+  test('clampBusinessDateToToday and isFutureBusinessDate guard against future, invalid dates, and invalid explicit todayIso', () => {
     const opts = { todayIso: '2026-06-15' };
     assert.equal(clampBusinessDateToToday('2026-06-10', opts), '2026-06-10');
     assert.equal(clampBusinessDateToToday('2026-06-15', opts), '2026-06-15');
@@ -71,6 +76,10 @@ describe('Business date future-contamination guard helpers (@local-bi/bi-shell)'
     assert.equal(isFutureBusinessDate('2026-06-15', opts), false);
     assert.equal(isFutureBusinessDate('2026-06-16', opts), true);
     assert.equal(isFutureBusinessDate('not-a-date', opts), false);
+
+    // Invalid explicit todayIso must fail closed (never fall open to system clock)
+    assert.equal(clampBusinessDateToToday('2026-06-15', { todayIso: '2026-02-30' }), '');
+    assert.equal(isFutureBusinessDate('2026-06-15', { todayIso: '2026-02-30' }), false);
 
     // Optional distant future-year fixture preservation
     assert.equal(
@@ -97,7 +106,7 @@ describe('Business date future-contamination guard helpers (@local-bi/bi-shell)'
     );
   });
 
-  test('resolveLatestBusinessDay never lets future dates poison latestBusinessDay and never fabricates todayIso', () => {
+  test('resolveLatestBusinessDay never lets future dates poison latestBusinessDay and fails closed on invalid todayIso', () => {
     // Ignores future dates in actualDates and returns max valid date <= todayIso
     assert.equal(
       resolveLatestBusinessDay({
@@ -105,6 +114,15 @@ describe('Business date future-contamination guard helpers (@local-bi/bi-shell)'
         todayIso: '2026-06-15',
       }),
       '2026-06-14',
+    );
+
+    // Fails closed when explicit todayIso is invalid
+    assert.equal(
+      resolveLatestBusinessDay({
+        actualDates: ['2026-06-14'],
+        todayIso: '2026-02-30',
+      }),
+      '',
     );
 
     // When all actualDates are in the future, never fabricates todayIso; uses fallback <= todayIso
@@ -139,7 +157,7 @@ describe('Business date future-contamination guard helpers (@local-bi/bi-shell)'
     );
   });
 
-  test('trimTrailingZeroFutureMonths trims trailing zero-activity future months while retaining active and past months', () => {
+  test('trimTrailingZeroFutureMonths trims trailing zeros in both real and fixture modes and honors maxActualMonth', () => {
     const series = [
       { month: '2026-04', amount: 100 },
       { month: '2026-05', amount: 0 },
@@ -182,6 +200,40 @@ describe('Business date future-contamination guard helpers (@local-bi/bi-shell)'
       ['2026-04', '2026-05'],
     );
 
+    // Fixture mode respects maxActualMonth and trims trailing zero future-year months beyond cap
+    const futureFixtureSeries = [
+      { month: '2099-01', amount: 1 },
+      { month: '2099-02', amount: 0 },
+      { month: '2099-12', amount: 0 },
+    ];
+    assert.deepEqual(
+      trimTrailingZeroFutureMonths(futureFixtureSeries, {
+        todayIso: '2026-06-15',
+        maxActualMonth: '2099-01',
+        allowFutureFixtureYear: true,
+        hasActivity: (pt) => pt.amount !== 0,
+      }).map((p) => p.month),
+      ['2099-01'],
+    );
+    assert.deepEqual(
+      trimTrailingZeroFutureMonths(futureFixtureSeries, {
+        todayIso: '2026-06-15',
+        maxActualMonth: '2099-06',
+        allowFutureFixtureYear: true,
+        hasActivity: (pt) => pt.amount !== 0,
+      }).map((p) => p.month),
+      ['2099-01', '2099-02'],
+    );
+
+    // Invalid explicit todayIso trims trailing zeros deterministically without reading system clock
+    assert.deepEqual(
+      trimTrailingZeroFutureMonths(pastZeros, {
+        todayIso: '2026-02-30',
+        hasActivity: (pt) => pt.amount !== 0,
+      }).map((p) => p.month),
+      ['2026-04'],
+    );
+
     assert.deepEqual(
       trimTrailingZeroFutureMonths([], {
         todayIso: '2026-06-15',
@@ -203,7 +255,7 @@ describe('Generic org-tree parent-node resolution helpers (@local-bi/bi-shell)',
     { id: 'orphan', label: 'Detached Unit', parentId: 'missing-parent', level: 1 },
   ];
 
-  test('resolves multi-level parent chain, root, depth, and unambiguous alias lookup', () => {
+  test('resolves multi-level parent chain, root, depth, exact case-sensitive IDs, and fails closed on ambiguity', () => {
     const index = buildOrgParentIndex(SAMPLE_ORG_NODES);
     assert.deepEqual(
       index.roots.map((n) => n.id),
@@ -215,6 +267,8 @@ describe('Generic org-tree parent-node resolution helpers (@local-bi/bi-shell)',
     assert.equal(core.parent?.id, 'eng-ops');
     assert.equal(core.root?.id, 'hq');
     assert.equal(core.depth, 3);
+    assert.equal(core.ambiguous, false);
+    assert.equal(core.truncated, false);
     assert.equal(core.cycleDetected, false);
     assert.equal(core.usedRootFallback, false);
     assert.deepEqual(
@@ -231,20 +285,36 @@ describe('Generic org-tree parent-node resolution helpers (@local-bi/bi-shell)',
     assert.equal(byAlias.node?.id, 'eng');
     assert.equal(byAlias.parent?.id, 'hq');
 
-    // Ambiguous bare label ('Operations' belongs to both eng-ops and sales-ops) fails closed
-    const ambiguous = resolveOrgParentChain('Operations', index);
+    // Ambiguous bare label ('Operations') fails closed EVEN when fallbackRootId + fallbackWhenParentMissing are passed
+    const ambiguous = resolveOrgParentChain('Operations', index, {
+      fallbackRootId: 'hq',
+      fallbackWhenParentMissing: true,
+    });
     assert.equal(ambiguous.node, null);
+    assert.equal(ambiguous.parent, null);
+    assert.equal(ambiguous.root, null);
+    assert.equal(ambiguous.usedRootFallback, false);
+    assert.equal(ambiguous.ambiguous, true);
     assert.equal(ambiguous.depth, -1);
 
-    // Root node has null parent and depth 0
-    const rootRes = resolveOrgParentChain('hq', index);
-    assert.equal(rootRes.node?.id, 'hq');
-    assert.equal(rootRes.parent, null);
-    assert.equal(rootRes.root?.id, 'hq');
-    assert.equal(rootRes.depth, 0);
+    // Case-colliding IDs ('Ab' vs 'ab'): exact match wins; different case ('AB') fails closed as ambiguous
+    const caseNodes: OrgParentNodeInput[] = [
+      { id: 'Ab', label: 'Upper Ab', parentId: null },
+      { id: 'ab', label: 'Lower ab', parentId: null },
+      { id: 'child-of-Ab', label: 'Child', parentId: 'Ab' },
+    ];
+    const caseIdx = buildOrgParentIndex(caseNodes);
+    assert.equal(caseIdx.resolveNode('Ab')?.id, 'Ab');
+    assert.equal(caseIdx.resolveNode('ab')?.id, 'ab');
+    assert.equal(caseIdx.resolveNode('AB'), null);
+    const childCase = resolveOrgParentChain('child-of-Ab', caseIdx);
+    assert.equal(childCase.parent?.id, 'Ab');
+    const ambiguousCase = resolveOrgParentChain('AB', caseIdx);
+    assert.equal(ambiguousCase.ambiguous, true);
+    assert.equal(ambiguousCase.node, null);
   });
 
-  test('handles missing parents, optional root fallback, and cycles safely without infinite loops', () => {
+  test('handles missing parents, opt-in root fallback, maxDepth truncation, and cycles safely', () => {
     const index = buildOrgParentIndex(SAMPLE_ORG_NODES);
 
     // Orphan node without fallbackWhenParentMissing stays parentless
@@ -263,14 +333,36 @@ describe('Generic org-tree parent-node resolution helpers (@local-bi/bi-shell)',
     assert.equal(orphanFallback.depth, 1);
     assert.equal(orphanFallback.usedRootFallback, true);
 
-    // Unresolved target with fallbackRootId returns fallback root cleanly
-    const missing = resolveOrgParentChain('does-not-exist', index, { fallbackRootId: 'hq' });
-    assert.equal(missing.node, null);
-    assert.equal(missing.parent?.id, 'hq');
-    assert.equal(missing.root?.id, 'hq');
-    assert.equal(missing.usedRootFallback, true);
+    // Unresolved target respects fallbackWhenParentMissing (off by default, opt-in when true)
+    const missingDefault = resolveOrgParentChain('does-not-exist', index, { fallbackRootId: 'hq' });
+    assert.equal(missingDefault.node, null);
+    assert.equal(missingDefault.parent, null);
+    assert.equal(missingDefault.root, null);
+    assert.equal(missingDefault.usedRootFallback, false);
+    assert.equal(missingDefault.ambiguous, false);
 
-    // Cycle safety: A -> B -> A must terminate and report cycleDetected=true
+    const missingWithFallback = resolveOrgParentChain('does-not-exist', index, {
+      fallbackRootId: 'hq',
+      fallbackWhenParentMissing: true,
+    });
+    assert.equal(missingWithFallback.node, null);
+    assert.equal(missingWithFallback.parent?.id, 'hq');
+    assert.equal(missingWithFallback.root?.id, 'hq');
+    assert.deepEqual(missingWithFallback.ancestors, []);
+    assert.deepEqual(missingWithFallback.chain, []);
+    assert.equal(missingWithFallback.depth, -1);
+    assert.equal(missingWithFallback.usedRootFallback, true);
+
+    // maxDepth truncation sets truncated=true and root=null (never mislabels intermediate node as root)
+    const truncatedRes = resolveOrgParentChain('eng-core', index, { maxDepth: 1 });
+    assert.equal(truncatedRes.node?.id, 'eng-core');
+    assert.equal(truncatedRes.parent?.id, 'eng-ops');
+    assert.equal(truncatedRes.root, null);
+    assert.equal(truncatedRes.truncated, true);
+    assert.equal(truncatedRes.cycleDetected, false);
+    assert.equal(truncatedRes.depth, 1);
+
+    // Cycle safety: A -> B -> A terminates and reports cycleDetected=true
     const cyclicNodes: OrgParentNodeInput[] = [
       { id: 'a', label: 'Node A', parentId: 'b' },
       { id: 'b', label: 'Node B', parentId: 'a' },
@@ -279,21 +371,44 @@ describe('Generic org-tree parent-node resolution helpers (@local-bi/bi-shell)',
     assert.equal(cyclicRes.node?.id, 'a');
     assert.equal(cyclicRes.parent?.id, 'b');
     assert.equal(cyclicRes.cycleDetected, true);
+    assert.equal(cyclicRes.truncated, false);
     assert.deepEqual(
       cyclicRes.chain.map((n) => n.id),
       ['b', 'a'],
     );
   });
 
-  test('resolveOrgParentLabel and isDisallowedOrgLabel are strictly domain-agnostic with deterministic precedence', () => {
-    const patterns = [/placeholder/gi, /\btest-root\b/i];
-    // Global regex must not suffer lastIndex drift across repeated calls
+  test('resolveOrgParentLabel prevents cross-source mixing and isDisallowedOrgLabel preserves RegExp.lastIndex', () => {
+    const globalRe = /placeholder/gi;
+    const patterns = [globalRe, /\btest-root\b/i];
+    globalRe.lastIndex = 3;
     assert.equal(isDisallowedOrgLabel('Placeholder Corp', patterns), true);
+    assert.equal(globalRe.lastIndex, 3); // preserved, never left mutated
     assert.equal(isDisallowedOrgLabel('Placeholder Corp', patterns), true);
     assert.equal(isDisallowedOrgLabel('Acme Group', patterns), false);
     assert.equal(isDisallowedOrgLabel('Acme Group'), false);
 
-    // Tree parentNode wins over rawLabel and rootFallbackLabel
+    // Tree parentNode wins and NEVER mixes in rawLabelEn or rootFallbackLabelEn from another org
+    assert.deepEqual(
+      resolveOrgParentLabel({
+        parentNode: { label: '工程研发' },
+        rawLabelEn: 'Sales',
+        rootFallbackLabelEn: 'Group HQ',
+        disallowedPatterns: patterns,
+      }),
+      { parentLabel: '工程研发', parentLabelEn: '工程研发' },
+    );
+
+    assert.deepEqual(
+      resolveOrgParentLabel({
+        parentNode: { label: '工程研发' },
+        rawLabelEn: 'Sales',
+        fallbackEnToPrimary: false,
+      }),
+      { parentLabel: '工程研发', parentLabelEn: '' },
+    );
+
+    // Tree parentNode with both labels
     assert.deepEqual(
       resolveOrgParentLabel({
         parentNode: { label: '工程研发', labelEn: 'Engineering' },
@@ -304,7 +419,7 @@ describe('Generic org-tree parent-node resolution helpers (@local-bi/bi-shell)',
       { parentLabel: '工程研发', parentLabelEn: 'Engineering' },
     );
 
-    // Strips disallowed rawLabel and falls back to caller-provided rootFallbackLabel
+    // Strips disallowed rawLabel and falls back cleanly to caller-provided rootFallbackLabel
     assert.deepEqual(
       resolveOrgParentLabel({
         rawLabel: 'Placeholder HQ',
@@ -323,15 +438,6 @@ describe('Generic org-tree parent-node resolution helpers (@local-bi/bi-shell)',
         disallowedPatterns: patterns,
       }),
       { parentLabel: '', parentLabelEn: '' },
-    );
-
-    // Respects fallbackEnToPrimary=false
-    assert.deepEqual(
-      resolveOrgParentLabel({
-        parentNode: { label: '工程研发' },
-        fallbackEnToPrimary: false,
-      }),
-      { parentLabel: '工程研发', parentLabelEn: '' },
     );
   });
 });

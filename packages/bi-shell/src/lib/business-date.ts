@@ -17,7 +17,10 @@ export interface TodayIsoDateOptions {
 }
 
 export interface BusinessDateGuardOptions extends TodayIsoDateOptions {
-  /** Explicit ISO `YYYY-MM-DD` ceiling overriding clock computation (useful for deterministic tests/snapshots). */
+  /**
+   * Explicit ISO `YYYY-MM-DD` ceiling overriding clock computation (useful for deterministic tests/snapshots).
+   * If explicitly provided with an invalid value, guards fail closed rather than falling back to the system clock.
+   */
   readonly todayIso?: string;
   /**
    * When true, preserves distant future-year fixture dates (`year > todayYear`, e.g. `2099-12-14`)
@@ -121,8 +124,17 @@ export function getTodayIsoDate(options?: TodayIsoDateOptions): string {
   return `${String(now.getFullYear()).padStart(4, '0')}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())}`;
 }
 
-function resolveEffectiveTodayIso(options?: BusinessDateGuardOptions): string {
-  return parseValidIsoDate(options?.todayIso) ?? getTodayIsoDate(options);
+/**
+ * Resolves the effective `todayIso` ceiling.
+ * Fails closed (`null`) if caller explicitly supplies an invalid `todayIso` or invalid `now` Date
+ * so deterministic guards never silently fall open to the system clock.
+ */
+function resolveEffectiveTodayIso(options?: BusinessDateGuardOptions): string | null {
+  if (options?.todayIso !== undefined) {
+    return parseValidIsoDate(options.todayIso);
+  }
+  const computed = getTodayIsoDate(options);
+  return computed || null;
 }
 
 /**
@@ -170,7 +182,7 @@ export function isFutureBusinessDate(
 
 /**
  * Clamps a business date string so it never exceeds `todayIso` (`latestBusinessDay <= today`),
- * returning `""` for invalid, null, or empty inputs.
+ * returning `""` for invalid, null, empty inputs, or an invalid explicit `todayIso` / `now` clock.
  */
 export function clampBusinessDateToToday(
   rawDate?: string | null,
@@ -179,7 +191,7 @@ export function clampBusinessDateToToday(
   const valid = parseValidIsoDate(rawDate);
   if (!valid) return '';
   const todayIso = resolveEffectiveTodayIso(options);
-  if (!todayIso) return valid;
+  if (!todayIso) return '';
   if (valid <= todayIso) return valid;
   if (options?.allowFutureFixtureYear === true && valid.slice(0, 4) > todayIso.slice(0, 4)) {
     return valid;
@@ -192,12 +204,14 @@ export function clampBusinessDateToToday(
  *
  * Safeguards against future-date contamination:
  * - Future planned/scheduled dates exceeding `todayIso` are ignored.
+ * - Fails closed (`""`) if an explicit `todayIso` or `now` clock is invalid.
  * - When all `actualDates` are in the future, never fabricates `todayIso`; inspects
  *   `fallbackDates` / `fallbackLatestDate` capped at `<= todayIso` or returns `""`.
  * - Distant future-year test fixtures are preserved only when `allowFutureFixtureYear: true`.
  */
 export function resolveLatestBusinessDay(input: ResolveLatestBusinessDayInput): string {
   const todayIso = resolveEffectiveTodayIso(input);
+  if (!todayIso) return '';
   const allowFutureFixtureYear = input.allowFutureFixtureYear === true;
 
   const validActual: string[] = [];
@@ -206,19 +220,14 @@ export function resolveLatestBusinessDay(input: ResolveLatestBusinessDayInput): 
     if (valid) validActual.push(valid);
   }
 
-  if (todayIso) {
-    const actualUpToToday = validActual
-      .filter((d) => d <= todayIso)
-      .sort((a, b) => a.localeCompare(b));
-    if (actualUpToToday.length > 0) {
-      return actualUpToToday[actualUpToToday.length - 1]!;
-    }
-  } else if (validActual.length > 0) {
-    validActual.sort((a, b) => a.localeCompare(b));
-    return validActual[validActual.length - 1]!;
+  const actualUpToToday = validActual
+    .filter((d) => d <= todayIso)
+    .sort((a, b) => a.localeCompare(b));
+  if (actualUpToToday.length > 0) {
+    return actualUpToToday[actualUpToToday.length - 1]!;
   }
 
-  if (validActual.length > 0 && todayIso) {
+  if (validActual.length > 0) {
     validActual.sort((a, b) => a.localeCompare(b));
     const maxActual = validActual[validActual.length - 1]!;
     if (allowFutureFixtureYear && maxActual.slice(0, 4) > todayIso.slice(0, 4)) {
@@ -241,25 +250,20 @@ export function resolveLatestBusinessDay(input: ResolveLatestBusinessDayInput): 
     if (valid) fallbackPool.push(valid);
   }
 
-  if (todayIso) {
-    const fallbackUpToToday = fallbackPool
-      .filter((d) => d <= todayIso)
-      .sort((a, b) => a.localeCompare(b));
-    if (fallbackUpToToday.length > 0) {
-      return fallbackUpToToday[fallbackUpToToday.length - 1]!;
-    }
+  const fallbackUpToToday = fallbackPool
+    .filter((d) => d <= todayIso)
+    .sort((a, b) => a.localeCompare(b));
+  if (fallbackUpToToday.length > 0) {
+    return fallbackUpToToday[fallbackUpToToday.length - 1]!;
+  }
 
-    if (fallbackPool.length > 0) {
-      fallbackPool.sort((a, b) => a.localeCompare(b));
-      const maxFallback = fallbackPool[fallbackPool.length - 1]!;
-      if (allowFutureFixtureYear && maxFallback.slice(0, 4) > todayIso.slice(0, 4)) {
-        return maxFallback;
-      }
-      return '';
-    }
-  } else if (fallbackPool.length > 0) {
+  if (fallbackPool.length > 0) {
     fallbackPool.sort((a, b) => a.localeCompare(b));
-    return fallbackPool[fallbackPool.length - 1]!;
+    const maxFallback = fallbackPool[fallbackPool.length - 1]!;
+    if (allowFutureFixtureYear && maxFallback.slice(0, 4) > todayIso.slice(0, 4)) {
+      return maxFallback;
+    }
+    return '';
   }
 
   return '';
@@ -268,6 +272,7 @@ export function resolveLatestBusinessDay(input: ResolveLatestBusinessDayInput): 
 /**
  * Trims trailing zero-activity future months (e.g. scheduled future-year placeholders)
  * from a chronological monthly series while keeping all actual active months intact.
+ * Honors `maxActualMonth` in both standard and `allowFutureFixtureYear` modes.
  */
 export function trimTrailingZeroFutureMonths<T extends { readonly month: string }>(
   points: readonly T[],
@@ -275,7 +280,6 @@ export function trimTrailingZeroFutureMonths<T extends { readonly month: string 
 ): T[] {
   if (points.length === 0) return [];
   const todayIso = resolveEffectiveTodayIso(options);
-  const todayMonth = todayIso ? todayIso.slice(0, 7) : '';
   const allowFutureFixtureYear = options.allowFutureFixtureYear === true;
   const { hasActivity } = options;
 
@@ -287,13 +291,18 @@ export function trimTrailingZeroFutureMonths<T extends { readonly month: string 
     }
   }
 
+  // Fail closed when explicit todayIso/now is invalid: trim all trailing zero-activity months deterministically.
+  if (!todayIso) {
+    return lastActiveIdx >= 0 ? points.slice(0, lastActiveIdx + 1) : [];
+  }
+
+  const todayMonth = todayIso.slice(0, 7);
   const validMaxActual =
     options.maxActualMonth && isValidIsoMonth(options.maxActualMonth)
       ? options.maxActualMonth.trim()
       : null;
 
   const effectiveCapMonth = (() => {
-    if (!todayMonth) return validMaxActual ?? '';
     if (validMaxActual) {
       if (validMaxActual <= todayMonth) return validMaxActual;
       if (allowFutureFixtureYear && validMaxActual.slice(0, 4) > todayMonth.slice(0, 4)) {
@@ -316,15 +325,7 @@ export function trimTrailingZeroFutureMonths<T extends { readonly month: string 
   while (endIdx >= 0) {
     const pt = points[endIdx]!;
     if (hasActivity(pt)) break;
-    const isFutureFixtureAllowed =
-      allowFutureFixtureYear &&
-      Boolean(todayMonth) &&
-      pt.month.slice(0, 4) > todayMonth.slice(0, 4);
-    if (
-      !isFutureFixtureAllowed &&
-      ((effectiveCapMonth && pt.month > effectiveCapMonth) ||
-        (todayMonth && pt.month > todayMonth))
-    ) {
+    if (pt.month > effectiveCapMonth || (!allowFutureFixtureYear && pt.month > todayMonth)) {
       endIdx -= 1;
       continue;
     }

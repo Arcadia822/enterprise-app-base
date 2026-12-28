@@ -7,39 +7,50 @@ export interface OrgParentNodeInput {
   readonly aliases?: readonly string[];
 }
 
+export type OrgNodeLookupOutcome<T extends OrgParentNodeInput = OrgParentNodeInput> =
+  | { readonly status: 'resolved'; readonly node: T }
+  | { readonly status: 'ambiguous'; readonly node: null }
+  | { readonly status: 'not_found'; readonly node: null };
+
 export interface OrgParentIndex<T extends OrgParentNodeInput = OrgParentNodeInput> {
   readonly byId: ReadonlyMap<string, T>;
   readonly parentIdById: ReadonlyMap<string, string | null>;
   readonly childrenByParentId: ReadonlyMap<string, readonly T[]>;
   readonly roots: readonly T[];
   readonly resolveNode: (idOrAlias: string | null | undefined) => T | null;
+  readonly resolveNodeDetailed: (idOrAlias: string | null | undefined) => OrgNodeLookupOutcome<T>;
 }
 
 export interface OrgParentResolution<T extends OrgParentNodeInput = OrgParentNodeInput> {
-  /** Resolved target node, or `null` if not found in the index. */
+  /** Resolved target node, or `null` if not found or ambiguous. */
   readonly node: T | null;
-  /** Direct parent node in the org tree (or fallback root when opted in), or `null` for root nodes. */
+  /** Direct parent node in the org tree (or fallback root when opted in), or `null` for root/unresolved nodes. */
   readonly parent: T | null;
-  /** Top-most root node in the resolved ancestor chain (or fallback root when applicable). */
+  /** Top-most root node in the resolved ancestor chain, or `null` when unresolved or truncated before root. */
   readonly root: T | null;
-  /** Ordered ancestor nodes from root down to direct parent (excluding `node`). */
+  /** Ordered ancestor nodes from root (or highest walked node when truncated) down to direct parent (excluding `node`). */
   readonly ancestors: readonly T[];
-  /** Ordered lineage from root down to `node` (`[...ancestors, node]` when resolved). */
+  /** Ordered lineage from root down to `node` (`[...ancestors, node]` when resolved, `[]` when unresolved). */
   readonly chain: readonly T[];
   /** Zero-based depth (`0` for root node, `-1` when unresolved). */
   readonly depth: number;
-  /** True when `fallbackRootId` was applied because the target or its parent was missing. */
+  /** True when `fallbackRootId` was applied because the target or its parent was missing and `fallbackWhenParentMissing` was true. */
   readonly usedRootFallback: boolean;
+  /** True when `targetIdOrAlias` matched multiple nodes ambiguously (always fails closed). */
+  readonly ambiguous: boolean;
+  /** True when ancestor walk hit `maxDepth` before reaching a root node (`root` is set to `null`). */
+  readonly truncated: boolean;
   /** True when a cycle was encountered and safely broken while walking parent links. */
   readonly cycleDetected: boolean;
 }
 
 export interface ResolveOrgParentOptions {
-  /** Optional root node ID in the org tree used as fallback when unresolved or parentless. */
+  /** Optional root node ID in the org tree used as fallback when `fallbackWhenParentMissing` is enabled. */
   readonly fallbackRootId?: string | null;
   /**
    * When true and the resolved node has no parent in the tree (and is not itself the fallback root),
-   * resolves `parent` and `root` to the node referenced by `fallbackRootId`. Default `false`.
+   * or the target was not found (never on ambiguous lookup), resolves `parent` and `root` to `fallbackRootId`.
+   * Default `false`.
    */
   readonly fallbackWhenParentMissing?: boolean;
   /** Defensive maximum ancestor walk depth (default `64`). */
@@ -59,7 +70,7 @@ export interface ResolveOrgParentLabelParams {
   readonly rootFallbackLabelEn?: string | null;
   /** Optional caller-supplied patterns identifying disallowed/placeholder labels to strip before fallback. */
   readonly disallowedPatterns?: readonly RegExp[];
-  /** When true (default), falls back `parentLabelEn` to `parentLabel` if no distinct English label is available. */
+  /** When true (default), falls back `parentLabelEn` to `parentLabel` if no distinct English label exists on the winning source. */
   readonly fallbackEnToPrimary?: boolean;
 }
 
@@ -78,11 +89,11 @@ function isOrgParentIndex<T extends OrgParentNodeInput>(
     typeof input === 'object' &&
     input !== null &&
     'byId' in input &&
-    'resolveNode' in input
+    'resolveNodeDetailed' in input
   );
 }
 
-function addAliasBucket(
+function addTokenBucket(
   map: Map<string, Set<string>>,
   token: string | null | undefined,
   canonicalId: string,
@@ -100,37 +111,47 @@ function addAliasBucket(
 
 /**
  * Builds an immutable, domain-agnostic index over a flat list of organization tree nodes.
- * - Deduplicates by trimmed canonical `id` (preserving first occurrence).
- * - Links `parentId` strictly to existing distinct nodes in the index (ignoring self-loops & missing parents).
- * - Supports exact ID lookup and unambiguous label/alias lookup (failing closed on ambiguous bare aliases).
+ * - Deduplicates by exact trimmed `id` (preserving first occurrence).
+ * - Resolves exact case-sensitive `id` first, then unique case-insensitive `id`, then unambiguous
+ *   label/alias lookup (failing closed on case-only ID collisions or ambiguous bare aliases).
+ * - Links `parentId` strictly to existing distinct nodes in the index (ignoring self-loops, missing, or ambiguous parents).
  */
 export function buildOrgParentIndex<T extends OrgParentNodeInput>(
   nodes: readonly T[],
 ): OrgParentIndex<T> {
   const byId = new Map<string, T>();
-  const lowerIdToId = new Map<string, string>();
+  const lowerIdToIds = new Map<string, Set<string>>();
   const aliasToIds = new Map<string, Set<string>>();
 
   for (const node of nodes) {
     const id = typeof node.id === 'string' ? node.id.trim() : '';
     if (!id || byId.has(id)) continue;
     byId.set(id, node);
-    lowerIdToId.set(id.toLowerCase(), id);
+    addTokenBucket(lowerIdToIds, id, id);
   }
+
+  const resolveIdStrictThenUniqueLower = (rawId: string): string | null => {
+    if (byId.has(rawId)) return rawId;
+    const lowerBucket = lowerIdToIds.get(rawId.toLowerCase());
+    if (lowerBucket && lowerBucket.size === 1) {
+      return lowerBucket.values().next().value ?? null;
+    }
+    return null;
+  };
 
   const parentIdById = new Map<string, string | null>();
   const childLists = new Map<string, T[]>();
   const roots: T[] = [];
 
   for (const [id, node] of byId.entries()) {
-    addAliasBucket(aliasToIds, node.label, id);
-    addAliasBucket(aliasToIds, node.labelEn, id);
+    addTokenBucket(aliasToIds, node.label, id);
+    addTokenBucket(aliasToIds, node.labelEn, id);
     for (const alias of node.aliases ?? []) {
-      addAliasBucket(aliasToIds, alias, id);
+      addTokenBucket(aliasToIds, alias, id);
     }
 
     const rawParent = typeof node.parentId === 'string' ? node.parentId.trim() : '';
-    const canonicalParent = rawParent ? (lowerIdToId.get(rawParent.toLowerCase()) ?? '') : '';
+    const canonicalParent = rawParent ? resolveIdStrictThenUniqueLower(rawParent) : null;
     if (canonicalParent && canonicalParent !== id && byId.has(canonicalParent)) {
       parentIdById.set(id, canonicalParent);
       let children = childLists.get(canonicalParent);
@@ -150,21 +171,46 @@ export function buildOrgParentIndex<T extends OrgParentNodeInput>(
     childrenByParentId.set(parentId, children);
   }
 
-  const resolveNode = (idOrAlias: string | null | undefined): T | null => {
-    if (typeof idOrAlias !== 'string') return null;
-    const normalized = idOrAlias.trim().toLowerCase();
-    if (!normalized) return null;
-    const exactId = lowerIdToId.get(normalized);
-    if (exactId) {
-      return byId.get(exactId) ?? null;
+  const resolveNodeDetailed = (idOrAlias: string | null | undefined): OrgNodeLookupOutcome<T> => {
+    if (typeof idOrAlias !== 'string') return { status: 'not_found', node: null };
+    const trimmed = idOrAlias.trim();
+    if (!trimmed) return { status: 'not_found', node: null };
+
+    // 1. Exact case-sensitive canonical ID match always wins.
+    const exactNode = byId.get(trimmed);
+    if (exactNode) {
+      return { status: 'resolved', node: exactNode };
     }
-    const candidates = aliasToIds.get(normalized);
-    if (candidates && candidates.size === 1) {
-      const onlyId = candidates.values().next().value;
-      return onlyId ? (byId.get(onlyId) ?? null) : null;
+
+    const normalized = trimmed.toLowerCase();
+
+    // 2. Case-insensitive ID lookup: unique match resolves; multi-case collision fails closed as ambiguous.
+    const idCandidates = lowerIdToIds.get(normalized);
+    if (idCandidates && idCandidates.size > 0) {
+      if (idCandidates.size === 1) {
+        const onlyId = idCandidates.values().next().value;
+        const match = onlyId ? byId.get(onlyId) : undefined;
+        if (match) return { status: 'resolved', node: match };
+      }
+      return { status: 'ambiguous', node: null };
     }
-    return null;
+
+    // 3. Unambiguous label/alias lookup; ambiguous bare labels fail closed.
+    const aliasCandidates = aliasToIds.get(normalized);
+    if (aliasCandidates && aliasCandidates.size > 0) {
+      if (aliasCandidates.size === 1) {
+        const onlyId = aliasCandidates.values().next().value;
+        const match = onlyId ? byId.get(onlyId) : undefined;
+        if (match) return { status: 'resolved', node: match };
+      }
+      return { status: 'ambiguous', node: null };
+    }
+
+    return { status: 'not_found', node: null };
   };
+
+  const resolveNode = (idOrAlias: string | null | undefined): T | null =>
+    resolveNodeDetailed(idOrAlias).node;
 
   return {
     byId,
@@ -172,12 +218,15 @@ export function buildOrgParentIndex<T extends OrgParentNodeInput>(
     childrenByParentId,
     roots,
     resolveNode,
+    resolveNodeDetailed,
   };
 }
 
 /**
  * Resolves the pure org-tree parent node, ancestor lineage, and root node for a given target ID or alias.
  * - Cycle-safe: breaks any circular `parentId` chain deterministically and sets `cycleDetected: true`.
+ * - Depth-bounded: when `maxDepth` truncates the walk before reaching a root, sets `truncated: true` and `root: null`.
+ * - Fail-closed on ambiguity: never fabricates a parent when `targetIdOrAlias` matches multiple nodes.
  * - Pure & domain-agnostic: never injects synthetic nodes or hardcoded organization names.
  */
 export function resolveOrgParentChain<T extends OrgParentNodeInput>(
@@ -192,29 +241,50 @@ export function resolveOrgParentChain<T extends OrgParentNodeInput>(
     typeof options?.maxDepth === 'number' && Number.isFinite(options.maxDepth) && options.maxDepth >= 1
       ? Math.floor(options.maxDepth)
       : DEFAULT_MAX_DEPTH;
+  const allowRootFallback = options?.fallbackWhenParentMissing === true;
 
-  const fallbackRoot = options?.fallbackRootId
-    ? index.resolveNode(options.fallbackRootId)
-    : null;
+  const fallbackRoot =
+    allowRootFallback && options?.fallbackRootId
+      ? index.resolveNode(options.fallbackRootId)
+      : null;
 
-  const target = index.resolveNode(targetIdOrAlias);
-  if (!target) {
+  const lookup = index.resolveNodeDetailed(targetIdOrAlias);
+  if (lookup.status === 'ambiguous') {
     return {
       node: null,
-      parent: fallbackRoot,
-      root: fallbackRoot,
-      ancestors: fallbackRoot ? [fallbackRoot] : [],
-      chain: fallbackRoot ? [fallbackRoot] : [],
+      parent: null,
+      root: null,
+      ancestors: [],
+      chain: [],
       depth: -1,
-      usedRootFallback: Boolean(fallbackRoot),
+      usedRootFallback: false,
+      ambiguous: true,
+      truncated: false,
       cycleDetected: false,
     };
   }
 
+  if (lookup.status === 'not_found') {
+    return {
+      node: null,
+      parent: fallbackRoot,
+      root: fallbackRoot,
+      ancestors: [],
+      chain: [],
+      depth: -1,
+      usedRootFallback: Boolean(fallbackRoot),
+      ambiguous: false,
+      truncated: false,
+      cycleDetected: false,
+    };
+  }
+
+  const target = lookup.node;
   const targetId = target.id.trim();
   const visited = new Set<string>([targetId]);
   const ancestorsReversed: T[] = [];
   let cycleDetected = false;
+  let truncated = false;
   let currentId = index.parentIdById.get(targetId) ?? null;
 
   while (currentId !== null && ancestorsReversed.length < maxDepth) {
@@ -231,8 +301,12 @@ export function resolveOrgParentChain<T extends OrgParentNodeInput>(
     currentId = index.parentIdById.get(currentId) ?? null;
   }
 
-  if (currentId !== null && ancestorsReversed.length >= maxDepth && visited.has(currentId)) {
-    cycleDetected = true;
+  if (currentId !== null) {
+    if (visited.has(currentId)) {
+      cycleDetected = true;
+    } else if (index.byId.has(currentId)) {
+      truncated = true;
+    }
   }
 
   const ancestors = ancestorsReversed.reverse();
@@ -240,7 +314,7 @@ export function resolveOrgParentChain<T extends OrgParentNodeInput>(
 
   if (
     ancestors.length === 0 &&
-    options?.fallbackWhenParentMissing === true &&
+    allowRootFallback &&
     fallbackRoot &&
     fallbackRoot.id.trim() !== targetId
   ) {
@@ -249,7 +323,7 @@ export function resolveOrgParentChain<T extends OrgParentNodeInput>(
   }
 
   const directParent = ancestors.length > 0 ? ancestors[ancestors.length - 1]! : null;
-  const root = ancestors.length > 0 ? ancestors[0]! : target;
+  const root = truncated ? null : ancestors.length > 0 ? ancestors[0]! : target;
   const chain = [...ancestors, target];
 
   return {
@@ -260,12 +334,15 @@ export function resolveOrgParentChain<T extends OrgParentNodeInput>(
     chain,
     depth: ancestors.length,
     usedRootFallback,
+    ambiguous: false,
+    truncated,
     cycleDetected,
   };
 }
 
 /**
  * Tests whether a raw organization label matches any caller-provided disallowed/placeholder pattern.
+ * Preserves/resets `RegExp.lastIndex` cleanly so stateful `/g` or `/y` patterns are never left mutated.
  */
 export function isDisallowedOrgLabel(
   raw?: string | null,
@@ -277,8 +354,13 @@ export function isDisallowedOrgLabel(
     return false;
   }
   return disallowedPatterns.some((pattern) => {
+    const prevLastIndex = pattern.lastIndex;
     pattern.lastIndex = 0;
-    return pattern.test(trimmed);
+    try {
+      return pattern.test(trimmed);
+    } finally {
+      pattern.lastIndex = prevLastIndex;
+    }
   });
 }
 
@@ -292,31 +374,55 @@ function pickCleanLabel(
   return isDisallowedOrgLabel(trimmed, disallowedPatterns) ? '' : trimmed;
 }
 
+function buildCohesiveLabelPair(
+  primary: string,
+  secondaryEn: string,
+  fallbackEnToPrimary: boolean,
+): ResolvedOrgParentLabel | null {
+  if (!primary && !secondaryEn) {
+    return null;
+  }
+  const parentLabel = primary || secondaryEn;
+  const parentLabelEn = secondaryEn || (fallbackEnToPrimary ? parentLabel : '');
+  return { parentLabel, parentLabelEn };
+}
+
 /**
- * Resolves clean primary & English parent organization labels using pure precedence:
+ * Resolves clean primary & English parent organization labels from a SINGLE winning source tier
+ * (never mixing primary label from one org with English label from another):
  *   1. Authoritative tree `parentNode` (when present and not disallowed)
  *   2. Explicit `rawLabel` / `rawLabelEn` (when present and not disallowed)
  *   3. Caller-provided `rootFallbackLabel` / `rootFallbackLabelEn`
- *   4. Empty string `""` (never fabricates hardcoded company or synthetic labels)
+ *   4. Empty strings `{ parentLabel: "", parentLabelEn: "" }` (never fabricates hardcoded company or synthetic labels)
  */
 export function resolveOrgParentLabel(
   params: ResolveOrgParentLabelParams,
 ): ResolvedOrgParentLabel {
   const { disallowedPatterns, fallbackEnToPrimary = true } = params;
 
-  const treePrimary = pickCleanLabel(params.parentNode?.label, disallowedPatterns);
-  const treeEn = pickCleanLabel(params.parentNode?.labelEn, disallowedPatterns);
-  const rawPrimary = pickCleanLabel(params.rawLabel, disallowedPatterns);
-  const rawEn = pickCleanLabel(params.rawLabelEn, disallowedPatterns);
-  const rootPrimary = pickCleanLabel(params.rootFallbackLabel, disallowedPatterns);
-  const rootEn = pickCleanLabel(params.rootFallbackLabelEn, disallowedPatterns);
+  const treePair = buildCohesiveLabelPair(
+    pickCleanLabel(params.parentNode?.label, disallowedPatterns),
+    pickCleanLabel(params.parentNode?.labelEn, disallowedPatterns),
+    fallbackEnToPrimary,
+  );
+  if (treePair) return treePair;
 
-  const parentLabel = treePrimary || rawPrimary || rootPrimary;
-  const resolvedEn = treeEn || rawEn || rootEn;
-  const parentLabelEn = resolvedEn || (fallbackEnToPrimary ? parentLabel : '');
+  const rawPair = buildCohesiveLabelPair(
+    pickCleanLabel(params.rawLabel, disallowedPatterns),
+    pickCleanLabel(params.rawLabelEn, disallowedPatterns),
+    fallbackEnToPrimary,
+  );
+  if (rawPair) return rawPair;
+
+  const rootPair = buildCohesiveLabelPair(
+    pickCleanLabel(params.rootFallbackLabel, disallowedPatterns),
+    pickCleanLabel(params.rootFallbackLabelEn, disallowedPatterns),
+    fallbackEnToPrimary,
+  );
+  if (rootPair) return rootPair;
 
   return {
-    parentLabel,
-    parentLabelEn,
+    parentLabel: '',
+    parentLabelEn: '',
   };
 }

@@ -125,7 +125,14 @@ export interface DataViewLayoutBlockProps {
   readonly dataAttributes?: Readonly<Record<string, string | undefined>>;
 }
 
-const DATA_ATTR_KEY_RE = /^(?:data-)?[a-z][a-z0-9-]*$/i;
+const LOWERCASE_DATA_SUFFIX_RE = /^[a-z][a-z0-9-]*$/;
+const RESERVED_ROOT_DATA_ATTRS = new Set([
+  "data-layout",
+  "data-variant",
+  "data-flush-body",
+  "data-body-scroll",
+  "data-testid",
+]);
 
 function buildSafeDataAttributes(
   attrs?: Readonly<Record<string, string | undefined>>,
@@ -134,8 +141,10 @@ function buildSafeDataAttributes(
   const out: Record<string, string> = {};
   for (const [rawKey, rawVal] of Object.entries(attrs)) {
     if (rawVal === undefined) continue;
-    if (!DATA_ATTR_KEY_RE.test(rawKey)) continue;
-    const key = rawKey.startsWith("data-") ? rawKey : `data-${rawKey}`;
+    const suffix = rawKey.startsWith("data-") ? rawKey.slice(5) : rawKey;
+    if (!suffix || !LOWERCASE_DATA_SUFFIX_RE.test(suffix)) continue;
+    const key = `data-${suffix}`;
+    if (RESERVED_ROOT_DATA_ATTRS.has(key)) continue;
     out[key] = rawVal;
   }
   return out;
@@ -247,7 +256,7 @@ export function DataViewLayoutBlock({
   const primaryToolbarNode = hasPrimaryToolbar ? (
     <div
       className={styles.toolbar}
-      role="toolbar"
+      role={toolbarAriaLabel ? "region" : undefined}
       aria-label={toolbarAriaLabel}
       data-slot="toolbar"
       data-header-slot="custom-business"
@@ -299,7 +308,7 @@ export function DataViewLayoutBlock({
           data-divider={headerDivider ? "true" : "false"}
         >
           <div className={styles.headerMain}>
-            {title ? <h1 className={styles.title}>{title}</h1> : null}
+            {title ? <h2 className={styles.title}>{title}</h2> : null}
             {badge ? (
               <span className={styles.badge} data-slot="header-badge">
                 {badge}

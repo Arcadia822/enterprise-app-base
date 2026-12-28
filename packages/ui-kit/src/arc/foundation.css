@@ -77,8 +77,9 @@
   --z-popover: 60;
   --z-toast: 70;
   --shell-pad-x: 20px;
-  /* Unified DataViewLayoutBlock semantic layout tokens (locked to ProjectsPage rhythm). */
-  --data-view-pad-x: var(--shell-pad-x, 20px);
+  /* Unified DataViewLayoutBlock semantic layout tokens (locked to ProjectsPage rhythm).
+   * Note: horizontal padding intentionally resolves via var(--data-view-pad-x, var(--shell-pad-x, 20px))
+   * on the block itself so ScreenShell container-query overrides (--shell-pad-x: 12px on phone) inherit naturally. */
   --data-view-header-min-height: 44px;
   --data-view-toolbar-min-height: 44px;
   --data-view-toolbar-pad-y: var(--space-2);
@@ -324,19 +325,6 @@
   box-shadow: none;
 }
 
-/* High contrast mode fallback when foundation.css is used standalone without factory-themes.css */
-:root[data-contrast="high"] {
-  --panel-hover-border: var(--foreground);
-  --panel-hover-ring: var(--foreground);
-  --panel-hover-elevation: 0 0 0 0 transparent;
-  --panel-hover-shadow: 0 0 0 1px var(--foreground);
-  --panel-scroll-hover-border: var(--foreground);
-  --panel-scroll-hover-ring: var(--foreground);
-  --panel-scroll-hover-shadow: 0 0 0 2px var(--foreground);
-  --data-view-divider: var(--foreground);
-  --data-view-footer-border: var(--foreground);
-}
-
 :root[data-palette$="-high-contrast"] {
   --data-view-divider: var(--border-strong);
   --data-view-footer-border: var(--border-strong);
@@ -347,6 +335,20 @@
     --data-view-divider: var(--border-strong);
     --data-view-footer-border: var(--border-strong);
   }
+}
+
+/* High contrast mode fallback when foundation.css is used standalone without factory-themes.css.
+ * Declared after -high-contrast palette and prefers-contrast so explicit data-contrast="high" always wins. */
+:root[data-contrast="high"] {
+  --panel-hover-border: var(--foreground);
+  --panel-hover-ring: var(--foreground);
+  --panel-hover-elevation: 0 0 0 0 transparent;
+  --panel-hover-shadow: 0 0 0 1px var(--foreground);
+  --panel-scroll-hover-border: var(--foreground);
+  --panel-scroll-hover-ring: var(--foreground);
+  --panel-scroll-hover-shadow: 0 0 0 2px var(--foreground);
+  --data-view-divider: var(--foreground);
+  --data-view-footer-border: var(--foreground);
 }
 
 @media (prefers-reduced-motion: reduce) {
