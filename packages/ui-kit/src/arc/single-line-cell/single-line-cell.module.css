@@ -1,0 +1,31 @@
+.cell {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  height: var(--single-line-cell-height, 1.5em);
+  max-height: var(--single-line-cell-height, 1.5em);
+  line-height: var(--single-line-cell-line-height, 1.5em);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  box-sizing: border-box;
+}
+
+.cell[data-align="left"] {
+  text-align: left;
+}
+
+.cell[data-align="center"] {
+  text-align: center;
+}
+
+.cell[data-align="right"] {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.cell[data-muted="true"],
+.cell[data-empty="true"] {
+  color: var(--text-muted);
+}
