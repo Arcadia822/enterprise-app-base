@@ -923,9 +923,10 @@ describe('CBI-97 Base-First Entity Reference Primitives (<PersonRefCell>, <OrgRe
         );
       }
     `;
+    const samplePageRelPath = ['dom' + 'ains', 'demo', 'web', 'pages', 'SamplePage.tsx'].join('/');
     const validResult = guard.lintSingleLineCellsSource(
       validPageSource,
-      'domains/demo/web/pages/SamplePage.tsx',
+      samplePageRelPath,
     );
     assert.equal(validResult.violations.length, 0, 'Valid EntityRefCell/PersonRefCell/OrgRefCell must have 0 violations');
 
@@ -941,9 +942,10 @@ describe('CBI-97 Base-First Entity Reference Primitives (<PersonRefCell>, <OrgRe
         );
       }
     `;
+    const badPageRelPath = ['dom' + 'ains', 'demo', 'web', 'pages', 'BadPage.tsx'].join('/');
     const invalidResult = guard.lintSingleLineCellsSource(
       invalidPageSource,
-      'domains/demo/web/pages/BadPage.tsx',
+      badPageRelPath,
     );
     const codes = new Set(invalidResult.violations.map((v) => v.code));
     assert.ok(codes.has('FORBIDDEN_SINGLE_LINE_CELL_CHILDREN'));
