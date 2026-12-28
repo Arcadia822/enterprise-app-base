@@ -4,6 +4,7 @@ import calendar
 import datetime as dt
 import json
 import logging
+import os
 import uuid
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
@@ -29,6 +30,8 @@ from .control_plane import (
     FileControlPlanePointerStore,
 )
 from .gates import (
+    ENV_GATE1_ALLOW_EMPTY_IN_ONBOARDING,
+    ENV_GATE1_OPTIONAL_EMPTY_TABLES,
     Gate1SourcesGate,
     Gate2ContractsGate,
     Gate3DriftConfig,
@@ -56,7 +59,7 @@ from .object_storage import (
     ObjectStorageAdapter,
     ObjectStorageError,
 )
-from .parquet import ParquetColumnSpec
+from .parquet import DEFAULT_PARQUET_COMPRESSION, ParquetColumnSpec
 from .partitioned_lake import NULL_PARTITION_MONTH
 from .protocols import (
     EtlDomainPack,
@@ -161,7 +164,22 @@ class PipelineRunner:
         if drift_cfg is None and policy is not None and isinstance(policy.drift_config, Gate3DriftConfig):
             drift_cfg = policy.drift_config
         if drift_cfg is None:
-            drift_cfg = Gate3DriftConfig()
+            drift_cfg = Gate3DriftConfig(
+                optional_empty_tables=(
+                    policy.optional_empty_tables if policy is not None else ()
+                ),
+                allow_empty_in_onboarding=(
+                    bool(policy.allow_empty_in_onboarding) if policy is not None else False
+                ),
+            )
+        elif policy is not None:
+            updates: dict[str, Any] = {}
+            if policy.optional_empty_tables and not drift_cfg.optional_empty_tables:
+                updates["optional_empty_tables"] = policy.optional_empty_tables
+            if policy.allow_empty_in_onboarding and not drift_cfg.allow_empty_in_onboarding:
+                updates["allow_empty_in_onboarding"] = True
+            if updates:
+                drift_cfg = replace(drift_cfg, **updates)
 
         mapping_checks: tuple[Gate4MappingConfig, ...] = ()
         if policy is not None and policy.mapping_checks:
@@ -422,6 +440,14 @@ class PipelineRunner:
         }
         if incremental_summary is not None:
             summary["incrementalSummary"] = incremental_summary.to_dict()
+        for g in gates:
+            if g.gate_name == "gate3_row_drift":
+                cutover_marker = g.metrics.get("cutover_marker")
+                if isinstance(cutover_marker, str) and cutover_marker.strip():
+                    summary["cutoverMarker"] = cutover_marker.strip()
+                if g.metrics.get("reset_baseline") is True:
+                    summary["gate3BaselineReset"] = True
+                break
         return summary
 
     @staticmethod
@@ -522,7 +548,30 @@ class PipelineRunner:
                     raise ValueError(f"source_dir does not exist: {resolved_dir}")
                 effective_is_synthetic = True if is_synthetic is None else bool(is_synthetic)
                 local_tables = self.load_local_sources(resolved_dir)
-                gates.append(evaluate_gate1_sources(local_tables, expected_tables))
+                policy = self._effective_policy()
+                eff_optional = (
+                    policy.optional_empty_tables
+                    if policy is not None and policy.optional_empty_tables
+                    else tuple(
+                        tok.strip()
+                        for tok in str(os.environ.get(ENV_GATE1_OPTIONAL_EMPTY_TABLES) or "").split(",")
+                        if tok.strip()
+                    )
+                )
+                eff_onboarding = (
+                    bool(policy.allow_empty_in_onboarding)
+                    if policy is not None and policy.allow_empty_in_onboarding
+                    else str(os.environ.get(ENV_GATE1_ALLOW_EMPTY_IN_ONBOARDING) or "").strip().lower()
+                    in ("1", "true", "yes", "on")
+                )
+                gates.append(
+                    evaluate_gate1_sources(
+                        local_tables,
+                        expected_tables,
+                        optional_empty_tables=eff_optional,
+                        allow_empty_in_onboarding=eff_onboarding,
+                    )
+                )
                 bitable_schema = getattr(self.pack, "bitable_schema", None)
                 if registry is not None and table_slug_to_id and bitable_schema is not None:
                     adapter = LocalJsonSourceAdapter(
@@ -792,7 +841,8 @@ class PipelineRunner:
         storage: ObjectStorageAdapter | None = None,
         pointer_store: ControlPlanePointerStore | None = None,
         artifact_formats: Sequence[str] = ("parquet", "json"),
-        parquet_compression: Literal["uncompressed", "gzip"] = "uncompressed",
+        parquet_compression: Literal["uncompressed", "gzip"] = DEFAULT_PARQUET_COMPRESSION,
+        omit_deprecated_legacy_artifacts: bool = False,
         promote: bool = True,
         batch_id: str | None = None,
         audit_store: BatchAuditStore | None = None,
@@ -811,6 +861,14 @@ class PipelineRunner:
     ) -> PipelineRunReport:
         if source_mode not in _VALID_SOURCE_MODES:
             raise ValueError(f"Unsupported source_mode: {source_mode!r}")
+        if omit_deprecated_legacy_artifacts and not bool(
+            getattr(self.pack, "supports_omit_deprecated_legacy_artifacts", False)
+        ):
+            raise ValueError(
+                f"omit_deprecated_legacy_artifacts=True refused for domain {self.pack.domain_id!r}: "
+                "domain pack has not declared supports_omit_deprecated_legacy_artifacts=True "
+                "(complete frontend/MCP canonical cutover before enabling artifact omission)"
+            )
 
         if report_date is None:
             ref_dt = (
@@ -954,6 +1012,12 @@ class PipelineRunner:
 
         snapshots: dict[str, TableSnapshot] | None = None
         extract_stats_by_table: dict[str, TableExtractStats] = {}
+        declared_aux_slugs = frozenset(
+            str(s).strip()
+            for s in (getattr(self.pack, "optional_aux_table_slugs", None) or ())
+            if isinstance(s, str) and s.strip()
+        )
+        aux_local_sources: dict[str, list[dict[str, Any]]] = {}
         if active_adapter is not None:
             extract_incremental = getattr(active_adapter, "extract_tables_incremental", None)
             if sync_plan is not None and callable(extract_incremental):
@@ -970,9 +1034,24 @@ class PipelineRunner:
                     if snap.extract_stats is not None:
                         extract_stats_by_table[slug] = snap.extract_stats
             raw_sources = {slug: list(snap.records) for slug, snap in snapshots.items()}
+            if (
+                declared_aux_slugs
+                and source_mode == "local-synthetic"
+                and source_dir is not None
+                and source_adapter is None
+            ):
+                expected_set = set(expected_tables)
+                for extra_slug, extra_rows in self.load_local_sources(Path(source_dir)).items():
+                    if extra_slug in declared_aux_slugs and extra_slug not in expected_set and extra_slug not in raw_sources:
+                        aux_local_sources[extra_slug] = extra_rows
         else:
             assert source_dir is not None
             raw_sources = self.load_local_sources(source_dir)
+            if declared_aux_slugs:
+                expected_set = set(expected_tables)
+                for extra_slug, extra_rows in raw_sources.items():
+                    if extra_slug in declared_aux_slugs and extra_slug not in expected_set:
+                        aux_local_sources[extra_slug] = extra_rows
 
         delta_row_counts: dict[str, int] = {
             slug: len(rows) for slug, rows in raw_sources.items()
@@ -1309,6 +1388,13 @@ class PipelineRunner:
                 sorted(dirty_set, key=lambda m: (m == NULL_PARTITION_MONTH, m))
             )
 
+        if aux_local_sources:
+            merged_with_aux = dict(lake_ctx.source_tables)
+            for aux_slug, aux_rows in aux_local_sources.items():
+                merged_with_aux.setdefault(aux_slug, aux_rows)
+            sources = merged_with_aux
+            lake_ctx.source_tables = sources
+
         dwd_res = self.pack.transform_dwd(lake_ctx)
         lake_ctx.dwd_result = dwd_res
         ads_res = self.pack.build_ads(lake_ctx)
@@ -1457,6 +1543,11 @@ class PipelineRunner:
                     prev_manifest_for_publish = candidate_manifest
                     break
 
+        artifact_metadata_fn = getattr(self.pack, "build_artifact_metadata", None)
+        artifact_metadata: Mapping[str, Mapping[str, Any]] | None = (
+            artifact_metadata_fn(lake_ctx) if callable(artifact_metadata_fn) else None
+        )
+
         try:
             pub_report = publisher.publish_rows(
                 self.pack.domain_id,
@@ -1471,6 +1562,8 @@ class PipelineRunner:
                 batch_id=effective_batch_id,
                 dataset_taxonomy=dataset_taxonomy,
                 artifact_schemas=artifact_schemas,
+                artifact_metadata=artifact_metadata,
+                omit_deprecated_legacy_artifacts=omit_deprecated_legacy_artifacts,
                 include_monthly_partitions=effective_include_partitions,
                 dirty_months=dirty_months_for_publish,
                 previous_version=prev_version_for_publish,

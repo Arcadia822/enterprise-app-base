@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import os
 from dataclasses import dataclass, replace
 from typing import Any, Iterable, Mapping, Sequence
 
@@ -17,6 +18,27 @@ from .protocols import (
 
 TZ_UTC8 = dt.timezone(dt.timedelta(hours=8))
 
+DEFAULT_GATE3_MIN_BASELINE_ROWS = 20
+ENV_GATE1_OPTIONAL_EMPTY_TABLES = "ETL_GATE1_OPTIONAL_EMPTY_TABLES"
+ENV_GATE1_ALLOW_EMPTY_IN_ONBOARDING = "ETL_GATE1_ALLOW_EMPTY_IN_ONBOARDING"
+ENV_GATE3_MIN_BASELINE_ROWS = "ETL_GATE3_MIN_BASELINE_ROWS"
+ENV_GATE3_RESET_BASELINE = "ETL_GATE3_RESET_BASELINE"
+ENV_GATE3_CUTOVER_MARKER = "ETL_GATE3_CUTOVER_MARKER"
+
+
+def _parse_bool_env(raw: Any) -> bool:
+    if isinstance(raw, bool):
+        return raw
+    if not isinstance(raw, str):
+        return False
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
+def _parse_csv_env(raw: Any) -> tuple[str, ...]:
+    if not isinstance(raw, str) or not raw.strip():
+        return ()
+    return tuple(dict.fromkeys(tok.strip() for tok in raw.split(",") if tok.strip()))
+
 
 @dataclass(frozen=True)
 class Gate3DriftConfig:
@@ -24,9 +46,21 @@ class Gate3DriftConfig:
     max_spike_multiplier: float = 3.0
     weekday_window: int = 7
     recent_fallback_window: int = 7
-    min_baseline_rows: int = 1
+    min_baseline_rows: int = DEFAULT_GATE3_MIN_BASELINE_ROWS
     match_is_synthetic: bool = True
     check_total_rows: bool = True
+    reset_baseline: bool = False
+    cutover_marker: str | None = None
+    optional_empty_tables: tuple[str, ...] = ()
+    allow_empty_in_onboarding: bool = False
+
+    def __post_init__(self) -> None:
+        if isinstance(self.min_baseline_rows, bool) or self.min_baseline_rows < 1:
+            raise ValueError("min_baseline_rows must be an integer >= 1")
+        if self.max_drop_ratio < 0.0 or self.max_drop_ratio > 1.0:
+            raise ValueError("max_drop_ratio must be within [0.0, 1.0]")
+        if self.max_spike_multiplier <= 0.0:
+            raise ValueError("max_spike_multiplier must be > 0.0")
 
 
 @dataclass(frozen=True)
@@ -81,22 +115,64 @@ def _normalize_key_component(val: Any) -> Any:
 def evaluate_gate1_sources(
     source_tables: dict[str, list[dict[str, Any]]],
     required_tables: Iterable[str],
+    *,
+    optional_empty_tables: Iterable[str] = (),
+    allow_empty_in_onboarding: bool = False,
 ) -> GateOutcome:
     req_list = list(required_tables)
+    optional_set = {str(name).strip() for name in optional_empty_tables if str(name).strip()}
     missing = [name for name in req_list if name not in source_tables]
-    empty = [name for name in req_list if name in source_tables and len(source_tables[name]) == 0]
-    passed = not missing and not empty
-    detail = "all source tables ready" if passed else f"missing={missing}, empty={empty}"
+    all_empty = [name for name in req_list if name in source_tables and len(source_tables[name]) == 0]
+    allowed_empty = [
+        name
+        for name in all_empty
+        if allow_empty_in_onboarding or name in optional_set
+    ]
+    blocking_empty = [name for name in all_empty if name not in allowed_empty]
+
+    passed = not missing and not blocking_empty
+    warnings: list[dict[str, Any]] = [
+        {
+            "kind": "optional_empty_table",
+            "severity": "warning",
+            "level": "WARN",
+            "table": name,
+            "reason": (
+                "allow_empty_in_onboarding"
+                if (allow_empty_in_onboarding and name not in optional_set)
+                else "optional_empty_table"
+            ),
+        }
+        for name in allowed_empty
+    ]
+
+    if passed and not warnings:
+        detail = "all source tables ready"
+    elif passed:
+        detail = f"all required source tables ready ({len(warnings)} optional empty warning(s): {allowed_empty})"
+    elif allowed_empty:
+        detail = f"missing={missing}, empty={blocking_empty}, optional_empty_warnings={allowed_empty}"
+    else:
+        detail = f"missing={missing}, empty={blocking_empty}"
+
     issues: list[dict[str, Any]] = []
     for name in missing:
-        issues.append({"kind": "missing_table", "table": name})
-    for name in empty:
-        issues.append({"kind": "empty_table", "table": name})
+        issues.append({"kind": "missing_table", "severity": "blocking", "table": name})
+    for name in blocking_empty:
+        issues.append({"kind": "empty_table", "severity": "blocking", "table": name})
+    issues.extend(warnings)
+
     return GateOutcome(
         gate_name="gate1_sources",
         passed=passed,
         detail=detail,
-        metrics={"table_count": len(source_tables)},
+        metrics={
+            "table_count": len(source_tables),
+            "warning_count": len(warnings),
+            "optional_empty_tables": allowed_empty,
+            "allow_empty_in_onboarding": bool(allow_empty_in_onboarding),
+            "warnings": warnings,
+        },
         stage="pre_transform",
         severity="blocking",
         issues=issues,
@@ -211,12 +287,47 @@ class _NormalizedAuditEntry:
     batch_id: str
     started_dt: dt.datetime
     row_counts: dict[str, int]
+    cutover_marker: str | None = None
+    baseline_reset: bool = False
 
 
 def _extract_audit_attr(audit: Any, name: str, default: Any = None) -> Any:
     if isinstance(audit, Mapping):
         return audit.get(name, default)
     return getattr(audit, name, default)
+
+
+def _extract_cutover_marker_from_summary(gate_summary: Mapping[str, Any]) -> str | None:
+    raw = gate_summary.get("cutoverMarker") or gate_summary.get("gate3CutoverMarker")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    gates = gate_summary.get("gates")
+    if isinstance(gates, Sequence) and not isinstance(gates, (str, bytes, bytearray)):
+        for item in gates:
+            if not isinstance(item, Mapping):
+                continue
+            if item.get("gateName") == "gate3_row_drift":
+                metrics = item.get("metrics")
+                if isinstance(metrics, Mapping):
+                    marker = metrics.get("cutover_marker")
+                    if isinstance(marker, str) and marker.strip():
+                        return marker.strip()
+    return None
+
+
+def _extract_baseline_reset_from_summary(gate_summary: Mapping[str, Any]) -> bool:
+    if gate_summary.get("gate3BaselineReset") is True:
+        return True
+    gates = gate_summary.get("gates")
+    if isinstance(gates, Sequence) and not isinstance(gates, (str, bytes, bytearray)):
+        for item in gates:
+            if not isinstance(item, Mapping):
+                continue
+            if item.get("gateName") == "gate3_row_drift":
+                metrics = item.get("metrics")
+                if isinstance(metrics, Mapping) and metrics.get("reset_baseline") is True:
+                    return True
+    return False
 
 
 def evaluate_gate3_row_drift(
@@ -227,9 +338,36 @@ def evaluate_gate3_row_drift(
     reference_time: dt.datetime | None = None,
     is_synthetic: bool = True,
     current_batch_id: str | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> GateOutcome:
     """Compare current source row counts against prior PASSED non-dry-run baseline batches."""
-    cfg = config or Gate3DriftConfig()
+    env_map: Mapping[str, str] = os.environ if env is None else env
+    cfg = config if config is not None else Gate3DriftConfig()
+    if config is None or cfg.min_baseline_rows == DEFAULT_GATE3_MIN_BASELINE_ROWS:
+        raw_env_min = str(env_map.get(ENV_GATE3_MIN_BASELINE_ROWS) or "").strip()
+        if raw_env_min:
+            try:
+                env_min = int(raw_env_min)
+            except ValueError as exc:
+                raise ValueError(
+                    f"Invalid {ENV_GATE3_MIN_BASELINE_ROWS}={raw_env_min!r}: must be integer >= 1"
+                ) from exc
+            cfg = replace(cfg, min_baseline_rows=env_min)
+
+    reset_baseline = bool(cfg.reset_baseline) or _parse_bool_env(env_map.get(ENV_GATE3_RESET_BASELINE))
+    cfg_marker = (
+        cfg.cutover_marker.strip()
+        if isinstance(cfg.cutover_marker, str) and cfg.cutover_marker.strip()
+        else None
+    )
+    env_marker_raw = env_map.get(ENV_GATE3_CUTOVER_MARKER)
+    env_marker = (
+        env_marker_raw.strip()
+        if isinstance(env_marker_raw, str) and env_marker_raw.strip()
+        else None
+    )
+    cutover_marker = cfg_marker or env_marker
+
     ref_dt = _parse_iso_dt_utc8(reference_time) or dt.datetime.now(TZ_UTC8)
 
     eligible: list[_NormalizedAuditEntry] = []
@@ -266,10 +404,60 @@ def evaluate_gate3_row_drift(
                 batch_id=batch_id,
                 started_dt=started_dt,
                 row_counts=parsed_counts,
+                cutover_marker=_extract_cutover_marker_from_summary(gate_summary),
+                baseline_reset=_extract_baseline_reset_from_summary(gate_summary),
             )
         )
 
+    if reset_baseline:
+        reset_warn = {
+            "kind": "baseline_reset_cutover",
+            "severity": "warning",
+            "level": "WARN",
+            "skipped_batches": len(eligible),
+            "cutover_marker": cutover_marker,
+            "detail": (
+                f"Gate 3 baseline reset explicitly authorized; bypassed {len(eligible)} prior PASSED batch(es) "
+                "to establish a fresh post-cutover baseline"
+            ),
+        }
+        return GateOutcome(
+            gate_name="gate3_row_drift",
+            passed=True,
+            detail=f"baseline reset authorized (skipped={len(eligible)} prior PASSED batch(es))",
+            metrics={
+                "baseline_mode": "baseline_reset",
+                "baseline_batches": 0,
+                "checked_keys": 0,
+                "violations_count": 0,
+                "min_baseline_rows": cfg.min_baseline_rows,
+                "reset_baseline": True,
+                "cutover_marker": cutover_marker,
+                "skipped_historical_batches": len(eligible),
+                "skipped_pre_reset_batches": 0,
+                "warning_count": 1,
+                "warnings": [reset_warn],
+                "tables": {},
+            },
+            stage="pre_transform",
+            severity="blocking",
+            issues=[],
+        )
+
+    skipped_pre_cutover = 0
+    if cutover_marker is not None:
+        matched = [item for item in eligible if item.cutover_marker == cutover_marker]
+        skipped_pre_cutover = len(eligible) - len(matched)
+        eligible = matched
+
     eligible.sort(key=lambda item: (item.started_dt, item.batch_id), reverse=True)
+
+    skipped_pre_reset = 0
+    latest_reset_idx = next((idx for idx, item in enumerate(eligible) if item.baseline_reset), None)
+    if latest_reset_idx is not None:
+        kept = eligible[: latest_reset_idx + 1]
+        skipped_pre_reset = len(eligible) - len(kept)
+        eligible = kept
 
     target_weekday = ref_dt.weekday()
     same_weekday = [item for item in eligible if item.started_dt.weekday() == target_weekday][: cfg.weekday_window]
@@ -281,18 +469,43 @@ def evaluate_gate3_row_drift(
         baseline_mode = "recent_fallback"
     else:
         baseline_batches = []
-        baseline_mode = "cold_start"
+        baseline_mode = "cutover_cold_start" if cutover_marker is not None else "cold_start"
 
     if not baseline_batches:
+        cutover_warnings: list[dict[str, Any]] = []
+        if cutover_marker is not None:
+            cutover_warnings.append(
+                {
+                    "kind": "cutover_cold_start",
+                    "severity": "warning",
+                    "level": "WARN",
+                    "cutover_marker": cutover_marker,
+                    "skipped_pre_cutover_batches": skipped_pre_cutover,
+                    "detail": (
+                        f"Gate 3 initialized new cutover epoch {cutover_marker!r} "
+                        f"(ignored {skipped_pre_cutover} pre-cutover batch(es))"
+                    ),
+                }
+            )
         return GateOutcome(
             gate_name="gate3_row_drift",
             passed=True,
-            detail="cold start: no prior PASSED baseline batches",
+            detail=(
+                f"cutover cold start for marker={cutover_marker!r} (ignored={skipped_pre_cutover} prior batch(es))"
+                if cutover_marker is not None
+                else "cold start: no prior PASSED baseline batches"
+            ),
             metrics={
-                "baseline_mode": "cold_start",
+                "baseline_mode": baseline_mode,
                 "baseline_batches": 0,
                 "checked_keys": 0,
                 "violations_count": 0,
+                "min_baseline_rows": cfg.min_baseline_rows,
+                "reset_baseline": False,
+                "cutover_marker": cutover_marker,
+                "skipped_pre_cutover_batches": skipped_pre_cutover,
+                "warning_count": len(cutover_warnings),
+                "warnings": cutover_warnings,
                 "tables": {},
             },
             stage="pre_transform",
@@ -300,12 +513,31 @@ def evaluate_gate3_row_drift(
             issues=[],
         )
 
+    raw_optional_empty = (
+        cfg.optional_empty_tables
+        if cfg.optional_empty_tables
+        else _parse_csv_env(env_map.get(ENV_GATE1_OPTIONAL_EMPTY_TABLES))
+    )
+    optional_empty_keys: set[str] = set()
+    for raw_t in raw_optional_empty:
+        if not isinstance(raw_t, str):
+            continue
+        cleaned_t = raw_t.strip()
+        if not cleaned_t:
+            continue
+        optional_empty_keys.add(cleaned_t if cleaned_t.startswith("source.") else f"source.{cleaned_t}")
+
+    allow_empty_onboarding = bool(cfg.allow_empty_in_onboarding) or _parse_bool_env(
+        env_map.get(ENV_GATE1_ALLOW_EMPTY_IN_ONBOARDING)
+    )
+
     monitored_keys = sorted(
         k
         for k in current_row_counts
         if k.startswith("source.") or (cfg.check_total_rows and k == "source_total")
     )
     issues: list[dict[str, Any]] = []
+    warnings: list[dict[str, Any]] = []
     tables_metrics: dict[str, dict[str, Any]] = {}
 
     for key in monitored_keys:
@@ -316,21 +548,42 @@ def evaluate_gate3_row_drift(
         if baseline_mean <= 0:
             continue
         current_val = int(current_row_counts[key])
+        below_floor = baseline_mean < cfg.min_baseline_rows
         tables_metrics[key] = {
             "current_rows": current_val,
             "baseline_mean": round(baseline_mean, 4),
             "baseline_samples": len(hist_vals),
+            "below_min_baseline_floor": below_floor,
         }
 
         if current_val == 0 and baseline_mean > 0:
-            issues.append({
-                "kind": "zero_row_collapse",
-                "key": key,
-                "current_rows": current_val,
-                "baseline_mean": round(baseline_mean, 4),
-                "baseline_samples": len(hist_vals),
-            })
-        elif baseline_mean >= cfg.min_baseline_rows:
+            is_allowed_empty = (key in optional_empty_keys) or (
+                allow_empty_onboarding and key.startswith("source.")
+            )
+            if is_allowed_empty:
+                warnings.append({
+                    "kind": "optional_empty_table",
+                    "severity": "warning",
+                    "level": "WARN",
+                    "key": key,
+                    "current_rows": current_val,
+                    "baseline_mean": round(baseline_mean, 4),
+                    "baseline_samples": len(hist_vals),
+                    "reason": (
+                        "allow_empty_in_onboarding"
+                        if (allow_empty_onboarding and key not in optional_empty_keys)
+                        else "optional_empty_table"
+                    ),
+                })
+            else:
+                issues.append({
+                    "kind": "zero_row_collapse",
+                    "key": key,
+                    "current_rows": current_val,
+                    "baseline_mean": round(baseline_mean, 4),
+                    "baseline_samples": len(hist_vals),
+                })
+        elif not below_floor:
             drop_ratio = (baseline_mean - current_val) / baseline_mean
             if drop_ratio > cfg.max_drop_ratio:
                 issues.append({
@@ -343,7 +596,7 @@ def evaluate_gate3_row_drift(
                     "baseline_samples": len(hist_vals),
                 })
 
-        if baseline_mean >= cfg.min_baseline_rows and current_val > baseline_mean * cfg.max_spike_multiplier:
+        if (not below_floor) and current_val > baseline_mean * cfg.max_spike_multiplier:
             issues.append({
                 "kind": "row_count_spike",
                 "key": key,
@@ -372,6 +625,13 @@ def evaluate_gate3_row_drift(
             "baseline_batches": len(baseline_batches),
             "checked_keys": len(tables_metrics),
             "violations_count": len(issues),
+            "min_baseline_rows": cfg.min_baseline_rows,
+            "reset_baseline": False,
+            "cutover_marker": cutover_marker,
+            "skipped_pre_cutover_batches": skipped_pre_cutover,
+            "skipped_pre_reset_batches": skipped_pre_reset,
+            "warning_count": len(warnings),
+            "warnings": warnings,
             "tables": tables_metrics,
         },
         stage="pre_transform",
@@ -401,7 +661,22 @@ class Gate1SourcesGate:
             if self._policy is not None and self._policy.required_tables is not None
             else ctx.expected_tables
         )
-        base = evaluate_gate1_sources(ctx.lake_ctx.source_tables, required)
+        optional_empty = (
+            self._policy.optional_empty_tables
+            if self._policy is not None and self._policy.optional_empty_tables
+            else _parse_csv_env(os.environ.get(ENV_GATE1_OPTIONAL_EMPTY_TABLES))
+        )
+        allow_onboarding = (
+            self._policy.allow_empty_in_onboarding
+            if self._policy is not None and self._policy.allow_empty_in_onboarding
+            else _parse_bool_env(os.environ.get(ENV_GATE1_ALLOW_EMPTY_IN_ONBOARDING))
+        )
+        base = evaluate_gate1_sources(
+            ctx.lake_ctx.source_tables,
+            required,
+            optional_empty_tables=optional_empty,
+            allow_empty_in_onboarding=allow_onboarding,
+        )
         issues = list(base.issues)
         metrics = dict(base.metrics)
 
@@ -421,16 +696,18 @@ class Gate1SourcesGate:
                     stale_count += 1
                     issues.append({
                         "kind": "stale_source",
+                        "severity": "blocking",
                         "table": slug,
                         "age_seconds": round(age_sec, 3),
                         "max_source_age_seconds": max_age,
                     })
             metrics["stale_table_count"] = stale_count
 
-        passed = base.passed and len(issues) == 0
+        blocking_issues = [i for i in issues if i.get("severity", "blocking") != "warning"]
+        passed = base.passed and len(blocking_issues) == 0
         detail = base.detail
-        if base.passed and issues:
-            detail = f"source freshness violations ({len(issues)})"
+        if base.passed and blocking_issues:
+            detail = f"source freshness violations ({len(blocking_issues)})"
         return GateOutcome(
             gate_name=self.gate_name,
             passed=passed,
@@ -712,6 +989,12 @@ class GateRunner:
 
 
 __all__ = [
+    "DEFAULT_GATE3_MIN_BASELINE_ROWS",
+    "ENV_GATE1_ALLOW_EMPTY_IN_ONBOARDING",
+    "ENV_GATE1_OPTIONAL_EMPTY_TABLES",
+    "ENV_GATE3_CUTOVER_MARKER",
+    "ENV_GATE3_MIN_BASELINE_ROWS",
+    "ENV_GATE3_RESET_BASELINE",
     "Gate1SourcesGate",
     "Gate2ContractsGate",
     "Gate3DriftConfig",

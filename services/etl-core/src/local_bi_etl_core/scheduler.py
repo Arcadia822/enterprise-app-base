@@ -32,6 +32,7 @@ from .control_plane import (
 from .gates import Gate3DriftConfig
 from .incremental import IncrementalSyncOptions, SyncMode
 from .object_storage import ObjectStorageAdapter, ObjectStorageError
+from .parquet import DEFAULT_PARQUET_COMPRESSION
 from .protocols import EtlDomainPack, GatePolicyConfig, ReportPayload, ReportScope
 from .report_delivery import (
     DeliveryChannelType,
@@ -1009,7 +1010,8 @@ class DailyBatchOrchestrator:
         promote: bool = True,
         push_reports: bool = True,
         artifact_formats: Sequence[str] = ("parquet", "json"),
-        parquet_compression: Literal["uncompressed", "gzip"] = "uncompressed",
+        parquet_compression: Literal["uncompressed", "gzip"] = DEFAULT_PARQUET_COMPRESSION,
+        omit_deprecated_legacy_artifacts: bool = False,
         org_reconcile_fn: Callable[[], tuple[bool, dict[str, Any]]] | None = None,
         target_resolver: Callable[[Sequence[ReportPayload]], Sequence[tuple[ReportPayload, ReportTarget]]] | None = None,
         batch_id: str | None = None,
@@ -1032,6 +1034,14 @@ class DailyBatchOrchestrator:
             raise ValueError(f"Unsupported source_mode: {source_mode!r}")
         if not artifact_formats or any(fmt not in ("parquet", "json") for fmt in artifact_formats):
             raise ValueError(f"Unsupported artifact_formats: {artifact_formats!r}")
+        if omit_deprecated_legacy_artifacts and not bool(
+            getattr(self.pack, "supports_omit_deprecated_legacy_artifacts", False)
+        ):
+            raise ValueError(
+                f"omit_deprecated_legacy_artifacts=True refused for domain {domain_id!r}: "
+                "domain pack has not declared supports_omit_deprecated_legacy_artifacts=True "
+                "(complete frontend/MCP canonical cutover before enabling artifact omission)"
+            )
         IncrementalSyncOptions(
             sync_mode=sync_mode,
             window_start=window_start,
@@ -1285,6 +1295,7 @@ class DailyBatchOrchestrator:
                     pointer_store=self._pointer_store,
                     artifact_formats=artifact_formats,
                     parquet_compression=parquet_compression,
+                    omit_deprecated_legacy_artifacts=omit_deprecated_legacy_artifacts,
                     promote=promote,
                     batch_id=eff_batch_id,
                     alert_notifier=self._alert_notifier,

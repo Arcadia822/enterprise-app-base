@@ -393,6 +393,13 @@ export function resolveVendorChunk(id: string): string | undefined {
   }
 
   if (
+    /\/packages\/ui-kit\/src\/arc\/date-range-picker\/date-range-utils\.ts$/.test(normalizedId) ||
+    /\/packages\/ui-kit\/src\/lib\/table-date-range-policy\.ts$/.test(normalizedId)
+  ) {
+    return 'ui-date-utils';
+  }
+
+  if (
     /\/domains\/[^/]+\/web\/data\/(?:selectors|lakehouse-adapter)\.ts$/.test(normalizedId) ||
     /\/domains\/[^/]+\/contracts\/domain-taxonomy\.(?:json|ts)$/.test(normalizedId)
   ) {

@@ -1,0 +1,13 @@
+name: github
+entrypoint: adapter.ts
+check: check
+provides:
+  repository:
+    - find
+    - head
+    - checks
+  integration:
+    - check
+requires:
+  bins:
+    - gh

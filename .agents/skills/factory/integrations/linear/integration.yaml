@@ -1,0 +1,23 @@
+name: linear
+entrypoint: adapter.ts
+check: check
+provides:
+  task:
+    - get
+    - list
+    - create
+    - correlate
+    - ready
+    - states
+    - state-set
+    - progress-get
+    - progress-set
+    - handoff-get
+    - handoff-record
+    - request
+    - requests
+  integration:
+    - check
+requires:
+  bins:
+    - linctl

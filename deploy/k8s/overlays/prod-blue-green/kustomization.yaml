@@ -3,6 +3,12 @@ kind: Kustomization
 
 namespace: bi-prod
 
+labels:
+  - pairs:
+      app-base.example.internal/env: prod
+    includeSelectors: false
+    includeTemplates: true
+
 resources:
   - ../prod
 

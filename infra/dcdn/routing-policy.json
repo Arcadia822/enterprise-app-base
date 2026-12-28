@@ -67,5 +67,96 @@
         "requireEdgeSignature": false
       }
     }
-  ]
+  ],
+  "immutableParquetEdgeCacheControl": "public, max-age=31536000, immutable",
+  "strictBypassMergeRequirement": "DCDN provider compilers MUST union strictBypassPrefixes (including bare /agent-guide) into the dynamic-api private/no-store bypass rule alongside rules[].",
+  "strictBypassPrefixes": [
+    "/api/auth/",
+    "/api/permissions/",
+    "/api/admin/",
+    "/api/",
+    "/mcp",
+    "/agent-guide",
+    "/agent-guide/",
+    "/healthz",
+    "/readyz"
+  ],
+  "regionalPopRouting": {
+    "defaultOriginShield": "hmt-hkg",
+    "regions": {
+      "SEA": {
+        "group": "SEA",
+        "label": "Southeast Asia",
+        "priority": 1,
+        "originShield": "hmt-hkg",
+        "countryCodes": ["SG", "MY", "ID", "TH", "VN", "PH", "BN", "KH", "LA", "MM"],
+        "pops": [
+          { "code": "sea-sg", "city": "Singapore", "country": "SG", "tier": "primary" },
+          { "code": "sea-kul", "city": "Kuala Lumpur", "country": "MY", "tier": "edge" },
+          { "code": "sea-jkt", "city": "Jakarta", "country": "ID", "tier": "edge" }
+        ]
+      },
+      "MEA": {
+        "group": "MEA",
+        "label": "Middle East & Africa",
+        "priority": 2,
+        "originShield": "sea-sg",
+        "countryCodes": ["AE", "BH", "SA", "QA", "OM", "KW", "EG", "ZA", "KE", "NG", "MA", "IL", "JO", "TR"],
+        "pops": [
+          { "code": "mea-dxb", "city": "Dubai", "country": "AE", "tier": "primary" },
+          { "code": "mea-bah", "city": "Bahrain", "country": "BH", "tier": "edge" },
+          { "code": "mea-fra", "city": "Frankfurt Relay", "country": "DE", "tier": "relay" }
+        ]
+      },
+      "HMT": {
+        "group": "HMT",
+        "label": "Hong Kong, Macau & Taiwan",
+        "priority": 1,
+        "originShield": "hmt-hkg",
+        "countryCodes": ["HK", "MO", "TW"],
+        "pops": [
+          { "code": "hmt-hkg", "city": "Hong Kong", "country": "HK", "tier": "primary" },
+          { "code": "hmt-tpe", "city": "Taipei", "country": "TW", "tier": "edge" }
+        ]
+      },
+      "CN": {
+        "group": "CN",
+        "label": "Mainland China",
+        "priority": 3,
+        "originShield": "cn-bj",
+        "countryCodes": ["CN"],
+        "pops": [
+          { "code": "cn-bj", "city": "Beijing", "country": "CN", "tier": "origin" }
+        ]
+      }
+    }
+  },
+  "warmupProfiles": {
+    "sea-mea-hmt": [
+      "sea-sg",
+      "sea-kul",
+      "sea-jkt",
+      "mea-dxb",
+      "mea-bah",
+      "mea-fra",
+      "hmt-hkg",
+      "hmt-tpe"
+    ],
+    "sea-mea-hmt-cn": [
+      "sea-sg",
+      "sea-kul",
+      "sea-jkt",
+      "mea-dxb",
+      "mea-bah",
+      "mea-fra",
+      "hmt-hkg",
+      "hmt-tpe",
+      "cn-bj"
+    ],
+    "preview-smoke": [
+      "sea-sg",
+      "mea-dxb",
+      "hmt-hkg"
+    ]
+  }
 }

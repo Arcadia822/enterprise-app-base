@@ -1,0 +1,435 @@
+# Cross-platform self-hosted GitLab CI/CD template for enterprise-app-base.
+# Runs on Linux or macOS GitLab Runner (shell executor); zero hardcoded machine paths
+# (always parameterize backup root via ${CBI_PG_BACKUP_DIR:-${HOME}/.app-base/db-backups}).
+# Replace registry.example.internal / app-base / template-demo in downstream domain repos.
+
+default:
+  tags:
+    - k8s
+    - app-base
+    - local-deploy
+  interruptible: true
+
+variables:
+  CBI_REGISTRY: "registry.example.internal"
+  CBI_HARBOR_REGISTRY: "registry.example.internal/app-base"
+  CBI_HARBOR_PROJECT_ID: "1"
+  CBI_IMAGE_REPO_PREFIX: "app-base"
+  CBICTL_HOME: "/tmp/cbictl-home-${CI_JOB_ID}"
+  VITE_BI_DOMAIN: "template-demo"
+
+stages:
+  - lint-and-test
+  - build-images
+  - db-backup-preview
+  - db-migrate-preview
+  - deploy-preview
+  - verify-preview
+  - rollback-preview
+  - db-backup-prod
+  - db-migrate-prod
+  - deploy-prod
+  - verify-prod
+  - rollback-prod
+  - publish-harbor
+
+lint-and-test:
+  stage: lint-and-test
+  variables:
+    LANG: "en_US.UTF-8"
+    LC_ALL: "en_US.UTF-8"
+    KUBECONFIG: "/dev/null"
+    CONTROL_PLANE_DRIVER: "memory"
+    COOKIE_SECURE: "false"
+    CERBOS_MODE: "v3"
+    REPORT_SCHEDULER_ENABLED: "false"
+    NO_PROXY: "127.0.0.1,localhost"
+    no_proxy: "127.0.0.1,localhost"
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+    - if: '$CI_COMMIT_BRANCH =~ /^release\/.*/'
+  script:
+    - pnpm install --frozen-lockfile
+    - pnpm run verify:foundation
+
+build-images:
+  stage: build-images
+  interruptible: false
+  needs:
+    - lint-and-test
+  rules:
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+    - if: '$CI_COMMIT_BRANCH =~ /^release\/.*/'
+  script:
+    - chmod +x ./scripts/cbictl
+    - mkdir -p .ci-receipts
+    - ./scripts/cbictl --home "${CBICTL_HOME}" build
+        --env preview
+        --component all
+        --registry "${CBI_REGISTRY}"
+        --tag "sha-${CI_COMMIT_SHORT_SHA}"
+        --manifest-out ".ci-receipts/build-${CI_PIPELINE_ID}.json"
+        --yes
+        --reason "gitlab-ci pipeline ${CI_PIPELINE_ID}"
+        --json
+  after_script:
+    - rm -rf "${CBICTL_HOME}"
+  artifacts:
+    when: always
+    expire_in: 30 days
+    paths:
+      - .ci-receipts/build-*.json
+
+db-backup-preview:
+  stage: db-backup-preview
+  interruptible: false
+  resource_group: preview
+  needs:
+    - job: build-images
+      artifacts: false
+  rules:
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+    - if: '$CI_COMMIT_BRANCH =~ /^release\/.*/'
+  script:
+    - test -f "${CBI_PREVIEW_ENV_FILE:?CBI_PREVIEW_ENV_FILE is required}"
+    - mkdir -p .ci-receipts
+    - ./scripts/cbictl --home "${CBICTL_HOME}" env create --env preview --file "${CBI_PREVIEW_ENV_FILE}" --json
+    - ./scripts/cbictl --home "${CBICTL_HOME}" --env preview db backup
+        --backup-id "pg-preview-p${CI_PIPELINE_ID}-${CI_COMMIT_SHORT_SHA}"
+        --backup-dir "${CBI_PG_BACKUP_DIR:-${HOME}/.app-base/db-backups}"
+        --meta-out ".ci-receipts/db-backup-preview-${CI_PIPELINE_ID}.json"
+        --yes
+        --reason "gitlab-ci pre-migration backup pipeline ${CI_PIPELINE_ID}"
+        --json
+  after_script:
+    - rm -rf "${CBICTL_HOME}"
+  artifacts:
+    when: always
+    expire_in: 30 days
+    paths:
+      - .ci-receipts/db-backup-preview-*.json
+
+db-migrate-preview:
+  stage: db-migrate-preview
+  interruptible: false
+  resource_group: preview
+  needs:
+    - job: db-backup-preview
+      artifacts: true
+  rules:
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+    - if: '$CI_COMMIT_BRANCH =~ /^release\/.*/'
+  script:
+    - test -f "${CBI_PREVIEW_ENV_FILE:?CBI_PREVIEW_ENV_FILE is required}"
+    - mkdir -p .ci-receipts
+    - ./scripts/cbictl --home "${CBICTL_HOME}" env create --env preview --file "${CBI_PREVIEW_ENV_FILE}" --json
+    - ./scripts/cbictl --home "${CBICTL_HOME}" --env preview db migrate
+        --backup-id "pg-preview-p${CI_PIPELINE_ID}-${CI_COMMIT_SHORT_SHA}"
+        --backup-dir "${CBI_PG_BACKUP_DIR:-${HOME}/.app-base/db-backups}"
+        --meta-out ".ci-receipts/db-migrate-preview-${CI_PIPELINE_ID}.json"
+        --yes
+        --reason "gitlab-ci db migrate preview pipeline ${CI_PIPELINE_ID}"
+        --json
+  after_script:
+    - rm -rf "${CBICTL_HOME}"
+  artifacts:
+    when: always
+    expire_in: 30 days
+    paths:
+      - .ci-receipts/db-migrate-preview-*.json
+
+deploy-preview:
+  stage: deploy-preview
+  interruptible: false
+  resource_group: preview
+  needs:
+    - job: build-images
+      artifacts: true
+    - job: db-migrate-preview
+      artifacts: true
+  environment:
+    name: preview
+    url: https://preview.example.internal
+  rules:
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+    - if: '$CI_COMMIT_BRANCH =~ /^release\/.*/'
+  script:
+    - test -f "${CBI_PREVIEW_ENV_FILE:?CBI_PREVIEW_ENV_FILE is required}"
+    - mkdir -p .ci-receipts
+    - ./scripts/cbictl --home "${CBICTL_HOME}" env create --env preview --file "${CBI_PREVIEW_ENV_FILE}" --json
+    - ./scripts/cbictl --home "${CBICTL_HOME}" --env preview upgrade
+        --image-tag "sha-${CI_COMMIT_SHORT_SHA}"
+        --build-manifest ".ci-receipts/build-${CI_PIPELINE_ID}.json"
+        --db-migrate-manifest ".ci-receipts/db-migrate-preview-${CI_PIPELINE_ID}.json"
+        --yes
+        --reason "gitlab-ci pipeline ${CI_PIPELINE_ID}"
+        --receipt-out ".ci-receipts/preview-${CI_PIPELINE_ID}-deployment-receipt-v1.json"
+        --json
+  after_script:
+    - rm -rf "${CBICTL_HOME}"
+  artifacts:
+    when: always
+    expire_in: 30 days
+    paths:
+      - .ci-receipts/preview-*-deployment-receipt-v1.json
+
+verify-preview:
+  stage: verify-preview
+  interruptible: false
+  resource_group: preview
+  needs:
+    - job: build-images
+      artifacts: true
+    - job: deploy-preview
+      artifacts: false
+  rules:
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+    - if: '$CI_COMMIT_BRANCH =~ /^release\/.*/'
+  script:
+    - test -f "${CBI_PREVIEW_ENV_FILE:?CBI_PREVIEW_ENV_FILE is required}"
+    - ./scripts/cbictl --home "${CBICTL_HOME}" env create --env preview --file "${CBI_PREVIEW_ENV_FILE}" --json
+    - ./scripts/cbictl --home "${CBICTL_HOME}" --env preview status --json
+    - ./scripts/cbictl --home "${CBICTL_HOME}" --env preview verify
+        --build-manifest ".ci-receipts/build-${CI_PIPELINE_ID}.json"
+        --json
+  after_script:
+    - rm -rf "${CBICTL_HOME}"
+
+rollback-preview-on-failure:
+  stage: rollback-preview
+  interruptible: false
+  resource_group: preview
+  dependencies:
+    - deploy-preview
+  rules:
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+      when: on_failure
+    - if: '$CI_COMMIT_BRANCH =~ /^release\/.*/'
+      when: on_failure
+  script:
+    - test -f "${CBI_PREVIEW_ENV_FILE:?CBI_PREVIEW_ENV_FILE is required}"
+    - DEPLOY_RECEIPT=".ci-receipts/preview-${CI_PIPELINE_ID}-deployment-receipt-v1.json"
+    - if [ ! -f "${DEPLOY_RECEIPT}" ]; then
+        echo "No deploy-preview receipt found (failure occurred before deploy-preview); skipping auto-rollback.";
+        exit 0;
+      fi
+    - mkdir -p .ci-receipts "${CBICTL_HOME}/receipts"
+    - cp "${DEPLOY_RECEIPT}" "${CBICTL_HOME}/receipts/latest-preview-app-deployment-receipt-v1.json"
+    - cp "${DEPLOY_RECEIPT}" "${CBICTL_HOME}/receipts/latest-preview-deployment-receipt-v1.json"
+    - ./scripts/cbictl --home "${CBICTL_HOME}" env create --env preview --file "${CBI_PREVIEW_ENV_FILE}" --json
+    - ./scripts/cbictl --home "${CBICTL_HOME}" --env preview rollback
+        --yes
+        --reason "gitlab-ci auto-rollback preview pipeline ${CI_PIPELINE_ID}"
+        --receipt-out ".ci-receipts/preview-rollback-${CI_PIPELINE_ID}-deployment-receipt-v1.json"
+        --json
+  after_script:
+    - rm -rf "${CBICTL_HOME}"
+  artifacts:
+    when: always
+    expire_in: 30 days
+    paths:
+      - .ci-receipts/preview-rollback-*-deployment-receipt-v1.json
+
+db-backup-prod:
+  stage: db-backup-prod
+  interruptible: false
+  resource_group: prod
+  needs:
+    - job: verify-preview
+      artifacts: false
+  rules:
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+      when: manual
+      allow_failure: false
+  script:
+    - test -f "${CBI_PROD_ENV_FILE:?CBI_PROD_ENV_FILE is required}"
+    - mkdir -p .ci-receipts
+    - ./scripts/cbictl --home "${CBICTL_HOME}" env create --env prod --file "${CBI_PROD_ENV_FILE}" --json
+    - ./scripts/cbictl --home "${CBICTL_HOME}" --env prod db backup
+        --backup-id "pg-prod-p${CI_PIPELINE_ID}-${CI_COMMIT_SHORT_SHA}"
+        --backup-dir "${CBI_PG_BACKUP_DIR:-${HOME}/.app-base/db-backups}"
+        --meta-out ".ci-receipts/db-backup-prod-${CI_PIPELINE_ID}.json"
+        --yes
+        --reason "gitlab-ci pre-migration backup prod pipeline ${CI_PIPELINE_ID}"
+        --json
+  after_script:
+    - rm -rf "${CBICTL_HOME}"
+  artifacts:
+    when: always
+    expire_in: 30 days
+    paths:
+      - .ci-receipts/db-backup-prod-*.json
+
+db-migrate-prod:
+  stage: db-migrate-prod
+  interruptible: false
+  resource_group: prod
+  needs:
+    - job: db-backup-prod
+      artifacts: true
+  rules:
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+  script:
+    - test -f "${CBI_PROD_ENV_FILE:?CBI_PROD_ENV_FILE is required}"
+    - mkdir -p .ci-receipts
+    - ./scripts/cbictl --home "${CBICTL_HOME}" env create --env prod --file "${CBI_PROD_ENV_FILE}" --json
+    - ./scripts/cbictl --home "${CBICTL_HOME}" --env prod db migrate
+        --backup-id "pg-prod-p${CI_PIPELINE_ID}-${CI_COMMIT_SHORT_SHA}"
+        --backup-dir "${CBI_PG_BACKUP_DIR:-${HOME}/.app-base/db-backups}"
+        --meta-out ".ci-receipts/db-migrate-prod-${CI_PIPELINE_ID}.json"
+        --yes
+        --reason "gitlab-ci db migrate prod pipeline ${CI_PIPELINE_ID}"
+        --json
+  after_script:
+    - rm -rf "${CBICTL_HOME}"
+  artifacts:
+    when: always
+    expire_in: 30 days
+    paths:
+      - .ci-receipts/db-migrate-prod-*.json
+
+deploy-prod:
+  stage: deploy-prod
+  interruptible: false
+  resource_group: prod
+  needs:
+    - job: build-images
+      artifacts: true
+    - job: db-migrate-prod
+      artifacts: true
+  environment:
+    name: prod
+    url: https://app.example.internal
+  rules:
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+      when: manual
+      allow_failure: false
+  script:
+    - test -f "${CBI_PROD_ENV_FILE:?CBI_PROD_ENV_FILE is required}"
+    - mkdir -p .ci-receipts
+    - ./scripts/cbictl --home "${CBICTL_HOME}" env create --env prod --file "${CBI_PROD_ENV_FILE}" --json
+    - ./scripts/cbictl --home "${CBICTL_HOME}" --env prod upgrade
+        --image-tag "sha-${CI_COMMIT_SHORT_SHA}"
+        --build-manifest ".ci-receipts/build-${CI_PIPELINE_ID}.json"
+        --db-migrate-manifest ".ci-receipts/db-migrate-prod-${CI_PIPELINE_ID}.json"
+        --yes
+        --reason "gitlab-ci pipeline ${CI_PIPELINE_ID}"
+        --receipt-out ".ci-receipts/prod-${CI_PIPELINE_ID}-deployment-receipt-v1.json"
+        --json
+  after_script:
+    - rm -rf "${CBICTL_HOME}"
+  artifacts:
+    when: always
+    expire_in: 30 days
+    paths:
+      - .ci-receipts/prod-*-deployment-receipt-v1.json
+
+verify-prod:
+  stage: verify-prod
+  interruptible: false
+  resource_group: prod
+  needs:
+    - job: build-images
+      artifacts: true
+    - job: deploy-prod
+      artifacts: false
+  rules:
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+  script:
+    - test -f "${CBI_PROD_ENV_FILE:?CBI_PROD_ENV_FILE is required}"
+    - ./scripts/cbictl --home "${CBICTL_HOME}" env create --env prod --file "${CBI_PROD_ENV_FILE}" --json
+    - ./scripts/cbictl --home "${CBICTL_HOME}" --env prod status --json
+    - ./scripts/cbictl --home "${CBICTL_HOME}" --env prod verify
+        --build-manifest ".ci-receipts/build-${CI_PIPELINE_ID}.json"
+        --json
+  after_script:
+    - rm -rf "${CBICTL_HOME}"
+
+rollback-prod-on-failure:
+  stage: rollback-prod
+  interruptible: false
+  resource_group: prod
+  dependencies:
+    - deploy-prod
+  rules:
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+      when: on_failure
+  script:
+    - test -f "${CBI_PROD_ENV_FILE:?CBI_PROD_ENV_FILE is required}"
+    - DEPLOY_RECEIPT=".ci-receipts/prod-${CI_PIPELINE_ID}-deployment-receipt-v1.json"
+    - if [ ! -f "${DEPLOY_RECEIPT}" ]; then
+        echo "No deploy-prod receipt found (failure occurred before deploy-prod); skipping auto-rollback.";
+        exit 0;
+      fi
+    - mkdir -p .ci-receipts "${CBICTL_HOME}/receipts"
+    - cp "${DEPLOY_RECEIPT}" "${CBICTL_HOME}/receipts/latest-prod-app-deployment-receipt-v1.json"
+    - cp "${DEPLOY_RECEIPT}" "${CBICTL_HOME}/receipts/latest-prod-deployment-receipt-v1.json"
+    - ./scripts/cbictl --home "${CBICTL_HOME}" env create --env prod --file "${CBI_PROD_ENV_FILE}" --json
+    - ./scripts/cbictl --home "${CBICTL_HOME}" --env prod rollback
+        --yes
+        --reason "gitlab-ci auto-rollback prod pipeline ${CI_PIPELINE_ID}"
+        --receipt-out ".ci-receipts/prod-rollback-${CI_PIPELINE_ID}-deployment-receipt-v1.json"
+        --json
+  after_script:
+    - rm -rf "${CBICTL_HOME}"
+  artifacts:
+    when: always
+    expire_in: 30 days
+    paths:
+      - .ci-receipts/prod-rollback-*-deployment-receipt-v1.json
+
+publish-harbor:
+  stage: publish-harbor
+  interruptible: false
+  needs:
+    - job: build-images
+      artifacts: true
+    - job: verify-prod
+      artifacts: false
+  rules:
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+      when: manual
+      allow_failure: true
+  script:
+    - mkdir -p .ci-receipts
+    - ./scripts/cbictl --home "${CBICTL_HOME}" release
+        --env prod
+        --build-manifest ".ci-receipts/build-${CI_PIPELINE_ID}.json"
+        --manifest-out ".ci-receipts/release-manifest-${CI_PIPELINE_ID}.json"
+        --yes
+        --reason "gitlab-ci release pipeline ${CI_PIPELINE_ID}"
+        --json
+    - RELEASE_TAG="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["tag"])' ".ci-receipts/release-manifest-${CI_PIPELINE_ID}.json")"
+    - for comp in api web pipeline status-page; do
+        ./scripts/cbictl --home "${CBICTL_HOME}" publish
+          --env prod
+          --target harbor
+          --component "${comp}"
+          --registry "${CBI_REGISTRY}"
+          --harbor-registry "${CBI_HARBOR_REGISTRY}"
+          --harbor-project-id "${CBI_HARBOR_PROJECT_ID}"
+          --tag "sha-${CI_COMMIT_SHORT_SHA}"
+          --yes
+          --reason "gitlab-ci harbor publish sha pipeline ${CI_PIPELINE_ID}"
+          --json;
+        ./scripts/cbictl --home "${CBICTL_HOME}" publish
+          --env prod
+          --target harbor
+          --component "${comp}"
+          --registry "${CBI_REGISTRY}"
+          --harbor-registry "${CBI_HARBOR_REGISTRY}"
+          --harbor-project-id "${CBI_HARBOR_PROJECT_ID}"
+          --tag "sha-${CI_COMMIT_SHORT_SHA}"
+          --dest-tag "${RELEASE_TAG}"
+          --yes
+          --reason "gitlab-ci harbor publish ${RELEASE_TAG} pipeline ${CI_PIPELINE_ID}"
+          --json;
+      done
+  after_script:
+    - rm -rf "${CBICTL_HOME}"
+  artifacts:
+    when: always
+    expire_in: 30 days
+    paths:
+      - .ci-receipts/release-manifest-*.json

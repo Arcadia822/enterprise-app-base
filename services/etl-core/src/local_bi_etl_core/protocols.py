@@ -52,6 +52,8 @@ class GateOutcome:
 @dataclass(frozen=True)
 class GatePolicyConfig:
     required_tables: tuple[str, ...] | None = None
+    optional_empty_tables: tuple[str, ...] = ()
+    allow_empty_in_onboarding: bool = False
     max_source_age_seconds: int | None = None
     not_null_columns: dict[str, tuple[str, ...]] = field(default_factory=dict)
     primary_key_columns: dict[str, tuple[str, ...]] = field(default_factory=dict)

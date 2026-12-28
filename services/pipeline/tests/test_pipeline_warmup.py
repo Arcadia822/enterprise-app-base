@@ -228,6 +228,98 @@ class PipelineWarmupCliTests(unittest.TestCase):
             self.assertNotIn(edge_secret, raw)
             self.assertIn("sig=[REDACTED]", raw)
 
+    def test_daily_run_respects_dcdn_warmup_enabled_env_and_sea_mea_hmt_preset(self) -> None:
+        edge_secret = "synthetic-daily-edge-signing-secret-32bytes"
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. Safe default DCDN_WARMUP_ENABLED=false skips warmup completely
+            lake_off = Path(tmp) / "lake_off"
+            transport_off = InMemoryWarmupTransport()
+            code_off, out_off, raw_off = _run_cli(
+                [
+                    "--domain",
+                    "template-demo",
+                    "--lake-root",
+                    str(lake_off),
+                    "daily-run",
+                    "--biz-date",
+                    "2026-12-28",
+                    "--version",
+                    "20261228-190000",
+                    "--no-push-reports",
+                ],
+                env_override={
+                    "DCDN_WARMUP_ENABLED": "false",
+                    "DCDN_WARMUP_BASE_URL": "https://edge.example.com",
+                    "DCDN_WARMUP_REGIONS": "sea-mea-hmt",
+                },
+                warmup_transport=transport_off,
+            )
+            self.assertEqual(code_off, 0, msg=raw_off)
+            self.assertTrue(out_off["ok"])
+            self.assertNotIn("warmup", out_off)
+            self.assertEqual(len(transport_off.calls), 0)
+
+            # 2. DCDN_WARMUP_ENABLED=true expands sea-mea-hmt preset across all 8 POPs
+            lake_on = Path(tmp) / "lake_on"
+            transport_on = InMemoryWarmupTransport()
+            code_on, out_on, raw_on = _run_cli(
+                [
+                    "--domain",
+                    "template-demo",
+                    "--lake-root",
+                    str(lake_on),
+                    "daily-run",
+                    "--biz-date",
+                    "2026-12-28",
+                    "--version",
+                    "20261228-190100",
+                    "--no-push-reports",
+                ],
+                env_override={
+                    "DCDN_WARMUP_ENABLED": "true",
+                    "DCDN_WARMUP_BASE_URL": "https://edge.example.com",
+                    "DCDN_WARMUP_REGIONS": "sea-mea-hmt",
+                    "AUTH_EDGE_SIGNING_SECRET": edge_secret,
+                },
+                warmup_transport=transport_on,
+            )
+            self.assertEqual(code_on, 0, msg=raw_on)
+            self.assertTrue(out_on["ok"])
+            self.assertIn("warmup", out_on)
+            self.assertTrue(out_on["warmup"]["ok"])
+            # template-demo has 2 edge-cacheable slices * 8 POPs = 16 requests
+            self.assertEqual(out_on["warmup"]["total_succeeded"], 16)
+            self.assertEqual(len(transport_on.calls), 16)
+            self.assertEqual(
+                {c["headers"]["X-Edge-Region"] for c in transport_on.calls},
+                {"sea-sg", "sea-kul", "sea-jkt", "mea-dxb", "mea-bah", "mea-fra", "hmt-hkg", "hmt-tpe"},
+            )
+            self.assertEqual(
+                {c["headers"]["X-Edge-Region-Group"] for c in transport_on.calls},
+                {"SEA", "MEA", "HMT"},
+            )
+            self.assertNotIn(edge_secret, raw_on)
+
+            # 3. Invalid boolean fails closed
+            lake_bad = Path(tmp) / "lake_bad"
+            code_bad, out_bad, _ = _run_cli(
+                [
+                    "--domain",
+                    "template-demo",
+                    "--lake-root",
+                    str(lake_bad),
+                    "daily-run",
+                    "--biz-date",
+                    "2026-12-28",
+                    "--no-push-reports",
+                    "--dry-run",
+                ],
+                env_override={"DCDN_WARMUP_ENABLED": "maybe"},
+            )
+            self.assertEqual(code_bad, 1)
+            self.assertFalse(out_bad["ok"])
+            self.assertEqual(out_bad["stage"], "scheduler-config")
+
 
 def urllib_parse_qs(url: str) -> dict[str, str]:
     import urllib.parse

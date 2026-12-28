@@ -9,3 +9,9 @@ data:
   CERBOS_RUNTIME_ENV: "production"
   AUTH_ALLOWED_ORIGINS: "https://preview.example.internal"
   FEISHU_REDIRECT_URI: "https://preview.example.internal/api/auth/feishu/callback"
+  # Preview-scoped Global DCDN toggles (SEA / MEA / HMT): keep disabled by default
+  # until external CNAME, edge worker, and AUTH_EDGE_SIGNING_SECRET are provisioned.
+  DCDN_EDGE_CACHE_ENABLED: "false"
+  DCDN_SLICE_PATH_STYLE: "version_prefix"
+  DCDN_ENFORCE_ACTIVE_VERSION: "true"
+  DCDN_TARGET_REGIONS: "SEA,MEA,HMT"

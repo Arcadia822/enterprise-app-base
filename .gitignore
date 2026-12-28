@@ -17,3 +17,5 @@ __pycache__/
 .local-lake/
 .local-minio/
 domains/*/etl/data/
+.factory/local.yaml
+.factory-state/

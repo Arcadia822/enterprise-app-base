@@ -1,0 +1,15 @@
+name: amg
+entrypoint: adapter.ts
+provides:
+  channel: [listen, notify, ask]
+requires:
+  bins: [amg]
+capabilities:
+  channel:
+    - text_out
+    - card_out
+    - card_callback_ingress
+    - message_history
+    - identity
+    - bot_channel_reply
+    - thread_lane

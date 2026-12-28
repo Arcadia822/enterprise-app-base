@@ -31,6 +31,7 @@ from local_bi_etl_core import (
     InMemoryWarmupTransport,
     LakeContext,
     QualityGate,
+    REGIONAL_POP_PRESETS,
     ReportPayload,
     ThreeTierWarmupOrchestrator,
     UrllibWarmupTransport,
@@ -42,6 +43,8 @@ from local_bi_etl_core import (
     build_search_doc,
     derive_edge_signing_key,
     parse_edge_slice_path,
+    resolve_edge_regions,
+    resolve_region_group,
     sanitize_signed_url,
     sign_edge_slice_url,
     validate_etl_domain_pack,
@@ -954,6 +957,94 @@ class SchedulerWarmupIntegrationTests(unittest.TestCase):
             self.assertEqual(len(warmup_alerts), 1)
             self.assertEqual(warmup_alerts[0].severity, "warning")
             self.assertTrue(any(e.code == "SLICE_WARMUP_PARTIAL_FAILURE" for e in notifier.events))
+
+    def test_sea_mea_hmt_regional_pop_presets_and_tier_dry_run_and_live_warmup(self) -> None:
+        expected_pops = (
+            "sea-sg",
+            "sea-kul",
+            "sea-jkt",
+            "mea-dxb",
+            "mea-bah",
+            "mea-fra",
+            "hmt-hkg",
+            "hmt-tpe",
+        )
+        self.assertEqual(REGIONAL_POP_PRESETS["sea-mea-hmt"], expected_pops)
+        self.assertEqual(resolve_edge_regions("sea-mea-hmt"), expected_pops)
+        self.assertEqual(resolve_edge_regions("preset:sea-mea-hmt"), expected_pops)
+        self.assertEqual(resolve_edge_regions(("sea", "mea", "hmt")), expected_pops)
+        self.assertEqual(resolve_region_group("sea-sg"), "SEA")
+        self.assertEqual(resolve_region_group("mea-dxb"), "MEA")
+        self.assertEqual(resolve_region_group("hmt-hkg"), "HMT")
+        self.assertEqual(resolve_region_group("cn-bj"), "CN")
+        self.assertEqual(resolve_region_group("default"), "GLOBAL")
+
+        with self.assertRaises(ValueError):
+            resolve_edge_regions("sea-sg,bad\nregion")
+        with self.assertRaises(ValueError):
+            resolve_edge_regions("preset:sea-mea-ht")
+        with self.assertRaises(ValueError):
+            resolve_edge_regions(b"sea-sg")  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            resolve_edge_regions("sea-测试")
+        self.assertEqual(resolve_edge_regions("SEA-SG,sea-sg"), ("sea-sg",))
+
+        key = derive_edge_signing_key("synthetic-session-secret-0123456789abcdef")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            schema_path = _write_generic_schema(root)
+            pack = _GenericWarmupPack(schema_path)
+            cfg = WarmupConfig(
+                base_url="https://edge.example.com",
+                edge_regions=("sea-mea-hmt",),
+                max_concurrency=4,
+                signing_key=key,
+                edge_only=True,
+                formats=("parquet",),
+            )
+            self.assertEqual(cfg.edge_regions, expected_pops)
+
+            # Dry-run verifies full 3-tier plan across all 8 SEA/MEA/HMT POPs with zero writes/requests
+            dry_transport = InMemoryWarmupTransport()
+            dry_orch = ThreeTierWarmupOrchestrator(
+                pack,
+                cfg,
+                transport=dry_transport,
+                lake_root=root / "lake-dry",
+                sleep_fn=lambda _: None,
+            )
+            dry_receipt = dry_orch.run_warmup(data_version="20261228-190000", dry_run=True)
+            self.assertTrue(dry_receipt.ok)
+            self.assertTrue(dry_receipt.dry_run)
+            self.assertEqual(len(dry_transport.calls), 0)
+            self.assertEqual(_snapshot_tree(root / "lake-dry"), {})
+            dry_regions = {r.edge_region for r in dry_receipt.receipts}
+            self.assertEqual(dry_regions, set(expected_pops))
+            # 3 edge-cacheable slices (2 Tier-1 + 1 Tier-2) * 8 POPs = 24 DRY_RUN;
+            # 2 non-edge-cacheable unique artifacts (daily_stream + active_rows) * 8 POPs = 16 SKIPPED
+            self.assertEqual(sum(1 for r in dry_receipt.receipts if r.status == "DRY_RUN"), 24)
+            self.assertEqual(sum(1 for r in dry_receipt.receipts if r.status == "SKIPPED"), 16)
+
+            # Live in-memory run validates signed URLs + X-Edge-Region + X-Edge-Region-Group headers
+            live_transport = InMemoryWarmupTransport()
+            live_orch = ThreeTierWarmupOrchestrator(
+                pack,
+                cfg,
+                transport=live_transport,
+                lake_root=root / "lake-live",
+                sleep_fn=lambda _: None,
+            )
+            live_receipt = live_orch.run_warmup(data_version="20261228-190000", dry_run=False)
+            self.assertTrue(live_receipt.ok)
+            self.assertEqual(live_receipt.total_succeeded, 24)
+            self.assertEqual(live_receipt.total_skipped, 16)
+            seen_groups = {c["headers"]["X-Edge-Region-Group"] for c in live_transport.calls}
+            self.assertEqual(seen_groups, {"SEA", "MEA", "HMT"})
+            for call in live_transport.calls:
+                self.assertEqual(
+                    call["headers"]["X-Edge-Region-Group"],
+                    resolve_region_group(call["headers"]["X-Edge-Region"]),
+                )
 
 
 if __name__ == "__main__":

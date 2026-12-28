@@ -1,0 +1,6 @@
+name: freestyle
+entrypoint: adapter.ts
+provides:
+  compute: [list, acquire, release]
+requires:
+  bins: [bun, npx]

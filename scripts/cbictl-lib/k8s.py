@@ -314,6 +314,7 @@ def open_http_request(
     timeout: float = 5.0,
     resolve_ip: str | None = None,
     ca_file: str = "",
+    bypass_proxy: bool = False,
 ) -> Any:
     """Open an HTTP(S) request, optionally connecting directly to resolve_ip for origin host while preserving Host & TLS SNI."""
     valid_ip = validate_resolve_ip(resolve_ip)
@@ -334,6 +335,8 @@ def open_http_request(
         return opener.open(req, timeout=timeout)
 
     handlers: list[Any] = [_NoHttpsDowngradeRedirectHandler()]
+    if bypass_proxy:
+        handlers.insert(0, urllib.request.ProxyHandler({}))
     if ssl_ctx is not None:
         handlers.append(urllib.request.HTTPSHandler(context=ssl_ctx))
     opener = urllib.request.build_opener(*handlers)
@@ -685,17 +688,42 @@ def _collect_live_image_digests(
         allow_not_found=True,
         known_secrets=known_secrets,
     )
+    all_items = [
+        item
+        for item in (pods or {}).get("items", [])
+        if isinstance(item, dict)
+        and not (item.get("metadata") or {}).get("deletionTimestamp")
+        and not is_database_pod(item)
+    ]
+    if active_slot in ("blue", "green"):
+        slotted_items = [
+            item
+            for item in all_items
+            if ((item.get("metadata") or {}).get("labels") or {}).get("app.kubernetes.io/slot") in ("blue", "green")
+        ]
+        filtered_items = (
+            [
+                item
+                for item in slotted_items
+                if ((item.get("metadata") or {}).get("labels") or {}).get("app.kubernetes.io/slot") == active_slot
+            ]
+            if slotted_items
+            else all_items
+        )
+    else:
+        unslotted_items = [
+            item
+            for item in all_items
+            if ((item.get("metadata") or {}).get("labels") or {}).get("app.kubernetes.io/slot") not in ("blue", "green")
+        ]
+        filtered_items = unslotted_items or all_items
+
     found: dict[str, dict[str, Any]] = {}
-    for item in (pods or {}).get("items", []):
-        if not isinstance(item, dict):
-            continue
-        if is_database_pod(item):
+    for item in filtered_items:
+        phase = str((item.get("status") or {}).get("phase") or "")
+        if phase in ("Succeeded", "Failed"):
             continue
         labels = (item.get("metadata") or {}).get("labels") or {}
-        if active_slot in ("blue", "green"):
-            pod_slot = labels.get("app.kubernetes.io/slot")
-            if pod_slot and pod_slot != active_slot:
-                continue
         comp = labels.get("app.kubernetes.io/component") or labels.get("app.kubernetes.io/name") or "unknown"
         statuses = (item.get("status") or {}).get("containerStatuses") or []
         for st in statuses:

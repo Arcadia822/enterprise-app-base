@@ -11,6 +11,7 @@ from typing import Any, Collection, Literal, Mapping, Sequence
 from .control_plane import validate_lake_identifier
 from .object_storage import ObjectStorageAdapter, ObjectStorageError, normalize_storage_key
 from .parquet import (
+    DEFAULT_PARQUET_COMPRESSION,
     ParquetColumnSpec,
     ParquetError,
     decode_parquet_table,
@@ -314,7 +315,7 @@ def build_monthly_partition_payloads(
     artifacts: Mapping[str, Sequence[Mapping[str, Any]]],
     *,
     artifact_schemas: Mapping[str, Sequence[ParquetColumnSpec]] | None = None,
-    compression: Literal["uncompressed", "gzip"] = "uncompressed",
+    compression: Literal["uncompressed", "gzip"] = DEFAULT_PARQUET_COMPRESSION,
     month_fields: Sequence[str] = DEFAULT_MONTH_FIELDS,
     dirty_months: Collection[str] | None = None,
     previous_version: str | None = None,

@@ -29,6 +29,7 @@ from .object_storage import (
     normalize_storage_key,
 )
 from .parquet import (
+    DEFAULT_PARQUET_COMPRESSION,
     ParquetColumnSpec,
     decode_parquet_table,
     encode_parquet_table,
@@ -1350,7 +1351,7 @@ class IncrementalStateStore:
                 payload = encode_parquet_table(
                     parquet_rows,
                     schema=SOURCE_PARTITION_SCHEMA,
-                    compression="uncompressed",
+                    compression=DEFAULT_PARQUET_COMPRESSION,
                     allow_empty_schema=False,
                 )
                 part_key = self.snapshot_source_partition_key(

@@ -7,6 +7,7 @@ import ipaddress
 import json
 import math
 import os
+import re
 import tempfile
 import threading
 import time
@@ -37,6 +38,92 @@ TZ_UTC8 = dt.timezone(dt.timedelta(hours=8))
 _WARMUP_TIERS: tuple[WarmupTier, ...] = (1, 2, 3)
 _VALID_FORMATS = frozenset(("parquet", "json"))
 _RETRYABLE_HTTP_STATUSES = frozenset((429, 500, 502, 503, 504))
+_SAFE_REGION_TOKEN_PATTERN = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+
+REGIONAL_POP_PRESETS: Mapping[str, tuple[str, ...]] = {
+    "sea": ("sea-sg", "sea-kul", "sea-jkt"),
+    "mea": ("mea-dxb", "mea-bah", "mea-fra"),
+    "hmt": ("hmt-hkg", "hmt-tpe"),
+    "cn": ("cn-bj",),
+    "sea-mea-hmt": (
+        "sea-sg",
+        "sea-kul",
+        "sea-jkt",
+        "mea-dxb",
+        "mea-bah",
+        "mea-fra",
+        "hmt-hkg",
+        "hmt-tpe",
+    ),
+    "sea-mea-hmt-cn": (
+        "sea-sg",
+        "sea-kul",
+        "sea-jkt",
+        "mea-dxb",
+        "mea-bah",
+        "mea-fra",
+        "hmt-hkg",
+        "hmt-tpe",
+        "cn-bj",
+    ),
+    "preview-smoke": ("sea-sg", "mea-dxb", "hmt-hkg"),
+}
+
+
+def resolve_region_group(region_code: str) -> str:
+    """Classify an edge POP/region identifier into its macro region group."""
+    cleaned = str(region_code or "").strip().lower()
+    if cleaned.startswith("sea-") or cleaned == "sea":
+        return "SEA"
+    if cleaned.startswith("mea-") or cleaned == "mea":
+        return "MEA"
+    if cleaned.startswith("hmt-") or cleaned == "hmt":
+        return "HMT"
+    if cleaned.startswith("cn-") or cleaned == "cn":
+        return "CN"
+    return "GLOBAL"
+
+
+def resolve_edge_regions(raw_regions: str | Sequence[str]) -> tuple[str, ...]:
+    """Expand preset names (e.g. 'sea-mea-hmt') and deduplicate validated ASCII edge region tokens."""
+    if isinstance(raw_regions, (bytes, bytearray)):
+        raise ValueError("edge_regions must be a string or sequence of strings, not bytes")
+    if isinstance(raw_regions, str):
+        tokens = [part.strip() for part in raw_regions.split(",") if part.strip()]
+    elif isinstance(raw_regions, Sequence):
+        tokens = []
+        for part in raw_regions:
+            if not isinstance(part, str):
+                raise ValueError(f"edge_regions elements must be str, got {type(part).__name__}")
+            cleaned = part.strip()
+            if cleaned:
+                tokens.append(cleaned)
+    else:
+        raise ValueError("edge_regions must be a non-empty sequence of region strings")
+
+    expanded: list[str] = []
+    for token in tokens:
+        if _has_control_or_backslash(token):
+            raise ValueError(f"Unsafe edge region token: {token!r}")
+        normalized = token.lower()
+        if normalized.startswith("preset:"):
+            preset_key = normalized[len("preset:") :]
+            if preset_key not in REGIONAL_POP_PRESETS:
+                raise ValueError(f"Unknown warmup region preset: {token!r}")
+            expanded.extend(REGIONAL_POP_PRESETS[preset_key])
+        elif normalized in REGIONAL_POP_PRESETS:
+            expanded.extend(REGIONAL_POP_PRESETS[normalized])
+        else:
+            if _SAFE_REGION_TOKEN_PATTERN.fullmatch(normalized) is None:
+                raise ValueError(
+                    f"Invalid edge region token {token!r}: must match ^[a-z0-9][a-z0-9._-]{{0,63}}$"
+                )
+            expanded.append(normalized)
+
+    regions = tuple(dict.fromkeys(expanded))
+    if not regions:
+        raise ValueError("edge_regions must contain at least one non-empty region")
+    return regions
 
 
 def _coerce_tier(raw: Any) -> WarmupTier:
@@ -161,9 +248,7 @@ class WarmupConfig:
 
         if isinstance(self.edge_regions, str) or not isinstance(self.edge_regions, Sequence):
             raise ValueError("edge_regions must be a non-empty sequence of region strings")
-        regions = tuple(dict.fromkeys(str(r).strip() for r in self.edge_regions if str(r).strip()))
-        if not regions:
-            raise ValueError("edge_regions must contain at least one non-empty region")
+        regions = resolve_edge_regions(self.edge_regions)
         object.__setattr__(self, "edge_regions", regions)
 
         if isinstance(self.max_concurrency, bool) or not isinstance(self.max_concurrency, int) or self.max_concurrency < 1:
@@ -889,6 +974,7 @@ class ThreeTierWarmupOrchestrator:
         url_sanitized = sanitize_signed_url(full_url)
         headers = {
             "X-Edge-Region": item.edge_region,
+            "X-Edge-Region-Group": resolve_region_group(item.edge_region),
             "X-Warmup-Tier": str(item.tier),
             "X-Warmup-Slice": item.slice_name,
         }
@@ -1249,6 +1335,7 @@ class ThreeTierWarmupOrchestrator:
 __all__ = [
     "FileWarmupLedgerStore",
     "InMemoryWarmupTransport",
+    "REGIONAL_POP_PRESETS",
     "ThreeTierWarmupOrchestrator",
     "UrllibWarmupTransport",
     "WarmupConfig",
@@ -1259,4 +1346,6 @@ __all__ = [
     "WarmupSliceReceipt",
     "WarmupTierSummary",
     "WarmupTransport",
+    "resolve_edge_regions",
+    "resolve_region_group",
 ]

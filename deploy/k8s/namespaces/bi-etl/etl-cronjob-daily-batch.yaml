@@ -5,6 +5,7 @@ metadata:
   labels:
     app.kubernetes.io/name: app-base-daily-batch
     app.kubernetes.io/component: pipeline
+    app-base.example.internal/env: prod
 spec:
   schedule: "0 19 * * *"
   timeZone: "Asia/Shanghai"
@@ -20,6 +21,7 @@ spec:
           labels:
             app.kubernetes.io/name: app-base-daily-batch
             app.kubernetes.io/component: pipeline
+            app-base.example.internal/env: prod
           annotations:
             prometheus.io/scrape: "false"
         spec:
@@ -47,6 +49,12 @@ spec:
                     name: bi-pipeline-secrets
                     optional: true
               env:
+                - name: APP_ENV
+                  value: prod
+                - name: BI_ENV
+                  value: prod
+                - name: SENTRY_ENVIRONMENT
+                  value: prod
                 - name: SENTRY_DSN
                   valueFrom:
                     secretKeyRef:

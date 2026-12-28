@@ -282,19 +282,19 @@ class TestPartitionedPublishAndCarryForward(unittest.TestCase):
             v2_artifacts["dwd/active_rows"],
         )
 
-        gzip_build = build_monthly_partition_payloads(
+        codec_change_build = build_monthly_partition_payloads(
             v2_artifacts,
-            compression="gzip",
+            compression="uncompressed",
             dirty_months={"2026-12"},
             previous_version="v1",
             previous_manifest=v1_manifest,
             previous_storage=storage,
             domain_id="demo-lake",
         )
-        self.assertEqual(gzip_build.carried_forward_count, 0)
-        self.assertEqual(gzip_build.rebuilt_count, 3)
-        for _, raw_bytes, _, _, _ in gzip_build.encoded_objects:
-            self.assertEqual(inspect_parquet_metadata(raw_bytes).codec, "gzip")
+        self.assertEqual(codec_change_build.carried_forward_count, 0)
+        self.assertEqual(codec_change_build.rebuilt_count, 3)
+        for _, raw_bytes, _, _, _ in codec_change_build.encoded_objects:
+            self.assertEqual(inspect_parquet_metadata(raw_bytes).codec, "uncompressed")
 
         tampered_key = f"demo-lake/lake/v=v1/{v1_items['2026-10']['path']}"
         storage.put_object(tampered_key, b"CORRUPTED_PARQUET", if_none_match=False)

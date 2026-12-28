@@ -1,0 +1,95 @@
+{
+  "id": "bug-fix",
+  "version": "1.0.0",
+  "title": "Bug fix: reproduce, root-cause investigate, fix, independent regression verify, PR, merge gate, execute merge",
+  "start": "prepare",
+  "nodes": {
+    "prepare": {
+      "kind": "script",
+      "title": "Verify git workspace and record base HEAD",
+      "cmd": "git rev-parse --is-inside-work-tree >/dev/null && printf '{\"head\":\"%s\"}\\n' \"$(git rev-parse HEAD)\"",
+      "cwd": "worktree",
+      "next": "reproduce"
+    },
+    "reproduce": {
+      "kind": "subagent",
+      "subagent": "sre-investigator",
+      "title": "Reproduce defect and trace root cause",
+      "prompt": "Reproduce the bug on its real surface and trace the first point of failure before editing code.",
+      "lease_timeout_ms": 1800000,
+      "next": "fix",
+      "on_findings": "fix",
+      "on_fail": "blocked_gate"
+    },
+    "fix": {
+      "kind": "agent",
+      "role": "task-owner",
+      "title": "Apply root-cause fix and add regression test",
+      "prompt": "Fix the root cause identified in vars.reproduce, add a regression test proving fail-then-pass, and address any verification findings.",
+      "lease_timeout_ms": 3600000,
+      "next": "regression_verify",
+      "on_fail": "blocked_gate",
+      "on_blocked": "blocked_gate"
+    },
+    "regression_verify": {
+      "kind": "subagent",
+      "subagent": "verifier",
+      "strategy": "cross-family",
+      "title": "Independent regression verification",
+      "prompt": "Run the regression test and verify the original defect no longer reproduces at current HEAD.",
+      "lease_timeout_ms": 1800000,
+      "next": "verify_gateway",
+      "on_findings": "verify_gateway",
+      "on_fail": "blocked_gate"
+    },
+    "verify_gateway": {
+      "kind": "gateway",
+      "title": "Route regression check verdict",
+      "branches": [
+        { "when": "findings", "target": "fix", "max_visits": 3 },
+        { "when": "pass", "target": "open_pr" }
+      ]
+    },
+    "open_pr": {
+      "kind": "agent",
+      "role": "task-owner",
+      "title": "Push branch and open fix PR",
+      "prompt": "Push the branch, open or update the PR with reproduction and regression evidence, and return pr_url and head_sha.",
+      "lease_timeout_ms": 1800000,
+      "next": "merge_gate",
+      "on_fail": "blocked_gate",
+      "on_blocked": "blocked_gate"
+    },
+    "merge_gate": {
+      "kind": "human_gate",
+      "title": "Approve fix merge",
+      "ask": "Regression verification passed. Merge PR?",
+      "options": ["merge", "hold"],
+      "next_by_option": { "merge": "execute_merge", "hold": "held" },
+      "next": "execute_merge",
+      "on_reject": "held"
+    },
+    "execute_merge": {
+      "kind": "agent",
+      "role": "task-owner",
+      "title": "Merge fix PR and verify landed state",
+      "prompt": "Execute the authorized PR merge, read back the merged state and commit SHA, and return outcome pass with merged_sha.",
+      "lease_timeout_ms": 1800000,
+      "next": "done",
+      "on_fail": "blocked_gate",
+      "on_blocked": "blocked_gate"
+    },
+    "blocked_gate": {
+      "kind": "human_gate",
+      "title": "Resolve blocker",
+      "ask": "Bug fix run hit a blocker. Retry from reproduction or abort?",
+      "options": ["retry", "abort"],
+      "next_by_option": { "retry": "reproduce", "abort": "cancelled" },
+      "next": "reproduce",
+      "on_reject": "cancelled"
+    },
+    "done": { "kind": "end", "title": "Fix merged", "terminal": "completed" },
+    "held": { "kind": "end", "title": "Fix PR held", "terminal": "completed" },
+    "cancelled": { "kind": "end", "title": "Run cancelled", "terminal": "cancelled" }
+  }
+}

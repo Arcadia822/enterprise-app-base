@@ -1,0 +1,140 @@
+{
+  "id": "delivery-strict",
+  "version": "1.0.0",
+  "title": "Strict delivery: prepare, implement, cross-family review loop, verify, doc-sync, PR, merge gate, execute merge",
+  "start": "prepare",
+  "nodes": {
+    "prepare": {
+      "kind": "script",
+      "title": "Verify git workspace and record base HEAD",
+      "cmd": "git rev-parse --is-inside-work-tree >/dev/null && printf '{\"head\":\"%s\"}\\n' \"$(git rev-parse HEAD)\"",
+      "cwd": "worktree",
+      "next": "implement"
+    },
+    "implement": {
+      "kind": "agent",
+      "role": "task-owner",
+      "title": "Implement change and run targeted smoke checks",
+      "prompt": "Read the workspace SDLC context, implement the scoped change, run targeted smoke checks, and fix any review findings recorded in vars.last_findings.",
+      "lease_timeout_ms": 3600000,
+      "next": "independent_review",
+      "on_fail": "blocked_gate",
+      "on_blocked": "blocked_gate"
+    },
+    "independent_review": {
+      "kind": "subagent",
+      "subagent": "code-reviewer",
+      "strategy": "cross-family",
+      "title": "Independent cross-family code review",
+      "prompt": "Review the branch diff against the task scope, invariants, comment-as-decision rules (excuse comments are defects), testing-rules validity (no tautological/mock-self-proof tests, require Break check), and formal-verification 6-item checks before final live proof runs. Return outcome pass or findings[] with severity, file, line, and suggested_fix.",
+      "lease_timeout_ms": 1800000,
+      "next": "review_gateway",
+      "on_findings": "review_gateway",
+      "on_fail": "blocked_gate"
+    },
+    "review_gateway": {
+      "kind": "gateway",
+      "title": "Route review verdict",
+      "branches": [
+        { "when": "findings", "target": "implement", "max_visits": 3 },
+        { "when": "pass", "target": "verify_and_lint" }
+      ]
+    },
+    "verify_and_lint": {
+      "kind": "subagent",
+      "subagent": "verifier",
+      "strategy": "cross-family",
+      "title": "Independent verification and lint checks",
+      "prompt": "After independent_review passes, verify the built behavior once on the real surface, confirm repo lint and tests (including Break check and 10x/3x repeat evidence) pass on current HEAD, and record rigor_level, standIns, unproven, and inconclusive (never report stand-ins, sampling, or INCONCLUSIVE checks as full pass).",
+      "lease_timeout_ms": 1800000,
+      "next": "verify_gateway",
+      "on_findings": "verify_gateway",
+      "on_fail": "blocked_gate"
+    },
+    "verify_gateway": {
+      "kind": "gateway",
+      "title": "Route verification verdict",
+      "branches": [
+        { "when": "findings", "target": "implement", "max_visits": 3 },
+        { "when": "pass", "target": "doc_sync" }
+      ]
+    },
+    "doc_sync": {
+      "kind": "subagent",
+      "subagent": "doc-sync",
+      "title": "Check documentation placement and factual accuracy",
+      "prompt": "Inspect changed files against repo documentation rules. Report pass if clean or findings if prose or paths need repair.",
+      "lease_timeout_ms": 1800000,
+      "next": "doc_gateway",
+      "on_findings": "doc_gateway",
+      "on_fail": "blocked_gate"
+    },
+    "doc_gateway": {
+      "kind": "gateway",
+      "title": "Route documentation check verdict",
+      "branches": [
+        { "when": "findings", "target": "implement", "max_visits": 3 },
+        { "when": "pass", "target": "open_pr" }
+      ]
+    },
+    "open_pr": {
+      "kind": "agent",
+      "role": "task-owner",
+      "title": "Push branch and open or update PR with verification evidence",
+      "prompt": "Push the verified branch, open or update the PR, and return pr_url and head_sha.",
+      "lease_timeout_ms": 1800000,
+      "next": "merge_gate",
+      "on_fail": "blocked_gate",
+      "on_blocked": "blocked_gate"
+    },
+    "merge_gate": {
+      "kind": "human_gate",
+      "title": "Approve PR merge",
+      "ask": "CI and independent verification passed on current HEAD. Merge PR?",
+      "options": ["merge", "hold"],
+      "next_by_option": {
+        "merge": "execute_merge",
+        "hold": "held"
+      },
+      "next": "execute_merge",
+      "on_reject": "held"
+    },
+    "execute_merge": {
+      "kind": "agent",
+      "role": "task-owner",
+      "title": "Merge PR and verify landed state",
+      "prompt": "Execute the authorized PR merge, read back the merged state and commit SHA, and return outcome pass with merged_sha.",
+      "lease_timeout_ms": 1800000,
+      "next": "done",
+      "on_fail": "blocked_gate",
+      "on_blocked": "blocked_gate"
+    },
+    "blocked_gate": {
+      "kind": "human_gate",
+      "title": "Resolve blocker or failure",
+      "ask": "Task stopped on a blocker or failed step. Choose how to proceed.",
+      "options": ["retry", "abort"],
+      "next_by_option": {
+        "retry": "implement",
+        "abort": "cancelled"
+      },
+      "next": "implement",
+      "on_reject": "cancelled"
+    },
+    "done": {
+      "kind": "end",
+      "title": "Delivered and merged",
+      "terminal": "completed"
+    },
+    "held": {
+      "kind": "end",
+      "title": "Verified PR held pending later merge",
+      "terminal": "completed"
+    },
+    "cancelled": {
+      "kind": "end",
+      "title": "Run cancelled",
+      "terminal": "cancelled"
+    }
+  }
+}

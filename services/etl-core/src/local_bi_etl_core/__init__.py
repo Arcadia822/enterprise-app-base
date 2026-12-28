@@ -51,6 +51,12 @@ from .edge_signature import (
     verify_edge_slice_signature,
 )
 from .gates import (
+    DEFAULT_GATE3_MIN_BASELINE_ROWS,
+    ENV_GATE1_ALLOW_EMPTY_IN_ONBOARDING,
+    ENV_GATE1_OPTIONAL_EMPTY_TABLES,
+    ENV_GATE3_CUTOVER_MARKER,
+    ENV_GATE3_MIN_BASELINE_ROWS,
+    ENV_GATE3_RESET_BASELINE,
     Gate1SourcesGate,
     Gate2ContractsGate,
     Gate3DriftConfig,
@@ -104,6 +110,7 @@ from .object_storage import (
     normalize_storage_prefix,
 )
 from .parquet import (
+    DEFAULT_PARQUET_COMPRESSION,
     ParquetColumnSpec,
     ParquetError,
     ParquetMetadata,
@@ -215,6 +222,7 @@ from .spi_validator import (
     validate_etl_domain_pack,
 )
 from .warmup import (
+    REGIONAL_POP_PRESETS,
     FileWarmupLedgerStore,
     InMemoryWarmupTransport,
     ThreeTierWarmupOrchestrator,
@@ -227,6 +235,8 @@ from .warmup import (
     WarmupSliceReceipt,
     WarmupTierSummary,
     WarmupTransport,
+    resolve_edge_regions,
+    resolve_region_group,
 )
 
 __all__ = [
@@ -250,17 +260,24 @@ __all__ = [
     "DEFAULT_BATCH_START_HHMM",
     "DEFAULT_EDGE_SIGNATURE_TTL_SECONDS",
     "DEFAULT_MONTH_FIELDS",
+    "DEFAULT_PARQUET_COMPRESSION",
     "DEFAULT_REPORT_DISPATCH_HHMM",
     "DEFAULT_TIMEZONE_NAME",
     "DEFAULT_WINDOW_ID",
     "DailyBatchOrchestrator",
     "DailyReportArchiveEntry",
+    "DEFAULT_GATE3_MIN_BASELINE_ROWS",
     "DailyRunResult",
     "DailyWindowSpec",
     "DeliveryChannelType",
     "DeliveryMode",
     "DryRunReportDeliveryAdapter",
     "DwdResult",
+    "ENV_GATE1_ALLOW_EMPTY_IN_ONBOARDING",
+    "ENV_GATE1_OPTIONAL_EMPTY_TABLES",
+    "ENV_GATE3_CUTOVER_MARKER",
+    "ENV_GATE3_MIN_BASELINE_ROWS",
+    "ENV_GATE3_RESET_BASELINE",
     "EdgeSlicePathStyle",
     "EtlDomainPack",
     "EffectiveSyncMode",
@@ -332,6 +349,7 @@ __all__ = [
     "PublishedArtifactInfo",
     "PushReportResult",
     "QualityGate",
+    "REGIONAL_POP_PRESETS",
     "ReceiveIdType",
     "ReleasePointerHistoryRecord",
     "ReportDeliveryAdapter",
@@ -418,6 +436,8 @@ __all__ = [
     "read_monthly_partitions",
     "resolve_artifact_schema",
     "resolve_daily_window",
+    "resolve_edge_regions",
+    "resolve_region_group",
     "resolve_sync_plan",
     "run_rollback_drill",
     "sanitize_sensitive_text",

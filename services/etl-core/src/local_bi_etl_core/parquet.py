@@ -12,6 +12,7 @@ PARQUET_MAGIC = b"PAR1"
 
 PhysicalType = Literal["BOOLEAN", "INT32", "INT64", "FLOAT", "DOUBLE", "BYTE_ARRAY"]
 CompressionName = Literal["uncompressed", "gzip"]
+DEFAULT_PARQUET_COMPRESSION: CompressionName = "gzip"
 
 _TYPE_TO_ID: dict[str, int] = {
     "BOOLEAN": 0,
@@ -798,7 +799,7 @@ def encode_parquet_table(
     rows: Sequence[Mapping[str, Any]],
     *,
     schema: Sequence[ParquetColumnSpec] | None = None,
-    compression: CompressionName = "uncompressed",
+    compression: CompressionName = DEFAULT_PARQUET_COMPRESSION,
     created_by: str = "local-bi-etl-core",
     allow_empty_schema: bool = True,
 ) -> bytes:

@@ -83,6 +83,7 @@ from local_bi_etl_core import (
     load_both_checkpoints_readonly,
     pointer_record_to_json_dict,
     resolve_daily_window,
+    resolve_edge_regions,
     run_rollback_drill,
     sanitize_sensitive_text,
     sanitize_signed_url,
@@ -96,6 +97,7 @@ from .domain_registry import (
     resolve_domain_pack,
     synthetic_source_dir,
 )
+from .observability import emit_etl_observability, resolve_runtime_env
 
 TZ_UTC8 = dt.timezone(dt.timedelta(hours=8))
 _LOGGER = logging.getLogger("pipeline.cli")
@@ -357,10 +359,19 @@ def _resolve_warmup_signing_key(
 
 def _parse_edge_regions(raw_regions: str | None) -> tuple[str, ...]:
     source = raw_regions if raw_regions is not None else (_resolve_env_nonempty("DCDN_WARMUP_REGIONS") or "default")
-    regions = tuple(dict.fromkeys(part.strip() for part in str(source).split(",") if part.strip()))
-    if not regions:
-        raise ValueError("edge_regions must contain at least one non-empty region")
-    return regions
+    return resolve_edge_regions(str(source))
+
+
+def _parse_bool_env(name: str, *, default: bool = False) -> bool:
+    raw = _resolve_env_nonempty(name)
+    if raw is None:
+        return default
+    normalized = raw.lower()
+    if normalized in ("1", "true", "yes", "on"):
+        return True
+    if normalized in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"Invalid boolean value for {name}: {raw!r} (expected true/false/1/0)")
 
 
 def _resolve_security_epoch(raw_epoch: int | None) -> int:
@@ -757,8 +768,13 @@ def _default_artifact_format() -> str:
 
 
 def _default_parquet_compression() -> str:
-    raw = (os.environ.get("LAKE_PARQUET_COMPRESSION") or "uncompressed").strip().lower()
-    return raw if raw in _VALID_PARQUET_COMPRESSIONS else "uncompressed"
+    raw = (os.environ.get("LAKE_PARQUET_COMPRESSION") or "gzip").strip().lower()
+    return raw if raw in _VALID_PARQUET_COMPRESSIONS else "gzip"
+
+
+def _default_omit_deprecated_legacy_artifacts() -> bool:
+    raw = (os.environ.get("LAKE_OMIT_DEPRECATED_LEGACY_ARTIFACTS") or "").strip().lower()
+    return raw in ("1", "true", "yes", "on")
 
 
 def _parse_artifact_formats(raw: str | None) -> tuple[str, ...]:
@@ -1150,7 +1166,7 @@ def build_parser() -> argparse.ArgumentParser:
         dest="parquet_compression",
         default=_default_parquet_compression(),
         choices=_VALID_PARQUET_COMPRESSIONS,
-        help="Parquet 页面压缩方式（uncompressed 或 gzip）",
+        help="Parquet 页面压缩方式（默认取 LAKE_PARQUET_COMPRESSION 或 gzip；支持 gzip 或 uncompressed）",
     )
     p_run.add_argument(
         "--no-promote",
@@ -1331,7 +1347,7 @@ def build_parser() -> argparse.ArgumentParser:
         dest="parquet_compression",
         default=_default_parquet_compression(),
         choices=_VALID_PARQUET_COMPRESSIONS,
-        help="Parquet 页面压缩方式（uncompressed 或 gzip）",
+        help="Parquet 页面压缩方式（默认取 LAKE_PARQUET_COMPRESSION 或 gzip；支持 gzip 或 uncompressed）",
     )
     p_daily.add_argument("--org-reconcile", action="store_true", help="跑批前执行组织目录全量对账钩子")
     p_daily.add_argument(
@@ -1987,6 +2003,7 @@ def _main_impl(
                     pointer_store=cp_store,
                     artifact_formats=artifact_formats,
                     parquet_compression=args.parquet_compression,
+                    omit_deprecated_legacy_artifacts=_default_omit_deprecated_legacy_artifacts(),
                     promote=not bool(args.no_promote),
                     batch_id=args.batch_id,
                     org_snapshot_path=effective_org_snapshot_path,
@@ -2348,6 +2365,8 @@ def _main_impl(
         return 0
 
     if args.command == "daily-run":
+        daily_started_at = time.monotonic()
+        runtime_env = resolve_runtime_env()
         all_extra_secrets = _collect_cli_secrets(args)
         try:
             clean_domain, eff_biz_date, window_spec = _resolve_biz_date_and_window(
@@ -2414,7 +2433,8 @@ def _main_impl(
                     lock_ttl_seconds=lock_ttl_seconds,
                 )
                 warmup_orchestrator: ThreeTierWarmupOrchestrator | None = None
-                if args.warmup:
+                warmup_enabled = bool(args.warmup) or _parse_bool_env("DCDN_WARMUP_ENABLED", default=False)
+                if warmup_enabled:
                     warmup_cfg, warmup_secrets = _build_warmup_config_for_cli(
                         base_url=args.warmup_base_url,
                         edge_regions=args.warmup_regions,
@@ -2518,6 +2538,7 @@ def _main_impl(
                     push_reports=not bool(args.no_push_reports),
                     artifact_formats=artifact_formats,
                     parquet_compression=args.parquet_compression,
+                    omit_deprecated_legacy_artifacts=_default_omit_deprecated_legacy_artifacts(),
                     org_reconcile_fn=org_reconcile_fn,
                     target_resolver=target_resolver,
                     batch_id=args.batch_id,
@@ -2525,20 +2546,42 @@ def _main_impl(
                     **incremental_kwargs,
                 )
             except SchedulerLockConflictError as exc:
+                sanitized_err = _sanitize_error_message(str(exc), extra_secrets=all_extra_secrets)
                 _print_json({
                     "ok": False,
                     "command": "daily-run",
+                    **({"env": runtime_env} if runtime_env else {}),
                     "stage": "scheduler-lock",
-                    "error": _sanitize_error_message(str(exc), extra_secrets=all_extra_secrets),
+                    "error": sanitized_err,
                 })
+                emit_etl_observability(
+                    command="daily-run",
+                    domain_id=clean_domain,
+                    ok=False,
+                    gates_passed=False,
+                    dry_run=bool(args.dry_run),
+                    duration_seconds=time.monotonic() - daily_started_at,
+                    error_message=sanitized_err,
+                )
                 return 1
             except (*_LAKE_PUBLISH_ERRORS, *_SOURCE_EXTRACT_ERRORS, ReportDeliveryError) as exc:
+                sanitized_err = _sanitize_error_message(str(exc), extra_secrets=all_extra_secrets)
                 _print_json({
                     "ok": False,
                     "command": "daily-run",
+                    **({"env": runtime_env} if runtime_env else {}),
                     "stage": "daily-run",
-                    "error": _sanitize_error_message(str(exc), extra_secrets=all_extra_secrets),
+                    "error": sanitized_err,
                 })
+                emit_etl_observability(
+                    command="daily-run",
+                    domain_id=clean_domain,
+                    ok=False,
+                    gates_passed=False,
+                    dry_run=bool(args.dry_run),
+                    duration_seconds=time.monotonic() - daily_started_at,
+                    error_message=sanitized_err,
+                )
                 return 1
 
             run_report = result.pipeline_report
@@ -2568,6 +2611,7 @@ def _main_impl(
             out_payload: dict[str, Any] = {
                 "ok": bool(result.ok),
                 "command": "daily-run",
+                **({"env": runtime_env} if runtime_env else {}),
                 "domain_id": result.domain_id,
                 "biz_date": result.biz_date,
                 "window_id": result.window_id,
@@ -2603,6 +2647,15 @@ def _main_impl(
                     extra_secrets=all_extra_secrets,
                 )
             _print_json(out_payload)
+            emit_etl_observability(
+                command="daily-run",
+                domain_id=result.domain_id,
+                ok=bool(result.ok),
+                gates_passed=gates_passed,
+                dry_run=bool(result.dry_run),
+                duration_seconds=time.monotonic() - daily_started_at,
+                error_message=out_payload.get("error"),
+            )
             return 0 if result.ok else 1
 
     if args.command == "warmup-slices":

@@ -1,0 +1,86 @@
+# Factory IO baseline configuration (version 2) for enterprise-app-base.
+# - Long-term architectural & engineering standing orders live in `.factory/standing-orders.md`.
+# - Machine-local overrides (tmux/tern runtime selection, personal channel bindings,
+#   repository/task scope) live in gitignored `.factory/local.yaml` (see `.factory/local.yaml.example`).
+version: 2
+name: enterprise-app-base
+short_name: EAB
+bind:
+  runtime: tern
+  channel: amg
+members:
+  - id: maintainer
+    kind: human
+  - id: agy
+    kind: agent
+  - id: omp
+    kind: agent
+handoff_policy:
+  default: coordinator
+secrets:
+  provider: dotenv
+  file: .env
+  example: .env.example
+deployment:
+  mode: local
+model_policy:
+  default_tier: normal
+  tiers:
+    extreme:
+      harness: agy
+      mode: swarm
+      model: gemini-4-neon-xhigh
+      worker_model: gemini-4-neon-high
+      effort: xhigh
+    hard:
+      harness: agy
+      mode: swarm
+      model: gemini-4-neon-high
+      worker_model: gemini-4-neon-high
+      effort: high
+    normal:
+      harness: agy
+      mode: plain
+      model: gemini-4-neon-high
+      effort: high
+    simple:
+      harness: omp
+      mode: plain
+      model: deepseek-4.1-flash-1214
+      effort: low
+integrations:
+  tern:
+    targets:
+      - id: local
+        host: local
+    options:
+      development:
+        interactive: true
+  amg:
+    url: http://127.0.0.1:17891
+    channel_mode: bot_channel
+    # Configure personal/team IM resource_id in gitignored `.factory/local.yaml`
+persist:
+  bot_mode: external-bot
+  defaults:
+    harness: agy
+    session_mode: plain
+    effort: high
+    target: local
+  agents:
+    luna:
+      amg_agent: enterprise-app-base.luna
+      harness: agy
+      session_mode: swarm
+      model: gemini-4-neon-high
+      effort: high
+      target: local
+      # Configure personal/team channel subscriptions in gitignored `.factory/local.yaml`
+    hornet:
+      amg_agent: enterprise-app-base.hornet
+      harness: agy
+      spawn_mode: in-swarm
+      session_mode: plain
+      model: gemini-4-neon-high
+      effort: high
+      target: local

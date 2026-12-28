@@ -3,6 +3,12 @@ kind: Kustomization
 
 namespace: bi-preview
 
+labels:
+  - pairs:
+      app-base.example.internal/env: preview
+    includeSelectors: false
+    includeTemplates: true
+
 resources:
   - ../preview
 

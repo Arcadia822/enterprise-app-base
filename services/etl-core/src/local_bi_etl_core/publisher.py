@@ -27,7 +27,7 @@ from .object_storage import (
     ObjectStorageError,
     normalize_storage_key,
 )
-from .parquet import ParquetColumnSpec, verify_parquet_bytes
+from .parquet import DEFAULT_PARQUET_COMPRESSION, ParquetColumnSpec, verify_parquet_bytes
 from .partitioned_lake import DEFAULT_MONTH_FIELDS
 
 
@@ -480,7 +480,7 @@ class LakePublisher:
         is_synthetic: bool,
         source_mode: str,
         formats: Sequence[str] = ("parquet", "json"),
-        compression: Literal["uncompressed", "gzip"] = "uncompressed",
+        compression: Literal["uncompressed", "gzip"] = DEFAULT_PARQUET_COMPRESSION,
         dry_run: bool = False,
         promote: bool = True,
         switched_by: str = "SYSTEM",
@@ -488,6 +488,8 @@ class LakePublisher:
         allow_overwrite: bool = False,
         dataset_taxonomy: Mapping[str, Any] | None = None,
         artifact_schemas: Mapping[str, Sequence[ParquetColumnSpec]] | None = None,
+        artifact_metadata: Mapping[str, Mapping[str, Any]] | None = None,
+        omit_deprecated_legacy_artifacts: bool = False,
         include_monthly_partitions: bool = False,
         partition_month_fields: Sequence[str] = DEFAULT_MONTH_FIELDS,
         dirty_months: Collection[str] | None = None,
@@ -516,6 +518,8 @@ class LakePublisher:
             compression=compression,
             dataset_taxonomy=dataset_taxonomy,
             artifact_schemas=artifact_schemas,
+            artifact_metadata=artifact_metadata,
+            omit_deprecated_legacy_artifacts=omit_deprecated_legacy_artifacts,
             include_monthly_partitions=include_monthly_partitions,
             partition_month_fields=partition_month_fields,
             dirty_months=dirty_months,

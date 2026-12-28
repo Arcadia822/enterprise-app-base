@@ -19,6 +19,7 @@ from .control_plane import (
 )
 from .object_storage import ObjectStorageAdapter, normalize_storage_key
 from .parquet import (
+    DEFAULT_PARQUET_COMPRESSION,
     ParquetColumnSpec,
     ParquetError,
     encode_parquet_table,
@@ -105,6 +106,28 @@ _strip_artifact_extension = strip_artifact_extension
 _resolve_artifact_schema = resolve_artifact_schema
 
 
+_ALLOWED_ARTIFACT_META_KEYS = (
+    "sliceRole",
+    "deprecatedLegacy",
+    "canonicalSliceName",
+    "tableKind",
+    "dateRangePolicy",
+)
+
+
+def _resolve_artifact_metadata(
+    rel_name: str,
+    stem: str,
+    artifact_metadata: Mapping[str, Mapping[str, Any]] | None,
+) -> dict[str, Any]:
+    if not artifact_metadata:
+        return {}
+    raw = artifact_metadata.get(rel_name) or artifact_metadata.get(stem)
+    if not isinstance(raw, Mapping):
+        return {}
+    return {k: raw[k] for k in _ALLOWED_ARTIFACT_META_KEYS if k in raw and raw[k] is not None}
+
+
 def build_version_artifact_payloads(
     domain_id: str,
     data_version: str,
@@ -113,9 +136,11 @@ def build_version_artifact_payloads(
     is_synthetic: bool | None = None,
     source_mode: str | None = None,
     formats: Sequence[str] = ("parquet", "json"),
-    compression: Literal["uncompressed", "gzip"] = "uncompressed",
+    compression: Literal["uncompressed", "gzip"] = DEFAULT_PARQUET_COMPRESSION,
     dataset_taxonomy: Mapping[str, Any] | None = None,
     artifact_schemas: Mapping[str, Sequence[ParquetColumnSpec]] | None = None,
+    artifact_metadata: Mapping[str, Mapping[str, Any]] | None = None,
+    omit_deprecated_legacy_artifacts: bool = False,
     include_monthly_partitions: bool = False,
     partition_month_fields: Sequence[str] = DEFAULT_MONTH_FIELDS,
     dirty_months: Collection[str] | None = None,
@@ -136,9 +161,21 @@ def build_version_artifact_payloads(
 
     manifest_entries: list[dict[str, Any]] = []
     encoded_objects: list[tuple[str, bytes, str, str, int]] = []
+    active_artifacts_for_partitions: dict[str, list[dict[str, Any]]] = {}
+    omitted_legacy_aliases: dict[str, dict[str, Any]] = {}
 
     for rel_name, rows in artifacts.items():
         stem = _strip_artifact_extension(rel_name)
+        art_meta = _resolve_artifact_metadata(rel_name, stem, artifact_metadata)
+        if omit_deprecated_legacy_artifacts and art_meta.get("deprecatedLegacy") is True:
+            omitted_legacy_aliases[stem] = {
+                "sliceRole": art_meta.get("sliceRole", "legacy_detail_alias"),
+                "deprecatedLegacy": True,
+                "canonicalSliceName": art_meta.get("canonicalSliceName"),
+                "rowCount": len(rows),
+            }
+            continue
+        active_artifacts_for_partitions[rel_name] = rows
         row_count = len(rows)
         explicit_schema = _resolve_artifact_schema(rel_name, stem, artifact_schemas)
 
@@ -175,6 +212,10 @@ def build_version_artifact_payloads(
             "sha256": p_digest,
             "format": primary_fmt,
         }
+        if primary_fmt == "parquet":
+            entry["compression"] = compression
+        for meta_key, meta_val in art_meta.items():
+            entry[meta_key] = meta_val
         if len(norm_formats) > 1:
             alternates: dict[str, dict[str, Any]] = {}
             for alt_fmt in norm_formats[1:]:
@@ -184,6 +225,8 @@ def build_version_artifact_payloads(
                     "byteSize": len(a_bytes),
                     "sha256": a_digest,
                 }
+                if alt_fmt == "parquet":
+                    alternates[alt_fmt]["compression"] = compression
             entry["alternates"] = alternates
         manifest_entries.append(entry)
 
@@ -192,8 +235,11 @@ def build_version_artifact_payloads(
         "domainId": domain_id,
         "dataVersion": data_version,
         "generatedAt": generated_at,
+        "parquetCompression": compression,
         "artifacts": manifest_entries,
     }
+    if omitted_legacy_aliases:
+        manifest["legacySliceAliases"] = omitted_legacy_aliases
     if is_synthetic is not None:
         manifest["isSynthetic"] = bool(is_synthetic)
     if source_mode is not None:
@@ -210,6 +256,9 @@ def build_version_artifact_payloads(
                 "byteSize": entry["byteSize"],
                 "sha256": entry["sha256"],
             }
+            for meta_key in _ALLOWED_ARTIFACT_META_KEYS:
+                if meta_key in entry:
+                    slice_item[meta_key] = entry[meta_key]
             if "alternates" in entry:
                 slice_item["alternates"] = {
                     k: dict(v) for k, v in entry["alternates"].items()
@@ -246,7 +295,7 @@ def build_version_artifact_payloads(
 
     if include_monthly_partitions:
         partition_result = build_monthly_partition_payloads(
-            artifacts,
+            active_artifacts_for_partitions,
             artifact_schemas=artifact_schemas,
             compression=compression,
             month_fields=partition_month_fields,
@@ -428,10 +477,12 @@ class LakeWriter:
         is_synthetic: bool | None = None,
         source_mode: str | None = None,
         formats: Sequence[str] = ("parquet", "json"),
-        compression: Literal["uncompressed", "gzip"] = "uncompressed",
+        compression: Literal["uncompressed", "gzip"] = DEFAULT_PARQUET_COMPRESSION,
         allow_overwrite: bool = False,
         dataset_taxonomy: Mapping[str, Any] | None = None,
         artifact_schemas: Mapping[str, Sequence[ParquetColumnSpec]] | None = None,
+        artifact_metadata: Mapping[str, Mapping[str, Any]] | None = None,
+        omit_deprecated_legacy_artifacts: bool = False,
         include_monthly_partitions: bool = False,
         partition_month_fields: Sequence[str] = DEFAULT_MONTH_FIELDS,
         dirty_months: Collection[str] | None = None,
@@ -456,6 +507,8 @@ class LakeWriter:
             compression=compression,
             dataset_taxonomy=dataset_taxonomy,
             artifact_schemas=artifact_schemas,
+            artifact_metadata=artifact_metadata,
+            omit_deprecated_legacy_artifacts=omit_deprecated_legacy_artifacts,
             include_monthly_partitions=include_monthly_partitions,
             partition_month_fields=partition_month_fields,
             dirty_months=dirty_months,

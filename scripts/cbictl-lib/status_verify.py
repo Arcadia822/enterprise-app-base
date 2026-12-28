@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -39,13 +40,16 @@ def _http_probe(
     headers: dict[str, str] | None = None,
     resolve_ip: str | None = None,
     ca_file: str = "",
+    bypass_proxy: bool = False,
 ) -> dict[str, Any]:
     req_headers = {"Accept": "application/json, text/html;q=0.9, */*;q=0.8"}
     if headers:
         req_headers.update(headers)
     req = urllib.request.Request(url, method=method, headers=req_headers)
     try:
-        with open_http_request(req, timeout=timeout, resolve_ip=resolve_ip, ca_file=ca_file) as resp:
+        with open_http_request(
+            req, timeout=timeout, resolve_ip=resolve_ip, ca_file=ca_file, bypass_proxy=bypass_proxy
+        ) as resp:
             raw = resp.read(65536).decode("utf-8", errors="replace") if method != "HEAD" else ""
             body_json: dict[str, Any] | None = None
             if raw.strip().startswith("{"):
@@ -190,11 +194,74 @@ def _probe_glitchtip(profile: dict[str, Any], *, ca_file: str = "") -> dict[str,
     }
 
 
+def _probe_statuspage_nodeport(
+    statuspage_url: str,
+    *,
+    profile: dict[str, Any],
+    resolve_ip: str | None,
+    known_secrets: list[str],
+) -> dict[str, Any] | None:
+    parsed = urllib.parse.urlsplit(statuspage_url)
+    if parsed.scheme.lower() != "http" or not parsed.hostname:
+        return None
+    try:
+        svc = run_kubectl_json(
+            profile,
+            ["get", "service", "traefik"],
+            namespace="kube-system",
+            allow_not_found=True,
+            known_secrets=known_secrets,
+        )
+    except OperationalError:
+        return None
+    if not isinstance(svc, dict):
+        return None
+    node_port = None
+    for port in ((svc.get("spec") or {}).get("ports") or []):
+        if isinstance(port, dict) and int(port.get("port") or 0) == 80 and port.get("nodePort"):
+            node_port = int(port["nodePort"])
+            break
+    if not node_port:
+        return None
+    hosts: list[str] = []
+    if resolve_ip:
+        hosts.append(resolve_ip)
+    lb = (svc.get("status") or {}).get("loadBalancer") or {}
+    for ing in lb.get("ingress") or []:
+        if not isinstance(ing, dict):
+            continue
+        host = str(ing.get("ip") or ing.get("hostname") or "").strip()
+        if host and host not in hosts:
+            hosts.append(host)
+    host_header = parsed.hostname + (f":{parsed.port}" if parsed.port and parsed.port != 80 else "")
+    for host in hosts:
+        base = f"http://{host}:{node_port}"
+        probe = _http_probe(
+            f"{base}/healthz",
+            headers={"Host": host_header},
+            bypass_proxy=True,
+        )
+        if not probe["ok"] and probe["http_status"] == 404:
+            probe = _http_probe(f"{base}/", headers={"Host": host_header}, bypass_proxy=True)
+        if probe["ok"]:
+            return {
+                "configured": True,
+                "reachable": True,
+                "http_status": probe["http_status"],
+                "url": statuspage_url.rstrip("/"),
+                "via": base,
+                "error": None,
+            }
+    return None
+
+
 def _probe_statuspage(
     statuspage_url: str | None,
     *,
     resolve_ip: str | None = None,
     ca_file: str = "",
+    profile: dict[str, Any] | None = None,
+    known_secrets: list[str] | None = None,
 ) -> dict[str, Any]:
     if not statuspage_url:
         return {"configured": False, "reachable": False, "http_status": None, "url": None}
@@ -202,6 +269,23 @@ def _probe_statuspage(
     res = _http_probe(f"{base}/healthz", resolve_ip=resolve_ip, ca_file=ca_file)
     if not res["ok"] and res["http_status"] == 404:
         res = _http_probe(f"{base}/", resolve_ip=resolve_ip, ca_file=ca_file)
+    if res["ok"]:
+        return {
+            "configured": True,
+            "reachable": True,
+            "http_status": res["http_status"],
+            "url": base,
+            "error": None,
+        }
+    if profile is not None:
+        fallback = _probe_statuspage_nodeport(
+            statuspage_url,
+            profile=profile,
+            resolve_ip=resolve_ip,
+            known_secrets=known_secrets or [],
+        )
+        if fallback is not None:
+            return fallback
     return {
         "configured": True,
         "reachable": res["ok"],
@@ -375,11 +459,15 @@ def run_status(
         profile.get("statuspage_url"),
         resolve_ip=effective_resolve_ip,
         ca_file=valid_ca_file,
+        profile=profile,
+        known_secrets=known_secrets,
     )
     cnpg_info = _inspect_cnpg_clusters(profile, namespace, known_secrets)
     cluster_ha = _inspect_cluster_ha(profile, known_secrets)
 
     # In Blue/Green mode, evaluate primary health on active-slot workloads (standby slot may be scaled down).
+    # In Rolling mode, evaluate unslotted workloads while treating desired=0/ready=0 slotted deployments as
+    # standby (any non-zero slotted workload leaks into unslotted Service selectors and marks unhealthy).
     standby_workloads: list[dict[str, Any]] = []
     if active_slot.startswith("split:"):
         all_workloads_ready = False
@@ -387,10 +475,29 @@ def run_status(
         slotted = [w for w in workloads if w.get("slot") in ("blue", "green")]
         if slotted:
             active_wl = [w for w in slotted if w.get("slot") == active_slot]
-            standby_workloads = [w for w in slotted if w.get("slot") != active_slot]
+            standby_workloads = [w for w in workloads if w not in active_wl]
             all_workloads_ready = bool(active_wl) and all(
                 (w.get("desired") or 0) > 0 and (w.get("ready") or 0) >= (w.get("desired") or 0)
                 for w in active_wl
+            )
+        else:
+            all_workloads_ready = bool(workloads) and all(
+                (w.get("desired") or 0) > 0 and (w.get("ready") or 0) >= (w.get("desired") or 0)
+                for w in workloads
+            )
+    elif active_slot == "rolling":
+        unslotted = [w for w in workloads if w.get("slot") not in ("blue", "green")]
+        slotted = [w for w in workloads if w.get("slot") in ("blue", "green")]
+        if unslotted:
+            standby_workloads = [
+                w for w in slotted if (w.get("desired") or 0) == 0 and (w.get("ready") or 0) == 0
+            ]
+            leaked_slotted = [
+                w for w in slotted if (w.get("desired") or 0) > 0 or (w.get("ready") or 0) > 0
+            ]
+            all_workloads_ready = (not leaked_slotted) and all(
+                (w.get("desired") or 0) > 0 and (w.get("ready") or 0) >= (w.get("desired") or 0)
+                for w in unslotted
             )
         else:
             all_workloads_ready = bool(workloads) and all(
@@ -608,6 +715,8 @@ def run_verify(
             statuspage_base,
             resolve_ip=effective_resolve_ip,
             ca_file=valid_ca_file,
+            profile=profile,
+            known_secrets=known_secrets,
         )
         checks.append(
             {
@@ -620,11 +729,15 @@ def run_verify(
     else:
         checks.append({"name": "statuspage_availability", "ok": False, "error": "CBI_STATUSPAGE_URL 未配置"})
 
-    # 4. Fetch namespace pods first so CNPG CRD inspection knows whether CNPG pods are active
+    # 4. Fetch namespace pods first (excluding Terminating pods) so CNPG CRD inspection knows whether CNPG pods are active
     pods_raw = run_kubectl_json(
         profile, ["get", "pods"], namespace=namespace, allow_not_found=True, known_secrets=known_secrets
     ) or {}
-    all_pods = [p for p in (pods_raw.get("items") or []) if isinstance(p, dict)]
+    all_pods = [
+        p
+        for p in (pods_raw.get("items") or [])
+        if isinstance(p, dict) and not (p.get("metadata") or {}).get("deletionTimestamp")
+    ]
     db_pods = [p for p in all_pods if is_database_pod(p)]
     app_pods = [p for p in all_pods if not is_database_pod(p)]
     has_cnpg_pods = _has_cnpg_pods(all_pods)
@@ -674,6 +787,7 @@ def run_verify(
     )
 
     # In Blue/Green mode, verify ONLY active-slot app pods (standby slot keeps previous digest for instant rollback).
+    # In Rolling mode, verify unslotted app pods and flag any undrained non-terminating slotted pods (which leak into unslotted Services).
     if active_slot in ("blue", "green"):
         slotted_pods = [
             p for p in app_pods if ((p.get("metadata") or {}).get("labels") or {}).get("app.kubernetes.io/slot") in ("blue", "green")
@@ -685,6 +799,22 @@ def run_verify(
             ]
         else:
             pod_items = app_pods
+    elif active_slot == "rolling":
+        unslotted_pods = [
+            p for p in app_pods if ((p.get("metadata") or {}).get("labels") or {}).get("app.kubernetes.io/slot") not in ("blue", "green")
+        ]
+        leaked_slotted_pods = [
+            p for p in app_pods if ((p.get("metadata") or {}).get("labels") or {}).get("app.kubernetes.io/slot") in ("blue", "green")
+        ]
+        if leaked_slotted_pods:
+            checks.append(
+                {
+                    "name": "rolling_slot_isolation",
+                    "ok": False,
+                    "error": f"rolling 模式下仍存在 {len(leaked_slotted_pods)} 个未清空的槽位 Pod, 会污染无槽位 Service 流量",
+                }
+            )
+        pod_items = unslotted_pods or app_pods
     else:
         pod_items = app_pods
 
@@ -707,7 +837,10 @@ def run_verify(
                 image_id = str(st.get("imageID") or "")
                 m = DIGEST_IN_IMAGE_RE.search(image_id) or DIGEST_IN_IMAGE_RE.search(image)
                 pod_digest = m.group(1) if m else None
-                pod_reg, repo_path, tag = _parse_image_ref(image)
+                image_ref = image
+                if "/" not in image or image.startswith("sha256:"):
+                    image_ref = image_id.removeprefix("docker-pullable://")
+                pod_reg, repo_path, tag = _parse_image_ref(image_ref)
                 registry_host = registry.replace("https://", "").replace("http://", "")
                 from_private_registry = pod_reg == registry_host
 
@@ -738,7 +871,7 @@ def run_verify(
                     "ok": parity_ok,
                 }
                 if not from_private_registry:
-                    entry["error"] = f"镜像未使用私有仓库 {registry_host}: {image}"
+                    entry["error"] = f"镜像未使用私有仓库 {registry_host}: {image_ref or image}"
                 elif pod_digest is None:
                     entry["error"] = "Pod imageID 缺少 sha256 摘要"
                 elif expected_digest is None:

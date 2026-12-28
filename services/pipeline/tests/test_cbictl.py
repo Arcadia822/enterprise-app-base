@@ -9,6 +9,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import ssl
 import stat
 import subprocess
@@ -23,6 +24,7 @@ from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 CBICTL = REPO_ROOT / "scripts" / "cbictl"
+GITLAB_CI = REPO_ROOT / ".gitlab-ci.yml"
 K8S_ROOT = REPO_ROOT / "deploy" / "k8s"
 DOCKER_ROOT = REPO_ROOT / "deploy" / "docker"
 
@@ -90,9 +92,13 @@ def _make_stub_kubectl(
     fail_rollout_status_target: str | None = None,
     max_unavailable: int = 0,
     pod_image_api: str | None = None,
+    pod_image_id_api: str | None = None,
     pod_digest_api: str = SAMPLE_DIGEST_API,
     pod_image_web: str | None = None,
+    pod_image_id_web: str | None = None,
     pod_digest_web: str = SAMPLE_DIGEST_WEB,
+    traefik_nodeport: int | None = None,
+    extra_pods: list[dict[str, Any]] | None = None,
     include_standby_pod: bool = False,
     include_postgres_pod: bool = False,
     include_cnpg_pods: bool = False,
@@ -115,9 +121,13 @@ def _make_stub_kubectl(
                 "fail_rollout_status_target": fail_rollout_status_target,
                 "max_unavailable": max_unavailable,
                 "pod_image_api": pod_image_api or "registry.example.internal/app-base/api:preview-abc",
+                "pod_image_id_api": pod_image_id_api,
                 "pod_digest_api": pod_digest_api,
                 "pod_image_web": pod_image_web or "registry.example.internal/app-base/web:preview-abc",
+                "pod_image_id_web": pod_image_id_web,
                 "pod_digest_web": pod_digest_web,
+                "traefik_nodeport": traefik_nodeport,
+                "extra_pods": extra_pods or [],
                 "include_standby_pod": include_standby_pod,
                 "include_postgres_pod": include_postgres_pod,
                 "include_cnpg_pods": include_cnpg_pods,
@@ -177,6 +187,17 @@ sub = clean[1] if len(clean) > 1 else ""
 target = clean[2] if len(clean) > 2 else ""
 
 if cmd == "get":
+    if sub == "service" and target == "traefik" and ns == "kube-system":
+        node_port = state.get("traefik_nodeport")
+        if node_port is None:
+            print('Error from server (NotFound): services "traefik" not found', file=sys.stderr)
+            sys.exit(1)
+        print(json.dumps({{
+            "metadata": {{"name": "traefik", "namespace": "kube-system"}},
+            "spec": {{"ports": [{{"name": "web", "port": 80, "nodePort": node_port}}]}},
+            "status": {{"loadBalancer": {{"ingress": [{{"ip": "127.0.0.1"}}]}}}},
+        }}))
+        sys.exit(0)
     if sub == "service" and target in ("app-base-api", "app-base-web"):
         sel = {{"app.kubernetes.io/name": target}}
         slot = state["api_slot"] if target == "app-base-api" else state["web_slot"]
@@ -297,16 +318,20 @@ if cmd == "get":
         if api_slot in ("blue", "green"):
             api_labels["app.kubernetes.io/slot"] = api_slot
             web_labels["app.kubernetes.io/slot"] = api_slot
+        api_image_id = state.get("pod_image_id_api") or ("docker-pullable://" + state["pod_image_api"] + "@" + state["pod_digest_api"])
+        web_image_id = state.get("pod_image_id_web") or ("docker-pullable://" + state["pod_image_web"] + "@" + state["pod_digest_web"])
         pod_list = [
             {{
                 "metadata": {{"name": "app-base-api-0", "labels": api_labels}},
-                "status": {{"containerStatuses": [{{"name": "api", "ready": True, "image": state["pod_image_api"], "imageID": "docker-pullable://" + state["pod_image_api"] + "@" + state["pod_digest_api"]}}]}}
+                "status": {{"containerStatuses": [{{"name": "api", "ready": True, "image": state["pod_image_api"], "imageID": api_image_id}}]}}
             }},
             {{
                 "metadata": {{"name": "app-base-web-0", "labels": web_labels}},
-                "status": {{"containerStatuses": [{{"name": "web", "ready": True, "image": state["pod_image_web"], "imageID": "docker-pullable://" + state["pod_image_web"] + "@" + state["pod_digest_web"]}}]}}
+                "status": {{"containerStatuses": [{{"name": "web", "ready": True, "image": state["pod_image_web"], "imageID": web_image_id}}]}}
             }},
         ]
+        if state.get("extra_pods"):
+            pod_list.extend(state["extra_pods"])
         if state.get("include_standby_pod") and api_slot in ("blue", "green"):
             other = "green" if api_slot == "blue" else "blue"
             pod_list.append({{
@@ -819,6 +844,7 @@ class TestCbictlAndOpsDeliverables(unittest.TestCase):
         namespace: str = "bi-preview",
         replicas: int = 2,
         base_url: str = "http://127.0.0.1:18080",
+        statuspage_url: str | None = None,
         registry: str = "registry.example.internal",
         extra_lines: list[str] | None = None,
     ) -> Path:
@@ -833,7 +859,7 @@ class TestCbictlAndOpsDeliverables(unittest.TestCase):
             f"CBI_REPLICAS={replicas} # inline comment",
             f"CBI_APP_BASE_URL={base_url}",
             f"CBI_API_BASE_URL={base_url}",
-            f"CBI_STATUSPAGE_URL={base_url}",
+            f"CBI_STATUSPAGE_URL={statuspage_url or base_url}",
             f"CBI_VICTORIAMETRICS_URL={base_url}",
             f"GLITCHTIP_DSN=http://supersecretpublickey123@{base_url.removeprefix('http://')}/42",
             "AUTH_SESSION_SECRET=very-sensitive-session-secret-999999",
@@ -3016,6 +3042,148 @@ class TestCbictlAndOpsDeliverables(unittest.TestCase):
                     https_thread.join(timeout=5)
                     http_thread.join(timeout=5)
                     other_thread.join(timeout=5)
+
+    def test_17_cbictl_verify_containerd_image_id_statuspage_nodeport_and_completed_pods(self) -> None:
+        with _MockOpsHttpServer() as srv, tempfile.TemporaryDirectory() as raw_td:
+            td = Path(raw_td)
+            home = td / "cbictl-home"
+            reg_host = "registry.example.internal"
+            stub_kubectl, _ = _make_stub_kubectl(
+                td,
+                pod_image_api="sha256:" + "a" * 64,
+                pod_image_id_api=f"{reg_host}/app-base/api@{SAMPLE_DIGEST_API}",
+                pod_digest_api=SAMPLE_DIGEST_API,
+                pod_image_web="sha256:" + "b" * 64,
+                pod_image_id_web=f"{reg_host}/app-base/web@{SAMPLE_DIGEST_WEB}",
+                pod_digest_web=SAMPLE_DIGEST_WEB,
+                traefik_nodeport=srv.port,
+            )
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe_sock:
+                probe_sock.bind(("127.0.0.1", 0))
+                closed_port = probe_sock.getsockname()[1]
+            env_file = self._write_env_file(
+                td,
+                base_url=srv.base_url,
+                registry=reg_host,
+                statuspage_url=f"http://127.0.0.1:{closed_port}",
+            )
+            self.assertEqual(
+                self._run_cli(["env", "create", "--env", "preview", "--file", str(env_file)], home=home).returncode,
+                0,
+            )
+            bm = td / "build.json"
+            bm.write_text(
+                json.dumps(
+                    {
+                        "components": [
+                            {"component": "api", "digest": SAMPLE_DIGEST_API},
+                            {"component": "web", "digest": SAMPLE_DIGEST_WEB},
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            ver = self._run_cli(
+                ["--env", "preview", "verify", "--build-manifest", str(bm), "--json"],
+                home=home,
+                extra_env={"CBICTL_KUBECTL_BIN": str(stub_kubectl)},
+            )
+            self.assertEqual(ver.returncode, 0, ver.stdout + ver.stderr)
+            ver_obj = json.loads(ver.stdout)
+            self.assertTrue(ver_obj["ok"], ver_obj)
+            self.assertTrue(all(c["ok"] for c in ver_obj["checks"]), ver_obj["checks"])
+
+            st = self._run_cli(
+                ["--env", "preview", "status", "--json"],
+                home=home,
+                extra_env={"CBICTL_KUBECTL_BIN": str(stub_kubectl)},
+            )
+            self.assertEqual(st.returncode, 0, st.stderr)
+            st_obj = json.loads(st.stdout)
+            sp = st_obj["observability"]["statuspage"]
+            self.assertTrue(sp["reachable"])
+            self.assertEqual(sp["via"], f"http://127.0.0.1:{srv.port}")
+            self.assertIn(f"127.0.0.1:{closed_port}", srv.seen_hosts)
+
+            td_done = td / "completed-pod"
+            td_done.mkdir()
+            completed_kubectl, _ = _make_stub_kubectl(
+                td_done,
+                extra_pods=[
+                    {
+                        "metadata": {
+                            "name": "old-etl-job",
+                            "labels": {"app.kubernetes.io/component": "pipeline"},
+                        },
+                        "status": {
+                            "phase": "Succeeded",
+                            "containerStatuses": [
+                                {
+                                    "name": "pipeline",
+                                    "image": f"{reg_host}/app-base/pipeline@sha256:" + "e" * 64,
+                                    "imageID": f"{reg_host}/app-base/pipeline@sha256:" + "e" * 64,
+                                }
+                            ],
+                        },
+                    }
+                ],
+            )
+            sys.path.insert(0, str(REPO_ROOT / "scripts" / "cbictl-lib"))
+            from k8s import _collect_live_image_digests
+
+            os.environ["CBICTL_KUBECTL_BIN"] = str(completed_kubectl)
+            try:
+                live = _collect_live_image_digests(
+                    {"kubeconfig": str(td_done / "kubeconfig.yaml"), "context": "k3s-app-base", "namespace": "bi-preview"},
+                    "bi-preview",
+                )
+            finally:
+                os.environ.pop("CBICTL_KUBECTL_BIN", None)
+            self.assertEqual({item["component"] for item in live}, {"api", "web"})
+
+    def test_18_gitlab_ci_cross_platform_and_no_local_paths(self) -> None:
+        self.assertTrue(GITLAB_CI.is_file(), ".gitlab-ci.yml template must exist")
+        raw = GITLAB_CI.read_text(encoding="utf-8")
+        docs = _load_yaml_docs(raw)
+        self.assertEqual(len(docs), 1)
+        ci = docs[0]
+        self.assertIn("lint-and-test", ci)
+        lint_env = ci["lint-and-test"]["variables"]
+        self.assertEqual(lint_env["KUBECONFIG"], "/dev/null")
+        self.assertEqual(lint_env["CONTROL_PLANE_DRIVER"], "memory")
+        self.assertEqual(lint_env["COOKIE_SECURE"], "false")
+        self.assertEqual(lint_env["CERBOS_MODE"], "v3")
+        self.assertEqual(lint_env["REPORT_SCHEDULER_ENABLED"], "false")
+        self.assertEqual(lint_env["NO_PROXY"], "127.0.0.1,localhost")
+        self.assertNotIn("/Users/", raw, ".gitlab-ci.yml must not hardcode macOS /Users/ paths")
+        self.assertNotIn("/home/", raw, ".gitlab-ci.yml must not hardcode Linux /home/ paths")
+        self.assertIn("${CBI_PG_BACKUP_DIR:-${HOME}/.app-base/db-backups}", raw)
+        self.assertIn("./scripts/cbictl", raw)
+        self.assertIn("--build-manifest", raw)
+
+    def test_19_preview_dcdn_sea_mea_hmt_safe_defaults_and_prod_isolation(self) -> None:
+        if not shutil.which("kubectl"):
+            self.skipTest("kubectl not installed")
+        preview_cm_rendered = subprocess.check_output(
+            ["kubectl", "kustomize", str(K8S_ROOT / "overlays" / "preview")],
+            text=True,
+            env={**os.environ, "KUBECONFIG": "/dev/null"},
+            timeout=30,
+        )
+        preview_docs = _load_yaml_docs(preview_cm_rendered)
+        preview_cm = next(
+            d for d in preview_docs
+            if d.get("kind") == "ConfigMap" and d.get("metadata", {}).get("name") == "app-base-config"
+        )
+        preview_data = preview_cm["data"]
+        self.assertEqual(preview_data["DCDN_EDGE_CACHE_ENABLED"], "false")
+        self.assertEqual(preview_data["DCDN_SLICE_PATH_STYLE"], "version_prefix")
+        self.assertEqual(preview_data["DCDN_ENFORCE_ACTIVE_VERSION"], "true")
+        self.assertEqual(preview_data["DCDN_TARGET_REGIONS"], "SEA,MEA,HMT")
+
+        prod_cm_text = (K8S_ROOT / "overlays" / "prod" / "configmap-patch.yaml").read_text(encoding="utf-8")
+        self.assertNotIn("DCDN_EDGE_CACHE_ENABLED", prod_cm_text)
+        self.assertNotIn("DCDN_TARGET_REGIONS", prod_cm_text)
 
 
 if __name__ == "__main__":

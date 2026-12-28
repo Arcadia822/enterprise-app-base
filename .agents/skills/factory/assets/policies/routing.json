@@ -1,0 +1,155 @@
+{
+  "version": 1,
+  "defaults": {
+    "runtime_provider": "tern",
+    "harness": "omp",
+    "model": "magpie/group/role-standard:high",
+    "family": "gpt"
+  },
+  "default_tier": "normal",
+  "tiers": {
+    "extreme": {
+      "harness": "agy",
+      "mode": "swarm",
+      "model": "gemini-4-neon-high",
+      "worker_model": "gemini-4-hydrogen-high",
+      "effort": "xhigh"
+    },
+    "hard": {
+      "harness": "agy",
+      "mode": "swarm",
+      "model": "gemini-4-neon-high",
+      "worker_model": "gemini-4-hydrogen-high",
+      "effort": "high"
+    },
+    "normal": {
+      "harness": "agy",
+      "mode": "plain",
+      "model": "gemini-4-hydrogen-high",
+      "effort": "medium"
+    },
+    "simple": {
+      "harness": "agy",
+      "mode": "plain",
+      "model": "gemini-4-hydrogen-medium",
+      "effort": "low"
+    }
+  },
+  "harnesses": {
+    "omp": {
+      "runtime_provider": "tern",
+      "command": "omp"
+    },
+    "agy": {
+      "runtime_provider": "tern",
+      "command": "agy",
+      "session_modes": {
+        "plain": {
+          "prompt_prefix": "",
+          "amg_receiver": "agent:agy"
+        },
+        "swarm": {
+          "prompt_prefix": "/swarm ",
+          "amg_receiver": "agent:agy-swarm"
+        },
+        "teamwork": {
+          "prompt_prefix": "/teamwork ",
+          "amg_receiver": "agent:agy-teamwork"
+        }
+      }
+    },
+    "codex": {
+      "runtime_provider": "tern",
+      "command": "codex"
+    },
+    "claude-code": {
+      "runtime_provider": "tern",
+      "command": "claude"
+    },
+    "hermes": {
+      "runtime_provider": "external",
+      "command": "hermes"
+    }
+  },
+  "families": {
+    "claude": {
+      "harness": "omp",
+      "model": "magpie/group/role-claude:high"
+    },
+    "gpt": {
+      "harness": "omp",
+      "model": "magpie/group/role-gpt:high"
+    },
+    "gemini": {
+      "harness": "omp",
+      "model": "magpie/group/role-gemini:high"
+    }
+  },
+  "cross_family_order": ["claude", "gpt", "gemini"],
+  "rules": [
+    {
+      "id": "code-review-cross-family",
+      "match": { "kind": "subagent", "subagent": "code-reviewer" },
+      "strategy": "cross-family"
+    },
+    {
+      "id": "security-review-claude",
+      "match": { "kind": "subagent", "subagent": "security-reviewer" },
+      "family": "claude",
+      "harness": "omp",
+      "model": "magpie/group/role-claude:high"
+    },
+    {
+      "id": "verifier-cross-family",
+      "match": { "kind": "subagent", "subagent": "verifier" },
+      "strategy": "cross-family"
+    },
+    {
+      "id": "subagent-architect",
+      "match": { "kind": "subagent", "subagent": "architect" },
+      "tier": "hard"
+    },
+    {
+      "id": "subagent-researcher",
+      "match": { "kind": "subagent", "subagent": "researcher" },
+      "tier": "normal"
+    },
+    {
+      "id": "subagent-dev",
+      "match": { "kind": "subagent", "subagent": "dev" },
+      "tier": "normal"
+    },
+    {
+      "id": "formal-verifier-cross-family",
+      "match": { "kind": "subagent", "subagent": "formal-verifier" },
+      "tier": "extreme",
+      "strategy": "cross-family"
+    },
+    {
+      "id": "subagent-doc-sync",
+      "match": { "kind": "subagent", "subagent": "doc-sync" },
+      "tier": "simple"
+    },
+    {
+      "id": "agy-swarm",
+      "match": { "harness": "agy", "session_mode": "swarm" },
+      "runtime_provider": "tern",
+      "harness": "agy",
+      "session_mode": "swarm"
+    },
+    {
+      "id": "agy-teamwork",
+      "match": { "harness": "agy", "session_mode": "teamwork" },
+      "runtime_provider": "tern",
+      "harness": "agy",
+      "session_mode": "teamwork"
+    },
+    {
+      "id": "agy-plain",
+      "match": { "harness": "agy", "session_mode": "plain" },
+      "runtime_provider": "tern",
+      "harness": "agy",
+      "session_mode": "plain"
+    }
+  ]
+}

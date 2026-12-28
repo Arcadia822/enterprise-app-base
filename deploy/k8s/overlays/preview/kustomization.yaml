@@ -7,6 +7,7 @@ labels:
   - pairs:
       app-base.example.internal/env: preview
     includeSelectors: false
+    includeTemplates: true
 
 resources:
   - namespace.yaml
