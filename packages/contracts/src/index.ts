@@ -1,4 +1,5 @@
 export * from './errors.ts';
+export * from './app-config.ts';
 export * from './agent-guide.ts';
 export * from './bitable.ts';
 export * from './auth.ts';
