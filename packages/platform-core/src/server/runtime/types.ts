@@ -329,7 +329,11 @@ export interface CreateDcdnRuntimeContext {
   readonly slicePruner?: ServerSlicePruner;
   readonly nowMs: () => number;
   readonly getPermissionsCatalog?: () => DomainPermissionsCatalog;
-  readonly isV3PdpWithoutDeclarativePolicy?: (targetKind: string) => boolean;
+  /**
+   * Required fail-closed predicate returning `true` when the active PDP is the V3 PDP
+   * and has no declarative policy for `targetKind`. Never defaults to fail-open.
+   */
+  readonly isV3PdpWithoutDeclarativePolicy: (targetKind: string) => boolean;
   readonly syncCoordinator?: RuntimeSyncCoordinator;
 }
 

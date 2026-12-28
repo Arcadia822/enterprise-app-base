@@ -9,6 +9,7 @@ import {
   type ObjectStorageAdapter,
 } from '../../lake/object-storage.ts';
 import {
+  assertSafeLakeIdentifier,
   FileReleasePointerStore,
   ManifestIntegrityError,
   verifySliceBytesAgainstManifest,
@@ -159,6 +160,18 @@ export function createStorageRuntime(ctx: CreateStorageRuntimeContext): StorageR
           message: 'Object storage failed to fetch slice artifact',
         };
       }
+    }
+
+    try {
+      assertSafeLakeIdentifier(reqDataVersion, 'dataVersion');
+    } catch {
+      return {
+        ok: false,
+        statusCode: 403,
+        code: 'FORBIDDEN',
+        reason: 'unsafe_storage_key',
+        message: 'Unsafe slice dataVersion rejected',
+      };
     }
 
     const rawVersionDir = join(lakeRoot, domainId, 'lake', `v=${reqDataVersion}`);

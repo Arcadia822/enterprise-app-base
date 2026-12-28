@@ -327,6 +327,16 @@ describe('L0 observability runtime module', () => {
 
     const degraded = obs.getHealthSnapshot({ checks: { store: 'ok', cache: 'degraded' } });
     assert.equal(degraded.status, 'degraded');
+
+    // Non-finite maxBufferedMetrics (NaN / Infinity) must fall back to bounded default.
+    const nanObs = createObservabilityRuntime({
+      domainId: 'template-demo',
+      maxBufferedMetrics: Number.NaN,
+    });
+    for (let i = 0; i < 600; i += 1) {
+      nanObs.emitMetric(`m.${i}`, i);
+    }
+    assert.equal(nanObs.getMetricsSnapshot().length, 512);
   });
 });
 
@@ -483,12 +493,24 @@ describe('L1 control-plane runtime module & RuntimeSyncCoordinator', () => {
 
       await Promise.all([cp.ensureHydrated(), cp.ensureHydrated()]);
       assert.equal(cp.syncCoordinator.isHydrated(), true);
-      assert.deepEqual(events, [
-        'hydrate:session',
-        'hydrate:org',
-        'hydrate:session',
-        'hydrate:org',
-      ]);
+      // session-cache already succeeded in attempt 1, so only org-directory retried on attempt 2.
+      assert.deepEqual(events, ['hydrate:session', 'hydrate:org', 'hydrate:org']);
+
+      // Late participant with onHydrate registered after initial hydration is still hydrated
+      // without re-running already-hydrated participants.
+      let lateHydratedCount = 0;
+      const unregLate = cp.syncCoordinator.registerParticipant({
+        id: 'late-participant',
+        priority: 35,
+        onHydrate: () => {
+          lateHydratedCount += 1;
+        },
+      });
+      assert.equal(cp.syncCoordinator.isHydrated(), false);
+      await cp.ensureHydrated();
+      assert.equal(lateHydratedCount, 1);
+      assert.equal(cp.syncCoordinator.isHydrated(), true);
+      unregLate();
 
       // Advance orgRevision via real control-plane org mutation and trigger 2 concurrent
       // syncControlPlaneEpoch calls: org sync must run single-flight once, invalidate dcdn
@@ -540,6 +562,25 @@ describe('L1 control-plane runtime module & RuntimeSyncCoordinator', () => {
         cp.syncCoordinator.listParticipants().map((p) => p.id),
         ['session-cache', 'org-directory'],
       );
+
+      // Verify participant without needsSync runs a catch-up pass if epoch advances mid-flight.
+      const seenPolicyRevs: number[] = [];
+      let bumpedMidFlight = false;
+      const unregUnconditional = cp.syncCoordinator.registerParticipant({
+        id: 'unconditional-sync',
+        priority: 50,
+        onSyncEpoch: async ({ epochState }) => {
+          seenPolicyRevs.push(epochState.policyRevision);
+          if (!bumpedMidFlight) {
+            bumpedMidFlight = true;
+            await store.bumpPolicyRevision('test-admin', 'mid_flight_bump');
+          }
+        },
+      });
+      await cp.syncControlPlaneEpoch();
+      assert.equal(seenPolicyRevs.length, 2);
+      assert.equal(seenPolicyRevs[1]! > seenPolicyRevs[0]!, true);
+      unregUnconditional();
     } finally {
       rmSync(lakeRoot, { recursive: true, force: true });
     }
@@ -609,6 +650,18 @@ describe('L1 storage runtime module', () => {
       if (!escapeBlocked.ok) {
         assert.equal(escapeBlocked.statusCode, 403);
         assert.equal(escapeBlocked.reason, 'realpath_escape_rejected');
+      }
+
+      // Unsafe dataVersion segment must be rejected fail-closed before path join.
+      const unsafeVersion = await storage.readLakeArtifactBytesIfExists(
+        domainId,
+        '../outside',
+        'sales.json',
+      );
+      assert.equal(unsafeVersion.ok, false);
+      if (!unsafeVersion.ok) {
+        assert.equal(unsafeVersion.statusCode, 403);
+        assert.equal(unsafeVersion.reason, 'unsafe_storage_key');
       }
 
       assert.deepEqual(storage.parseReportSliceJsonRows(Buffer.from('not-json', 'utf8')), []);
@@ -922,8 +975,20 @@ describe('L2 dcdn runtime module & L0-L2 end-to-end sync composition', () => {
         authConfig,
         dcdnOptions: { enabled: true },
         nowMs: obs.nowMs,
+        isV3PdpWithoutDeclarativePolicy: () => false,
         syncCoordinator: cp.syncCoordinator,
       });
+
+      // Security headers cannot be weakened by extraHeaders (even with different header casing).
+      const mergedHeaders = dcdn.buildSliceSecurityHeaders({
+        'Cache-Control': 'public, max-age=3600',
+        'X-Content-Type-Options': 'sniff',
+        'x-slice-version': '20261228_01',
+      });
+      assert.equal(mergedHeaders['cache-control'], 'private, no-store');
+      assert.equal(mergedHeaders['x-content-type-options'], 'nosniff');
+      assert.equal(mergedHeaders['Cache-Control'], undefined);
+      assert.equal(mergedHeaders['x-slice-version'], '20261228_01');
 
       // Closure-state encapsulation: internal maps are never leaked.
       assert.equal('prunedSliceCache' in dcdn, false);
@@ -1098,6 +1163,25 @@ describe('L2 dcdn runtime module & L0-L2 end-to-end sync composition', () => {
       };
       assert.equal(parsedPruned.meta.version, 1);
       assert.deepEqual(parsedPruned.rows, [{ region: 'east', amount: 100 }]);
+
+      // Fail-closed V3 RLS when isV3PdpWithoutDeclarativePolicy returns true and dsPerms is empty.
+      const strictDcdn = createDcdnRuntime({
+        domainExtension: makeMinimalDomainExtension(),
+        authConfig,
+        dcdnOptions: { enabled: false },
+        nowMs: obs.nowMs,
+        isV3PdpWithoutDeclarativePolicy: () => true,
+      });
+      const deniedWhere = strictDcdn.compileEffectiveWhereWithDataSourceExpressions({
+        baseWhere: { allowed: true, sql: '1 = 1', params: [] },
+        targetKind: 'sales_record',
+        principal: {
+          ...principal,
+          attr: { ...principal.attr, custom: {} },
+        },
+      });
+      assert.equal(deniedWhere.allowed, false);
+      assert.equal(deniedWhere.sql, '1 = 0');
     } finally {
       rmSync(lakeRoot, { recursive: true, force: true });
     }

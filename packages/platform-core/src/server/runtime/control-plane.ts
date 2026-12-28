@@ -32,6 +32,16 @@ interface RegisteredSyncParticipant {
   readonly order: number;
 }
 
+function hasEpochChanged(a: SecurityEpochState, b: SecurityEpochState): boolean {
+  return (
+    a.globalEpoch !== b.globalEpoch ||
+    a.policyRevision !== b.policyRevision ||
+    (a.sessionRevision ?? 1) !== (b.sessionRevision ?? 1) ||
+    (a.orgRevision ?? 1) !== (b.orgRevision ?? 1) ||
+    a.killSwitchActive !== b.killSwitchActive
+  );
+}
+
 /**
  * L1 Control-Plane runtime module: resolves `ControlPlaneStore`, `ControlPlaneAuditLogger`,
  * least-privilege `domainDb` handle, and owns the ordered, single-flight `RuntimeSyncCoordinator`.
@@ -95,6 +105,7 @@ export function createControlPlaneRuntime(
 
   // Closure-private coordinator state — never exposed by mutable reference.
   const registered: RegisteredSyncParticipant[] = [];
+  const hydratedParticipantIds = new Set<string>();
   let registrationCounter = 0;
   let hydratePromise: Promise<void> | null = null;
   let hydrated = false;
@@ -126,6 +137,9 @@ export function createControlPlaneRuntime(
       order: registrationCounter++,
     };
     registered.push(entry);
+    if (entry.participant.onHydrate) {
+      hydrated = false;
+    }
 
     let removed = false;
     return () => {
@@ -133,6 +147,7 @@ export function createControlPlaneRuntime(
         return;
       }
       removed = true;
+      hydratedParticipantIds.delete(normalizedId);
       const idx = registered.indexOf(entry);
       if (idx >= 0) {
         registered.splice(idx, 1);
@@ -164,26 +179,41 @@ export function createControlPlaneRuntime(
   }
 
   async function ensureHydrated(): Promise<void> {
+    if (hydrated) {
+      return;
+    }
     if (!hydratePromise) {
       hydratePromise = (async () => {
         const snapshot = getOrderedParticipants();
         const epochState = await controlPlaneStore.getSecurityEpoch();
         for (const participant of snapshot) {
-          if (participant.onHydrate) {
+          if (participant.onHydrate && !hydratedParticipantIds.has(participant.id)) {
             await participant.onHydrate({
               epochState,
               getSecurityEpoch: () => controlPlaneStore.getSecurityEpoch(),
             });
+            hydratedParticipantIds.add(participant.id);
           }
         }
-        hydrated = true;
-      })().catch((err) => {
-        hydratePromise = null;
-        hydrated = false;
-        throw err;
-      });
+        const hasPendingHydration = registered.some(
+          (entry) =>
+            Boolean(entry.participant.onHydrate) &&
+            !hydratedParticipantIds.has(entry.participant.id),
+        );
+        hydrated = !hasPendingHydration;
+      })()
+        .catch((err) => {
+          hydrated = false;
+          throw err;
+        })
+        .finally(() => {
+          hydratePromise = null;
+        });
     }
     await hydratePromise;
+    if (!hydrated) {
+      await ensureHydrated();
+    }
   }
 
   async function runSingleFlightSync(
@@ -224,7 +254,10 @@ export function createControlPlaneRuntime(
     }
     await runSingleFlightSync(participant, currentEpoch);
     let latestEpoch = await controlPlaneStore.getSecurityEpoch();
-    if (participant.needsSync && participant.needsSync(latestEpoch)) {
+    const shouldCatchUp = participant.needsSync
+      ? participant.needsSync(latestEpoch)
+      : hasEpochChanged(currentEpoch, latestEpoch);
+    if (shouldCatchUp) {
       await runSingleFlightSync(participant, latestEpoch);
       latestEpoch = await controlPlaneStore.getSecurityEpoch();
     }

@@ -135,8 +135,12 @@ export function createDcdnRuntime(ctx: CreateDcdnRuntimeContext): DcdnRuntime {
         dataSources: [],
       });
 
-  const isV3PdpWithoutDeclarativePolicy =
-    ctx.isV3PdpWithoutDeclarativePolicy ?? (() => false);
+  if (typeof ctx.isV3PdpWithoutDeclarativePolicy !== 'function') {
+    throw new Error(
+      'createDcdnRuntime requires isV3PdpWithoutDeclarativePolicy predicate to preserve fail-closed V3 RLS semantics',
+    );
+  }
+  const isV3PdpWithoutDeclarativePolicy = ctx.isV3PdpWithoutDeclarativePolicy;
 
   const edgeSignatureTtlSeconds =
     authConfig.edgeSignatureTtlSeconds ?? DEFAULT_EDGE_SIGNATURE_TTL_SECONDS;
@@ -241,9 +245,19 @@ export function createDcdnRuntime(ctx: CreateDcdnRuntimeContext): DcdnRuntime {
   function buildSliceSecurityHeaders(
     extraHeaders?: Readonly<Record<string, string>>,
   ): Record<string, string> {
+    const out: Record<string, string> = {};
+    if (extraHeaders) {
+      for (const [key, value] of Object.entries(extraHeaders)) {
+        const lower = key.toLowerCase();
+        if (lower === 'cache-control' || lower === 'x-content-type-options') {
+          continue;
+        }
+        out[key] = value;
+      }
+    }
     return {
+      ...out,
       ...sliceSecurityHeaders,
-      ...extraHeaders,
     };
   }
 

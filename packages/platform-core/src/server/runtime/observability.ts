@@ -91,10 +91,11 @@ export function createObservabilityRuntime(
     });
   const nowMs = ctx.nowMs ?? (() => Date.now());
   const serverStartedAtMs = nowMs();
-  const maxBufferedMetrics = Math.max(
-    1,
-    Math.trunc(ctx.maxBufferedMetrics ?? DEFAULT_MAX_BUFFERED_METRICS),
-  );
+  const rawMaxBuffered = ctx.maxBufferedMetrics;
+  const maxBufferedMetrics =
+    typeof rawMaxBuffered === 'number' && Number.isFinite(rawMaxBuffered)
+      ? Math.max(1, Math.trunc(rawMaxBuffered))
+      : DEFAULT_MAX_BUFFERED_METRICS;
 
   // Strictly closure-private metrics buffer — never exposed by mutable reference.
   const metricsBuffer: ObservabilityMetricPoint[] = [];

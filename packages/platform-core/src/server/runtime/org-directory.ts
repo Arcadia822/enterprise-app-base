@@ -14,7 +14,10 @@ import {
   resolveUserAliasEquivalenceGroup,
   type PermissionsOrgLookup,
 } from '../../auth/permissions-resolver.ts';
-import { ControlPlaneOrgDirectoryBridge } from '../../control-plane/index.ts';
+import {
+  ControlPlaneOrgDirectoryBridge,
+  ControlPlaneSessionStoreBridge,
+} from '../../control-plane/index.ts';
 import {
   OrgSyncService,
   resolveDepartmentHierarchy,
@@ -407,6 +410,12 @@ export function createOrgDirectoryRuntime(
   // Closure-private single-flight reconciliation promise — never exposed by mutable reference.
   let inFlightBackgroundReconcile: Promise<void> | null = null;
 
+  const flushSessions =
+    onFlushSessions ??
+    (sessionStore instanceof ControlPlaneSessionStoreBridge
+      ? () => sessionStore.flush()
+      : undefined);
+
   function triggerBackgroundReconcile(): Promise<void> {
     if (inFlightBackgroundReconcile) {
       return inFlightBackgroundReconcile;
@@ -416,7 +425,7 @@ export function createOrgDirectoryRuntime(
         await syncCoordinator?.ensureHydrated();
         const report = await orgSyncService.reconcileFull();
         if (report.applied) {
-          await Promise.all([onFlushSessions?.(), orgBridge?.flush()]);
+          await Promise.all([flushSessions?.(), orgBridge?.flush()]);
           syncCoordinator?.invalidateCaches();
           onReconcileApplied?.();
         }
