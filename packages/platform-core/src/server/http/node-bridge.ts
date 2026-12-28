@@ -172,6 +172,16 @@ export function createNodeHonoBridge(
 
   return async (req: IncomingMessage, res: ServerResponse): Promise<boolean> => {
     const rawPath = (req.url ?? '/').split(/[?#]/, 1)[0] || '/';
+    // Never let WHATWG URL dot-segment or backslash normalization rewrite raw traversal
+    // paths (e.g. `/agent-guide/../healthz`, `/agent-guide/%2e%2e/healthz`, or
+    // `/agent-guide\..\healthz`) onto a matched typed route; defer to legacy handling.
+    if (
+      rawPath.includes('\\') ||
+      /%5c/i.test(rawPath) ||
+      /(?:^|\/)(?:\.|%2e){1,2}(?:\/|$)/i.test(rawPath)
+    ) {
+      return false;
+    }
     const pathname = extractPathname(req.url);
     if (pathname === null) {
       return false;

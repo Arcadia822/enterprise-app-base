@@ -11,6 +11,7 @@ import type {
   ErrorCode,
   PermAuditChannel,
   PermAuditDecision,
+  SecurityEpochState,
   StatusViewerRole,
 } from '@local-bi/contracts';
 import type { Logger } from '@local-bi/logs';
@@ -47,6 +48,7 @@ export interface TypedHttpAuthenticatedIdentity {
   readonly effectivePermissions?: EffectivePermissionsResponse | null;
   readonly externalActionAllowMap?: ReadonlyMap<string, ReadonlySet<string>>;
   readonly policyRevision?: number;
+  readonly epochState?: SecurityEpochState;
 }
 
 export interface TypedHttpAuthFailure {
@@ -57,6 +59,8 @@ export interface TypedHttpAuthFailure {
   readonly action?: 'PURGE_LOCAL_CACHE' | 'REAUTHENTICATE' | 'RELOAD_POLICY';
   readonly policyRevision?: number;
   readonly permHash?: string;
+  readonly setCookies?: readonly string[];
+  readonly alreadyAudited?: boolean;
 }
 
 export type TypedHttpAuthResult =
@@ -122,6 +126,7 @@ export interface TypedPlatformVariables {
   isAdmin?: boolean;
   principal?: CerbosPrincipal;
   effectivePermissions?: EffectivePermissionsResponse | null;
+  epochState?: SecurityEpochState;
   dataSourceDecision?: DataSourceActionCheckResult;
   dataSourcePermission?: EffectiveDataSourcePermission;
   validationErrorCode?: ErrorCode;

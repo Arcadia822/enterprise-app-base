@@ -8,6 +8,8 @@ import type {
   DomainRouteOptions,
   DomainRouter,
   DomainSqlExecutor,
+  DomainTypedRouteAuthz,
+  DomainTypedRouteDefinition,
   EffectivePermissionsResponse,
   ErrorCode,
   PlatformCsrfCheckResult,
@@ -18,6 +20,8 @@ import type { PlatformSession } from '../auth/session-store.ts';
 import { CerbosUnavailableError } from '../cerbos/index.ts';
 import type { ControlPlaneAuditLogger } from '../control-plane/audit.ts';
 import { DomainDbAccessDeniedError } from './domain-db.ts';
+import { PayloadTooLargeError, UnsupportedMediaTypeError } from './http-helpers.ts';
+import { formatZodErrorMessage } from './http/typed-app.ts';
 import {
   checkDataSourceActionWithPdp,
   createPlatformRequestContext,
@@ -283,6 +287,66 @@ function matchRouteSegments(
   return { matched: true, params };
 }
 
+const FORBIDDEN_QUERY_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function extractSafeQueryObject(searchParams: URLSearchParams): Record<string, string> {
+  const out = Object.create(null) as Record<string, string>;
+  for (const [key, value] of searchParams.entries()) {
+    if (FORBIDDEN_QUERY_KEYS.has(key)) {
+      continue;
+    }
+    if (!(key in out)) {
+      out[key] = value;
+    }
+  }
+  return out;
+}
+
+function mapTypedRouteAuthzToOptions(
+  authzSpec: DomainTypedRouteAuthz | undefined,
+  auditAction?: string,
+  resourceKind?: string,
+): DomainRouteOptions {
+  const base: {
+    requireAdmin?: boolean;
+    requiredDataSourceAction?: DomainRouteOptions['requiredDataSourceAction'];
+    auditAction?: string;
+    resourceKind?: string;
+  } = {
+    ...(auditAction ? { auditAction } : {}),
+    ...(resourceKind ? { resourceKind } : {}),
+  };
+
+  if (authzSpec === undefined || authzSpec.kind === 'authenticated') {
+    return base;
+  }
+  if (authzSpec.kind === 'admin') {
+    base.requireAdmin = true;
+    return base;
+  }
+  if (authzSpec.kind === 'dataSource') {
+    if (
+      typeof authzSpec.dataSourceKey !== 'string' ||
+      authzSpec.dataSourceKey.trim().length === 0 ||
+      typeof authzSpec.action !== 'string' ||
+      authzSpec.action.trim().length === 0
+    ) {
+      throw new DomainRouteShadowingError(
+        'Domain typedRoute dataSource authz requires non-empty dataSourceKey and action',
+      );
+    }
+    base.requiredDataSourceAction = {
+      dataSourceKey: authzSpec.dataSourceKey.trim(),
+      action: authzSpec.action.trim(),
+    };
+    return base;
+  }
+
+  throw new DomainRouteShadowingError(
+    `Unsupported domain typedRoute authz kind "${String((authzSpec as { kind?: unknown }).kind)}"`,
+  );
+}
+
 export function createDomainRouter(domainId: string): MountedDomainRouter {
   const routes: RegisteredDomainRoute[] = [];
   const registeredKeys = new Set<string>();
@@ -327,6 +391,126 @@ export function createDomainRouter(domainId: string): MountedDomainRouter {
     put: (pattern, handler, options) => registerRoute('PUT', pattern, handler, options),
     patch: (pattern, handler, options) => registerRoute('PATCH', pattern, handler, options),
     delete: (pattern, handler, options) => registerRoute('DELETE', pattern, handler, options),
+    typedRoute<
+      TParams = Readonly<Record<string, string>>,
+      TQuery = Readonly<Record<string, string>>,
+      TBody = unknown,
+      TOutput = unknown,
+    >(definition: DomainTypedRouteDefinition<TParams, TQuery, TBody, TOutput>): void {
+      if (!definition || typeof definition !== 'object') {
+        throw new DomainRouteShadowingError('Domain typedRoute definition must be an object');
+      }
+      if (typeof definition.handler !== 'function') {
+        throw new DomainRouteShadowingError('Domain typedRoute handler must be a function');
+      }
+      if (
+        definition.statusCode !== undefined &&
+        (!Number.isInteger(definition.statusCode) ||
+          definition.statusCode < 200 ||
+          definition.statusCode > 599)
+      ) {
+        throw new DomainRouteShadowingError(
+          `Invalid domain typedRoute statusCode "${String(definition.statusCode)}"`,
+        );
+      }
+
+      const routeOptions = mapTypedRouteAuthzToOptions(
+        definition.authz,
+        definition.auditAction,
+        definition.resourceKind,
+      );
+
+      const wrappedHandler: DomainRouteHandler = async (req, res, ctx) => {
+        let parsedParams = ctx.params as unknown as TParams;
+        if (definition.input?.params) {
+          const result = definition.input.params.safeParse(ctx.params);
+          if (!result.success) {
+            throw new DomainRouteHttpError(
+              400,
+              'SCHEMA_CONTRACT_ERROR',
+              formatZodErrorMessage(result.error),
+            );
+          }
+          parsedParams = result.data;
+        }
+
+        const rawQuery = extractSafeQueryObject(ctx.url.searchParams);
+        let parsedQuery = rawQuery as unknown as TQuery;
+        if (definition.input?.query) {
+          const result = definition.input.query.safeParse(rawQuery);
+          if (!result.success) {
+            throw new DomainRouteHttpError(
+              400,
+              'SCHEMA_CONTRACT_ERROR',
+              formatZodErrorMessage(result.error),
+            );
+          }
+          parsedQuery = result.data;
+        }
+
+        let parsedBody = undefined as unknown as TBody;
+        if (definition.input?.body) {
+          let rawBody: Record<string, unknown>;
+          try {
+            rawBody = await ctx.readJsonBody(definition.input.maxBodyBytes);
+          } catch (err) {
+            if (err instanceof PayloadTooLargeError) {
+              throw err;
+            }
+            if (err instanceof UnsupportedMediaTypeError) {
+              throw new DomainRouteHttpError(400, 'SCHEMA_CONTRACT_ERROR', err.message);
+            }
+            throw new DomainRouteHttpError(
+              400,
+              'SCHEMA_CONTRACT_ERROR',
+              'Invalid JSON request body',
+            );
+          }
+          const result = definition.input.body.safeParse(rawBody);
+          if (!result.success) {
+            throw new DomainRouteHttpError(
+              400,
+              'SCHEMA_CONTRACT_ERROR',
+              formatZodErrorMessage(result.error),
+            );
+          }
+          parsedBody = result.data;
+        }
+
+        const output = await definition.handler(
+          {
+            params: parsedParams,
+            query: parsedQuery,
+            body: parsedBody,
+          },
+          ctx,
+          { req, res },
+        );
+
+        if (res.headersSent || res.writableEnded) {
+          return;
+        }
+
+        let payload: unknown = output;
+        if (definition.output) {
+          const validatedOutput = definition.output.safeParse(output);
+          if (!validatedOutput.success) {
+            throw new DomainRouteHttpError(
+              500,
+              'SCHEMA_CONTRACT_ERROR',
+              'Domain route response failed output schema validation',
+            );
+          }
+          payload = validatedOutput.data;
+        }
+
+        ctx.sendJson(definition.statusCode ?? 200, payload, {
+          Vary: 'Cookie, Authorization',
+        });
+      };
+
+      registerRoute(definition.method, definition.path, wrappedHandler, routeOptions);
+    },
 
     async dispatch(req, res, method, path, parsedUrl, deps): Promise<boolean> {
       if (routes.length === 0) {

@@ -228,9 +228,11 @@ export const DirectoryUsersQuerySchema = z.object({
   limit: z
     .string()
     .trim()
-    .regex(/^\d+$/, 'limit must be a positive integer')
-    .transform((v) => Number(v))
-    .refine((n) => Number.isInteger(n) && n >= 1, 'limit must be a positive integer')
+    .refine(
+      (v) => v === '' || (/^\d+$/.test(v) && Number.isInteger(Number(v)) && Number(v) >= 1),
+      'limit must be a positive integer',
+    )
+    .transform((v) => (v === '' ? undefined : Number(v)))
     .optional(),
 });
 

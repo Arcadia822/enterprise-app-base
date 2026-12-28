@@ -34,7 +34,11 @@ export const SavedViewScopeSchema = z
 
 export const SavedViewListQuerySchema = z.object({
   scope: SavedViewScopeSchema.optional(),
-  domainId: z.string().trim().min(1).max(128).optional(),
+  domainId: z.string().trim().max(128).optional(),
+});
+
+export const SavedViewDeleteQuerySchema = z.object({
+  domainId: z.string().trim().max(128).optional(),
 });
 
 export const SavedViewIdParamsSchema = z.object({
@@ -58,7 +62,7 @@ export const UpsertSavedViewBodySchema = z.object({
   name: z.string().trim().min(1).max(SAVED_VIEW_MAX_NAME_LENGTH),
   config: SafeJsonObjectSchema,
   orderIndex: z.number().int().min(0).max(1_000_000).optional(),
-  domainId: z.string().trim().min(1).max(128).optional(),
+  domainId: z.string().trim().max(128).optional(),
 });
 
 export const UpsertSavedViewInputSchema = z.object({
@@ -77,7 +81,7 @@ export const SavedViewReorderRequestSchema = z.object({
     .array(SavedViewIdSchema)
     .max(SAVED_VIEW_MAX_REORDER_IDS)
     .refine((ids) => new Set(ids).size === ids.length, 'orderedIds must not contain duplicates'),
-  domainId: z.string().trim().min(1).max(128).optional(),
+  domainId: z.string().trim().max(128).optional(),
 });
 
 export const SavedViewsListResponseSchema = z.object({

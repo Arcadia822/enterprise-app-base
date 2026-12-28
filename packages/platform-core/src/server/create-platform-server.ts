@@ -3,6 +3,11 @@ import type { EnterpriseAppFeatureFlagName } from '@local-bi/contracts';
 import { verifySameOriginPost } from '../auth/middleware.ts';
 import { isFeatureEnabled } from '../config/enterprise-app-config.ts';
 import { createDomainRouter } from './domain-router.ts';
+import { createNodeHonoBridge, DEFAULT_BYPASS_PREFIXES } from './http/node-bridge.ts';
+import {
+  createPlatformTypedApiApp,
+  type PlatformApiRoutes,
+} from './http/routes/index.ts';
 import {
   computeWeakEtag,
   matchesIfNoneMatch,
@@ -95,6 +100,10 @@ export {
   type DomainRouterDispatchDeps,
   type MountedDomainRouter,
 } from './domain-router.ts';
+export {
+  createPlatformTypedApiApp,
+  type PlatformApiRoutes,
+} from './http/routes/index.ts';
 export type {
   ApiDomainExtensionWithBackendSpi,
   DomainDefaultPermissionsContext,
@@ -135,8 +144,18 @@ const PLATFORM_ROUTE_REGISTRATIONS: readonly PlatformRouteRegistration[] = [
   { handler: handleAnalyticsDatasetRoutes, requiredFeature: 'analytics' },
 ];
 
+const PLATFORM_BRIDGE_BYPASS_PREFIXES: readonly string[] = [
+  ...DEFAULT_BYPASS_PREFIXES,
+  '/api/auth/feishu/events',
+  '/agent-guide',
+] as const;
+
 function buildPlatformRuntimeAndHandler(options: PlatformServerOptions) {
   const rt = createPlatformServerRuntime(options);
+  const typedApiApp = createPlatformTypedApiApp(rt);
+  const typedApiBridge = createNodeHonoBridge(typedApiApp, {
+    bypassPrefixes: PLATFORM_BRIDGE_BYPASS_PREFIXES,
+  });
   const activeRouteHandlers = PLATFORM_ROUTE_REGISTRATIONS
     .filter(
       (entry) =>
@@ -165,6 +184,10 @@ function buildPlatformRuntimeAndHandler(options: PlatformServerOptions) {
       }
       const path = parsedUrl.pathname;
       const rawUrlPath = rawUrl.split(/[?#]/, 1)[0] ?? '';
+
+      if (await typedApiBridge(req, res)) {
+        return;
+      }
 
       const routeInput = {
         rt,

@@ -1,4 +1,5 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import type { ZodType, ZodTypeDef } from 'zod';
 import type { AuthSessionView, AuthUserIdentity } from './auth.ts';
 import type { PermAuditChannel, PermAuditDecision } from './control-plane.ts';
 import type { ErrorCode } from './errors.ts';
@@ -109,6 +110,64 @@ export type DomainRouteHandler = (
   ctx: PlatformRequestContext,
 ) => Promise<void> | void;
 
+export type DomainTypedRouteAuthz =
+  | { readonly kind: 'authenticated' }
+  | { readonly kind: 'admin' }
+  | {
+      readonly kind: 'dataSource';
+      readonly dataSourceKey: string;
+      readonly action: DataSourceAction;
+    };
+
+export interface DomainTypedRouteInputSpec<
+  TParams = Readonly<Record<string, string>>,
+  TQuery = Readonly<Record<string, string>>,
+  TBody = unknown,
+> {
+  readonly params?: ZodType<TParams, ZodTypeDef, unknown>;
+  readonly query?: ZodType<TQuery, ZodTypeDef, unknown>;
+  readonly body?: ZodType<TBody, ZodTypeDef, unknown>;
+  readonly maxBodyBytes?: number;
+}
+
+export interface DomainTypedRouteParsedInput<
+  TParams = Readonly<Record<string, string>>,
+  TQuery = Readonly<Record<string, string>>,
+  TBody = unknown,
+> {
+  readonly params: TParams;
+  readonly query: TQuery;
+  readonly body: TBody;
+}
+
+export type DomainTypedRouteHandler<
+  TParams = Readonly<Record<string, string>>,
+  TQuery = Readonly<Record<string, string>>,
+  TBody = unknown,
+  TOutput = unknown,
+> = (
+  input: DomainTypedRouteParsedInput<TParams, TQuery, TBody>,
+  ctx: PlatformRequestContext,
+  raw: { readonly req: IncomingMessage; readonly res: ServerResponse },
+) => Promise<TOutput> | TOutput;
+
+export interface DomainTypedRouteDefinition<
+  TParams = Readonly<Record<string, string>>,
+  TQuery = Readonly<Record<string, string>>,
+  TBody = unknown,
+  TOutput = unknown,
+> {
+  readonly method: DomainRouteMethod;
+  readonly path: string;
+  readonly input?: DomainTypedRouteInputSpec<TParams, TQuery, TBody>;
+  readonly output?: ZodType<TOutput, ZodTypeDef, unknown>;
+  readonly authz?: DomainTypedRouteAuthz;
+  readonly auditAction?: string;
+  readonly resourceKind?: string;
+  readonly statusCode?: number;
+  readonly handler: DomainTypedRouteHandler<TParams, TQuery, TBody, TOutput>;
+}
+
 export interface DomainRouteRegistrationContext {
   readonly domainId: string;
   readonly domainDbAvailable: boolean;
@@ -126,4 +185,12 @@ export interface DomainRouter {
   put(pattern: string, handler: DomainRouteHandler, options?: DomainRouteOptions): void;
   patch(pattern: string, handler: DomainRouteHandler, options?: DomainRouteOptions): void;
   delete(pattern: string, handler: DomainRouteHandler, options?: DomainRouteOptions): void;
+  typedRoute<
+    TParams = Readonly<Record<string, string>>,
+    TQuery = Readonly<Record<string, string>>,
+    TBody = unknown,
+    TOutput = unknown,
+  >(
+    definition: DomainTypedRouteDefinition<TParams, TQuery, TBody, TOutput>,
+  ): void;
 }

@@ -76,6 +76,7 @@ function createProtectedErrorResponse(
     readonly action?: 'PURGE_LOCAL_CACHE' | 'REAUTHENTICATE' | 'RELOAD_POLICY';
     readonly policyRevision?: number;
     readonly permHash?: string;
+    readonly setCookies?: readonly string[];
   },
 ): Response {
   const envelope = {
@@ -88,6 +89,11 @@ function createProtectedErrorResponse(
   };
   const res = c.json(envelope, statusCode);
   applyProtectedHeaders(res.headers);
+  if (extra?.setCookies && extra.setCookies.length > 0) {
+    for (const cookie of extra.setCookies) {
+      res.headers.append('Set-Cookie', cookie);
+    }
+  }
   const requestId = c.get('requestId');
   if (requestId) {
     res.headers.set('X-Request-Id', requestId);
@@ -246,6 +252,9 @@ function populateAuthContext(
   if (authResult.principal !== undefined) {
     c.set('principal', authResult.principal);
   }
+  if (authResult.epochState !== undefined) {
+    c.set('epochState', authResult.epochState);
+  }
   c.set('effectivePermissions', authResult.effectivePermissions ?? null);
   c.set('viewerRole', isGuest ? 'anonymous' : resolvedIsAdmin ? 'platform_admin' : 'authenticated');
 }
@@ -311,6 +320,7 @@ export function authz(
             action: authResult.action,
             policyRevision: authResult.policyRevision,
             permHash: authResult.permHash,
+            setCookies: authResult.setCookies,
           },
         );
       }
@@ -325,7 +335,7 @@ export function authz(
         );
       }
 
-      if (isMutating && level.skipCsrf !== true && authResult.authMethod !== 'bearer') {
+      if (isMutating && level.skipCsrf !== true) {
         const csrf = runCsrfVerification(runtime, c.req.raw, incoming, authResult.authMethod);
         if (!csrf.ok) {
           await safeAuditLog(runtime, c, {
@@ -367,7 +377,7 @@ export function authz(
         resourceKind,
       });
       if (!authResult.ok) {
-        if (authResult.statusCode === 403) {
+        if (authResult.statusCode === 403 && authResult.alreadyAudited !== true) {
           await safeAuditLog(runtime, c, {
             actorUserId: null,
             eventAction: 'ADMIN_ACCESS_DENIED',
@@ -387,6 +397,7 @@ export function authz(
             action: authResult.action,
             policyRevision: authResult.policyRevision,
             permHash: authResult.permHash,
+            setCookies: authResult.setCookies,
           },
         );
       }
@@ -415,7 +426,7 @@ export function authz(
         return createProtectedErrorResponse(c, 403, 'FORBIDDEN', 'Platform admin role required');
       }
 
-      if (isMutating && level.skipCsrf !== true && authResult.authMethod !== 'bearer') {
+      if (isMutating && level.skipCsrf !== true) {
         const csrf = runCsrfVerification(runtime, c.req.raw, incoming, authResult.authMethod);
         if (!csrf.ok) {
           await safeAuditLog(runtime, c, {
@@ -460,6 +471,7 @@ export function authz(
           action: authResult.action,
           policyRevision: authResult.policyRevision,
           permHash: authResult.permHash,
+          setCookies: authResult.setCookies,
         },
       );
     }
@@ -489,7 +501,7 @@ export function authz(
       );
     }
 
-    if (isMutating && level.skipCsrf !== true && authResult.authMethod !== 'bearer') {
+    if (isMutating && level.skipCsrf !== true) {
       const csrf = runCsrfVerification(runtime, c.req.raw, incoming, authResult.authMethod);
       if (!csrf.ok) {
         await safeAuditLog(runtime, c, {

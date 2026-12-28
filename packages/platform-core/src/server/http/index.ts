@@ -9,6 +9,12 @@ export {
   type TypedHttpAuthzRuntime,
 } from './authz-middleware.ts';
 export {
+  enforceJsonBodyPolicy,
+  jsonCompressionMiddleware,
+  setValidationErrorCode,
+  type EnforceJsonBodyPolicyOptions,
+} from './compression.ts';
+export {
   createNodeHonoBridge,
   DEFAULT_BYPASS_PREFIXES,
   type CreateNodeHonoBridgeOptions,
