@@ -1,0 +1,68 @@
+# Local Isomorphic Development Stack (PostgreSQL 16 + SeaweedFS S3-compatible gateway).
+#
+# Optional opt-in stack for local parity with production PostgreSQL + S3 object storage.
+# Default zero-Docker development (CONTROL_PLANE_DRIVER=memory|file, OBJECT_STORAGE_DRIVER=local)
+# continues to work out-of-the-box without starting Docker.
+#
+# All defaults below are strictly NON-SECRET local-dev-only placeholders bound to 127.0.0.1.
+# Never reuse local dev defaults in staging, preview, or production environments.
+
+services:
+  postgres:
+    image: ${DEV_PG_IMAGE:-postgres:16-alpine}
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${DEV_PG_DB:-app_base}
+      POSTGRES_USER: ${DEV_PG_ADMIN_USER:-app_admin}
+      POSTGRES_PASSWORD: ${DEV_PG_ADMIN_PASSWORD:-local_dev_only_pg_admin}
+    ports:
+      - "${DEV_PG_BIND:-127.0.0.1}:${DEV_PG_PORT:-5432}:5432"
+    volumes:
+      - app_base_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 5s
+
+  seaweedfs:
+    image: ${DEV_SEAWEEDFS_IMAGE:-chrislusf/seaweedfs:latest}
+    restart: unless-stopped
+    command:
+      - server
+      - -s3
+      - -s3.port=8333
+      - -dir=/data
+      - -filer=true
+      - -s3.config=/etc/seaweedfs/s3.json
+      - -master.volumeSizeLimitMB=256
+    ports:
+      - "${DEV_S3_BIND:-127.0.0.1}:${DEV_S3_PORT:-8333}:8333"
+    volumes:
+      - app_base_seaweed_data:/data
+      - ./infra/local-dev/seaweedfs-s3.json:/etc/seaweedfs/s3.json:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:9333/cluster/status && nc -z 127.0.0.1 8333"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+      start_period: 8s
+
+  seaweedfs-init:
+    image: ${DEV_SEAWEEDFS_IMAGE:-chrislusf/seaweedfs:latest}
+    restart: "no"
+    depends_on:
+      seaweedfs:
+        condition: service_healthy
+    environment:
+      DEV_S3_BUCKET: ${DEV_S3_BUCKET:-app-base-local}
+      SEAWEEDFS_MASTER: seaweedfs:9333
+      SEAWEEDFS_FILER: seaweedfs:8888
+    volumes:
+      - ./infra/local-dev/init-seaweedfs-bucket.sh:/usr/local/bin/init-seaweedfs-bucket.sh:ro
+    entrypoint: ["/bin/sh", "/usr/local/bin/init-seaweedfs-bucket.sh"]
+
+volumes:
+  app_base_pg_data:
+  app_base_seaweed_data:

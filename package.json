@@ -6,6 +6,12 @@
   "scripts": {
     "dev": "pnpm --filter @local-bi/web dev",
     "dev:api": "pnpm --filter @local-bi/api start",
+    "dev:stack:up": "docker compose up -d",
+    "dev:stack:down": "docker compose down",
+    "dev:stack:logs": "docker compose logs -f",
+    "dev:stack:status": "docker compose ps",
+    "dev:db:migrate": "node scripts/dev-db-migrate.mjs",
+    "dev:seed": "node scripts/seed-local-dev.mjs",
     "build": "pnpm run build:web",
     "typecheck": "pnpm run typecheck:workspace",
     "preview": "node scripts/preview.mjs",
