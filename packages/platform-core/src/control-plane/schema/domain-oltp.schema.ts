@@ -76,7 +76,7 @@ export const entityTriples = domainOltpSchema.table(
     ),
     check('entity_triples_version_check', sql`${table.version} >= 1`),
     check(
-      'entity_triples_object_union_check',
+      'entity_triples_check',
       sql`(
         (${table.object_type} = 'text' AND ${table.object_text} IS NOT NULL AND ${table.object_num} IS NULL AND ${table.object_bool} IS NULL AND ${table.object_json} IS NULL AND ${table.object_ref} IS NULL)
         OR (${table.object_type} = 'num' AND ${table.object_num} IS NOT NULL AND ${table.object_text} IS NULL AND ${table.object_bool} IS NULL AND ${table.object_json} IS NULL AND ${table.object_ref} IS NULL)

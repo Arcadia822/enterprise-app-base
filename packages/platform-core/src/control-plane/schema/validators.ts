@@ -54,21 +54,37 @@ import {
 } from './control.schema.ts';
 import { entityTriples } from './domain-oltp.schema.ts';
 
+/**
+ * Structured JSON object validator for control-plane JSONB columns that store key-value maps
+ * (all platform control-plane writers persist JSON objects into these columns).
+ */
 const jsonObjectSchema = z.record(z.string(), z.unknown());
-const numberMapSchema = z.record(z.string(), z.number());
+const numberMapSchema = z.record(z.string(), z.number().finite());
 const byteaSchema = z.instanceof(Uint8Array);
-const nonBlankTextSchema = z.string().refine((v) => v.trim().length > 0, {
-  message: 'Value must be non-blank',
+const PG_INT32_MAX = 2_147_483_647;
+
+/**
+ * Mirrors PostgreSQL `btrim(text)` (ASCII space-only trim, preserving tabs/newlines)
+ * and `char_length(text)` (Unicode code-point count rather than UTF-16 code units).
+ */
+function pgBtrim(value: string): string {
+  return value.replace(/^ +| +$/g, '');
+}
+
+function pgCharLength(value: string): number {
+  return Array.from(value).length;
+}
+
+const nonBlankTextSchema = z.string().refine((v) => pgBtrim(v).length > 0, {
+  message: 'Value must satisfy PostgreSQL btrim(value) <> \'\'',
 });
-const isoDateStringSchema = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, {
-  message: 'Expected YYYY-MM-DD date string',
-});
+const isoDateStringSchema = z.iso.date();
 const tripleDomainOrEntitySlugSchema = z.string().regex(/^[a-z][a-z0-9_-]{0,63}$/);
 const triplePredicateSchema = z.string().regex(/^[a-z][a-z0-9_]{0,63}$/);
 const tripleSubjectIdSchema = z.string().refine((v) => {
-  const trimmedLen = v.trim().length;
+  const trimmedLen = pgCharLength(pgBtrim(v));
   return trimmedLen >= 1 && trimmedLen <= 128;
-}, 'subject_id trimmed length must be between 1 and 128');
+}, 'subject_id char_length(btrim(value)) must be between 1 and 128');
 
 // ============================================================================
 // auth schema validators
@@ -207,12 +223,12 @@ export const dailyReportArchiveInsertSchema = createInsertSchema(dailyReportArch
 });
 
 export const lakeReleaseVersionSelectSchema = createSelectSchema(lakeReleaseVersion, {
-  artifact_count: z.number().int().min(0),
+  artifact_count: z.number().int().min(0).max(PG_INT32_MAX),
   total_byte_size: z.number().int().min(0),
   manifest_json: jsonObjectSchema,
 });
 export const lakeReleaseVersionInsertSchema = createInsertSchema(lakeReleaseVersion, {
-  artifact_count: z.number().int().min(0),
+  artifact_count: z.number().int().min(0).max(PG_INT32_MAX),
   total_byte_size: z.number().int().min(0),
   manifest_json: jsonObjectSchema,
 });
@@ -299,6 +315,15 @@ export const reportScheduleLeasesInsertSchema = createInsertSchema(reportSchedul
 // domain_oltp schema validators (enforcing SQL discriminated-union CHECK)
 // ============================================================================
 
+/**
+ * Enforces `domain_oltp.entity_triples` discriminated-union CHECK constraint:
+ * exactly one of `object_{text,num,bool,json,ref}` is populated, matching `object_type`.
+ *
+ * Note on `object_json`: `node-postgres` deserializes both SQL `NULL` and JSONB `'null'`
+ * to JS `null`, so `object_type: 'json'` requires a non-null JSON value at the app boundary.
+ * Note on `object_num`: accepts any finite IEEE-754 double (`float8`, up to ~1.8e308),
+ * intentionally rejecting `NaN`/`Infinity` at the API/application boundary.
+ */
 function validateEntityTripleDiscriminatedUnion(
   val: {
     readonly object_type: (typeof ENTITY_TRIPLE_OBJECT_TYPES)[number];
@@ -342,8 +367,9 @@ const baseEntityTriplesSelectSchema = createSelectSchema(entityTriples, {
   subject_id: tripleSubjectIdSchema,
   predicate: triplePredicateSchema,
   object_type: z.enum(ENTITY_TRIPLE_OBJECT_TYPES),
+  object_num: z.number().finite().nullable(),
   object_json: z.unknown(),
-  version: z.number().int().min(1),
+  version: z.number().int().min(1).max(PG_INT32_MAX),
 });
 
 const baseEntityTriplesInsertSchema = createInsertSchema(entityTriples, {
@@ -352,8 +378,9 @@ const baseEntityTriplesInsertSchema = createInsertSchema(entityTriples, {
   subject_id: tripleSubjectIdSchema,
   predicate: triplePredicateSchema,
   object_type: z.enum(ENTITY_TRIPLE_OBJECT_TYPES),
+  object_num: z.number().finite().nullable().optional(),
   object_json: z.unknown().optional(),
-  version: z.number().int().min(1).optional(),
+  version: z.number().int().min(1).max(PG_INT32_MAX).optional(),
 });
 
 export const entityTriplesSelectSchema = baseEntityTriplesSelectSchema.superRefine(

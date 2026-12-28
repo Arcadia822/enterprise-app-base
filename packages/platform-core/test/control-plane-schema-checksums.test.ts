@@ -134,6 +134,12 @@ interface GenerateMigrationModule {
     readonly tableName?: string;
     readonly dryRun?: boolean;
   }) => GenerateMigrationResult;
+  readonly renderAdditiveMigrationTemplate: (options: {
+    readonly scope: 'control' | 'domain';
+    readonly version: string;
+    readonly slug: string;
+    readonly tableName?: string;
+  }) => string;
 }
 
 interface DevMigrateModule {
@@ -158,6 +164,7 @@ const {
   generateAdditiveMigration,
   loadBaselineManifest,
   MigrationGeneratorError,
+  renderAdditiveMigrationTemplate,
   verifyBaselineChecksums,
 } = generatorMod;
 const { loadAllMigrations } = devMigrateMod;
@@ -373,6 +380,21 @@ describe('Frozen baseline migration checksums (.baseline-checksums.json)', () =>
       const symlinkReport = verifyBaselineChecksums(tmpRoot);
       assert.equal(symlinkReport.ok, false);
       assert.ok(symlinkReport.violations.some((v) => v.code === 'SYMLINK_FROZEN_MIGRATION'));
+
+      // Restore domain file, then drop 0012 from manifest & decrement frozenCount -> MUST fail closed (P1-2)
+      unlinkSync(targetDomain);
+      writeFileSync(targetDomain, originalDomainSql, 'utf8');
+      const manifestPath = join(tmpRoot, 'db', 'migrations', '.baseline-checksums.json');
+      const tampered = JSON.parse(readFileSync(manifestPath, 'utf8')) as {
+        frozenCount: number;
+        migrations: BaselineMigrationEntry[];
+      };
+      tampered.migrations = tampered.migrations.filter(
+        (m) => m.version !== '0012_multi_replica_state_sync',
+      );
+      tampered.frozenCount = tampered.migrations.length;
+      writeFileSync(manifestPath, JSON.stringify(tampered, null, 2), 'utf8');
+      assert.throws(() => verifyBaselineChecksums(tmpRoot), BaselineChecksumError);
     } finally {
       rmSync(tmpRoot, { recursive: true, force: true });
     }
@@ -951,6 +973,114 @@ describe('Drizzle-Zod / Zod schema round-trip validation and CHECK constraint en
       }).success,
       false,
     );
+
+    // 4. Calendar date validation (P2-1): reject impossible dates, accept leap day
+    assert.equal(
+      dailyReportArchiveSelectSchema.safeParse({
+        report_id: 1,
+        domain_id: 'template-demo',
+        report_date: '2026-02-30',
+        dept_id: 'dept_root',
+        report_type: 'DAILY',
+        data_cutoff_date: '2026-12-27',
+        is_fallback_yesterday: false,
+        metrics_json: {},
+        rendered_zh: '',
+        rendered_en: '',
+        created_at: now,
+      }).success,
+      false,
+    );
+    assert.equal(
+      dailyReportArchiveSelectSchema.safeParse({
+        report_id: 1,
+        domain_id: 'template-demo',
+        report_date: '2024-02-29',
+        dept_id: 'dept_root',
+        report_type: 'DAILY',
+        data_cutoff_date: '2024-02-28',
+        is_fallback_yesterday: false,
+        metrics_json: {},
+        rendered_zh: '',
+        rendered_en: '',
+        created_at: now,
+      }).success,
+      true,
+    );
+
+    // 5. PostgreSQL char_length(btrim(...)) Unicode code-point & ASCII space semantics (P2-2)
+    assert.equal(
+      entityTriplesInsertSchema.safeParse({
+        domain_id: 'template_demo',
+        entity_type: 'item',
+        subject_id: '🚀'.repeat(128), // 128 Unicode code points (256 UTF-16 code units)
+        predicate: 'label',
+        object_type: 'text',
+        object_text: 'ok',
+      }).success,
+      true,
+    );
+    assert.equal(
+      entityTriplesInsertSchema.safeParse({
+        domain_id: 'template_demo',
+        entity_type: 'item',
+        subject_id: '🚀'.repeat(129),
+        predicate: 'label',
+        object_type: 'text',
+        object_text: 'ok',
+      }).success,
+      false,
+    );
+
+    // 6. DOUBLE PRECISION finite range (P2-3): accept 1e20, reject NaN/Infinity
+    assert.equal(
+      entityTriplesInsertSchema.safeParse({
+        domain_id: 'template_demo',
+        entity_type: 'item',
+        subject_id: 's1',
+        predicate: 'metric',
+        object_type: 'num',
+        object_num: 1e20,
+      }).success,
+      true,
+    );
+    assert.equal(
+      entityTriplesInsertSchema.safeParse({
+        domain_id: 'template_demo',
+        entity_type: 'item',
+        subject_id: 's1',
+        predicate: 'metric',
+        object_type: 'num',
+        object_num: Number.POSITIVE_INFINITY,
+      }).success,
+      false,
+    );
+
+    // 7. PostgreSQL INTEGER 32-bit upper bound enforcement (P2-5)
+    assert.equal(
+      lakeReleaseVersionInsertSchema.safeParse({
+        domain_id: 'd',
+        data_version: 'v1',
+        manifest_path: 'm',
+        manifest_sha256: 's',
+        artifact_count: 3_000_000_000,
+        total_byte_size: 100,
+        manifest_json: {},
+      }).success,
+      false,
+    );
+    assert.equal(
+      entityTriplesInsertSchema.safeParse({
+        domain_id: 'template_demo',
+        entity_type: 'item',
+        subject_id: 's1',
+        predicate: 'label',
+        object_type: 'text',
+        object_text: 'ok',
+        version: 3_000_000_000,
+      }).success,
+      false,
+    );
   });
 });
 
@@ -1083,6 +1213,77 @@ describe('Additive migration generator & least-privilege safety audit (scripts/g
         'domain',
       );
       assert.ok(auditViolationsCrossRole.some((v) => v.code === 'CROSS_ROLE_PRIVILEGE_LEAK'));
+
+      // Regression tests for CR Round 1 P1-1 bypass vectors:
+      // (a) Semicolon-less trailing EOF GRANT on append-only table
+      const eofGrantBypass = auditAdditiveMigrationSql(
+        'CREATE TABLE IF NOT EXISTS control.foo (id TEXT PRIMARY KEY); GRANT SELECT ON control.foo TO app_control_rw; GRANT UPDATE ON auth.auth_perm_audit_log TO app_control_rw',
+        'control',
+      );
+      assert.ok(eofGrantBypass.some((v) => v.code === 'APPEND_ONLY_VIOLATION'));
+
+      // (b) GRANT UPDATE ON ALL TABLES IN SCHEMA
+      const allTablesBypass = auditAdditiveMigrationSql(
+        'GRANT UPDATE ON ALL TABLES IN SCHEMA auth TO app_control_rw;',
+        'control',
+      );
+      assert.ok(allTablesBypass.some((v) => v.code === 'OVERBROAD_GRANT'));
+
+      // (c) Comment token-gluing & quoted identifiers
+      const commentGlueBypass = auditAdditiveMigrationSql(
+        'DROP/*x*/TABLE control.saved_views; TRUNCATE "auth"."auth_perm_audit_log"; GRANT SELECT ON control.foo TO app_control_rw;',
+        'control',
+      );
+      assert.ok(commentGlueBypass.filter((v) => v.code === 'DESTRUCTIVE_DDL').length >= 2);
+
+      // (d) Line-comment sequence inside SQL string literal followed by DROP TABLE
+      const stringCommentBypass = auditAdditiveMigrationSql(
+        "CREATE TABLE IF NOT EXISTS control.foo (a TEXT DEFAULT ('--')); DROP TABLE control.saved_views; GRANT SELECT ON control.foo TO app_control_rw;",
+        'control',
+      );
+      assert.ok(stringCommentBypass.some((v) => v.code === 'DESTRUCTIVE_DDL'));
+
+      // (e) Role membership grant & WITH GRANT OPTION
+      const roleMemberBypass = auditAdditiveMigrationSql(
+        'GRANT app_control_rw TO PUBLIC; GRANT SELECT ON control.foo TO app_control_rw WITH GRANT OPTION;',
+        'control',
+      );
+      assert.ok(roleMemberBypass.some((v) => v.code === 'ROLE_MEMBERSHIP_GRANT_FORBIDDEN'));
+      assert.ok(roleMemberBypass.some((v) => v.code === 'PRIVILEGE_ESCALATION'));
+
+      // (f) Dynamic SQL inside DO block & ALTER TABLE DROP COLUMN
+      const dynamicDoBypass = auditAdditiveMigrationSql(
+        "DO $$ BEGIN EXECUTE 'DROP ' || 'TABLE control.saved_views'; END $$; ALTER TABLE auth.org_user DROP COLUMN attributes; GRANT SELECT ON control.foo TO app_control_rw;",
+        'control',
+      );
+      assert.ok(dynamicDoBypass.some((v) => v.code === 'DYNAMIC_SQL_FORBIDDEN'));
+      assert.ok(dynamicDoBypass.some((v) => v.code === 'DESTRUCTIVE_DDL'));
+
+      // (g) BIGSERIAL column without sequence GRANT USAGE
+      const serialMissingSeqGrant = auditAdditiveMigrationSql(
+        'CREATE TABLE IF NOT EXISTS control.foo (id BIGSERIAL PRIMARY KEY); GRANT SELECT, INSERT ON control.foo TO app_control_rw;',
+        'control',
+      );
+      assert.ok(serialMissingSeqGrant.some((v) => v.code === 'MISSING_SEQUENCE_GRANT'));
+
+      // (h) Schema-only GRANT USAGE is insufficient & arbitrary role (postgres) rejected
+      const schemaOnlyGrant = auditAdditiveMigrationSql(
+        'GRANT USAGE ON SCHEMA control TO app_control_rw; GRANT SELECT ON control.foo TO postgres;',
+        'control',
+      );
+      assert.ok(schemaOnlyGrant.some((v) => v.code === 'MISSING_LEAST_PRIVILEGE_GRANT'));
+      assert.ok(schemaOnlyGrant.some((v) => v.code === 'CROSS_ROLE_PRIVILEGE_LEAK'));
+
+      // (i) Direct template renderer rejects newline injection in version/slug (P2-6)
+      assert.throws(
+        () =>
+          renderAdditiveMigrationTemplate({
+            scope: 'control',
+            version: '0013_ok\nDROP TABLE control.saved_views;',
+            slug: 'ok_slug',
+          }),
+        MigrationGeneratorError,
+      );
 
       // Writing an unsafe post-baseline 0013 migration causes verifyBaselineChecksums to fail closed
       writeFileSync(

@@ -5,12 +5,12 @@
  * Enforces two non-negotiable production invariants:
  *   1. Historical baseline migrations listed in `db/migrations/.baseline-checksums.json`
  *      (`db/migrations/0001..0012.sql` and `db/domain-migrations/0001..0002.sql`) are
- *      strictly immutable — even a 1-byte change fails closed to protect CNPG
- *      `control.schema_migrations` SHA-256 verification.
+ *      strictly immutable — even a 1-byte change or manifest entry removal fails closed
+ *      to protect CNPG `control.schema_migrations` SHA-256 verification.
  *   2. Every new migration MUST be additive, sequential (`0013_*.sql` or `0003_*.sql`+),
  *      idempotent (`IF NOT EXISTS`), and carry least-privilege role grants (`app_control_rw`
  *      for control-plane or `app_domain_rw` for `domain_oltp`) without weakening append-only
- *      audit/release tables.
+ *      audit/release tables or using dynamic/destructive SQL.
  *
  * Usage:
  *   node scripts/generate-migration.mjs --verify [--json] [--root <dir>]
@@ -31,7 +31,18 @@ export const BASELINE_MANIFEST_REL_PATH = 'db/migrations/.baseline-checksums.jso
 export const DOMAIN_MIGRATION_VERSION_PREFIX = 'domain:';
 export const MIGRATION_FILENAME_RE = /^(\d{4})_([a-z][a-z0-9_]{1,63})\.sql$/;
 export const MIGRATION_SLUG_RE = /^[a-z][a-z0-9_]{1,63}$/;
+export const MIGRATION_VERSION_RE = /^(?:domain:)?(\d{4})_([a-z][a-z0-9_]{1,63})$/;
 export const QUALIFIED_TABLE_RE = /^(auth|cerbos_policies|control|domain_oltp)\.([a-z][a-z0-9_]{1,62})$/;
+
+/**
+ * Pinned frozen baseline floor — prevents silent manifest entry removal from
+ * downgrading historical migrations into post-baseline migrations.
+ */
+export const PINNED_FROZEN_BASELINE = Object.freeze({
+  control: Object.freeze({ minSeq: 1, maxSeq: 12, count: 12 }),
+  domain: Object.freeze({ minSeq: 1, maxSeq: 2, count: 2 }),
+  totalCount: 14,
+});
 
 const APPEND_ONLY_TABLES = [
   'auth.auth_perm_audit_log',
@@ -40,6 +51,8 @@ const APPEND_ONLY_TABLES = [
   'control.data_release_pointer_history',
 ];
 
+const IMMUTABLE_SCHEMAS = new Set(['auth', 'cerbos_policies', 'control']);
+
 const RUNTIME_ROLES = [
   'app_control_rw',
   'app_domain_rw',
@@ -47,6 +60,13 @@ const RUNTIME_ROLES = [
   'bi_readonly',
   'etl_writer',
 ];
+
+const ALLOWED_ROLES_BY_SCOPE = Object.freeze({
+  control: new Set(['app_control_rw', 'etl_writer', 'bi_analytics_ro', 'bi_readonly', 'app_domain_rw']),
+  domain: new Set(['app_domain_rw']),
+});
+
+const WRITE_PRIVILEGE_RE = /\b(?:INSERT|UPDATE|DELETE|TRUNCATE|REFERENCES|TRIGGER)\b/i;
 
 export class BaselineChecksumError extends Error {
   constructor(message, violations = []) {
@@ -81,9 +101,219 @@ function assertPathWithinRoot(canonicalRoot, targetPath, label) {
   }
 }
 
-function stripSqlComments(sql) {
-  // Remove block comments (/* ... */) and line comments (-- ...) while preserving newlines.
-  return sql.replace(/\/\*[\s\S]*?\*\//g, '').replace(/--[^\r\n]*/g, '');
+/**
+ * Lexer-aware SQL sanitizer & statement splitter:
+ * - Preserves token boundaries by replacing comments (`--` and nested block comments) with spaces
+ *   only when outside single-quoted literals, double-quoted identifiers, and dollar-quoted blocks.
+ * - Extracts top-level statements split by `;` (including any trailing EOF statement without `;`).
+ * - Also collects dollar-quoted `DO` block bodies so inner statements are audited equally.
+ */
+function parseSqlStatements(sql) {
+  const statements = [];
+  const doBlocks = [];
+  let current = '';
+  let i = 0;
+  const len = sql.length;
+
+  function readDollarTag(pos) {
+    if (sql[pos] !== '$') return null;
+    if (sql[pos + 1] === '$') return '$$';
+    const match = /^\$([A-Za-z_][A-Za-z0-9_]*)\$/.exec(sql.slice(pos));
+    return match ? match[0] : null;
+  }
+
+  while (i < len) {
+    const ch = sql[i];
+    const next = i + 1 < len ? sql[i + 1] : '';
+
+    // Line comment outside quotes
+    if (ch === '-' && next === '-') {
+      current += ' ';
+      i += 2;
+      while (i < len && sql[i] !== '\n') {
+        i += 1;
+      }
+      continue;
+    }
+
+    // Nested PostgreSQL block comment outside quotes
+    if (ch === '/' && next === '*') {
+      current += ' ';
+      i += 2;
+      let depth = 1;
+      while (i < len && depth > 0) {
+        if (sql[i] === '/' && sql[i + 1] === '*') {
+          depth += 1;
+          i += 2;
+        } else if (sql[i] === '*' && sql[i + 1] === '/') {
+          depth -= 1;
+          i += 2;
+        } else {
+          i += 1;
+        }
+      }
+      continue;
+    }
+
+    // Single-quoted string literal ('...' with '' escapes)
+    if (ch === "'") {
+      let literal = "'";
+      i += 1;
+      while (i < len) {
+        if (sql[i] === "'" && sql[i + 1] === "'") {
+          literal += "''";
+          i += 2;
+        } else if (sql[i] === "'") {
+          literal += "'";
+          i += 1;
+          break;
+        } else {
+          literal += sql[i];
+          i += 1;
+        }
+      }
+      current += literal;
+      continue;
+    }
+
+    // Double-quoted identifier ("..." with "" escapes)
+    if (ch === '"') {
+      let ident = '"';
+      i += 1;
+      while (i < len) {
+        if (sql[i] === '"' && sql[i + 1] === '"') {
+          ident += '""';
+          i += 2;
+        } else if (sql[i] === '"') {
+          ident += '"';
+          i += 1;
+          break;
+        } else {
+          ident += sql[i];
+          i += 1;
+        }
+      }
+      current += ident;
+      continue;
+    }
+
+    // Dollar-quoted block ($$...$$ or $tag$...$tag$)
+    if (ch === '$') {
+      const tag = readDollarTag(i);
+      if (tag) {
+        const bodyStart = i + tag.length;
+        const bodyEnd = sql.indexOf(tag, bodyStart);
+        if (bodyEnd === -1) {
+          // Unterminated dollar-quote: keep remainder so audit fails closed.
+          current += sql.slice(i);
+          i = len;
+          continue;
+        }
+        const body = sql.slice(bodyStart, bodyEnd);
+        const beforeTrimmed = current.trimEnd();
+        if (/\bDO(?:\s+LANGUAGE\s+[A-Za-z_][A-Za-z0-9_]*)?$/i.test(beforeTrimmed)) {
+          doBlocks.push(body);
+        }
+        current += `${tag}${body}${tag}`;
+        i = bodyEnd + tag.length;
+        continue;
+      }
+    }
+
+    // Top-level statement delimiter
+    if (ch === ';') {
+      const trimmed = current.trim();
+      if (trimmed.length > 0) {
+        statements.push(trimmed);
+      }
+      current = '';
+      i += 1;
+      continue;
+    }
+
+    current += ch;
+    i += 1;
+  }
+
+  // Capture trailing EOF statement even without a trailing semicolon!
+  const tail = current.trim();
+  if (tail.length > 0) {
+    statements.push(tail);
+  }
+
+  return { statements, doBlocks };
+}
+
+/**
+ * Strip single-quoted string contents for keyword/identifier inspection while keeping
+ * empty placeholders `''` so token boundaries are preserved and strings like `'--'`
+ * or `'DROP TABLE'` don't distort SQL structure.
+ */
+function maskSingleQuotedLiterals(stmt) {
+  let out = '';
+  let i = 0;
+  while (i < stmt.length) {
+    if (stmt[i] === "'") {
+      out += "''";
+      i += 1;
+      while (i < stmt.length) {
+        if (stmt[i] === "'" && stmt[i + 1] === "'") {
+          i += 2;
+        } else if (stmt[i] === "'") {
+          i += 1;
+          break;
+        } else {
+          i += 1;
+        }
+      }
+      continue;
+    }
+    out += stmt[i];
+    i += 1;
+  }
+  return out;
+}
+
+/**
+ * Normalize quoted SQL identifiers (`"auth"."auth_perm_audit_log"` -> `auth.auth_perm_audit_log`)
+ * after masking string literals so identifier checks cannot be bypassed by quoting.
+ */
+function normalizeIdentifiers(stmt) {
+  return maskSingleQuotedLiterals(stmt).replace(/"([^"]+)"/g, '$1');
+}
+
+/**
+ * Extract individual SQL statements from inside a `DO $$ BEGIN ... END $$` body.
+ */
+function extractDoBlockStatements(body) {
+  const { statements } = parseSqlStatements(body);
+  const inner = [];
+  for (const raw of statements) {
+    // Strip leading PL/pgSQL control wrappers (BEGIN, IF ... THEN, ELSE, END IF, END)
+    // to expose the underlying GRANT / REVOKE / DDL / EXECUTE statement.
+    let s = raw.trim();
+    let changed = true;
+    while (changed) {
+      changed = false;
+      const stripped = s
+        .replace(/^DECLARE\b[\s\S]*?\bBEGIN\b/i, '')
+        .replace(/^BEGIN\b/i, '')
+        .replace(/^IF\b[\s\S]*?\bTHEN\b/i, '')
+        .replace(/^ELSIF\b[\s\S]*?\bTHEN\b/i, '')
+        .replace(/^ELSE\b/i, '')
+        .replace(/^END\s+IF\b/i, '')
+        .replace(/^END\b/i, '')
+        .trim();
+      if (stripped !== s) {
+        s = stripped;
+        changed = true;
+      }
+    }
+    if (s.length > 0) {
+      inner.push(s);
+    }
+  }
+  return inner;
 }
 
 export function loadBaselineManifest(repoRoot = DEFAULT_REPO_ROOT) {
@@ -117,11 +347,12 @@ export function loadBaselineManifest(repoRoot = DEFAULT_REPO_ROOT) {
     typeof parsed !== 'object' ||
     parsed.schemaVersion !== 1 ||
     parsed.algorithm !== 'sha256' ||
+    parsed.encoding !== 'utf-8' ||
     !Array.isArray(parsed.migrations) ||
     parsed.migrations.length === 0
   ) {
     throw new BaselineChecksumError(
-      'Invalid baseline manifest structure (expected schemaVersion=1, algorithm="sha256", non-empty migrations array)',
+      'Invalid baseline manifest structure (expected schemaVersion=1, algorithm="sha256", encoding="utf-8", non-empty migrations array)',
     );
   }
 
@@ -131,8 +362,16 @@ export function loadBaselineManifest(repoRoot = DEFAULT_REPO_ROOT) {
     );
   }
 
+  if (parsed.frozenCount !== PINNED_FROZEN_BASELINE.totalCount) {
+    throw new BaselineChecksumError(
+      `Baseline manifest frozenCount (${parsed.frozenCount}) must match pinned baseline total (${PINNED_FROZEN_BASELINE.totalCount})`,
+    );
+  }
+
   const seenVersions = new Set();
   const seenPaths = new Set();
+  const seqsByScope = { control: new Set(), domain: new Set() };
+
   for (const entry of parsed.migrations) {
     if (
       !entry ||
@@ -150,6 +389,50 @@ export function loadBaselineManifest(repoRoot = DEFAULT_REPO_ROOT) {
         `Invalid baseline manifest entry: ${JSON.stringify(entry)}`,
       );
     }
+
+    // Validate strict coherence between scope, version, and path
+    if (entry.scope === 'control') {
+      if (entry.version.startsWith(DOMAIN_MIGRATION_VERSION_PREFIX)) {
+        throw new BaselineChecksumError(
+          `Control baseline entry must not carry domain prefix: ${entry.version}`,
+        );
+      }
+      const expectedPath = `db/migrations/${entry.version}.sql`;
+      if (entry.path !== expectedPath) {
+        throw new BaselineChecksumError(
+          `Control baseline path mismatch for ${entry.version}: expected ${expectedPath}, got ${entry.path}`,
+        );
+      }
+    } else {
+      if (!entry.version.startsWith(DOMAIN_MIGRATION_VERSION_PREFIX)) {
+        throw new BaselineChecksumError(
+          `Domain baseline entry must carry "${DOMAIN_MIGRATION_VERSION_PREFIX}" prefix: ${entry.version}`,
+        );
+      }
+      const stem = entry.version.slice(DOMAIN_MIGRATION_VERSION_PREFIX.length);
+      const expectedPath = `db/domain-migrations/${stem}.sql`;
+      if (entry.path !== expectedPath) {
+        throw new BaselineChecksumError(
+          `Domain baseline path mismatch for ${entry.version}: expected ${expectedPath}, got ${entry.path}`,
+        );
+      }
+    }
+
+    const fileName = path.basename(entry.path);
+    const fnMatch = MIGRATION_FILENAME_RE.exec(fileName);
+    if (!fnMatch) {
+      throw new BaselineChecksumError(
+        `Baseline entry filename must match NNNN_<snake_case_slug>.sql: ${entry.path}`,
+      );
+    }
+    const seq = Number.parseInt(fnMatch[1], 10);
+    if (seqsByScope[entry.scope].has(seq)) {
+      throw new BaselineChecksumError(
+        `Duplicate baseline sequence ${fnMatch[1]} in scope ${entry.scope}`,
+      );
+    }
+    seqsByScope[entry.scope].add(seq);
+
     if (seenVersions.has(entry.version)) {
       throw new BaselineChecksumError(`Duplicate baseline migration version: ${entry.version}`);
     }
@@ -160,7 +443,237 @@ export function loadBaselineManifest(repoRoot = DEFAULT_REPO_ROOT) {
     seenPaths.add(entry.path);
   }
 
+  // Enforce exact contiguous coverage of pinned frozen baseline ranges per scope.
+  for (const scope of ['control', 'domain']) {
+    const pinned = PINNED_FROZEN_BASELINE[scope];
+    if (seqsByScope[scope].size !== pinned.count) {
+      throw new BaselineChecksumError(
+        `Baseline manifest scope '${scope}' has ${seqsByScope[scope].size} entries; expected pinned count ${pinned.count}`,
+      );
+    }
+    for (let seq = pinned.minSeq; seq <= pinned.maxSeq; seq += 1) {
+      if (!seqsByScope[scope].has(seq)) {
+        throw new BaselineChecksumError(
+          `Baseline manifest scope '${scope}' is missing pinned frozen sequence ${String(seq).padStart(4, '0')}`,
+        );
+      }
+    }
+  }
+
   return parsed;
+}
+
+function auditSingleSqlStatement(rawStmt, scope, relPath, violations, tracker) {
+  const norm = normalizeIdentifiers(rawStmt).trim();
+  if (norm.length === 0) return;
+
+  // 1. Disallow dynamic SQL & SECURITY DEFINER (fail closed against obfuscated DDL/grants).
+  if (/\bEXECUTE\b/i.test(norm) || /\bFORMAT\s*\(/i.test(norm)) {
+    violations.push({
+      code: 'DYNAMIC_SQL_FORBIDDEN',
+      path: relPath,
+      message: 'Additive migration must not execute dynamic SQL (EXECUTE / format())',
+    });
+  }
+  if (/\bSECURITY\s+DEFINER\b/i.test(norm)) {
+    violations.push({
+      code: 'PRIVILEGE_ESCALATION',
+      path: relPath,
+      message: 'Additive migration must not define SECURITY DEFINER functions',
+    });
+  }
+
+  // 2. Disallow destructive DDL/DML statements.
+  const destructivePatterns = [
+    { re: /\bDROP\s+(?:TABLE|SCHEMA|INDEX|VIEW|MATERIALIZED\s+VIEW|ROLE|TYPE|FUNCTION|SEQUENCE|TRIGGER)\b/i, label: 'DROP object' },
+    { re: /\bALTER\s+TABLE\b[\s\S]*?\bDROP\s+(?:COLUMN|CONSTRAINT)\b/i, label: 'ALTER TABLE ... DROP' },
+    { re: /\bALTER\s+TABLE\b[\s\S]*?\bALTER\s+(?:COLUMN\s+)?[a-z_][a-z0-9_]*\s+(?:SET\s+DATA\s+)?TYPE\b/i, label: 'ALTER COLUMN TYPE' },
+    { re: /\bRENAME\s+(?:TO|COLUMN)\b/i, label: 'RENAME' },
+    { re: /^DELETE\s+FROM\b/i, label: 'DELETE FROM' },
+    { re: /^UPDATE\s+[a-z_]/i, label: 'UPDATE' },
+  ];
+  for (const { re, label } of destructivePatterns) {
+    if (re.test(norm)) {
+      violations.push({
+        code: 'DESTRUCTIVE_DDL',
+        path: relPath,
+        message: `Additive migration must not contain destructive statement: ${label}`,
+      });
+    }
+  }
+  if (/^TRUNCATE\b/i.test(norm)) {
+    violations.push({
+      code: 'DESTRUCTIVE_DDL',
+      path: relPath,
+      message: 'Additive migration must not contain destructive statement: TRUNCATE',
+    });
+  }
+
+  // 3. Enforce idempotent DDL markers.
+  if (/^CREATE\s+TABLE\b(?!\s+IF\s+NOT\s+EXISTS\b)/i.test(norm)) {
+    violations.push({
+      code: 'NON_IDEMPOTENT_DDL',
+      path: relPath,
+      message: 'CREATE TABLE must use IF NOT EXISTS for idempotent replay safety',
+    });
+  }
+  if (/^CREATE\s+(?:UNIQUE\s+)?INDEX\b(?!\s+(?:CONCURRENTLY\s+)?IF\s+NOT\s+EXISTS\b)/i.test(norm)) {
+    violations.push({
+      code: 'NON_IDEMPOTENT_DDL',
+      path: relPath,
+      message: 'CREATE INDEX must use IF NOT EXISTS for idempotent replay safety',
+    });
+  }
+  if (/^CREATE\s+SCHEMA\b(?!\s+IF\s+NOT\s+EXISTS\b)/i.test(norm)) {
+    violations.push({
+      code: 'NON_IDEMPOTENT_DDL',
+      path: relPath,
+      message: 'CREATE SCHEMA must use IF NOT EXISTS for idempotent replay safety',
+    });
+  }
+  if (/^CREATE\s+SEQUENCE\b(?!\s+IF\s+NOT\s+EXISTS\b)/i.test(norm)) {
+    violations.push({
+      code: 'NON_IDEMPOTENT_DDL',
+      path: relPath,
+      message: 'CREATE SEQUENCE must use IF NOT EXISTS for idempotent replay safety',
+    });
+  }
+  if (/^CREATE\s+(?:VIEW|FUNCTION)\b/i.test(norm)) {
+    violations.push({
+      code: 'NON_IDEMPOTENT_DDL',
+      path: relPath,
+      message: 'CREATE VIEW/FUNCTION must use CREATE OR REPLACE for idempotent replay safety',
+    });
+  }
+  if (/\bADD\s+COLUMN\b(?!\s+IF\s+NOT\s+EXISTS\b)/i.test(norm)) {
+    violations.push({
+      code: 'NON_IDEMPOTENT_DDL',
+      path: relPath,
+      message: 'ALTER TABLE ... ADD COLUMN must use IF NOT EXISTS for idempotent replay safety',
+    });
+  }
+
+  // Track SERIAL/BIGSERIAL/SMALLSERIAL columns so we can verify sequence grants.
+  if (/^CREATE\s+TABLE\b/i.test(norm) && /\b(?:SMALLSERIAL|BIGSERIAL|SERIAL)\b/i.test(norm)) {
+    tracker.hasSerialColumn = true;
+  }
+
+  // 4. Disallow privilege escalation keywords.
+  if (/\b(?:SUPERUSER|BYPASSRLS|CREATEROLE|CREATEDB)\b/i.test(norm)) {
+    violations.push({
+      code: 'PRIVILEGE_ESCALATION',
+      path: relPath,
+      message: 'Migration must not grant SUPERUSER, BYPASSRLS, CREATEROLE, or CREATEDB',
+    });
+  }
+
+  // 5. Strict GRANT auditing (including trailing EOF statements and DO-block inner grants).
+  if (/^GRANT\b/i.test(norm)) {
+    if (/\bGRANT\s+ALL(?:\s+PRIVILEGES)?\b/i.test(norm)) {
+      violations.push({
+        code: 'OVERBROAD_GRANT',
+        path: relPath,
+        message: 'Migration must not use GRANT ALL; enumerate explicit least-privilege grants',
+      });
+    }
+    if (/\bWITH\s+(?:GRANT|ADMIN)\s+OPTION\b/i.test(norm)) {
+      violations.push({
+        code: 'PRIVILEGE_ESCALATION',
+        path: relPath,
+        message: 'Migration must not use WITH GRANT OPTION or WITH ADMIN OPTION',
+      });
+    }
+
+    // Disallow role-membership grants (`GRANT <role> TO <grantee>` without `ON`).
+    const grantMatch = /^GRANT\s+([\s\S]+?)\s+ON\s+([\s\S]+?)\s+TO\s+([\s\S]+)$/i.exec(norm);
+    if (!grantMatch) {
+      violations.push({
+        code: 'ROLE_MEMBERSHIP_GRANT_FORBIDDEN',
+        path: relPath,
+        message: 'Role membership grants (GRANT <role> TO ...) are forbidden in additive migrations',
+      });
+      return;
+    }
+
+    const privList = grantMatch[1];
+    const targetExpr = grantMatch[2];
+    const granteeExpr = grantMatch[3];
+    const isWriteGrant = WRITE_PRIVILEGE_RE.test(privList);
+    const isSchemaGrant = /^SCHEMA\b/i.test(targetExpr);
+    const isSequenceGrant = /^(?:ALL\s+SEQUENCES\s+IN\s+SCHEMA|SEQUENCE)\b/i.test(targetExpr);
+
+    // Disallow `ON ALL TABLES IN SCHEMA` write grants (would bypass append-only table protections).
+    const allTablesMatch = /^ALL\s+TABLES\s+IN\s+SCHEMA\s+([\s\S]+)$/i.exec(targetExpr);
+    if (allTablesMatch) {
+      const schemaTokens = allTablesMatch[1]
+        .split(',')
+        .map((s) => s.trim().toLowerCase())
+        .filter(Boolean);
+      if (isWriteGrant || schemaTokens.some((s) => IMMUTABLE_SCHEMAS.has(s) && isWriteGrant)) {
+        violations.push({
+          code: 'OVERBROAD_GRANT',
+          path: relPath,
+          message:
+            'Must not use GRANT ... ON ALL TABLES IN SCHEMA with write privileges (bypasses append-only table protections)',
+        });
+      }
+    }
+
+    // Preserve append-only / immutable tables (never GRANT UPDATE/DELETE/TRUNCATE).
+    const hasImmutableMutate = /\b(?:UPDATE|DELETE|TRUNCATE)\b/i.test(privList);
+    if (hasImmutableMutate) {
+      for (const immutableTable of APPEND_ONLY_TABLES) {
+        const tableEscaped = immutableTable.replace('.', '\\.');
+        const bareTable = immutableTable.split('.')[1];
+        const touchesImmutable =
+          new RegExp(`\\b${tableEscaped}\\b`, 'i').test(targetExpr) ||
+          new RegExp(`\\b${bareTable}\\b`, 'i').test(targetExpr);
+        if (touchesImmutable) {
+          violations.push({
+            code: 'APPEND_ONLY_VIOLATION',
+            path: relPath,
+            message: `Must never GRANT UPDATE/DELETE/TRUNCATE on immutable table ${immutableTable}`,
+          });
+        }
+      }
+    }
+
+    // Parse grantees strictly against scope allowlist (reject PUBLIC and unknown roles like postgres).
+    const grantees = granteeExpr
+      .split(',')
+      .map((r) => r.trim().toLowerCase())
+      .filter(Boolean);
+    const allowedRoles = ALLOWED_ROLES_BY_SCOPE[scope];
+    const expectedPrimaryRole = scope === 'domain' ? 'app_domain_rw' : 'app_control_rw';
+
+    for (const grantee of grantees) {
+      if (!allowedRoles.has(grantee)) {
+        violations.push({
+          code: 'CROSS_ROLE_PRIVILEGE_LEAK',
+          path: relPath,
+          message: `Scope '${scope}' migration must not grant privileges to role '${grantee}'`,
+        });
+        continue;
+      }
+
+      if (scope === 'control' && isWriteGrant && grantee !== 'app_control_rw' && grantee !== 'etl_writer') {
+        violations.push({
+          code: 'CROSS_ROLE_PRIVILEGE_LEAK',
+          path: relPath,
+          message: `Scope 'control' migration must not grant write privileges to role '${grantee}'`,
+        });
+      }
+
+      if (grantee === expectedPrimaryRole) {
+        if (!isSchemaGrant) {
+          tracker.hasPrimaryObjectGrant = true;
+        }
+        if (isSequenceGrant && /\bUSAGE\b/i.test(privList)) {
+          tracker.hasPrimarySequenceGrant = true;
+        }
+      }
+    }
+  }
 }
 
 /**
@@ -168,10 +681,9 @@ export function loadBaselineManifest(repoRoot = DEFAULT_REPO_ROOT) {
  */
 export function auditAdditiveMigrationSql(sql, scope, relPath = '<migration>') {
   const violations = [];
-  const cleaned = stripSqlComments(sql);
-  const trimmed = cleaned.trim();
+  const { statements, doBlocks } = parseSqlStatements(sql);
 
-  if (trimmed.length === 0) {
+  if (statements.length === 0) {
     violations.push({
       code: 'EMPTY_MIGRATION',
       path: relPath,
@@ -180,123 +692,42 @@ export function auditAdditiveMigrationSql(sql, scope, relPath = '<migration>') {
     return violations;
   }
 
-  // 1. Disallow destructive DDL in additive migrations.
-  const destructivePatterns = [
-    { re: /\bDROP\s+TABLE\b/i, label: 'DROP TABLE' },
-    { re: /\bDROP\s+SCHEMA\b/i, label: 'DROP SCHEMA' },
-    { re: /\bTRUNCATE\s+(?:TABLE\s+)?[a-z_]/i, label: 'TRUNCATE' },
-  ];
-  for (const { re, label } of destructivePatterns) {
-    // Allow "REVOKE ... TRUNCATE ON" (which is a privilege revocation, not a TRUNCATE statement)
-    if (label === 'TRUNCATE') {
-      const withoutRevoke = cleaned.replace(/\bREVOKE\b[^;]*;/gi, '');
-      if (re.test(withoutRevoke)) {
-        violations.push({
-          code: 'DESTRUCTIVE_DDL',
-          path: relPath,
-          message: `Additive migration must not contain destructive statement: ${label}`,
-        });
-      }
+  const tracker = {
+    hasPrimaryObjectGrant: false,
+    hasSerialColumn: false,
+    hasPrimarySequenceGrant: false,
+  };
+
+  for (const stmt of statements) {
+    // Top-level DO blocks are audited statement-by-statement below so nested grants/DDL are checked accurately.
+    if (/^DO\b/i.test(stmt)) {
       continue;
     }
-    if (re.test(cleaned)) {
-      violations.push({
-        code: 'DESTRUCTIVE_DDL',
-        path: relPath,
-        message: `Additive migration must not contain destructive statement: ${label}`,
-      });
+    auditSingleSqlStatement(stmt, scope, relPath, violations, tracker);
+  }
+
+  for (const body of doBlocks) {
+    const innerStatements = extractDoBlockStatements(body);
+    for (const innerStmt of innerStatements) {
+      auditSingleSqlStatement(innerStmt, scope, relPath, violations, tracker);
     }
   }
 
-  // 2. Enforce idempotent DDL markers on CREATE TABLE / CREATE INDEX / ADD COLUMN.
-  if (/\bCREATE\s+TABLE\b(?!\s+IF\s+NOT\s+EXISTS\b)/i.test(cleaned)) {
-    violations.push({
-      code: 'NON_IDEMPOTENT_DDL',
-      path: relPath,
-      message: 'CREATE TABLE must use IF NOT EXISTS for idempotent replay safety',
-    });
-  }
-  if (/\bCREATE\s+(?:UNIQUE\s+)?INDEX\b(?!\s+(?:CONCURRENTLY\s+)?IF\s+NOT\s+EXISTS\b)/i.test(cleaned)) {
-    violations.push({
-      code: 'NON_IDEMPOTENT_DDL',
-      path: relPath,
-      message: 'CREATE INDEX must use IF NOT EXISTS for idempotent replay safety',
-    });
-  }
-  if (/\bADD\s+COLUMN\b(?!\s+IF\s+NOT\s+EXISTS\b)/i.test(cleaned)) {
-    violations.push({
-      code: 'NON_IDEMPOTENT_DDL',
-      path: relPath,
-      message: 'ALTER TABLE ... ADD COLUMN must use IF NOT EXISTS for idempotent replay safety',
-    });
-  }
-
-  // 3. Disallow privilege escalation (SUPERUSER / BYPASSRLS / CREATEROLE / CREATEDB / GRANT ALL).
-  if (/\b(?:SUPERUSER|BYPASSRLS|CREATEROLE|CREATEDB)\b/i.test(cleaned)) {
-    violations.push({
-      code: 'PRIVILEGE_ESCALATION',
-      path: relPath,
-      message: 'Migration must not grant SUPERUSER, BYPASSRLS, CREATEROLE, or CREATEDB',
-    });
-  }
-  if (/\bGRANT\s+ALL(?:\s+PRIVILEGES)?\b/i.test(cleaned)) {
-    violations.push({
-      code: 'OVERBROAD_GRANT',
-      path: relPath,
-      message: 'Migration must not use GRANT ALL; enumerate explicit least-privilege grants',
-    });
-  }
-
-  // 4. Preserve append-only / immutable tables (never GRANT UPDATE/DELETE/TRUNCATE).
-  const grantStatements = cleaned.match(/\bGRANT\b[^;]*;/gi) || [];
-  for (const stmt of grantStatements) {
-    for (const immutableTable of APPEND_ONLY_TABLES) {
-      const tableEscaped = immutableTable.replace('.', '\\.');
-      const bareTable = immutableTable.split('.')[1];
-      const touchesImmutable =
-        new RegExp(`\\b${tableEscaped}\\b`, 'i').test(stmt) ||
-        new RegExp(`\\b${bareTable}\\b`, 'i').test(stmt);
-      if (touchesImmutable && /\b(?:UPDATE|DELETE|TRUNCATE)\b/i.test(stmt)) {
-        violations.push({
-          code: 'APPEND_ONLY_VIOLATION',
-          path: relPath,
-          message: `Must never GRANT UPDATE/DELETE/TRUNCATE on immutable table ${immutableTable}`,
-        });
-      }
-    }
-  }
-
-  // 5. Require least-privilege grant section for the scope's runtime role.
   const expectedRole = scope === 'domain' ? 'app_domain_rw' : 'app_control_rw';
-  const hasExpectedRoleGrant = grantStatements.some((stmt) =>
-    new RegExp(`\\bTO\\s+[^;]*\\b${expectedRole}\\b`, 'i').test(stmt),
-  );
-  if (!hasExpectedRoleGrant) {
+  if (!tracker.hasPrimaryObjectGrant) {
     violations.push({
       code: 'MISSING_LEAST_PRIVILEGE_GRANT',
       path: relPath,
-      message: `Additive ${scope} migration must include an explicit least-privilege GRANT ... TO ${expectedRole}`,
+      message: `Additive ${scope} migration must include an explicit table/sequence GRANT ... TO ${expectedRole}`,
     });
   }
 
-  // 6. Enforce cross-scope role isolation: domain migrations must not grant to control/analytics roles,
-  //    and control migrations must not grant write privileges to read-only or domain roles.
-  const forbiddenWriteRoles =
-    scope === 'domain'
-      ? ['app_control_rw', 'bi_analytics_ro', 'bi_readonly', 'etl_writer', 'public']
-      : ['app_domain_rw', 'bi_analytics_ro', 'bi_readonly', 'public'];
-  for (const stmt of grantStatements) {
-    const isWriteGrant = /\b(?:INSERT|UPDATE|DELETE|TRUNCATE)\b/i.test(stmt);
-    for (const forbiddenRole of forbiddenWriteRoles) {
-      const targetsRole = new RegExp(`\\bTO\\s+[^;]*\\b${forbiddenRole}\\b`, 'i').test(stmt);
-      if (targetsRole && (scope === 'domain' || isWriteGrant)) {
-        violations.push({
-          code: 'CROSS_ROLE_PRIVILEGE_LEAK',
-          path: relPath,
-          message: `Scope '${scope}' migration must not grant ${isWriteGrant ? 'write ' : ''}privileges to role '${forbiddenRole}'`,
-        });
-      }
-    }
+  if (tracker.hasSerialColumn && !tracker.hasPrimarySequenceGrant) {
+    violations.push({
+      code: 'MISSING_SEQUENCE_GRANT',
+      path: relPath,
+      message: `Migration defines a SERIAL/BIGSERIAL column and must GRANT USAGE ON SEQUENCE ... TO ${expectedRole}`,
+    });
   }
 
   return violations;
@@ -402,7 +833,10 @@ export function verifyBaselineChecksums(repoRoot = DEFAULT_REPO_ROOT) {
   const verified = [];
 
   const frozenByPath = new Map();
-  const maxFrozenSeqByScope = { control: 0, domain: 0 };
+  const maxFrozenSeqByScope = {
+    control: PINNED_FROZEN_BASELINE.control.maxSeq,
+    domain: PINNED_FROZEN_BASELINE.domain.maxSeq,
+  };
 
   for (const entry of manifest.migrations) {
     frozenByPath.set(entry.path, entry);
@@ -546,8 +980,31 @@ export function computeNextMigrationTarget(repoRoot, options) {
 }
 
 export function renderAdditiveMigrationTemplate({ scope, version, slug, tableName }) {
-  const defaultTable =
-    scope === 'domain' ? `domain_oltp.${slug}` : `control.${slug}`;
+  if (scope !== 'control' && scope !== 'domain') {
+    throw new MigrationGeneratorError(`Invalid scope "${scope}": expected "control" or "domain"`);
+  }
+  if (typeof slug !== 'string' || !MIGRATION_SLUG_RE.test(slug)) {
+    throw new MigrationGeneratorError(
+      `Invalid slug "${slug}": must match ^[a-z][a-z0-9_]{1,63}$`,
+    );
+  }
+  if (typeof version !== 'string' || !MIGRATION_VERSION_RE.test(version)) {
+    throw new MigrationGeneratorError(
+      `Invalid version "${version}": must match ^(?:domain:)?\\d{4}_[a-z][a-z0-9_]{1,63}$`,
+    );
+  }
+  if (scope === 'domain' && !version.startsWith(DOMAIN_MIGRATION_VERSION_PREFIX)) {
+    throw new MigrationGeneratorError(
+      `Domain-scope version must start with "${DOMAIN_MIGRATION_VERSION_PREFIX}" (got "${version}")`,
+    );
+  }
+  if (scope === 'control' && version.startsWith(DOMAIN_MIGRATION_VERSION_PREFIX)) {
+    throw new MigrationGeneratorError(
+      `Control-scope version must not start with "${DOMAIN_MIGRATION_VERSION_PREFIX}" (got "${version}")`,
+    );
+  }
+
+  const defaultTable = scope === 'domain' ? `domain_oltp.${slug}` : `control.${slug}`;
   const targetTable = tableName || defaultTable;
 
   if (!QUALIFIED_TABLE_RE.test(targetTable)) {

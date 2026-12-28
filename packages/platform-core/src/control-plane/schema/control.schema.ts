@@ -138,7 +138,7 @@ export const dailyReportArchive = controlSchema.table(
     created_at: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [
-    unique('daily_report_archive_domain_id_report_date_dept_id_report_type_key').on(
+    unique('daily_report_archive_domain_id_report_date_dept_id_report_t_key').on(
       table.domain_id,
       table.report_date,
       table.dept_id,
