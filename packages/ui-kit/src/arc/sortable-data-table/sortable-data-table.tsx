@@ -5,9 +5,16 @@ import type { KeyboardEvent, MouseEvent as ReactMouseEvent, ReactNode, RefObject
 import { ArrowUp } from "lucide-react";
 import { AnimatePresence, animate, motion, useMotionValue, useReducedMotion, type Transition, type Variants } from "motion/react";
 import { motionTokens } from "../lib/motion-tokens";
+import { EntityRefCell } from "../entity-ref-cell/entity-ref-cell";
 import { EntityRelationValue } from "../entity-relation/entity-relation-value";
 import { ScrollThumb } from "../scroll-area/scroll-thumb";
-import { extractRowEntityRelation, type EntityRelationBinding } from "../../lib/table-schema";
+import {
+  extractRowEntityRef,
+  extractRowEntityRelation,
+  type EntityRefSpec,
+  type EntityRefType,
+  type EntityRelationBinding,
+} from "../../lib/table-schema";
 import styles from "./sortable-data-table.module.css";
 
 export type SortDirection = "asc" | "desc";
@@ -28,6 +35,10 @@ export type DataColumn<T> = {
   sortCompare?: (a: T, b: T) => number;
   /** Initial direction applied when sorting this column for the first time (defaults to "asc"). */
   defaultSortDirection?: SortDirection;
+  /** Optional declarative entity type shorthand rendered via EntityRefCell when `render` is omitted. */
+  entityType?: EntityRefType;
+  /** Optional declarative entity reference spec rendered via EntityRefCell when `render` is omitted. */
+  entityRef?: EntityRefType | EntityRefSpec;
   /** Optional declarative entity relation binding rendered via EntityRelationValue when `render` is omitted. */
   entityRelation?: EntityRelationBinding;
   /** Optional source context forwarded to the domain entity relation resolver. */
@@ -360,6 +371,30 @@ export function SortableDataTable<T extends Record<string, unknown>>({ rows, col
                 let cellContent: ReactNode;
                 if (column.render) {
                   cellContent = column.render(row[column.key], row);
+                } else if (column.entityRef || column.entityType) {
+                  const extracted = extractRowEntityRef(row, {
+                    id: column.key,
+                    entityType: column.entityType,
+                    entityRef: column.entityRef,
+                    entityRelation: column.entityRelation,
+                  });
+                  cellContent = extracted ? (
+                    <EntityRefCell
+                      entityType={extracted.entityType}
+                      entityId={extracted.entityId}
+                      label={extracted.label}
+                      avatarUrl={extracted.avatarUrl}
+                      hoverSubtitle={extracted.subtitle}
+                      relation={extracted.relation}
+                      row={row}
+                      fallback="—"
+                      masked={privacyMask}
+                      sourceContext={column.entitySourceContext}
+                      onBeforeNavigate={onBeforeEntityNavigate}
+                    />
+                  ) : (
+                    String(row[column.key] ?? "—")
+                  );
                 } else if (column.entityRelation) {
                   const extracted = extractRowEntityRelation(row, {
                     id: column.key,

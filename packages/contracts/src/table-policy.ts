@@ -34,6 +34,34 @@ export interface TableRegistryPolicyMeta {
   readonly dateRangePolicy?: TableDateRangePolicy;
 }
 
+/**
+ * Platform-generic entity reference type identifier for declarative schema-driven
+ * table cells (`<EntityRefCell>`, `<PersonRefCell>`, `<OrgRefCell>`).
+ * Strictly domain-agnostic; domains register routes, avatars, and hover previews via context.
+ */
+export type EntityRefType = 'person' | 'org' | 'project' | 'client' | (string & {});
+
+/**
+ * Declarative entity reference binding attached to a column or field schema.
+ * Maps row fields to canonical entity identity, display label, optional avatar,
+ * and optional hover-card subtitle (never rendered as a second line inside table cells).
+ */
+export interface EntityRefSpec {
+  readonly type: EntityRefType;
+  readonly idField?: string;
+  readonly labelField?: string;
+  readonly avatarField?: string;
+  readonly subtitleField?: string;
+  readonly availabilityField?: string;
+  readonly targetTableId?: string;
+  readonly meta?: Readonly<Record<string, unknown>>;
+}
+
+export interface EntityRefColumnSchemaBinding {
+  readonly entityType?: EntityRefType;
+  readonly entityRef?: EntityRefType | EntityRefSpec;
+}
+
 export type SliceRole =
   | 'summary'
   | 'entity'

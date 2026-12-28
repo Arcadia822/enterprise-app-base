@@ -36,6 +36,27 @@ export type SensitiveFieldKind = "money" | "name" | "project" | "contract";
 export type EntityType = string;
 
 /**
+ * Platform-generic entity reference type identifier for declarative schema-driven
+ * single-line entity reference cells.
+ */
+export type EntityRefType = "person" | "org" | "project" | "client" | (string & {});
+
+/**
+ * Declarative entity reference binding attached to a column or field schema.
+ * `subtitleField` is strictly surfaced in hover preview / tooltip metadata, never as a second table line.
+ */
+export interface EntityRefSpec {
+  readonly type: EntityRefType;
+  readonly idField?: string;
+  readonly labelField?: string;
+  readonly avatarField?: string;
+  readonly subtitleField?: string;
+  readonly availabilityField?: string;
+  readonly targetTableId?: string;
+  readonly meta?: Readonly<Record<string, unknown>>;
+}
+
+/**
  * Declarative entity-relation binding attached to a table column schema.
  * Remains strictly domain-agnostic: `entityType` and `targetTableId` are resolved by the host domain.
  */
@@ -94,6 +115,10 @@ export interface TableColumnSchema {
   readonly valueOrder?: readonly string[];
   readonly values?: readonly string[];
   readonly sensitive?: SensitiveFieldKind;
+  /** Declarative entity reference type shorthand routed automatically to `<EntityRefCell>`. */
+  readonly entityType?: EntityRefType;
+  /** Declarative entity reference binding routed automatically to `<EntityRefCell>`. */
+  readonly entityRef?: EntityRefType | EntityRefSpec;
   readonly entityRelation?: EntityRelationBinding;
   /** @deprecated Prefer `entityRelation`. */
   readonly entityLinkKind?: EntityLinkKind;
@@ -354,6 +379,8 @@ export function inferTableSchema(
       ...(override?.valueOrder !== undefined ? { valueOrder: override.valueOrder } : {}),
       values,
       ...(override?.sensitive !== undefined ? { sensitive: override.sensitive } : {}),
+      ...(override?.entityType !== undefined ? { entityType: override.entityType } : {}),
+      ...(override?.entityRef !== undefined ? { entityRef: override.entityRef } : {}),
       ...(override?.entityRelation !== undefined ? { entityRelation: override.entityRelation } : {}),
       ...(override?.entityLinkKind !== undefined ? { entityLinkKind: override.entityLinkKind } : {}),
       ...(override?.entityLinkKeyField !== undefined ? { entityLinkKeyField: override.entityLinkKeyField } : {}),
@@ -448,23 +475,169 @@ export interface ExtractedRowEntityRelation {
   readonly available: boolean;
 }
 
+export interface ExtractedRowEntityRef {
+  readonly spec: EntityRefSpec;
+  readonly entityType: EntityRefType;
+  readonly entityId: string;
+  readonly label: string;
+  readonly avatarUrl?: string;
+  readonly subtitle?: string;
+  readonly available: boolean;
+  readonly relation: EntityRelationBinding;
+}
+
+/**
+ * Resolves the canonical declarative `EntityRefSpec` for a column from `entityRef`,
+ * `entityType`, `entityRelation`, or legacy `entityLinkKind`.
+ */
+export function resolveColumnEntityRef(
+  col: Pick<
+    TableColumnSchema,
+    "id" | "entityType" | "entityRef" | "entityRelation" | "entityLinkKind" | "entityLinkKeyField"
+  >,
+): EntityRefSpec | undefined {
+  if (typeof col.entityRef === "string") {
+    const type = col.entityRef.trim();
+    if (type) {
+      return {
+        type,
+        idField: col.id,
+        labelField: col.id,
+      };
+    }
+  } else if (col.entityRef && col.entityRef.type.trim()) {
+    return {
+      ...col.entityRef,
+      type: col.entityRef.type.trim(),
+      idField: col.entityRef.idField ?? col.id,
+      labelField: col.entityRef.labelField ?? col.id,
+    };
+  }
+
+  const directType = col.entityType?.trim();
+  if (directType) {
+    return {
+      type: directType,
+      idField: col.entityRelation?.keyField ?? col.entityLinkKeyField ?? col.id,
+      labelField: col.entityRelation?.displayField ?? col.id,
+      ...(col.entityRelation?.availabilityField
+        ? { availabilityField: col.entityRelation.availabilityField }
+        : {}),
+      ...(col.entityRelation?.targetTableId
+        ? { targetTableId: col.entityRelation.targetTableId }
+        : {}),
+      ...(col.entityRelation?.meta ? { meta: col.entityRelation.meta } : {}),
+    };
+  }
+
+  if (col.entityRelation && col.entityRelation.entityType.trim()) {
+    return {
+      type: col.entityRelation.entityType.trim(),
+      idField: col.entityRelation.keyField ?? col.id,
+      labelField: col.entityRelation.displayField ?? col.id,
+      ...(col.entityRelation.availabilityField
+        ? { availabilityField: col.entityRelation.availabilityField }
+        : {}),
+      ...(col.entityRelation.targetTableId
+        ? { targetTableId: col.entityRelation.targetTableId }
+        : {}),
+      ...(col.entityRelation.meta ? { meta: col.entityRelation.meta } : {}),
+    };
+  }
+
+  const legacyType = col.entityLinkKind?.trim();
+  if (!legacyType) return undefined;
+  return {
+    type: legacyType,
+    idField: col.entityLinkKeyField ?? col.id,
+    labelField: col.id,
+  };
+}
+
+/**
+ * Extracts normalized entity reference identity, label, optional avatar URL, optional hover-card
+ * subtitle, and row-level availability for a schema column.
+ */
+export function extractRowEntityRef(
+  row: Readonly<Record<string, unknown>>,
+  col: Pick<
+    TableColumnSchema,
+    "id" | "entityType" | "entityRef" | "entityRelation" | "entityLinkKind" | "entityLinkKeyField"
+  >,
+): ExtractedRowEntityRef | null {
+  const spec = resolveColumnEntityRef(col);
+  if (!spec) return null;
+
+  const idField = spec.idField ?? col.id;
+  const labelField = spec.labelField ?? col.id;
+  const rawId = row[idField];
+  const rawLabel = row[labelField];
+  const entityId = rawId === null || rawId === undefined ? "" : String(rawId).trim();
+  const label = rawLabel === null || rawLabel === undefined ? "" : String(rawLabel).trim();
+
+  const rawAvatar = spec.avatarField ? row[spec.avatarField] : undefined;
+  const avatarUrl =
+    typeof rawAvatar === "string" && rawAvatar.trim().length > 0
+      ? rawAvatar.trim()
+      : undefined;
+
+  const rawSubtitle = spec.subtitleField ? row[spec.subtitleField] : undefined;
+  const subtitle =
+    rawSubtitle === null || rawSubtitle === undefined
+      ? undefined
+      : String(rawSubtitle).trim() || undefined;
+
+  const available =
+    spec.availabilityField && row[spec.availabilityField] === false
+      ? false
+      : true;
+
+  const relation: EntityRelationBinding = {
+    entityType: spec.type,
+    keyField: idField,
+    displayField: labelField,
+    ...(spec.targetTableId ? { targetTableId: spec.targetTableId } : {}),
+    ...(spec.availabilityField ? { availabilityField: spec.availabilityField } : {}),
+    ...(spec.meta ? { meta: spec.meta } : {}),
+  };
+
+  return {
+    spec,
+    entityType: spec.type,
+    entityId,
+    label,
+    ...(avatarUrl !== undefined ? { avatarUrl } : {}),
+    ...(subtitle !== undefined ? { subtitle } : {}),
+    available,
+    relation,
+  };
+}
+
 /**
  * Resolves the canonical declarative `EntityRelationBinding` for a column,
- * transparently normalizing legacy `entityLinkKind` / `entityLinkKeyField` overrides.
+ * transparently normalizing `entityRef`, `entityType`, and legacy `entityLinkKind` overrides.
  */
 export function resolveColumnEntityRelation(
-  col: Pick<TableColumnSchema, "id" | "entityRelation" | "entityLinkKind" | "entityLinkKeyField">,
+  col: Pick<
+    TableColumnSchema,
+    "id" | "entityType" | "entityRef" | "entityRelation" | "entityLinkKind" | "entityLinkKeyField"
+  >,
 ): EntityRelationBinding | undefined {
   if (col.entityRelation && col.entityRelation.entityType.trim()) {
     return col.entityRelation;
   }
-  const legacyType = col.entityLinkKind?.trim();
-  if (!legacyType) return undefined;
-  return {
-    entityType: legacyType,
-    keyField: col.entityLinkKeyField ?? col.id,
-    displayField: col.id,
-  };
+  const refSpec = resolveColumnEntityRef(col);
+  if (refSpec) {
+    return {
+      entityType: refSpec.type,
+      keyField: refSpec.idField ?? col.id,
+      displayField: refSpec.labelField ?? col.id,
+      ...(refSpec.targetTableId ? { targetTableId: refSpec.targetTableId } : {}),
+      ...(refSpec.availabilityField ? { availabilityField: refSpec.availabilityField } : {}),
+      ...(refSpec.meta ? { meta: refSpec.meta } : {}),
+    };
+  }
+  return undefined;
 }
 
 /**
@@ -472,7 +645,10 @@ export function resolveColumnEntityRelation(
  */
 export function extractRowEntityRelation(
   row: Readonly<Record<string, unknown>>,
-  col: Pick<TableColumnSchema, "id" | "entityRelation" | "entityLinkKind" | "entityLinkKeyField">,
+  col: Pick<
+    TableColumnSchema,
+    "id" | "entityType" | "entityRef" | "entityRelation" | "entityLinkKind" | "entityLinkKeyField"
+  >,
 ): ExtractedRowEntityRelation | null {
   const relation = resolveColumnEntityRelation(col);
   if (!relation) return null;

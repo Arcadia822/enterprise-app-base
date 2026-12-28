@@ -109,8 +109,17 @@ function getJsxTagName(tagNameNode) {
   return tagNameNode.getText();
 }
 
+const SINGLE_LINE_CELL_COMPONENT_TAGS = new Set([
+  'SingleLineCell',
+  'EntityRefCell',
+  'PersonRefCell',
+  'OrgRefCell',
+]);
+
 function isSingleLineCellTag(tagName) {
-  return tagName === 'SingleLineCell' || tagName.endsWith('.SingleLineCell');
+  if (SINGLE_LINE_CELL_COMPONENT_TAGS.has(tagName)) return true;
+  const dotIdx = tagName.lastIndexOf('.');
+  return dotIdx !== -1 && SINGLE_LINE_CELL_COMPONENT_TAGS.has(tagName.slice(dotIdx + 1));
 }
 
 function isClassAttributeName(attrName) {
@@ -262,7 +271,7 @@ export function lintSingleLineCellsSource(content, relPath) {
         addViolation(
           prop,
           'FORBIDDEN_SINGLE_LINE_CELL_PROP',
-          `<SingleLineCell> forbids "${attrName}" prop; pass a single scalar "value" and optional "tooltip"/"title" instead.`,
+          `<${tagName}> forbids "${attrName}" prop; keep table cells strictly single-line (use tooltip/title or hoverSubtitle instead).`,
         );
       }
 
@@ -353,7 +362,7 @@ export function lintSingleLineCellsSource(content, relPath) {
         addViolation(
           opening,
           'FORBIDDEN_SINGLE_LINE_CELL_CHILDREN',
-          '<SingleLineCell> must be self-closing with a scalar "value" prop and must not wrap JSX children.',
+          `<${tagName}> must be self-closing and must not wrap JSX children.`,
         );
       }
 
@@ -361,7 +370,7 @@ export function lintSingleLineCellsSource(content, relPath) {
       ts.forEachChild(opening.attributes, (child) => visit(child, null));
 
       const nextContext = isSingleLineComp
-        ? '<SingleLineCell>'
+        ? `<${tagName}>`
         : jsxOpeningHasSingleTextCellClass(opening)
           ? `singleTextCell (<${tagName}>)`
           : activeSingleLineCellContext;

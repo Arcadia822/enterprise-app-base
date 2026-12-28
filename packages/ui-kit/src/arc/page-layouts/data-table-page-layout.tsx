@@ -14,6 +14,7 @@ import {
 } from "react";
 import { ArrowDown, ArrowUp, ChevronDown, Table2 } from "lucide-react";
 import { EmptyState } from "../empty-state/empty-state.tsx";
+import { EntityRefCell } from "../entity-ref-cell/entity-ref-cell";
 import { EntityRelationValue } from "../entity-relation/entity-relation-value";
 import {
   FilterToolbar,
@@ -32,7 +33,11 @@ import {
   type SortState,
   type SortableDataTableProps,
 } from "../sortable-data-table/sortable-data-table.tsx";
-import { extractRowEntityRelation, type TableKind } from "../../lib/table-schema";
+import {
+  extractRowEntityRef,
+  extractRowEntityRelation,
+  type TableKind,
+} from "../../lib/table-schema";
 import styles from "./data-table-page-layout.module.css";
 
 export type DataTableDensity = "compact" | "standard" | "comfortable";
@@ -497,6 +502,32 @@ export function DataTablePageLayout<T extends Record<string, unknown>>({
     let cellContent: ReactNode;
     if (col.render) {
       cellContent = col.render(rawValue, row);
+    } else if (col.entityRef || col.entityType) {
+      const extracted = extractRowEntityRef(row, {
+        id: col.key,
+        entityType: col.entityType,
+        entityRef: col.entityRef,
+        entityRelation: col.entityRelation,
+      });
+      cellContent = extracted ? (
+        <EntityRefCell
+          entityType={extracted.entityType}
+          entityId={extracted.entityId}
+          label={extracted.label}
+          avatarUrl={extracted.avatarUrl}
+          hoverSubtitle={extracted.subtitle}
+          relation={extracted.relation}
+          row={row}
+          fallback="—"
+          masked={privacyMask}
+          sourceContext={col.entitySourceContext}
+          onBeforeNavigate={onBeforeEntityNavigate}
+        />
+      ) : rawValue == null ? (
+        "—"
+      ) : (
+        String(rawValue)
+      );
     } else if (col.entityRelation) {
       const extracted = extractRowEntityRelation(row, {
         id: col.key,

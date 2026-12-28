@@ -24,6 +24,7 @@ export * from './arc/scroll-area/index.ts';
 export * from './arc/field-badges/index.ts';
 export * from './arc/blocks/agent-routines/agent-routines-data.ts';
 export * from './arc/entity-relation/index.ts';
+export * from './arc/entity-ref-cell/index.ts';
 export type {
   DrilldownColumn,
   DrilldownEmptyStateConfig,
