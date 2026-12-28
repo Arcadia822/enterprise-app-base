@@ -163,7 +163,9 @@ export function computeIsoCalendarDaysDiff(
 }
 
 /**
- * Returns true when `rawDate` is a valid ISO date strictly after the effective `todayIso` ceiling.
+ * Returns true when `rawDate` is a valid ISO date strictly after the effective `todayIso` ceiling,
+ * or fails closed (`true`) when an explicit `todayIso` / `now` clock is invalid so callers filtering
+ * out future dates (`!isFutureBusinessDate(d, opts)`) never let unverified dates pass through.
  */
 export function isFutureBusinessDate(
   rawDate?: string | null,
@@ -172,7 +174,7 @@ export function isFutureBusinessDate(
   const valid = parseValidIsoDate(rawDate);
   if (!valid) return false;
   const todayIso = resolveEffectiveTodayIso(options);
-  if (!todayIso) return false;
+  if (!todayIso) return true;
   if (valid <= todayIso) return false;
   if (options?.allowFutureFixtureYear === true && valid.slice(0, 4) > todayIso.slice(0, 4)) {
     return false;

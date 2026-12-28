@@ -134,6 +134,16 @@ const RESERVED_ROOT_DATA_ATTRS = new Set([
   "data-testid",
 ]);
 
+function isRenderableSlot(node: ReactNode): boolean {
+  if (node === undefined || node === null || typeof node === "boolean") {
+    return false;
+  }
+  if (typeof node === "string") {
+    return node.trim().length > 0;
+  }
+  return true;
+}
+
 function buildSafeDataAttributes(
   attrs?: Readonly<Record<string, string | undefined>>,
 ): Record<string, string> {
@@ -220,8 +230,12 @@ export function DataViewLayoutBlock({
   const effectiveBodyScroll: DataViewBodyScroll =
     bodyScroll ?? (variant === "tool" && !effectiveFlushBody ? "vertical" : "none");
 
+  const hasTitle = isRenderableSlot(title);
+  const hasSubtitle = isRenderableSlot(subtitle);
+  const hasBadge = isRenderableSlot(badge);
+  const hasHeaderActions = isRenderableSlot(headerActions);
   const hasStandaloneHeader =
-    !headerHoisted && Boolean(title || subtitle || badge || headerActions);
+    !headerHoisted && Boolean(hasTitle || hasSubtitle || hasBadge || hasHeaderActions);
 
   const hasStructuredToolbarSlots = Boolean(viewSwitcher || filters || toolbarActions);
   const hasPrimaryToolbar = Boolean(toolbar || hasStructuredToolbarSlots);
@@ -308,19 +322,19 @@ export function DataViewLayoutBlock({
           data-divider={headerDivider ? "true" : "false"}
         >
           <div className={styles.headerMain}>
-            {title ? <h2 className={styles.title}>{title}</h2> : null}
-            {badge ? (
+            {hasTitle ? <h2 className={styles.title}>{title}</h2> : null}
+            {hasBadge ? (
               <span className={styles.badge} data-slot="header-badge">
                 {badge}
               </span>
             ) : null}
-            {subtitle ? (
+            {hasSubtitle ? (
               <span className={styles.subtitle} data-slot="header-subtitle">
                 {subtitle}
               </span>
             ) : null}
           </div>
-          {headerActions ? (
+          {hasHeaderActions ? (
             <div className={styles.headerActions} data-header-slot="title-chrome">
               {headerActions}
             </div>

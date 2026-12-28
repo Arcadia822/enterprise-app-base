@@ -77,9 +77,9 @@
   --z-popover: 60;
   --z-toast: 70;
   --shell-pad-x: 20px;
-  /* Unified DataViewLayoutBlock semantic layout tokens (locked to ProjectsPage rhythm).
-   * Note: horizontal padding intentionally resolves via var(--data-view-pad-x, var(--shell-pad-x, 20px))
-   * on the block itself so ScreenShell container-query overrides (--shell-pad-x: 12px on phone) inherit naturally. */
+  /* Unified DataViewLayoutBlock semantic layout tokens.
+   * Horizontal padding resolves via var(--data-view-pad-x, var(--shell-pad-x, 20px))
+   * on the block itself so enclosing ScreenShell --shell-pad-x overrides inherit naturally. */
   --data-view-header-min-height: 44px;
   --data-view-toolbar-min-height: 44px;
   --data-view-toolbar-pad-y: var(--space-2);

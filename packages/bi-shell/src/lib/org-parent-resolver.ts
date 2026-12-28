@@ -15,6 +15,8 @@ export type OrgNodeLookupOutcome<T extends OrgParentNodeInput = OrgParentNodeInp
 export interface OrgParentIndex<T extends OrgParentNodeInput = OrgParentNodeInput> {
   readonly byId: ReadonlyMap<string, T>;
   readonly parentIdById: ReadonlyMap<string, string | null>;
+  /** Node IDs whose declared `parentId` matched multiple case-colliding IDs ambiguously. */
+  readonly ambiguousParentIds: ReadonlySet<string>;
   readonly childrenByParentId: ReadonlyMap<string, readonly T[]>;
   readonly roots: readonly T[];
   readonly resolveNode: (idOrAlias: string | null | undefined) => T | null;
@@ -130,16 +132,23 @@ export function buildOrgParentIndex<T extends OrgParentNodeInput>(
     addTokenBucket(lowerIdToIds, id, id);
   }
 
-  const resolveIdStrictThenUniqueLower = (rawId: string): string | null => {
-    if (byId.has(rawId)) return rawId;
+  const resolveParentIdDetailed = (
+    rawId: string,
+  ): { readonly status: 'resolved'; readonly id: string } | { readonly status: 'ambiguous' } | { readonly status: 'not_found' } => {
+    if (byId.has(rawId)) return { status: 'resolved', id: rawId };
     const lowerBucket = lowerIdToIds.get(rawId.toLowerCase());
-    if (lowerBucket && lowerBucket.size === 1) {
-      return lowerBucket.values().next().value ?? null;
+    if (lowerBucket && lowerBucket.size > 0) {
+      if (lowerBucket.size === 1) {
+        const onlyId = lowerBucket.values().next().value;
+        if (onlyId) return { status: 'resolved', id: onlyId };
+      }
+      return { status: 'ambiguous' };
     }
-    return null;
+    return { status: 'not_found' };
   };
 
   const parentIdById = new Map<string, string | null>();
+  const ambiguousParentIds = new Set<string>();
   const childLists = new Map<string, T[]>();
   const roots: T[] = [];
 
@@ -151,13 +160,20 @@ export function buildOrgParentIndex<T extends OrgParentNodeInput>(
     }
 
     const rawParent = typeof node.parentId === 'string' ? node.parentId.trim() : '';
-    const canonicalParent = rawParent ? resolveIdStrictThenUniqueLower(rawParent) : null;
-    if (canonicalParent && canonicalParent !== id && byId.has(canonicalParent)) {
-      parentIdById.set(id, canonicalParent);
-      let children = childLists.get(canonicalParent);
+    const parentLookup = rawParent ? resolveParentIdDetailed(rawParent) : { status: 'not_found' as const };
+    if (parentLookup.status === 'ambiguous') {
+      parentIdById.set(id, null);
+      ambiguousParentIds.add(id);
+    } else if (
+      parentLookup.status === 'resolved' &&
+      parentLookup.id !== id &&
+      byId.has(parentLookup.id)
+    ) {
+      parentIdById.set(id, parentLookup.id);
+      let children = childLists.get(parentLookup.id);
       if (!children) {
         children = [];
-        childLists.set(canonicalParent, children);
+        childLists.set(parentLookup.id, children);
       }
       children.push(node);
     } else {
@@ -215,6 +231,7 @@ export function buildOrgParentIndex<T extends OrgParentNodeInput>(
   return {
     byId,
     parentIdById,
+    ambiguousParentIds,
     childrenByParentId,
     roots,
     resolveNode,
@@ -285,6 +302,7 @@ export function resolveOrgParentChain<T extends OrgParentNodeInput>(
   const ancestorsReversed: T[] = [];
   let cycleDetected = false;
   let truncated = false;
+  let ambiguousParent = index.ambiguousParentIds.has(targetId);
   let currentId = index.parentIdById.get(targetId) ?? null;
 
   while (currentId !== null && ancestorsReversed.length < maxDepth) {
@@ -298,6 +316,11 @@ export function resolveOrgParentChain<T extends OrgParentNodeInput>(
     }
     visited.add(currentId);
     ancestorsReversed.push(parentNode);
+    if (index.ambiguousParentIds.has(currentId)) {
+      ambiguousParent = true;
+      currentId = null;
+      break;
+    }
     currentId = index.parentIdById.get(currentId) ?? null;
   }
 
@@ -314,6 +337,8 @@ export function resolveOrgParentChain<T extends OrgParentNodeInput>(
 
   if (
     ancestors.length === 0 &&
+    !ambiguousParent &&
+    !cycleDetected &&
     allowRootFallback &&
     fallbackRoot &&
     fallbackRoot.id.trim() !== targetId
@@ -323,7 +348,12 @@ export function resolveOrgParentChain<T extends OrgParentNodeInput>(
   }
 
   const directParent = ancestors.length > 0 ? ancestors[ancestors.length - 1]! : null;
-  const root = truncated ? null : ancestors.length > 0 ? ancestors[0]! : target;
+  const root =
+    truncated || cycleDetected || ambiguousParent
+      ? null
+      : ancestors.length > 0
+        ? ancestors[0]!
+        : target;
   const chain = [...ancestors, target];
 
   return {
@@ -334,7 +364,7 @@ export function resolveOrgParentChain<T extends OrgParentNodeInput>(
     chain,
     depth: ancestors.length,
     usedRootFallback,
-    ambiguous: false,
+    ambiguous: ambiguousParent,
     truncated,
     cycleDetected,
   };

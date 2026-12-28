@@ -157,6 +157,17 @@ describe('DataViewLayoutBlock (@local-bi/ui-kit)', () => {
     assert.doesNotMatch(html, /Hidden drawer/);
     assert.match(html, /data-slot="footer"[^>]*data-tone="surface"[^>]*data-flush="true"/);
     assert.match(html, /data-testid="custom-footer"/);
+
+    // Whitespace-only title must not emit an empty <h2> or standalone header
+    const blankTitleHtml = renderToStaticMarkup(
+      React.createElement(
+        DataViewLayoutBlock,
+        { title: '   ' },
+        React.createElement('div', null, 'Body'),
+      ),
+    );
+    assert.doesNotMatch(blankTitleHtml, /data-slot="header"/);
+    assert.doesNotMatch(blankTitleHtml, /<h2/);
   });
 
   test('theme tokens and responsive padding cascade cleanly across light, dark, high-contrast, and ScreenShell phone container queries', () => {

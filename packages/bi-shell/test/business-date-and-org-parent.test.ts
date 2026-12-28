@@ -77,9 +77,13 @@ describe('Business date future-contamination guard helpers (@local-bi/bi-shell)'
     assert.equal(isFutureBusinessDate('2026-06-16', opts), true);
     assert.equal(isFutureBusinessDate('not-a-date', opts), false);
 
-    // Invalid explicit todayIso must fail closed (never fall open to system clock)
+    // Invalid explicit todayIso must fail closed (never fall open to system clock or allow unverified dates through)
     assert.equal(clampBusinessDateToToday('2026-06-15', { todayIso: '2026-02-30' }), '');
-    assert.equal(isFutureBusinessDate('2026-06-15', { todayIso: '2026-02-30' }), false);
+    assert.equal(isFutureBusinessDate('2026-06-15', { todayIso: '2026-02-30' }), true);
+    assert.deepEqual(
+      ['2026-06-01', '2099-01-01'].filter((d) => !isFutureBusinessDate(d, { todayIso: '2026-02-30' })),
+      [],
+    );
 
     // Optional distant future-year fixture preservation
     assert.equal(
@@ -298,20 +302,37 @@ describe('Generic org-tree parent-node resolution helpers (@local-bi/bi-shell)',
     assert.equal(ambiguous.depth, -1);
 
     // Case-colliding IDs ('Ab' vs 'ab'): exact match wins; different case ('AB') fails closed as ambiguous
+    // AND an ambiguous parentId ('AB') fails closed (never falls back to fallbackRootId or claims to be a root)
     const caseNodes: OrgParentNodeInput[] = [
-      { id: 'Ab', label: 'Upper Ab', parentId: null },
-      { id: 'ab', label: 'Lower ab', parentId: null },
+      { id: 'hq', label: 'HQ', parentId: null },
+      { id: 'Ab', label: 'Upper Ab', parentId: 'hq' },
+      { id: 'ab', label: 'Lower ab', parentId: 'hq' },
       { id: 'child-of-Ab', label: 'Child', parentId: 'Ab' },
+      { id: 'child-of-ambig', label: 'Ambig Child', parentId: 'AB' },
     ];
     const caseIdx = buildOrgParentIndex(caseNodes);
     assert.equal(caseIdx.resolveNode('Ab')?.id, 'Ab');
     assert.equal(caseIdx.resolveNode('ab')?.id, 'ab');
     assert.equal(caseIdx.resolveNode('AB'), null);
+    assert.equal(caseIdx.ambiguousParentIds.has('child-of-ambig'), true);
+    assert.equal(
+      caseIdx.roots.some((r) => r.id === 'child-of-ambig'),
+      false,
+    );
     const childCase = resolveOrgParentChain('child-of-Ab', caseIdx);
     assert.equal(childCase.parent?.id, 'Ab');
     const ambiguousCase = resolveOrgParentChain('AB', caseIdx);
     assert.equal(ambiguousCase.ambiguous, true);
     assert.equal(ambiguousCase.node, null);
+    const ambiguousParentRes = resolveOrgParentChain('child-of-ambig', caseIdx, {
+      fallbackRootId: 'hq',
+      fallbackWhenParentMissing: true,
+    });
+    assert.equal(ambiguousParentRes.node?.id, 'child-of-ambig');
+    assert.equal(ambiguousParentRes.parent, null);
+    assert.equal(ambiguousParentRes.root, null);
+    assert.equal(ambiguousParentRes.ambiguous, true);
+    assert.equal(ambiguousParentRes.usedRootFallback, false);
   });
 
   test('handles missing parents, opt-in root fallback, maxDepth truncation, and cycles safely', () => {
@@ -362,7 +383,7 @@ describe('Generic org-tree parent-node resolution helpers (@local-bi/bi-shell)',
     assert.equal(truncatedRes.cycleDetected, false);
     assert.equal(truncatedRes.depth, 1);
 
-    // Cycle safety: A -> B -> A terminates and reports cycleDetected=true
+    // Cycle safety: A -> B -> A terminates and reports cycleDetected=true, root=null
     const cyclicNodes: OrgParentNodeInput[] = [
       { id: 'a', label: 'Node A', parentId: 'b' },
       { id: 'b', label: 'Node B', parentId: 'a' },
@@ -370,6 +391,7 @@ describe('Generic org-tree parent-node resolution helpers (@local-bi/bi-shell)',
     const cyclicRes = resolveOrgParentChain('a', cyclicNodes);
     assert.equal(cyclicRes.node?.id, 'a');
     assert.equal(cyclicRes.parent?.id, 'b');
+    assert.equal(cyclicRes.root, null);
     assert.equal(cyclicRes.cycleDetected, true);
     assert.equal(cyclicRes.truncated, false);
     assert.deepEqual(
