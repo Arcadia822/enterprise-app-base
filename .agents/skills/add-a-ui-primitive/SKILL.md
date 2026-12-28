@@ -21,7 +21,7 @@ description: Create a domain-agnostic UI primitive in @local-bi/ui-kit using sem
 
 ## Exact Steps
 
-1. Create `packages/ui-kit/src/arc/<name>/` with clean TypeScript props, semantic CSS variables (`var(--surface)`, `var(--border-subtle)`, `var(--text-primary)`), and keyboard/ARIA accessibility.
+1. Create `packages/ui-kit/src/arc/<name>/` with clean TypeScript props, semantic CSS variables (`var(--surface)`, `var(--border-subtle)`, `var(--foreground)`), and keyboard/ARIA accessibility.
 2. Respect reduced motion by using tokens from `packages/ui-kit/src/arc/motion-tokens.ts` and `@media (prefers-reduced-motion: reduce)`.
 3. Wrap any scrollable region in `ScrollArea` from `@local-bi/ui-kit/arc/scroll-area`.
 4. Re-export the primitive from `packages/ui-kit/src/index.ts` and add `"./arc/<name>": "./src/arc/<name>/index.ts"` to `packages/ui-kit/package.json`.

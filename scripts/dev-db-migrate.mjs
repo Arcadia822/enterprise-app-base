@@ -12,7 +12,8 @@
  * local `apps/api` runs under least-privilege roles without superuser access.
  *
  * Usage:
- *   node scripts/dev-db-migrate.mjs [--dry-run] [--json] [--url <pg-url>] [--skip-role-provision]
+ *   node scripts/dev-db-migrate.mjs [--dry-run] [--json] [--url <pg-url>]
+ *     [--skip-role-provision] [--allow-remote-role-provision] [--root <dir>]
  */
 
 import { createHash } from 'node:crypto';
@@ -35,6 +36,8 @@ export const DEFAULT_DEV_CONTROL_ROLE_PASSWORD = 'local_dev_only_control_rw';
 export const DEFAULT_DEV_DOMAIN_ROLE_PASSWORD = 'local_dev_only_domain_rw';
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
+const FORBIDDEN_PG_QUERY_OVERRIDES = new Set(['host', 'hostaddr', 'port', 'user', 'password']);
+const SENSITIVE_PG_QUERY_KEY_RE = /(?:pass|secret|token|key|auth|user|cred)/i;
 
 export class MigrationChecksumError extends Error {
   constructor(version, expectedChecksum, actualChecksum) {
@@ -81,6 +84,11 @@ export function redactPgUrl(rawUrl) {
     if (parsed.password) {
       parsed.password = '***';
     }
+    for (const key of Array.from(parsed.searchParams.keys())) {
+      if (SENSITIVE_PG_QUERY_KEY_RE.test(key)) {
+        parsed.searchParams.set(key, '***');
+      }
+    }
     return parsed.toString();
   } catch {
     return '[REDACTED_PG_URL]';
@@ -96,6 +104,14 @@ export function isLoopbackPgUrl(rawUrl) {
   }
   if (parsed.protocol !== 'postgres:' && parsed.protocol !== 'postgresql:') {
     throw new Error('PostgreSQL URL must use postgres:// or postgresql:// scheme');
+  }
+  for (const key of parsed.searchParams.keys()) {
+    const normalizedKey = key.trim().toLowerCase();
+    if (FORBIDDEN_PG_QUERY_OVERRIDES.has(normalizedKey)) {
+      throw new RoleProvisionSafetyError(
+        `PostgreSQL URL query parameter "${key}" is forbidden (put connection target in URI authority, not query overrides)`,
+      );
+    }
   }
   const hostname = parsed.hostname.toLowerCase();
   return LOOPBACK_HOSTS.has(hostname);
@@ -118,7 +134,10 @@ function loadSqlDir(dirPath, scope, versionPrefix) {
   for (const fileName of fileNames) {
     const fullPath = path.join(dirPath, fileName);
     const stat = lstatSync(fullPath);
-    if (stat.isSymbolicLink() || !stat.isFile()) {
+    if (stat.isSymbolicLink()) {
+      throw new Error(`Refusing symlink migration file: ${fullPath}`);
+    }
+    if (!stat.isFile()) {
       continue;
     }
     const sql = readFileSync(fullPath, 'utf8');
@@ -444,7 +463,7 @@ async function main() {
     const args = parseMigrateArgs(rawArgv, process.env);
     if (args.help) {
       console.log(
-        'Usage: node scripts/dev-db-migrate.mjs [--dry-run] [--json] [--url <pg-url>] [--skip-role-provision] [--root <dir>]',
+        'Usage: node scripts/dev-db-migrate.mjs [--dry-run] [--json] [--url <pg-url>] [--skip-role-provision] [--allow-remote-role-provision] [--root <dir>]',
       );
       process.exit(0);
     }

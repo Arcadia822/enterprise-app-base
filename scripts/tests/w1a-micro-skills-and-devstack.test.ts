@@ -1,13 +1,23 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   FileControlPlaneStore,
   FileReleasePointerStore,
+  signSigV4Request,
   verifySliceBytesAgainstManifest,
 } from '../../packages/platform-core/src/index.ts';
 import { scanRepositoryCleanliness } from '../audit-base-cleanliness.mjs';
@@ -16,6 +26,7 @@ import {
   loadAllMigrations,
   MigrationChecksumError,
   parseMigrateArgs,
+  provisionLocalDevRoles,
   redactPgUrl,
   RoleProvisionSafetyError,
   runLocalMigrations,
@@ -24,6 +35,7 @@ import {
   buildLocalSeedBundle,
   parseSeedArgs,
   runLocalSeed,
+  signAwsV4Put,
 } from '../seed-local-dev.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -113,11 +125,10 @@ describe('W1a: 8 concise 4-section micro-skills', () => {
     }
   });
 
-  test('micro-skills pass base cleanliness audit with zero forbidden tokens', () => {
-    const skillsDir = path.join(REPO_ROOT, '.agents', 'skills');
-    const report = scanRepositoryCleanliness(skillsDir);
-    expect(report.ok).toBe(true);
-    expect(report.hitCount).toBe(0);
+  test('all W1a artifacts pass base cleanliness audit with zero forbidden tokens', () => {
+    const repoReport = scanRepositoryCleanliness(REPO_ROOT);
+    expect(repoReport.ok).toBe(true);
+    expect(repoReport.hitCount).toBe(0);
   });
 });
 
@@ -180,6 +191,16 @@ describe('W1a: local Docker dev stack (docker-compose.yml & infra/local-dev)', (
 
     const mode = statSync(initScriptPath).mode;
     expect(mode & 0o111).toBeGreaterThan(0);
+
+    // Bucket name validation must reject leading/trailing dots, IPv4 literals, and >63-char names.
+    for (const badBucket of ['.foo', 'foo.', 'ab', '192.168.1.1', 'a'.repeat(64)]) {
+      const res = spawnSync('/bin/sh', [initScriptPath], {
+        env: { PATH: process.env.PATH ?? '/usr/bin:/bin', DEV_S3_BUCKET: badBucket },
+        encoding: 'utf8',
+      });
+      expect(res.status).toBe(1);
+      expect(res.stderr).toContain('invalid bucket name');
+    }
   });
 
   test('root package.json registers dev:stack:*, dev:db:migrate, and dev:seed convenience scripts', () => {
@@ -309,10 +330,26 @@ describe('W1a: scripts/dev-db-migrate.mjs (zero-Docker unit tests)', () => {
     ).rejects.toBeInstanceOf(MigrationChecksumError);
   });
 
-  test('refuses local role provisioning against non-loopback hosts unless skipped', async () => {
+  test('refuses local role provisioning against non-loopback hosts, query overrides, and invalid passwords; redacts query secrets', async () => {
     const remoteUrl = 'postgres://admin:secret@db.example.internal:5432/app_base';
     expect(isLoopbackPgUrl(remoteUrl)).toBe(false);
     expect(redactPgUrl(remoteUrl)).toBe('postgres://***:***@db.example.internal:5432/app_base');
+
+    // Query-param secrets must be redacted.
+    const querySecretUrl =
+      'postgres://app_admin@127.0.0.1:5432/app_base?password=supersecret&sslmode=disable';
+    const redactedQuery = redactPgUrl(querySecretUrl);
+    expect(redactedQuery).not.toContain('supersecret');
+    expect(redactedQuery).toContain('sslmode=disable');
+
+    // Query-param host/port/password overrides must be rejected fail-closed so pg-connection-string cannot bypass loopback guard.
+    for (const bypassUrl of [
+      'postgres://u:p@127.0.0.1:5432/app_base?host=db.example.internal',
+      'postgres://u:p@127.0.0.1:5432/app_base?hostaddr=10.0.0.5',
+      'postgres://u:p@127.0.0.1:5432/app_base?password=leak',
+    ]) {
+      expect(() => isLoopbackPgUrl(bypassUrl)).toThrow(RoleProvisionSafetyError);
+    }
 
     await expect(
       runLocalMigrations({
@@ -330,13 +367,44 @@ describe('W1a: scripts/dev-db-migrate.mjs (zero-Docker unit tests)', () => {
     });
     expect(safeDryRun.ok).toBe(true);
     expect(safeDryRun.plannedRoleProvision).toEqual([]);
+
+    const explicitRemote = await runLocalMigrations({
+      repoRoot: REPO_ROOT,
+      pgUrl: remoteUrl,
+      dryRun: true,
+      allowRemoteRoleProvision: true,
+    });
+    expect(explicitRemote.ok).toBe(true);
+    expect(explicitRemote.plannedRoleProvision).toEqual(['app_control_rw', 'app_domain_rw']);
+
+    // Newline/NUL characters in role passwords must fail closed.
+    const mock = createMockPgExecutor();
+    await expect(
+      provisionLocalDevRoles(mock.executor, {
+        pgUrl: 'postgres://app_admin:pw@127.0.0.1:5432/app_base',
+        controlRolePassword: 'bad\npassword',
+      }),
+    ).rejects.toBeInstanceOf(RoleProvisionSafetyError);
   });
 
-  test('CLI --dry-run --json exits 0 without Docker', () => {
+  test('loadAllMigrations rejects symlinked SQL files fail-closed', () => {
+    const tmpRepo = createTempDir('w1a-mig-symlink-');
+    const migDir = path.join(tmpRepo, 'db', 'migrations');
+    mkdirSync(migDir, { recursive: true });
+    const targetSql = path.join(tmpRepo, 'outside.sql');
+    writeFileSync(targetSql, 'SELECT 1;\n', 'utf8');
+    symlinkSync(targetSql, path.join(migDir, '0001_linked.sql'));
+    expect(() => loadAllMigrations(tmpRepo)).toThrow(/symlink migration file/i);
+  });
+
+  test('CLI --dry-run --json exits 0 without Docker under isolated env', () => {
     const out = execFileSync(
       process.execPath,
       [path.join(REPO_ROOT, 'scripts', 'dev-db-migrate.mjs'), '--dry-run', '--json'],
-      { encoding: 'utf8' },
+      {
+        encoding: 'utf8',
+        env: { PATH: process.env.PATH ?? '/usr/bin:/bin' },
+      },
     );
     const parsed = JSON.parse(out) as { ok: boolean; dryRun: boolean; total: number; targetUrl: string };
     expect(parsed.ok).toBe(true);
@@ -482,6 +550,50 @@ describe('W1a: scripts/seed-local-dev.mjs (zero-Docker file+local and mocked pos
       expect(put.headers['x-amz-content-sha256']).toMatch(/^[0-9a-f]{64}$/);
     }
 
+    // Exact AWS SigV4 signature parity against platform-core signSigV4Request.
+    const fixedNowMs = Date.UTC(2026, 0, 1, 12, 0, 0);
+    const testUrl =
+      'http://127.0.0.1:8333/app-base-local/template-demo/lake/v%3Dseed-v1/release-manifest.json';
+    const bodyHash = createHash('sha256').update('{"ok":true}\n', 'utf8').digest('hex');
+    const seedSigned = signAwsV4Put({
+      url: testUrl,
+      bodySha256: bodyHash,
+      contentType: 'application/json; charset=utf-8',
+      accessKeyId: 'local-dev-access-key',
+      secretAccessKey: 'local-dev-secret-key',
+      region: 'us-east-1',
+      nowMs: fixedNowMs,
+    });
+    const platformSigned = signSigV4Request({
+      method: 'PUT',
+      canonicalUri: '/app-base-local/template-demo/lake/v%3Dseed-v1/release-manifest.json',
+      headers: {
+        host: '127.0.0.1:8333',
+        'content-type': 'application/json; charset=utf-8',
+      },
+      payloadSha256: bodyHash,
+      accessKeyId: 'local-dev-access-key',
+      secretAccessKey: 'local-dev-secret-key',
+      region: 'us-east-1',
+      service: 's3',
+      protocol: 'aws4',
+      nowMs: fixedNowMs,
+    });
+    expect(seedSigned.authorization).toBe(platformSigned.headers.authorization);
+
+    // Fail closed on non-loopback Postgres seeding unless allowRemoteSeed=true
+    await expect(
+      runLocalSeed({
+        driver: 'postgres',
+        storage: 'local',
+        domainId: 'template-demo',
+        dataVersion: 'seed-v1',
+        lakeRoot: createTempDir('w1a-remote-pg-lake-'),
+        pgUrl: 'postgres://app_control_rw:secret@db.example.internal:5432/app_base',
+        dryRun: true,
+      }),
+    ).rejects.toThrow(/non-loopback PostgreSQL host/i);
+
     // Fail closed on non-loopback insecure http:// S3 endpoint
     await expect(
       runLocalSeed({
@@ -502,7 +614,47 @@ describe('W1a: scripts/seed-local-dev.mjs (zero-Docker file+local and mocked pos
     ).rejects.toThrow(/insecure http:\/\//i);
   });
 
-  test('CLI --driver file --dry-run --json exits 0 with zero side effects', () => {
+  test('blocks intermediate-symlink path escapes in both lakehouse and control-plane state writes', async () => {
+    const tmpDir = createTempDir('w1a-symlink-escape-');
+    const outsideDir = path.join(tmpDir, 'outside');
+    const lakeRoot = path.join(tmpDir, 'lake');
+    mkdirSync(outsideDir, { recursive: true });
+    mkdirSync(lakeRoot, { recursive: true });
+
+    // Pre-existing symlink for intermediate domain directory must fail before writing any files outside.
+    symlinkSync(outsideDir, path.join(lakeRoot, 'template-demo'));
+    await expect(
+      runLocalSeed({
+        driver: 'file',
+        storage: 'local',
+        domainId: 'template-demo',
+        dataVersion: 'seed-v1',
+        lakeRoot,
+        statePath: path.join(lakeRoot, '_platform', 'control-plane-state.json'),
+        dryRun: false,
+      }),
+    ).rejects.toThrow(/Refusing symlink segment/i);
+    expect(existsSync(path.join(outsideDir, 'lake'))).toBe(false);
+
+    // Pre-existing symlink for _platform parent directory must also be rejected.
+    const lakeRoot2 = path.join(tmpDir, 'lake2');
+    mkdirSync(lakeRoot2, { recursive: true });
+    symlinkSync(outsideDir, path.join(lakeRoot2, '_platform'));
+    await expect(
+      runLocalSeed({
+        driver: 'file',
+        storage: 'local',
+        domainId: 'template-demo',
+        dataVersion: 'seed-v1',
+        lakeRoot: lakeRoot2,
+        statePath: path.join(lakeRoot2, '_platform', 'control-plane-state.json'),
+        dryRun: false,
+      }),
+    ).rejects.toThrow(/Refusing symlink segment/i);
+    expect(existsSync(path.join(outsideDir, 'control-plane-state.json'))).toBe(false);
+  });
+
+  test('CLI --driver file --dry-run --json exits 0 with zero side effects under isolated env', () => {
     const tmpDir = createTempDir('w1a-seed-cli-');
     const lakeRoot = path.join(tmpDir, 'dry-lake');
     const out = execFileSync(
@@ -518,7 +670,10 @@ describe('W1a: scripts/seed-local-dev.mjs (zero-Docker file+local and mocked pos
         '--dry-run',
         '--json',
       ],
-      { encoding: 'utf8' },
+      {
+        encoding: 'utf8',
+        env: { PATH: process.env.PATH ?? '/usr/bin:/bin' },
+      },
     );
     const parsed = JSON.parse(out) as { ok: boolean; dryRun: boolean; domainId: string };
     expect(parsed.ok).toBe(true);

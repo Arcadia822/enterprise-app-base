@@ -22,7 +22,7 @@ description: Scaffold and wire a new pluggable business domain under domains/<id
 ## Exact Steps
 
 1. Generate the starter skeleton from the template:
-   `bun scripts/scaffold-domain.mjs --domain <id> --title "<Title>"`
+   `bun scripts/scaffold-domain.mjs --domain-id <id> --display-zh "<中文名>" --display-en "<Title>"`
 2. Review `domains/<id>/domain.manifest.json` and declare `defaultRoute`, `slices`, and `warmup` tiers.
 3. Define domain permissions and data sources in `domains/<id>/contracts/permissions.ts`.
 4. Implement domain API routes in `domains/<id>/api/routes.ts` and export the plugin in `domains/<id>/api/index.ts`.

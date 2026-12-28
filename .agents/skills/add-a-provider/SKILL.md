@@ -15,7 +15,6 @@ description: Implement and register a pluggable auth, object-storage, or report-
 - `packages/platform-core/src/auth/provider-registry.ts` and `provider-types.ts` — identity/org providers (`AuthProviderRegistry`).
 - `packages/platform-core/src/lake/object-storage.ts` — object-storage drivers (`ObjectStorageAdapter`).
 - `packages/platform-core/src/reports/delivery.ts` — report delivery adapters (`ReportDeliveryAdapter`).
-- `packages/platform-core/src/providers/` — shared provider registry modules when adding cross-cutting provider SPIs.
 - `packages/platform-core/test/` — deterministic unit tests with injected fetch/mock stubs.
 - **Forbidden**: hardcoded credentials, real secrets in `.env.example`, or breaking `mock` / `local` / `dry-run` default drivers.
 

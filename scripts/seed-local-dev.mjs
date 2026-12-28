@@ -103,6 +103,7 @@ export function parseSeedArgs(argv, env = process.env) {
   let s3SecretAccessKey = (env.OBJECT_STORAGE_SECRET_ACCESS_KEY || '').trim();
   let dryRun = false;
   let json = false;
+  let allowRemoteSeed = false;
   let help = false;
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -111,6 +112,8 @@ export function parseSeedArgs(argv, env = process.env) {
       dryRun = true;
     } else if (arg === '--json') {
       json = true;
+    } else if (arg === '--allow-remote-seed') {
+      allowRemoteSeed = true;
     } else if (arg === '--help' || arg === '-h') {
       help = true;
     } else if (arg === '--driver') {
@@ -198,6 +201,7 @@ export function parseSeedArgs(argv, env = process.env) {
     s3SecretAccessKey,
     dryRun,
     json,
+    allowRemoteSeed,
     help,
   };
 }
@@ -541,6 +545,91 @@ function assertNotSymlinkIfExists(targetPath, label) {
   }
 }
 
+function resolveContainedTargetPath(baseDir, relSegments, label, createMissingParents) {
+  const resolvedBase = path.resolve(baseDir);
+  if (existsSync(resolvedBase)) {
+    assertNotSymlinkIfExists(resolvedBase, `${label} root`);
+  } else if (createMissingParents) {
+    mkdirSync(resolvedBase, { recursive: true });
+  }
+  const baseReal = existsSync(resolvedBase) ? realpathSync(resolvedBase) : resolvedBase;
+  let current = baseReal;
+
+  for (let i = 0; i < relSegments.length; i += 1) {
+    const seg = relSegments[i];
+    if (!seg || seg === '.' || seg === '..') {
+      throw new Error(`Unsafe ${label} path segment: ${JSON.stringify(seg)}`);
+    }
+    const nextPath = path.join(current, seg);
+    const isFileSegment = i === relSegments.length - 1;
+
+    if (existsSync(nextPath)) {
+      const st = lstatSync(nextPath);
+      if (st.isSymbolicLink()) {
+        throw new Error(`Refusing symlink segment for ${label}: ${nextPath}`);
+      }
+      if (!isFileSegment && !st.isDirectory()) {
+        throw new Error(`Path component is not a directory for ${label}: ${nextPath}`);
+      }
+      const real = realpathSync(nextPath);
+      if (real !== baseReal && !real.startsWith(`${baseReal}${path.sep}`)) {
+        throw new Error(`Resolved path escapes root directory for ${label}: ${nextPath}`);
+      }
+    } else if (!isFileSegment && createMissingParents) {
+      mkdirSync(nextPath);
+    }
+    current = nextPath;
+  }
+
+  return { baseReal, targetPath: current };
+}
+
+function assertSafeStatePathChain(statePath, lakeRoot, createMissingParents) {
+  const resolvedState = path.resolve(statePath);
+  if (lakeRoot) {
+    const resolvedLake = path.resolve(lakeRoot);
+    const rel = path.relative(resolvedLake, resolvedState);
+    if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
+      const segments = rel.split(path.sep);
+      return resolveContainedTargetPath(
+        resolvedLake,
+        segments,
+        'control-plane state',
+        createMissingParents,
+      ).targetPath;
+    }
+  }
+
+  // Standalone statePath outside lakeRoot: find deepest existing ancestor of parentDir and ensure it is not a symlink.
+  const parentDir = path.dirname(resolvedState);
+  let existingAncestor = parentDir;
+  while (!existsSync(existingAncestor)) {
+    const nextParent = path.dirname(existingAncestor);
+    if (nextParent === existingAncestor) {
+      break;
+    }
+    existingAncestor = nextParent;
+  }
+  if (existsSync(existingAncestor)) {
+    const st = lstatSync(existingAncestor);
+    if (st.isSymbolicLink()) {
+      throw new Error(
+        `Refusing symlink ancestor for control-plane state path: ${existingAncestor}`,
+      );
+    }
+    if (!st.isDirectory()) {
+      throw new Error(
+        `Control-plane state ancestor is not a directory: ${existingAncestor}`,
+      );
+    }
+  }
+  if (!existsSync(parentDir) && createMissingParents) {
+    mkdirSync(parentDir, { recursive: true, mode: 0o700 });
+  }
+  assertNotSymlinkIfExists(resolvedState, 'control-plane state file');
+  return resolvedState;
+}
+
 function writeFileAtomic(targetPath, content, fileMode = 0o600) {
   const dirPath = path.dirname(targetPath);
   mkdirSync(dirPath, { recursive: true });
@@ -601,13 +690,13 @@ function appendMissingByKey(existingList, seedList, keyFn) {
   return { merged, inserted };
 }
 
-export function seedFileControlPlane({ statePath, bundle, dryRun = false }) {
-  assertNotSymlinkIfExists(statePath, 'control-plane state file');
-  const exists = existsSync(statePath);
+export function seedFileControlPlane({ statePath, lakeRoot, bundle, dryRun = false }) {
+  const safeStatePath = assertSafeStatePathChain(statePath, lakeRoot, !dryRun);
+  const exists = existsSync(safeStatePath);
   let state;
 
   if (exists) {
-    const parsed = JSON.parse(readFileSync(statePath, 'utf8'));
+    const parsed = JSON.parse(readFileSync(safeStatePath, 'utf8'));
     if (!parsed || typeof parsed !== 'object' || parsed.schemaVersion !== 1) {
       throw new Error(
         `Existing control-plane state file has unsupported schemaVersion: ${statePath}`,
@@ -673,8 +762,7 @@ export function seedFileControlPlane({ statePath, bundle, dryRun = false }) {
   };
 
   if (!dryRun) {
-    const parentDir = path.dirname(statePath);
-    mkdirSync(parentDir, { recursive: true, mode: 0o700 });
+    const parentDir = path.dirname(safeStatePath);
     if (path.basename(parentDir) === '_platform') {
       try {
         chmodSync(parentDir, 0o700);
@@ -682,12 +770,12 @@ export function seedFileControlPlane({ statePath, bundle, dryRun = false }) {
         // Ignore chmod errors on non-POSIX filesystems.
       }
     }
-    writeFileAtomic(statePath, `${JSON.stringify(nextState, null, 2)}\n`, 0o600);
+    writeFileAtomic(safeStatePath, `${JSON.stringify(nextState, null, 2)}\n`, 0o600);
   }
 
   return {
     driver: 'file',
-    statePath,
+    statePath: safeStatePath,
     existedBefore: exists,
     departments: { inserted: deptMerge.inserted, updated: deptMerge.updated },
     users: { inserted: userMerge.inserted, updated: userMerge.updated },
@@ -697,11 +785,22 @@ export function seedFileControlPlane({ statePath, bundle, dryRun = false }) {
   };
 }
 
-export async function seedPostgresControlPlane({ executor, pgUrl, bundle, dryRun = false }) {
+export async function seedPostgresControlPlane({
+  executor,
+  pgUrl,
+  bundle,
+  dryRun = false,
+  allowRemoteSeed = false,
+}) {
   const redactedUrl = pgUrl ? redactPgUrl(pgUrl) : null;
   if (pgUrl) {
-    // Validate URI structure up front even in dry-run mode.
-    isLoopbackPgUrl(pgUrl);
+    const loopback = isLoopbackPgUrl(pgUrl);
+    if (!loopback && !allowRemoteSeed) {
+      throw new Error(
+        'Refusing to seed synthetic local-dev fixtures into a non-loopback PostgreSQL host ' +
+          '(pass --allow-remote-seed if intentional).',
+      );
+    }
   }
 
   if (dryRun) {
@@ -849,26 +948,27 @@ export async function seedPostgresControlPlane({ executor, pgUrl, bundle, dryRun
 export function seedLocalLakehouse({ lakeRoot, bundle, dryRun = false }) {
   const resolvedRoot = path.resolve(lakeRoot);
   if (!dryRun) {
-    mkdirSync(resolvedRoot, { recursive: true });
+    if (existsSync(resolvedRoot)) {
+      assertNotSymlinkIfExists(resolvedRoot, 'lake root');
+    } else {
+      mkdirSync(resolvedRoot, { recursive: true });
+    }
+  } else if (existsSync(resolvedRoot)) {
     assertNotSymlinkIfExists(resolvedRoot, 'lake root');
   }
 
-  const baseReal = existsSync(resolvedRoot) ? realpathSync(resolvedRoot) : resolvedRoot;
   const writtenKeys = [];
 
   for (const file of bundle.lakeFiles) {
     const segments = file.key.split('/');
-    for (const seg of segments) {
-      if (!seg || seg === '.' || seg === '..') {
-        throw new Error(`Unsafe lakehouse key segment in ${file.key}`);
-      }
-    }
-    const fullPath = path.join(baseReal, ...segments);
-    if (!fullPath.startsWith(`${baseReal}${path.sep}`)) {
-      throw new Error(`Lakehouse target path escapes lake root: ${file.key}`);
-    }
+    const { targetPath } = resolveContainedTargetPath(
+      resolvedRoot,
+      segments,
+      `lakehouse object ${file.key}`,
+      !dryRun,
+    );
     if (!dryRun) {
-      writeFileAtomic(fullPath, file.body, 0o644);
+      writeFileAtomic(targetPath, file.body, 0o644);
     }
     writtenKeys.push({
       key: file.key,
@@ -1035,9 +1135,11 @@ export async function runLocalSeed(options) {
           pgUrl: options.pgUrl,
           bundle,
           dryRun: options.dryRun,
+          allowRemoteSeed: options.allowRemoteSeed,
         })
       : seedFileControlPlane({
           statePath: options.statePath,
+          lakeRoot: options.lakeRoot,
           bundle,
           dryRun: options.dryRun,
         });
@@ -1078,7 +1180,7 @@ async function main() {
     const args = parseSeedArgs(rawArgv, process.env);
     if (args.help) {
       console.log(
-        'Usage: node scripts/seed-local-dev.mjs [--driver file|postgres] [--storage local|s3] [--domain <id>] [--lake-root <dir>] [--state-path <file>] [--dry-run] [--json]',
+        'Usage: node scripts/seed-local-dev.mjs [--driver file|postgres] [--storage local|s3] [--domain <id>] [--lake-root <dir>] [--state-path <file>] [--allow-remote-seed] [--dry-run] [--json]',
       );
       process.exit(0);
     }
