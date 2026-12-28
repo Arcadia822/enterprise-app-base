@@ -34,6 +34,7 @@ import type {
   CreatePermissionsPolicyServiceContext,
   EffectivePermissionsConfigResult,
   PermissionsPolicyServiceRuntime,
+  ReloadDeclarativePoliciesOptions,
   SavePermissionsConfigMutationInput,
   SavePermissionsConfigMutationResult,
   SimulateEffectivePermissionsInput,
@@ -76,8 +77,18 @@ export function createPermissionsPolicyService(
   const domainSlices = domainExtension.slices ?? [];
   const hasCustomDefaultPermissionsHook = typeof customDefaultPermissionsFactory === 'function';
 
-  // Closure-private policy revision cursor — never exposed by mutable reference.
+  // Closure-private policy revision cursor & engine mutation queue — never exposed by mutable reference.
   let hydratedPolicyRevision = 0;
+  let policyEngineQueue: Promise<void> = Promise.resolve();
+
+  function runSerializedPolicyEngineOp<T>(op: () => Promise<T>): Promise<T> {
+    const result = policyEngineQueue.then(op, op);
+    policyEngineQueue = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    return result;
+  }
 
   async function ensureHydrated(): Promise<void> {
     if (syncCoordinator) {
@@ -181,6 +192,7 @@ export function createPermissionsPolicyService(
     session: PlatformSession,
     options?: BuildEffectivePrincipalOptions,
   ): Promise<BuildEffectivePrincipalResult> {
+    await ensureHydrated();
     const built = buildCerbosPrincipal({
       session,
       orgStore,
@@ -210,7 +222,20 @@ export function createPermissionsPolicyService(
     const effectiveIdentity = isGuest
       ? { allowed: true as const, identity: session.user }
       : orgSyncService.resolveEffectiveIdentity(session.user);
-    const identity = effectiveIdentity.allowed ? effectiveIdentity.identity : session.user;
+    if (!effectiveIdentity.allowed) {
+      return {
+        allowed: false,
+        principal: {
+          ...principal,
+          attr: {
+            ...principal.attr,
+            status: 'inactive',
+          },
+        },
+        reason: 'user_inactive',
+      };
+    }
+    const identity = effectiveIdentity.identity;
     const catalog = getPermissionsCatalog();
     const savedConfig = !isGuest
       ? options?.preloadedPermissionsConfig !== undefined
@@ -339,6 +364,7 @@ export function createPermissionsPolicyService(
   async function resolveMcpEffectivePermissions(
     session: PlatformSession,
   ): Promise<EffectivePermissionsResponse | null> {
+    await ensureHydrated();
     const catalog = getPermissionsCatalog();
     const rawSavedConfig = await controlPlaneStore.getPermissionsConfig(domainExtension.domainId);
     const savedConfig = rawSavedConfig
@@ -433,16 +459,42 @@ export function createPermissionsPolicyService(
     return Array.from(merged.values());
   }
 
-  async function reloadDeclarativePoliciesFromControlPlane(): Promise<SecurityEpochState> {
-    const epochBefore = await controlPlaneStore.getSecurityEpoch();
-    if (isInProcessDeclarativePolicyEngine(cerbosService)) {
+  async function hydrateDeclarativePolicies(
+    getSecurityEpoch: () => Promise<SecurityEpochState>,
+  ): Promise<void> {
+    await runSerializedPolicyEngineOp(async () => {
+      const startupEpoch = await getSecurityEpoch();
+      if (startupEpoch.policyRevision < hydratedPolicyRevision) {
+        return;
+      }
       const storedPolicies = await controlPlaneStore.listPolicies();
-      // Atomic single synchronous replacePolicies avoids any transient permissive microtask window.
-      cerbosService.replacePolicies(buildMergedDeclarativePolicies(storedPolicies));
+      if (storedPolicies.length > 0 && isInProcessDeclarativePolicyEngine(cerbosService)) {
+        cerbosService.replacePolicies(buildMergedDeclarativePolicies(storedPolicies));
+      }
+      hydratedPolicyRevision = Math.max(hydratedPolicyRevision, startupEpoch.policyRevision);
+    });
+  }
+
+  async function reloadDeclarativePoliciesFromControlPlane(
+    options?: ReloadDeclarativePoliciesOptions,
+  ): Promise<SecurityEpochState> {
+    const epochResult = await runSerializedPolicyEngineOp(async () => {
+      const epochBefore = await controlPlaneStore.getSecurityEpoch();
+      if (epochBefore.policyRevision < hydratedPolicyRevision) {
+        return epochBefore;
+      }
+      if (isInProcessDeclarativePolicyEngine(cerbosService)) {
+        const storedPolicies = await controlPlaneStore.listPolicies();
+        // Atomic single synchronous replacePolicies avoids any transient permissive microtask window.
+        cerbosService.replacePolicies(buildMergedDeclarativePolicies(storedPolicies));
+      }
+      hydratedPolicyRevision = Math.max(hydratedPolicyRevision, epochBefore.policyRevision);
+      return epochBefore;
+    });
+    if (options?.invalidateCaches !== false) {
+      syncCoordinator?.invalidateCaches();
     }
-    hydratedPolicyRevision = epochBefore.policyRevision;
-    syncCoordinator?.invalidateCaches();
-    return epochBefore;
+    return epochResult;
   }
 
   async function upsertDeclarativePolicies(
@@ -458,44 +510,55 @@ export function createPermissionsPolicyService(
     }
 
     const updatedAt = new Date(nowMs()).toISOString();
-    let latestEpoch = await controlPlaneStore.getSecurityEpoch();
+    const latestEpoch = await runSerializedPolicyEngineOp(async () => {
+      let currentEpoch = await controlPlaneStore.getSecurityEpoch();
 
-    const persistPolicies = async (): Promise<void> => {
-      for (const policy of validatedPolicies) {
-        latestEpoch = await controlPlaneStore.upsertPolicy(
-          {
-            id: policy.id,
-            domainId: domainExtension.domainId,
-            kind: policy.kind,
-            resource: policy.resource,
-            version: policy.version,
-            scope: policy.scope ?? '',
-            description: policy.description ?? '',
-            disabled: Boolean(policy.disabled),
-            policy,
-            updatedAt,
-          },
-          input.actorUserId,
-        );
-      }
-    };
+      const persistPolicies = async (): Promise<void> => {
+        for (const policy of validatedPolicies) {
+          currentEpoch = await controlPlaneStore.upsertPolicy(
+            {
+              id: policy.id,
+              domainId: domainExtension.domainId,
+              kind: policy.kind,
+              resource: policy.resource,
+              version: policy.version,
+              scope: policy.scope ?? '',
+              description: policy.description ?? '',
+              disabled: Boolean(policy.disabled),
+              policy,
+              updatedAt,
+            },
+            input.actorUserId,
+          );
+        }
+      };
 
-    if (isInProcessDeclarativePolicyEngine(cerbosService)) {
-      // Persist first so a control-plane DB failure never leaves the in-memory engine diverged.
-      const previousPolicies = cerbosService.listPolicies();
-      await persistPolicies();
-      try {
+      if (isInProcessDeclarativePolicyEngine(cerbosService)) {
+        // Persist first, then atomically replace from the full stored policy set so any
+        // intermediate policies written by peer replicas are never skipped when advancing
+        // hydratedPolicyRevision, and reconcile on error so memory matches committed DB state.
+        try {
+          await persistPolicies();
+          const storedPolicies = await controlPlaneStore.listPolicies();
+          cerbosService.replacePolicies(buildMergedDeclarativePolicies(storedPolicies));
+        } catch (error) {
+          try {
+            const committedPolicies = await controlPlaneStore.listPolicies();
+            cerbosService.replacePolicies(buildMergedDeclarativePolicies(committedPolicies));
+          } catch {
+            // Preserve the original failure when best-effort reconciliation also fails.
+          }
+          throw error;
+        }
+      } else {
         await cerbosService.upsertPolicies(validatedPolicies);
-      } catch (error) {
-        cerbosService.replacePolicies(previousPolicies);
-        throw error;
+        await persistPolicies();
       }
-    } else {
-      await cerbosService.upsertPolicies(validatedPolicies);
-      await persistPolicies();
-    }
 
-    hydratedPolicyRevision = Math.max(hydratedPolicyRevision, latestEpoch.policyRevision);
+      hydratedPolicyRevision = Math.max(hydratedPolicyRevision, currentEpoch.policyRevision);
+      return currentEpoch;
+    });
+
     syncCoordinator?.invalidateCaches();
     await onPolicyMutated?.(latestEpoch);
 
@@ -539,12 +602,10 @@ export function createPermissionsPolicyService(
     resolveMcpEffectivePermissions,
     simulateEffectivePermissions,
     buildMergedDeclarativePolicies,
+    hydrateDeclarativePolicies,
     reloadDeclarativePoliciesFromControlPlane,
     upsertDeclarativePolicies,
     bumpSecurityEpoch,
     getHydratedPolicyRevision: () => hydratedPolicyRevision,
-    setHydratedPolicyRevision: (revision: number) => {
-      hydratedPolicyRevision = revision;
-    },
   };
 }

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, relative, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
@@ -456,8 +456,9 @@ describe('L3 permissions runtime module: static AST acyclic DAG & layer invarian
           `${rel} must never import ../runtime.ts`,
         );
 
-        if (resolvedTarget.startsWith(`${RUNTIME_DIR}/`)) {
-          const targetRel = relative(RUNTIME_DIR, resolvedTarget).split('\\').join('/');
+        const rawRelTarget = relative(RUNTIME_DIR, resolvedTarget);
+        if (!rawRelTarget.startsWith('..') && !isAbsolute(rawRelTarget)) {
+          const targetRel = rawRelTarget.split('\\').join('/');
           assert.notEqual(rel, targetRel, `${rel} must not self-import`);
           assert.equal(
             targetRel.startsWith('auth/') ||
@@ -1164,6 +1165,211 @@ describe('L3 permissions runtime module: onPolicyMutated propagation, hot-reload
       assert.equal(h.mutatedEpochs.length, 1);
       assert.equal(h.mutatedEpochs[0]?.globalEpoch, bumped.globalEpoch);
       assert.equal(h.sessionStore.currentSecurityEpoch, bumped.globalEpoch);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  test('P1-1 & P1-2: interleaved multi-replica upserts never drop peer policies and concurrent reloads never regress revision', async () => {
+    const sharedStore = new InMemoryControlPlaneStore();
+    const replicaA = createPermissionsTestHarness({ controlPlaneStore: sharedStore });
+    const replicaB = createPermissionsTestHarness({ controlPlaneStore: sharedStore });
+
+    try {
+      await replicaA.cp.ensureHydrated();
+      await replicaB.cp.ensureHydrated();
+
+      // Replica B commits a restrictive policy first (advances policyRevision on shared store).
+      const denyPolicyFromB: DeclarativeCerbosPolicy = {
+        id: 'policy.orders.restrictive',
+        kind: 'resource',
+        resource: 'orders_record',
+        version: 'default',
+        layer: 'layer2_row',
+        rules: [
+          {
+            actions: ['view_detail'],
+            effect: 'EFFECT_DENY',
+            roles: ['platform_user'],
+          },
+        ],
+      };
+      await replicaB.permissions.upsertDeclarativePolicies({
+        policies: [denyPolicyFromB],
+        actorUserId: 'usr-admin-b',
+      });
+
+      // Replica A has NOT synced yet; it upserts an unrelated policy on another resource.
+      const otherPolicyFromA: DeclarativeCerbosPolicy = {
+        id: 'policy.finance.allow_admin',
+        kind: 'resource',
+        resource: 'finance_record',
+        version: 'default',
+        layer: 'layer2_row',
+        rules: [
+          {
+            actions: ['view_detail'],
+            effect: 'EFFECT_ALLOW',
+            roles: ['platform_admin'],
+          },
+        ],
+      };
+      const [upsertedA] = await Promise.all([
+        replicaA.permissions.upsertDeclarativePolicies({
+          policies: [otherPolicyFromA],
+          actorUserId: 'usr-admin-a',
+        }),
+        replicaA.permissions.reloadDeclarativePoliciesFromControlPlane(),
+      ]);
+
+      // Replica A MUST contain BOTH Replica B's restrictive policy AND its own policy,
+      // and hydratedPolicyRevision must never regress below upsertedA.epochState.policyRevision.
+      assert.ok(
+        replicaA.permissions.getHydratedPolicyRevision() >= upsertedA.epochState.policyRevision,
+      );
+      if (isInProcessDeclarativePolicyEngine(replicaA.permissions.cerbosService)) {
+        const ids = replicaA.permissions.cerbosService.listPolicies().map((p) => p.id);
+        assert.ok(ids.includes('policy.orders.restrictive'), 'must not drop peer replica policy');
+        assert.ok(ids.includes('policy.finance.allow_admin'), 'must retain local upserted policy');
+      }
+      assert.equal(replicaA.permissions.isV3PdpWithoutDeclarativePolicy('orders_record'), false);
+      assert.equal(replicaA.permissions.isV3PdpWithoutDeclarativePolicy('finance_record'), false);
+
+      // Fresh cold replica boots against sharedStore -> buildEffectivePrincipal auto-hydrates stored policies.
+      const replicaC = createPermissionsTestHarness({ controlPlaneStore: sharedStore });
+      try {
+        assert.equal(replicaC.permissions.isV3PdpWithoutDeclarativePolicy('orders_record'), true);
+        const built = await replicaC.permissions.buildEffectivePrincipal(
+          makeSession(makeUserIdentity()),
+        );
+        assert.equal(built.allowed, true);
+        assert.equal(replicaC.permissions.isV3PdpWithoutDeclarativePolicy('orders_record'), false);
+        assert.equal(
+          replicaC.permissions.getHydratedPolicyRevision(),
+          upsertedA.epochState.policyRevision,
+        );
+      } finally {
+        replicaC.cleanup();
+      }
+    } finally {
+      replicaA.cleanup();
+      replicaB.cleanup();
+    }
+  });
+
+  test('P1-3 & P2 guardrails: alias-matched inactive user rejected fail-closed, guest/inactive excluded from protected/remaining admins, email/externalIdentity self-demotion blocked', async () => {
+    const h = createPermissionsTestHarness({
+      orgUsers: [
+        makeOrgUser({
+          userId: 'feishu:ou_offboarded',
+          externalProvider: 'feishu',
+          externalSubjectId: 'ou_offboarded',
+          status: 'inactive',
+          roles: ['platform_admin'],
+          attributes: { email: 'offboarded@example.com' },
+        }),
+        makeOrgUser({
+          userId: 'usr-admin-alias',
+          externalProvider: 'mock',
+          externalSubjectId: 'ext_alias_01',
+          externalIdentities: { oidc: 'oidc_sub_99' },
+          status: 'active',
+          roles: ['platform_user'],
+          attributes: { email: 'alias-admin@example.com' },
+        }),
+      ],
+    });
+    try {
+      // Session uses externalSubjectId alias (not primary userId) of an inactive org record.
+      const inactiveAliasSession = makeSession(
+        makeUserIdentity({
+          userId: 'ou_offboarded',
+          externalProvider: 'feishu',
+          externalSubjectId: 'ou_offboarded',
+          email: 'offboarded@example.com',
+          roles: ['platform_admin'],
+        }),
+      );
+      const built = await h.permissions.buildEffectivePrincipal(inactiveAliasSession);
+      assert.equal(built.allowed, false);
+      assert.equal(built.reason, 'user_inactive');
+      assert.equal(built.principal.attr.status, 'inactive');
+
+      // collectProtectedAdmins ignores guest and inactive currentUser
+      const protectedWithGuest = h.permissions.collectProtectedAdmins(
+        makeUserIdentity({
+          userId: GUEST_USER_ID,
+          roles: ['platform_admin'],
+          isGuest: true,
+        }),
+      );
+      assert.equal(
+        protectedWithGuest.some((a) => a.userId === GUEST_USER_ID),
+        false,
+      );
+      const protectedWithInactive = h.permissions.collectProtectedAdmins(
+        makeUserIdentity({
+          userId: 'feishu:ou_offboarded',
+          externalProvider: 'feishu',
+          externalSubjectId: 'ou_offboarded',
+          roles: ['platform_admin'],
+        }),
+      );
+      assert.equal(
+        protectedWithInactive.some((a) => a.userId === 'feishu:ou_offboarded'),
+        false,
+      );
+
+      // Self-demotion blocked when assignment key is actor's email or secondary externalIdentity
+      const actorAlias = makeUserIdentity({
+        userId: 'usr-admin-alias',
+        externalProvider: 'mock',
+        externalSubjectId: 'ext_alias_01',
+        externalIdentities: { oidc: 'oidc_sub_99' },
+        email: 'alias-admin@example.com',
+        roles: ['platform_admin'],
+      });
+      const selfDemoteByEmail = h.permissions.validateAdminRoleAssignmentGuardrails({
+        actorIdentity: actorAlias,
+        currentAssignments: { 'alias-admin@example.com': [PLATFORM_ADMIN_ROLE_ID] },
+        nextAssignments: { 'alias-admin@example.com': [DEFAULT_FALLBACK_ROLE_ID] },
+        protectedAdmins: [],
+        isProtectedSuperAdmin: () => false,
+      });
+      assert.equal(selfDemoteByEmail.ok, false);
+      if (!selfDemoteByEmail.ok) {
+        assert.equal(selfDemoteByEmail.code, 'ADMIN_SELF_DEMOTION_FORBIDDEN');
+      }
+
+      const selfDemoteByExtId = h.permissions.validateAdminRoleAssignmentGuardrails({
+        actorIdentity: actorAlias,
+        currentAssignments: { 'oidc:oidc_sub_99': [PLATFORM_ADMIN_ROLE_ID] },
+        nextAssignments: { 'oidc:oidc_sub_99': [DEFAULT_FALLBACK_ROLE_ID] },
+        protectedAdmins: [],
+        isProtectedSuperAdmin: () => false,
+      });
+      assert.equal(selfDemoteByExtId.ok, false);
+      if (!selfDemoteByExtId.ok) {
+        assert.equal(selfDemoteByExtId.code, 'ADMIN_SELF_DEMOTION_FORBIDDEN');
+      }
+
+      // GUEST_USER_ID never counts as a remaining active administrator even with empty directory
+      const emptyDirHarness = createPermissionsTestHarness({ orgUsers: [] });
+      try {
+        const guestOnlyLockout = emptyDirHarness.permissions.validateAdminRoleAssignmentGuardrails({
+          actorIdentity: makeUserIdentity({ userId: 'usr-super', roles: ['platform_admin'] }),
+          currentAssignments: { 'usr-other': [PLATFORM_ADMIN_ROLE_ID] },
+          nextAssignments: { [GUEST_USER_ID]: [PLATFORM_ADMIN_ROLE_ID] },
+          protectedAdmins: [],
+          isProtectedSuperAdmin: (uid) => uid === 'usr-super',
+        });
+        assert.equal(guestOnlyLockout.ok, false);
+        if (!guestOnlyLockout.ok) {
+          assert.equal(guestOnlyLockout.code, 'LAST_ADMIN_LOCKOUT_FORBIDDEN');
+        }
+      } finally {
+        emptyDirHarness.cleanup();
+      }
     } finally {
       h.cleanup();
     }

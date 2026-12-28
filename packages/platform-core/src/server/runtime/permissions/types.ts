@@ -123,6 +123,10 @@ export interface UpsertDeclarativePoliciesResult {
   readonly epochState: SecurityEpochState;
 }
 
+export interface ReloadDeclarativePoliciesOptions {
+  readonly invalidateCaches?: boolean;
+}
+
 export interface CreateAdminGuardrailsContext {
   readonly domainExtension: ApiDomainExtensionWithBackendSpi;
   readonly authConfig: AuthRuntimeConfig;
@@ -242,13 +246,15 @@ export interface PermissionsPolicyServiceRuntime {
   buildMergedDeclarativePolicies(
     storedPolicies: readonly StoredCerbosPolicyRecord[],
   ): readonly DeclarativeCerbosPolicy[];
-  reloadDeclarativePoliciesFromControlPlane(): Promise<SecurityEpochState>;
+  hydrateDeclarativePolicies(getSecurityEpoch: () => Promise<SecurityEpochState>): Promise<void>;
+  reloadDeclarativePoliciesFromControlPlane(
+    options?: ReloadDeclarativePoliciesOptions,
+  ): Promise<SecurityEpochState>;
   upsertDeclarativePolicies(
     input: UpsertDeclarativePoliciesInput,
   ): Promise<UpsertDeclarativePoliciesResult>;
   bumpSecurityEpoch(input: BumpSecurityEpochInput): Promise<BumpSecurityEpochResult>;
   getHydratedPolicyRevision(): number;
-  setHydratedPolicyRevision(revision: number): void;
 }
 
 export interface CreatePermissionsRuntimeContext {
@@ -268,7 +274,7 @@ export interface CreatePermissionsRuntimeContext {
 
 export interface PermissionsRuntime
   extends AdminGuardrailsRuntime,
-    Omit<PermissionsPolicyServiceRuntime, 'setHydratedPolicyRevision'> {
+    Omit<PermissionsPolicyServiceRuntime, 'hydrateDeclarativePolicies'> {
   readonly hasCustomDefaultPermissionsHook: boolean;
   readonly cerbosConfig: CerbosRuntimeConfig;
   readonly hasDomainPermissionsCatalog: boolean;

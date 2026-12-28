@@ -6,7 +6,6 @@ import type {
 import {
   createPlatformPolicyDecisionPoint,
   DEFAULT_PLATFORM_POLICIES,
-  isInProcessDeclarativePolicyEngine,
   TwoLayerAuthorizer,
   V3PermissionsPdp,
   type CerbosRuntimeEnv,
@@ -39,6 +38,7 @@ export type {
   IdentityAdminCheckTarget,
   PermissionsPolicyServiceRuntime,
   PermissionsRuntime,
+  ReloadDeclarativePoliciesOptions,
   ResolvedIdentityWithRbacAdmin,
   SavePermissionsConfigMutationInput,
   SavePermissionsConfigMutationResult,
@@ -197,19 +197,14 @@ export function createPermissionsRuntime(
       id: 'permissions-policies',
       priority: SYNC_PARTICIPANT_PRIORITY.POLICIES,
       onHydrate: async ({ getSecurityEpoch }) => {
-        const startupEpoch = await getSecurityEpoch();
-        const storedPolicies = await controlPlaneStore.listPolicies();
-        if (storedPolicies.length > 0 && isInProcessDeclarativePolicyEngine(cerbosService)) {
-          cerbosService.replacePolicies(
-            policyService.buildMergedDeclarativePolicies(storedPolicies),
-          );
-        }
-        policyService.setHydratedPolicyRevision(startupEpoch.policyRevision);
+        await policyService.hydrateDeclarativePolicies(getSecurityEpoch);
       },
       needsSync: (epochState) =>
         epochState.policyRevision > policyService.getHydratedPolicyRevision(),
       onSyncEpoch: async ({ invalidateCaches }) => {
-        await policyService.reloadDeclarativePoliciesFromControlPlane();
+        await policyService.reloadDeclarativePoliciesFromControlPlane({
+          invalidateCaches: false,
+        });
         invalidateCaches();
       },
     });

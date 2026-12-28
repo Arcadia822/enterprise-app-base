@@ -108,6 +108,9 @@ export function createAdminGuardrails(
     expandUserTokensWithEmails,
   } = orgDirectory;
 
+  const mockFixtureUsers =
+    activeProviderId === 'mock' ? (domainExtension.directoryFixtures?.users ?? []) : [];
+
   function collectConfiguredAdminLists(): ConfiguredAdminLists {
     const subjects = new Set<string>();
     const emails = new Set<string>();
@@ -373,6 +376,9 @@ export function createAdminGuardrails(
             .flatMap((v) => buildUserIdAliases(v)),
           orgStore,
         );
+        if (matchedOrg && matchedOrg.status !== 'active') {
+          continue;
+        }
         const orgInfo = matchedOrg ? extractOrgUserIdentityInfo(matchedOrg) : null;
         const isEnvAdmin = isIdentityConfiguredAdmin(identity, orgStore);
         if (identity.roles.includes('platform_admin') || isEnvAdmin) {
@@ -404,40 +410,46 @@ export function createAdminGuardrails(
       }
     }
 
-    if (currentUser) {
+    if (
+      currentUser &&
+      currentUser.isGuest !== true &&
+      currentUser.userId !== GUEST_USER_ID
+    ) {
       const matchedOrg = findOrgUserByIdentityTokens(
         [currentUser.userId, currentUser.externalSubjectId]
           .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
           .flatMap((v) => buildUserIdAliases(v)),
         orgStore,
       );
-      const orgInfo = matchedOrg ? extractOrgUserIdentityInfo(matchedOrg) : null;
-      const isEnvAdmin = isIdentityConfiguredAdmin(currentUser, orgStore);
-      if (currentUser.roles.includes('platform_admin') || isEnvAdmin) {
-        const primaryDeptId = matchedOrg?.primaryDeptId || currentUser.departmentId || undefined;
-        const deptIds =
-          matchedOrg?.deptIds && matchedOrg.deptIds.length > 0
-            ? [...matchedOrg.deptIds]
-            : primaryDeptId
-              ? [primaryDeptId]
-              : undefined;
-        mergeAdminSummary({
-          userId: currentUser.userId,
-          name: currentUser.displayName,
-          email: currentUser.email ?? orgInfo?.email ?? null,
-          ...(currentUser.externalSubjectId || matchedOrg?.externalSubjectId
-            ? { externalSubjectId: currentUser.externalSubjectId ?? matchedOrg?.externalSubjectId }
-            : {}),
-          ...(orgInfo?.openId ? { openId: orgInfo.openId } : {}),
-          ...(orgInfo?.unionId ? { unionId: orgInfo.unionId } : {}),
-          ...(primaryDeptId ? { primaryDeptId } : {}),
-          ...(deptIds && deptIds.length > 0 ? { deptIds } : {}),
-          ...(currentUser.avatarUrl || orgInfo?.avatarUrl
-            ? { avatarUrl: currentUser.avatarUrl ?? orgInfo?.avatarUrl }
-            : {}),
-          ...(orgInfo?.jobTitle ? { jobTitle: orgInfo.jobTitle } : {}),
-          isEnvAdmin,
-        });
+      if (!matchedOrg || matchedOrg.status === 'active') {
+        const orgInfo = matchedOrg ? extractOrgUserIdentityInfo(matchedOrg) : null;
+        const isEnvAdmin = isIdentityConfiguredAdmin(currentUser, orgStore);
+        if (currentUser.roles.includes('platform_admin') || isEnvAdmin) {
+          const primaryDeptId = matchedOrg?.primaryDeptId || currentUser.departmentId || undefined;
+          const deptIds =
+            matchedOrg?.deptIds && matchedOrg.deptIds.length > 0
+              ? [...matchedOrg.deptIds]
+              : primaryDeptId
+                ? [primaryDeptId]
+                : undefined;
+          mergeAdminSummary({
+            userId: currentUser.userId,
+            name: currentUser.displayName,
+            email: currentUser.email ?? orgInfo?.email ?? null,
+            ...(currentUser.externalSubjectId || matchedOrg?.externalSubjectId
+              ? { externalSubjectId: currentUser.externalSubjectId ?? matchedOrg?.externalSubjectId }
+              : {}),
+            ...(orgInfo?.openId ? { openId: orgInfo.openId } : {}),
+            ...(orgInfo?.unionId ? { unionId: orgInfo.unionId } : {}),
+            ...(primaryDeptId ? { primaryDeptId } : {}),
+            ...(deptIds && deptIds.length > 0 ? { deptIds } : {}),
+            ...(currentUser.avatarUrl || orgInfo?.avatarUrl
+              ? { avatarUrl: currentUser.avatarUrl ?? orgInfo?.avatarUrl }
+              : {}),
+            ...(orgInfo?.jobTitle ? { jobTitle: orgInfo.jobTitle } : {}),
+            isEnvAdmin,
+          });
+        }
       }
     }
 
@@ -541,7 +553,7 @@ export function createAdminGuardrails(
       }
     }
 
-    for (const fixtureUser of domainExtension.directoryFixtures?.users ?? []) {
+    for (const fixtureUser of mockFixtureUsers) {
       const info = extractOrgUserIdentityInfo(fixtureUser);
       const rawRoles = (fixtureUser as { readonly roles?: readonly string[] }).roles ?? [];
       const isRoleAdmin =
@@ -570,7 +582,7 @@ export function createAdminGuardrails(
       const group = resolveUserAliasEquivalenceGroup(
         trimmed,
         orgStore,
-        domainExtension.directoryFixtures?.users,
+        mockFixtureUsers.length > 0 ? mockFixtureUsers : undefined,
       );
       const candidates = [trimmed, group.canonicalUserId, ...group.aliases];
       for (const candidate of candidates) {
@@ -794,10 +806,24 @@ export function createAdminGuardrails(
     readonly protectedAdmins: readonly ProtectedAdminSummary[];
     readonly isProtectedSuperAdmin: (userId: string) => boolean;
   }): AdminRoleAssignmentGuardrailResult {
+    const actorExtIds = extractExternalIdentities({
+      userId: input.actorIdentity.userId,
+      externalProvider: input.actorIdentity.externalProvider,
+      externalSubjectId: input.actorIdentity.externalSubjectId,
+      externalIdentities: input.actorIdentity.externalIdentities,
+    });
+    const actorExtTokens: string[] = [];
+    if (actorExtIds) {
+      for (const [providerKey, subjectVal] of Object.entries(actorExtIds)) {
+        actorExtTokens.push(subjectVal);
+        actorExtTokens.push(`${providerKey}:${subjectVal}`);
+      }
+    }
     const actorSeedTokens = [
       input.actorIdentity.userId,
       input.actorIdentity.externalSubjectId,
       input.actorIdentity.email,
+      ...actorExtTokens,
     ].filter((v): v is string => typeof v === 'string' && v.trim().length > 0);
     const actorAliasesLower = new Set<string>();
     for (const seed of actorSeedTokens) {
@@ -833,10 +859,7 @@ export function createAdminGuardrails(
       }
     }
 
-    const knownUsers = [
-      ...(orgStore?.listUsers?.() ?? []),
-      ...(domainExtension.directoryFixtures?.users ?? []),
-    ];
+    const knownUsers = [...(orgStore?.listUsers?.() ?? []), ...mockFixtureUsers];
     const hasDirectory = knownUsers.length > 0;
     const findDirectoryUserForKey = (rawKey: string) => {
       const keyTokens = expandUserTokensWithEmails(rawKey);
@@ -879,10 +902,13 @@ export function createAdminGuardrails(
       if (!roleIds.includes(PLATFORM_ADMIN_ROLE_ID)) {
         continue;
       }
+      if (rawUserId.trim().toLowerCase() === GUEST_USER_ID) {
+        continue;
+      }
       const group = resolveUserAliasEquivalenceGroup(
         rawUserId,
         orgStore,
-        domainExtension.directoryFixtures?.users,
+        mockFixtureUsers.length > 0 ? mockFixtureUsers : undefined,
       );
       const canonicalLower = group.canonicalUserId.toLowerCase();
       if (countedCanonicalIds.has(canonicalLower)) {
