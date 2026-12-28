@@ -402,22 +402,28 @@ export function StandardDataTablePageLayout<T extends Record<string, unknown>>({
   });
   const autoMountDateRangePicker = dateRangeCtrl.policy.autoMountDateRangePicker;
 
-  // Notify externalFilter consumers of the enforced initial default range (e.g. latest_business_day) once on mount.
-  const notifiedExternalDefaultRef = useRef(false);
+  // Notify externalFilter consumers of the enforced initial default range (e.g. latest_business_day),
+  // and re-notify if latestBusinessDay resolves asynchronously before the user manually expands the range.
+  const lastNotifiedDefaultKeyRef = useRef<string | null>(null);
   useEffect(() => {
     if (
-      externalFilter &&
-      autoMountDateRangePicker &&
-      controlledDateRange === undefined &&
-      onDateRangeChange &&
-      !notifiedExternalDefaultRef.current
+      !externalFilter ||
+      !autoMountDateRangePicker ||
+      controlledDateRange !== undefined ||
+      !onDateRangeChange ||
+      dateRangeCtrl.hasUserExpanded
     ) {
-      notifiedExternalDefaultRef.current = true;
+      return;
+    }
+    const rangeKey = `${dateRangeCtrl.range.startDate}..${dateRangeCtrl.range.endDate}`;
+    if (lastNotifiedDefaultKeyRef.current !== rangeKey) {
+      lastNotifiedDefaultKeyRef.current = rangeKey;
       onDateRangeChange(dateRangeCtrl.range, dateRangeCtrl.presetId);
     }
   }, [
     autoMountDateRangePicker,
     controlledDateRange,
+    dateRangeCtrl.hasUserExpanded,
     dateRangeCtrl.presetId,
     dateRangeCtrl.range,
     externalFilter,

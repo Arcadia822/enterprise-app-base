@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
-import React from 'react';
+import React, { act } from 'react';
+import { createRoot } from 'react-dom/client';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { HEADER_SLOT_DISCIPLINE } from '@local-bi/contracts';
+import type { DateRangeValue } from '@local-bi/ui-kit/arc/date-range-picker';
 import { StandardDataTablePageLayout } from '../src/components/workbench/StandardDataTablePageLayout.tsx';
+import { installMinimalDom } from './dom-harness.ts';
 
 interface SampleRecordRow extends Record<string, unknown> {
   readonly id: string;
@@ -112,5 +115,65 @@ describe('StandardDataTablePageLayout tableKind/dateRangePolicy & Header Slot Di
     );
     assert.match(mobileHtml, /data-testid="data-table-mobile-filter-trigger"/);
     assert.match(mobileHtml, /Latest Business Day Row/);
+  });
+
+  test('externalFilter consumer is re-notified when latestBusinessDay resolves asynchronously after mount', async () => {
+    const dom = installMinimalDom({ lang: 'en' });
+    const received: DateRangeValue[] = [];
+    const root = createRoot(dom.rootContainer as unknown as Element);
+
+    try {
+      await act(async () => {
+        root.render(
+          React.createElement(StandardDataTablePageLayout<SampleRecordRow>, {
+            tableKind: 'record',
+            externalFilter: true,
+            latestBusinessDay: undefined,
+            onDateRangeChange: (next) => {
+              received.push(next);
+            },
+            rows: SAMPLE_ROWS,
+            columns: [
+              { key: 'biz_date', label: 'Date' },
+              { key: 'label', label: 'Label' },
+            ],
+            rowKey: 'id',
+            locale: 'en',
+          }),
+        );
+      });
+      assert.equal(received.length, 1);
+
+      await act(async () => {
+        root.render(
+          React.createElement(StandardDataTablePageLayout<SampleRecordRow>, {
+            tableKind: 'record',
+            externalFilter: true,
+            latestBusinessDay: '2026-12-20',
+            onDateRangeChange: (next) => {
+              received.push(next);
+            },
+            rows: SAMPLE_ROWS,
+            columns: [
+              { key: 'biz_date', label: 'Date' },
+              { key: 'label', label: 'Label' },
+            ],
+            rowKey: 'id',
+            locale: 'en',
+          }),
+        );
+      });
+
+      assert.ok(received.length >= 2, `Expected re-notification when latestBusinessDay resolved, got ${JSON.stringify(received)}`);
+      assert.deepEqual(received[received.length - 1], {
+        startDate: '2026-12-20',
+        endDate: '2026-12-20',
+      });
+    } finally {
+      await act(async () => {
+        root.unmount();
+      });
+      dom.cleanup();
+    }
   });
 });
