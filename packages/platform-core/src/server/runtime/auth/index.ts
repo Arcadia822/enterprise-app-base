@@ -238,6 +238,17 @@ export function createAuthCoreRuntime(ctx: CreateAuthCoreRuntimeContext): AuthCo
   const sessionCookieName = getSessionCookieName(authConfig.cookieSecure);
   const oauthTxCookieName = getOauthTxCookieName(authConfig.cookieSecure);
 
+  const trustedRedirectOrigins = new Set<string>();
+  for (const configuredUri of [authConfig.feishu?.redirectUri, authConfig.oidc?.redirectUri]) {
+    if (typeof configuredUri === 'string' && configuredUri.trim()) {
+      try {
+        trustedRedirectOrigins.add(new URL(configuredUri).origin);
+      } catch {
+        // Ignore malformed optional configured redirect URIs.
+      }
+    }
+  }
+
   function resolveFrontendOriginFromCallback(
     req: IncomingMessage,
     txRedirectUri: string,
@@ -258,7 +269,8 @@ export function createAuthCoreRuntime(ctx: CreateAuthCoreRuntimeContext): AuthCo
       if (
         schemeAllowed &&
         (authConfig.allowedOrigins.length === 0 ||
-          authConfig.allowedOrigins.includes(parsed.origin))
+          authConfig.allowedOrigins.includes(parsed.origin) ||
+          trustedRedirectOrigins.has(parsed.origin))
       ) {
         return parsed.origin;
       }

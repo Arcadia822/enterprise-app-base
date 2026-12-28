@@ -6,6 +6,13 @@ import type {
   DcdnSlicePathStyle,
   DomainPermissionsCatalog,
   DomainSqlExecutor,
+  EnterpriseAppConfigOverride,
+  NotificationMessage,
+  NotificationProvider,
+  NotificationProviderId,
+  NotificationSendResult,
+  PartialEnterpriseAppFeatureFlags,
+  PartialEnterpriseAppProvidersConfig,
   PermissionsPolicyConfig,
   ReportDeliveryAdapter,
 } from '@local-bi/contracts';
@@ -36,6 +43,11 @@ import type {
   OrgSyncCircuitBreakerOptions,
   OrgSyncService,
 } from '../org-sync/index.ts';
+import type {
+  EnterpriseProviderRegistries,
+  NotificationProviderRegistry,
+  NotificationProviderResolveConfig,
+} from '../providers/index.ts';
 
 export interface DomainDefaultPermissionsContext {
   readonly authProvider: AuthProviderId | string;
@@ -47,16 +59,31 @@ export type DomainDefaultPermissionsFactory = (
   ctx: DomainDefaultPermissionsContext,
 ) => PermissionsPolicyConfig;
 
-export interface PlatformDomainFeatureFlags {
-  readonly ai?: boolean;
-  readonly aiEnabled?: boolean;
-}
+export type PlatformDomainFeatureFlags = PartialEnterpriseAppFeatureFlags;
 
 export interface PlatformDomainBackendSpiHooks {
   readonly createDefaultPermissionsConfig?: DomainDefaultPermissionsFactory;
   readonly mockAuth?: MockAuthCustomization;
   readonly aiEnabled?: boolean;
   readonly features?: PlatformDomainFeatureFlags;
+  readonly providers?: PartialEnterpriseAppProvidersConfig;
+}
+
+export interface PlatformNotificationServiceLike {
+  readonly provider: NotificationProvider;
+  readonly providerId: NotificationProviderId;
+  send(message: NotificationMessage, signal?: AbortSignal): Promise<NotificationSendResult>;
+  verifyConnection(): Promise<{ readonly ok: boolean; readonly detail?: string }>;
+}
+
+export interface PlatformNotificationsOptions {
+  readonly notificationService?: PlatformNotificationServiceLike;
+  readonly notificationProvider?: NotificationProvider;
+  readonly notificationProviderRegistry?: NotificationProviderRegistry;
+  readonly notificationProviderId?: NotificationProviderId;
+  readonly notificationProviderConfig?: NotificationProviderResolveConfig;
+  readonly notificationEnv?: Readonly<Record<string, string | undefined>>;
+  readonly bridgeNotificationToReportDelivery?: boolean;
 }
 
 export type ApiDomainExtensionWithBackendSpi = ApiDomainExtension & PlatformDomainBackendSpiHooks;
@@ -165,9 +192,19 @@ export interface PlatformServerOptions {
   readonly dcdn?: PlatformDcdnOptions;
   readonly mcp?: PlatformMcpOptions;
   readonly reports?: PlatformReportsOptions;
+  readonly notifications?: PlatformNotificationsOptions;
   readonly domainDb?: PlatformDomainDbOptions;
   readonly logger?: Logger;
   readonly createDefaultPermissionsConfig?: DomainDefaultPermissionsFactory;
+  /**
+   * Declarative enterprise application configuration override (`features`, `providers`, `env`, `domainId`).
+   * Takes highest precedence over environment variables, domain defaults, and platform defaults.
+   */
+  readonly appConfig?: EnterpriseAppConfigOverride;
+  /** Optional environment dictionary forwarded to `resolveEnterpriseAppConfig` (defaults to `{}`). */
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  /** Optional pluggable provider registries (`sso`, `storage`, `notifications`). */
+  readonly providers?: Partial<EnterpriseProviderRegistries>;
   /**
    * Enable or disable backend AI / Agent / MCP routes and LLM report synthesis.
    * Defaults to `true` for backward compatibility unless disabled via this option or

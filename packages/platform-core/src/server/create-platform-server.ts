@@ -1,5 +1,7 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import type { EnterpriseAppFeatureFlagName } from '@local-bi/contracts';
 import { verifySameOriginPost } from '../auth/middleware.ts';
+import { isFeatureEnabled } from '../config/enterprise-app-config.ts';
 import { createDomainRouter } from './domain-router.ts';
 import {
   computeWeakEtag,
@@ -20,7 +22,10 @@ import {
   slimDirectoryUserItem,
   slimOrgDirectorySnapshotForHttp,
 } from './sanitizers.ts';
-import { handleAnalyticsDatasetRoutes } from './routes/analytics-datasets.ts';
+import {
+  handleAnalyticsDatasetRoutes,
+  handleDomainMetaRoute,
+} from './routes/analytics-datasets.ts';
 import { handleAuthSessionRoutes } from './routes/auth-session.ts';
 import { handleControlPlaneRoutes } from './routes/control-plane.ts';
 import { handleHealthStatusRoutes } from './routes/health-status.ts';
@@ -30,6 +35,7 @@ import { handleGranularPermissionsRoutes } from './routes/permissions-granular.t
 import { handlePermissionsAdminRoutes } from './routes/permissions-admin.ts';
 import { handleReportRoutes } from './routes/reports.ts';
 import { handleSavedViewRoutes } from './routes/saved-views.ts';
+import type { PlatformRouteRequest } from './routes/types.ts';
 import type {
   ApiDomainExtensionWithBackendSpi,
   DomainDefaultPermissionsContext,
@@ -42,6 +48,8 @@ import type {
   PlatformDomainDbOptions,
   PlatformDomainFeatureFlags,
   PlatformMcpOptions,
+  PlatformNotificationServiceLike,
+  PlatformNotificationsOptions,
   PlatformOrgSyncOptions,
   PlatformReportsOptions,
   PlatformRequestHandler,
@@ -99,6 +107,8 @@ export type {
   PlatformDomainDbOptions,
   PlatformDomainFeatureFlags,
   PlatformMcpOptions,
+  PlatformNotificationServiceLike,
+  PlatformNotificationsOptions,
   PlatformOrgSyncOptions,
   PlatformReportsOptions,
   PlatformRequestHandler,
@@ -106,24 +116,33 @@ export type {
   ServerSlicePruner,
 };
 
-const PLATFORM_ROUTE_HANDLERS = [
-  handleHealthStatusRoutes,
-  handleAuthSessionRoutes,
-  handleSavedViewRoutes,
-  handleReportRoutes,
-  handleMcpRoutes,
-  handleOrgDirectoryRoutes,
-  handleGranularPermissionsRoutes,
-  handlePermissionsAdminRoutes,
-  handleControlPlaneRoutes,
-  handleAnalyticsDatasetRoutes,
-] as const;
+interface PlatformRouteRegistration {
+  readonly handler: (input: PlatformRouteRequest) => Promise<boolean>;
+  readonly requiredFeature?: EnterpriseAppFeatureFlagName;
+}
+
+const PLATFORM_ROUTE_REGISTRATIONS: readonly PlatformRouteRegistration[] = [
+  { handler: handleHealthStatusRoutes },
+  { handler: handleAuthSessionRoutes },
+  { handler: handleDomainMetaRoute },
+  { handler: handleSavedViewRoutes, requiredFeature: 'savedViews' },
+  { handler: handleReportRoutes, requiredFeature: 'reports' },
+  { handler: handleMcpRoutes, requiredFeature: 'ai' },
+  { handler: handleOrgDirectoryRoutes, requiredFeature: 'orgDirectory' },
+  { handler: handleGranularPermissionsRoutes, requiredFeature: 'permissions' },
+  { handler: handlePermissionsAdminRoutes, requiredFeature: 'permissions' },
+  { handler: handleControlPlaneRoutes },
+  { handler: handleAnalyticsDatasetRoutes, requiredFeature: 'analytics' },
+];
 
 function buildPlatformRuntimeAndHandler(options: PlatformServerOptions) {
   const rt = createPlatformServerRuntime(options);
-  const activeRouteHandlers = rt.aiEnabled
-    ? PLATFORM_ROUTE_HANDLERS
-    : PLATFORM_ROUTE_HANDLERS.filter((routeHandler) => routeHandler !== handleMcpRoutes);
+  const activeRouteHandlers = PLATFORM_ROUTE_REGISTRATIONS
+    .filter(
+      (entry) =>
+        entry.requiredFeature === undefined || isFeatureEnabled(rt.appConfig, entry.requiredFeature),
+    )
+    .map((entry) => entry.handler);
   const domainRouter = createDomainRouter(rt.domainExtension.domainId);
   if (typeof rt.domainExtension.registerRoutes === 'function') {
     rt.domainExtension.registerRoutes(domainRouter, {
@@ -254,7 +273,7 @@ export function createPlatformServer(options: PlatformServerOptions): Server {
     });
   }
 
-  if (rt.reportScheduler) {
+  if (rt.appConfig.features.reports && rt.reportScheduler) {
     const scheduler = rt.reportScheduler;
     let schedulerClosed = false;
     server.once('listening', () => {

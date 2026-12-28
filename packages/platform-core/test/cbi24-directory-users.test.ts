@@ -385,7 +385,9 @@ describe('@local-bi/platform-core CBI-24 /api/directory/users & Dept Hierarchy',
         headers: { cookie: viewerCookie },
       });
       assert.equal(inactiveRes.status, 403);
-      assert.equal((JSON.parse(inactiveRes.text) as ApiErrorEnvelope).code, 'FORBIDDEN');
+      const inactiveErr = JSON.parse(inactiveRes.text) as ApiErrorEnvelope;
+      assert.equal(inactiveErr.code, 'SESSION_REVOKED');
+      assert.equal(inactiveErr.action, 'PURGE_LOCAL_CACHE');
 
       const ksOn = await httpCall(srv.baseUrl, '/api/admin/kill-switch', {
         method: 'POST',
@@ -400,11 +402,26 @@ describe('@local-bi/platform-core CBI-24 /api/directory/users & Dept Hierarchy',
       assert.equal(ksUserRes.status, 403);
       assert.equal((JSON.parse(ksUserRes.text) as ApiErrorEnvelope).code, 'KILL_SWITCH_ACTIVE');
 
-      const ksAdminRes = await httpCall(srv.baseUrl, '/api/directory/users', {
+      // Stale pre-kill-switch admin cookie receives SESSION_REVOKED (prompting epoch refresh);
+      // a fresh admin session at the new epoch still receives KILL_SWITCH_ACTIVE on /api/directory/users.
+      const ksStaleAdminRes = await httpCall(srv.baseUrl, '/api/directory/users', {
         headers: { cookie: adminCookie },
       });
-      assert.equal(ksAdminRes.status, 403);
-      assert.equal((JSON.parse(ksAdminRes.text) as ApiErrorEnvelope).code, 'KILL_SWITCH_ACTIVE');
+      assert.equal(ksStaleAdminRes.status, 403);
+      assert.equal((JSON.parse(ksStaleAdminRes.text) as ApiErrorEnvelope).code, 'SESSION_REVOKED');
+
+      const freshAdminLogin = await httpCall(srv.baseUrl, '/api/auth/mock/login', {
+        method: 'POST',
+        headers: { origin: ORIGIN },
+        body: { personaId: 'synth-admin' },
+      });
+      assert.equal(freshAdminLogin.status, 200);
+      const freshAdminCookie = extractCookiePair(freshAdminLogin.headers, 'bi_sid');
+      const ksFreshAdminRes = await httpCall(srv.baseUrl, '/api/directory/users', {
+        headers: { cookie: freshAdminCookie },
+      });
+      assert.equal(ksFreshAdminRes.status, 403);
+      assert.equal((JSON.parse(ksFreshAdminRes.text) as ApiErrorEnvelope).code, 'KILL_SWITCH_ACTIVE');
     } finally {
       await srv.close();
       rmSync(lakeRoot, { recursive: true, force: true });

@@ -1,6 +1,7 @@
 export * from './agent-guide/index.ts';
 export * from './auth/index.ts';
 export * from './cerbos/index.ts';
+export * from './config/index.ts';
 export * from './control-plane/index.ts';
 export * from './data/triple-migrations.ts';
 export * from './data/triple-store.ts';
@@ -11,5 +12,6 @@ export * from './lake/release-pointer.ts';
 export * from './mcp/index.ts';
 export * from './org-sync/index.ts';
 export * from './permissions/index.ts';
+export * from './providers/index.ts';
 export * from './reports/index.ts';
 export * from './server/create-platform-server.ts';

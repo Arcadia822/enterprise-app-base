@@ -319,6 +319,31 @@ function buildManifestSliceMetadata(
   };
 }
 
+export async function handleDomainMetaRoute(input: PlatformRouteRequest): Promise<boolean> {
+  const { rt, req, res, method, path } = input;
+  if (method !== 'GET' || path !== '/api/meta/domain') {
+    return false;
+  }
+
+  const authed = await rt.requireAuth(req, res);
+  if (!authed) {
+    return true;
+  }
+
+  sendJson(res, 200, {
+    ok: true,
+    domainId: rt.domainExtension.domainId,
+    slices: rt.domainSlices,
+    mcpTools: rt.aiEnabled ? rt.domainMcpTools : [],
+    aiEnabled: rt.aiEnabled,
+    features: rt.appConfig.features,
+    ...(rt.domainExtension.drilldownConfig !== undefined
+      ? { drilldownConfig: rt.domainExtension.drilldownConfig }
+      : {}),
+  });
+  return true;
+}
+
 export async function handleAnalyticsDatasetRoutes(input: PlatformRouteRequest): Promise<boolean> {
   const { rt, req, res, method, path, parsedUrl, rawUrl } = input;
   const {
@@ -372,25 +397,6 @@ export async function handleAnalyticsDatasetRoutes(input: PlatformRouteRequest):
 
   let fellThrough = false;
   const dispatch = async (): Promise<void> => {
-    if (method === 'GET' && path === '/api/meta/domain') {
-      const authed = await requireAuth(req, res);
-      if (!authed) {
-        return;
-      }
-
-      sendJson(res, 200, {
-        ok: true,
-        domainId: domainExtension.domainId,
-        slices: domainSlices,
-        mcpTools: rt.aiEnabled ? domainMcpTools : [],
-        aiEnabled: rt.aiEnabled,
-        ...(domainExtension.drilldownConfig !== undefined
-          ? { drilldownConfig: domainExtension.drilldownConfig }
-          : {}),
-      });
-      return;
-    }
-
     if (method === 'GET' && path === '/api/datasets/manifest') {
       const authed = await requireAuth(req, res);
       if (!authed) {

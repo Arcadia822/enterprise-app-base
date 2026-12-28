@@ -786,6 +786,7 @@ export function resolvePlatformAiEnabled(input: {
   readonly appConfig?: EnterpriseAppConfigOverride;
   readonly domainExtension?: DomainDeclarativeAppConfig;
   readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly lakeRoot?: string;
 }): boolean {
   const env = input.env ?? {};
   const entry = resolveFeatureFlag('ai', {

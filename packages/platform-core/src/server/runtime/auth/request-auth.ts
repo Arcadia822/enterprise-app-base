@@ -744,6 +744,12 @@ export function createRequestAuthRuntime(ctx: CreateRequestAuthContext): Request
   ): Promise<AuthenticatedRequestContext | null> {
     const { auth, epochState } = await authenticateWithControlPlane(req);
     if (!auth.ok) {
+      if (auth.code === 'SESSION_REVOKED') {
+        sendError(res, auth.statusCode, auth.code, auth.message, auth.action, {
+          'set-cookie': [buildClearSessionCookie(), buildClearOauthTxCookie()],
+        });
+        return null;
+      }
       sendAuthFailure(res, auth);
       return null;
     }
@@ -868,6 +874,12 @@ export function createRequestAuthRuntime(ctx: CreateRequestAuthContext): Request
   ): Promise<AuthenticatedDomainRouteContext | null> {
     const { auth, epochState } = await authenticateWithControlPlane(req);
     if (!auth.ok) {
+      if (auth.code === 'SESSION_REVOKED') {
+        sendError(res, auth.statusCode, auth.code, auth.message, auth.action, {
+          'set-cookie': [buildClearSessionCookie(), buildClearOauthTxCookie()],
+        });
+        return null;
+      }
       sendAuthFailure(res, auth);
       return null;
     }

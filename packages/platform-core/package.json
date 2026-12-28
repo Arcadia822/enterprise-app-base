@@ -5,6 +5,8 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
+    "./config": "./src/config/index.ts",
+    "./providers": "./src/providers/index.ts",
     "./permissions": "./src/permissions/index.ts",
     "./triple-store": "./src/data/triple-store.ts"
   },

@@ -501,6 +501,8 @@ describe('Wave 0B Backend SPI — BASE-01/02 createDefaultPermissionsConfig & Gr
 
     const ext: ApiDomainExtensionWithBackendSpi = {
       domainId: 'ops-options-override-demo',
+      // Explicitly enable analytics routes on this zero-slice test domain so /api/datasets/manifest can verify PDP uiPermissions.
+      features: { analytics: true },
       // Deliberately omit permissionsCatalog to verify pdpActive activates from custom factory
       createDefaultPermissionsConfig: (catalog, ctx) =>
         createCustomDefaultPermissionsConfig(catalog, ctx),

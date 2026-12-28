@@ -916,19 +916,44 @@ describe('CBI-7 Platform Server ObjectStorage & Control-Plane Pointer E2E', () =
       });
       assert.equal(ksTriggerRes.status, 200);
 
-      for (const actorToken of [analyst.accessToken, admin.accessToken]) {
-        const ksTaxRes = await fetch(`${baseUrl}/api/datasets/taxonomy`, {
-          headers: { authorization: `Bearer ${actorToken}` },
-        });
-        assert.equal(ksTaxRes.status, 403);
-        const ksTaxBody = (await ksTaxRes.json()) as {
-          ok: false;
-          code: string;
-          action?: string;
-        };
-        assert.equal(ksTaxBody.code, 'KILL_SWITCH_ACTIVE');
-        assert.equal(ksTaxBody.action, 'PURGE_LOCAL_CACHE');
-      }
+      // Non-admin receives explicit KILL_SWITCH_ACTIVE; admin's stale pre-kill-switch token receives SESSION_REVOKED,
+      // and a refreshed admin session at the new epoch still hits KILL_SWITCH_ACTIVE on dataset taxonomy reads.
+      const ksAnalystRes = await fetch(`${baseUrl}/api/datasets/taxonomy`, {
+        headers: { authorization: `Bearer ${analyst.accessToken}` },
+      });
+      assert.equal(ksAnalystRes.status, 403);
+      const ksAnalystBody = (await ksAnalystRes.json()) as {
+        ok: false;
+        code: string;
+        action?: string;
+      };
+      assert.equal(ksAnalystBody.code, 'KILL_SWITCH_ACTIVE');
+      assert.equal(ksAnalystBody.action, 'PURGE_LOCAL_CACHE');
+
+      const ksStaleAdminRes = await fetch(`${baseUrl}/api/datasets/taxonomy`, {
+        headers: { authorization: `Bearer ${admin.accessToken}` },
+      });
+      assert.equal(ksStaleAdminRes.status, 403);
+      const ksStaleAdminBody = (await ksStaleAdminRes.json()) as {
+        ok: false;
+        code: string;
+        action?: string;
+      };
+      assert.equal(ksStaleAdminBody.code, 'SESSION_REVOKED');
+      assert.equal(ksStaleAdminBody.action, 'PURGE_LOCAL_CACHE');
+
+      const freshAdmin = await loginMock(baseUrl, 'synth-admin');
+      const ksFreshAdminRes = await fetch(`${baseUrl}/api/datasets/taxonomy`, {
+        headers: { authorization: `Bearer ${freshAdmin.accessToken}` },
+      });
+      assert.equal(ksFreshAdminRes.status, 403);
+      const ksFreshAdminBody = (await ksFreshAdminRes.json()) as {
+        ok: false;
+        code: string;
+        action?: string;
+      };
+      assert.equal(ksFreshAdminBody.code, 'KILL_SWITCH_ACTIVE');
+      assert.equal(ksFreshAdminBody.action, 'PURGE_LOCAL_CACHE');
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
       rmSync(tmpRoot, { recursive: true, force: true });
