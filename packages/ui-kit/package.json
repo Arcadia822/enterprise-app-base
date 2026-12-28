@@ -9,6 +9,8 @@
     "./table-schema": "./src/lib/table-schema.ts",
     "./filters": "./src/lib/filter-evaluator.ts",
     "./timezone": "./src/lib/timezone.ts",
+    "./motion": "./src/motion.ts",
+    "./theme.css": "./src/theme/theme.css",
     "./theme/factory-themes.css": "./src/theme/factory-themes.css",
     "./theme/factory-themes": "./src/theme/factory-themes.ts",
     "./arc/foundation.css": "./src/arc/foundation.css",

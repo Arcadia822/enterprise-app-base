@@ -33,3 +33,4 @@ export type {
   DrilldownModalProps,
 } from './arc/drilldown-modal/index.ts';
 export * from './theme/factory-themes.ts';
+export * from './motion.ts';

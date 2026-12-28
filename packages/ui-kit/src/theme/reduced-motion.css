@@ -1,0 +1,23 @@
+/* Global reduced-motion token clamping for @local-bi/ui-kit.
+ * Honors BOTH OS preference (@media prefers-reduced-motion: reduce)
+ * AND explicit user preference (:root[data-reduce-motion="true"]).
+ */
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --duration-instant: 0ms;
+    --duration-fast: 0ms;
+    --duration-standard: 0ms;
+    --duration-considered: 0ms;
+    --duration-spring: 0ms;
+    scroll-behavior: auto;
+  }
+}
+
+:root[data-reduce-motion="true"] {
+  --duration-instant: 0ms;
+  --duration-fast: 0ms;
+  --duration-standard: 0ms;
+  --duration-considered: 0ms;
+  --duration-spring: 0ms;
+  scroll-behavior: auto;
+}

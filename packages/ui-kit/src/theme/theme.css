@@ -1,0 +1,13 @@
+/* Canonical design-system stylesheet for @local-bi/ui-kit.
+ * Layer order establishes low-precedence reset/base layers while keeping
+ * :root token declarations, palette overrides, and reduced-motion clamping
+ * unlayered in explicit deterministic import order (Blueprint §2.1 & §4 Risk #1):
+ * 1. Foundation semantic tokens, scales, focus outlines & panel contracts
+ * 2. Light/dark palette presets and high-contrast overrides
+ * 3. Global reduced-motion duration clamping (OS media query + user attribute)
+ */
+@layer ui-reset, ui-tokens, ui-palettes, ui-components, ui-utilities;
+
+@import '../arc/foundation.css';
+@import './factory-themes.css';
+@import './reduced-motion.css';
