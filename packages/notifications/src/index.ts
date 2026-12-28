@@ -71,7 +71,9 @@ export {
 } from './retry.ts';
 export {
   assertResolvedHostSafe,
+  createNormalizedAbortError,
   DEFAULT_NOTIFICATION_TIMEOUT_MS,
+  hasControlChars,
   isBlockedNotificationHostname,
   isPrivateOrReservedIp,
   MAX_ERROR_BODY_PREVIEW_CHARS,
@@ -82,6 +84,7 @@ export {
   parseRetryAfterMs,
   requestHttpBounded,
   sanitizeNotificationHeaders,
+  stripControlCharsForLog,
   validateNotificationUrl,
   validateProtocolHeaderName,
   type AssertResolvedHostSafeResult,

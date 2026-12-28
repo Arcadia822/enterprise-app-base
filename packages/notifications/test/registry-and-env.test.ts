@@ -91,6 +91,16 @@ describe('NotificationProviderRegistry & env switching', () => {
       () => resolveNotificationProviderFromEnv({ NOTIFICATION_PROVIDER: 'nonexistent' }),
       /Unknown notification provider/,
     );
+
+    assert.throws(
+      () =>
+        resolveNotificationProviderFromEnv({
+          NOTIFICATION_PROVIDER: 'smtp',
+          SMTP_HOST: 'smtp.example.com',
+          SMTP_SECURE: 'ture',
+        }),
+      /Invalid boolean value for SMTP_SECURE/,
+    );
   });
 
   test('NotificationService injects defaultFrom, logs warnings, and catches/redacts provider throws', async () => {

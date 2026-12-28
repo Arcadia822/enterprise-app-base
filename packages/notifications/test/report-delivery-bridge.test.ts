@@ -122,7 +122,7 @@ describe('ReportDeliveryAdapter bridge', () => {
       true,
     );
 
-    // Dry run must NOT invoke provider.send
+    // Dry run must NOT invoke provider.send and must NOT leak raw recipient PII in endpointSanitized
     const dryRes = await adapter.deliver(
       createSampleReportPayload(),
       { channel: 'email', recipient: 'ops@example.com' },
@@ -134,6 +134,7 @@ describe('ReportDeliveryAdapter bridge', () => {
       },
     );
     assert.equal(dryRes.status, 'skipped');
+    assert.equal(dryRes.endpointSanitized, 'email:1 recipient');
     assert.equal(sentMessages.length, 0);
 
     // Real delivery
@@ -165,6 +166,19 @@ describe('ReportDeliveryAdapter bridge', () => {
     assert.equal(
       webhookAdapter.validateTarget({ channel: 'webhook', url: 'http://127.0.0.1:8080/hook' })
         .valid,
+      false,
+    );
+    assert.equal(
+      webhookAdapter.validateTarget({ channel: 'webhook', url: 'http://hooks.example.com/hook' })
+        .valid,
+      false,
+    );
+    assert.equal(
+      webhookAdapter.validateTarget({
+        channel: 'webhook',
+        url: 'https://hooks.example.com/webhooks/abc',
+        secret: 'per-target-secret-not-supported',
+      }).valid,
       false,
     );
     assert.equal(
@@ -214,7 +228,7 @@ describe('ReportDeliveryAdapter bridge', () => {
       {
         channel: 'webhook',
         url: 'https://hooks.example.com/webhooks/cap-secret-123',
-        secret: 'secret-token-999',
+        headers: { 'x-api-key': 'secret-token-999' },
       },
       {
         domainId: 'template-demo',
@@ -225,6 +239,22 @@ describe('ReportDeliveryAdapter bridge', () => {
     assert.equal(failed.error?.includes('cap-secret-123'), false);
     assert.equal(failed.error?.includes('secret-token-999'), false);
     assert.equal(failed.endpointSanitized, 'https://hooks.example.com/webhooks/[REDACTED]');
+
+    // resolveProvider throwing must return failed ReportDeliveryResult rather than rejecting.
+    const failingResolveAdapter = createNotificationReportDeliveryAdapter({
+      id: 'broken-resolver',
+      channel: 'noop',
+      resolveProvider() {
+        throw new Error('Provider init failed with re_secret_key_999999');
+      },
+    });
+    const resolvedFail = await failingResolveAdapter.deliver(
+      createSampleReportPayload(),
+      { channel: 'broken-resolver' },
+      { domainId: 'template-demo', idempotencyKey: 'idem-res-fail' },
+    );
+    assert.equal(resolvedFail.status, 'failed');
+    assert.equal(resolvedFail.error?.includes('re_secret_key_999999'), false);
   });
 
   test('supports dynamic resolveProvider and noop channel', async () => {

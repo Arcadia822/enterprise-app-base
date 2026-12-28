@@ -12,6 +12,7 @@ import {
 } from '../retry.ts';
 import {
   assertResolvedHostSafe,
+  hasControlChars,
   MAX_ERROR_BODY_PREVIEW_CHARS,
   normalizeNotificationTimeoutMs,
   requestHttpBounded,
@@ -27,6 +28,10 @@ import type {
   NotificationSendResult,
 } from '../types.ts';
 
+const DEFAULT_SIGNATURE_HEADER = 'x-notification-signature-256';
+const DEFAULT_TIMESTAMP_HEADER = 'x-notification-timestamp';
+const DEFAULT_IDEMPOTENCY_HEADER = 'x-notification-idempotency-key';
+
 export interface WebhookNotificationProviderOptions extends NotificationRuntimeHooks {
   readonly defaultUrl?: string;
   readonly defaultSecret?: string;
@@ -34,6 +39,7 @@ export interface WebhookNotificationProviderOptions extends NotificationRuntimeH
   readonly signatureHeader?: string;
   readonly timestampHeader?: string;
   readonly idempotencyHeader?: string;
+  /** Enforce https: scheme. Defaults to `!allowPrivateNetworkUrls` (true for public endpoints). */
   readonly requireHttps?: boolean;
 }
 
@@ -57,28 +63,32 @@ export function createWebhookNotificationProvider(
 ): NotificationProvider {
   const signatureHeader = validateProtocolHeaderName(
     options.signatureHeader ?? '',
-    'x-notification-signature-256',
+    DEFAULT_SIGNATURE_HEADER,
     'signatureHeader',
   );
   const timestampHeader = validateProtocolHeaderName(
     options.timestampHeader ?? '',
-    'x-notification-timestamp',
+    DEFAULT_TIMESTAMP_HEADER,
     'timestampHeader',
   );
   const idempotencyHeader = validateProtocolHeaderName(
     options.idempotencyHeader ?? '',
-    'x-notification-idempotency-key',
+    DEFAULT_IDEMPOTENCY_HEADER,
     'idempotencyHeader',
   );
+  // Reserve BOTH configured and default protocol headers to prevent spoofing when customized.
   const reservedProtocolHeaders = new Set<string>([
     'content-type',
+    DEFAULT_SIGNATURE_HEADER,
+    DEFAULT_TIMESTAMP_HEADER,
+    DEFAULT_IDEMPOTENCY_HEADER,
     signatureHeader,
     timestampHeader,
     idempotencyHeader,
   ]);
 
   const allowPrivate = options.allowPrivateNetworkUrls === true;
-  const requireHttps = options.requireHttps === true;
+  const requireHttps = options.requireHttps ?? !allowPrivate;
   const timeoutMs = normalizeNotificationTimeoutMs(options.timeoutMs);
   const nowFn = options.nowMs ?? (() => Date.now());
 
@@ -220,7 +230,12 @@ export function createWebhookNotificationProvider(
         };
       }
 
-      if (message.idempotencyKey && /[\r\n\0]/.test(message.idempotencyKey)) {
+      if (
+        message.idempotencyKey !== undefined &&
+        (message.idempotencyKey.length === 0 ||
+          message.idempotencyKey.length > 256 ||
+          hasControlChars(message.idempotencyKey))
+      ) {
         return {
           ok: false,
           providerId: 'webhook',
@@ -299,15 +314,16 @@ export function createWebhookNotificationProvider(
               headers,
               body: rawBody,
               timeoutMs,
+              allowPrivateNetworkUrls: allowPrivate,
               ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
               ...(pinnedAddresses ? { pinnedAddresses } : {}),
               ...(signal ? { signal } : {}),
               nowMs: nowFn,
             });
             if (!response.ok) {
-              const preview = redactNotificationSecrets(
-                response.bodyText.slice(0, MAX_ERROR_BODY_PREVIEW_CHARS),
-                secretsToRedact,
+              const preview = redactNotificationSecrets(response.bodyText, secretsToRedact).slice(
+                0,
+                MAX_ERROR_BODY_PREVIEW_CHARS,
               );
               return {
                 retryable: isRetryableHttpStatus(response.status),
@@ -330,11 +346,14 @@ export function createWebhookNotificationProvider(
             let messageId: string | undefined;
             if (response.bodyText.trim().length > 0) {
               try {
-                const parsed = JSON.parse(response.bodyText) as Record<string, unknown>;
-                if (typeof parsed.messageId === 'string' && parsed.messageId.trim()) {
-                  messageId = parsed.messageId.trim();
-                } else if (typeof parsed.id === 'string' && parsed.id.trim()) {
-                  messageId = parsed.id.trim();
+                const parsed: unknown = JSON.parse(response.bodyText);
+                if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                  const rec = parsed as Record<string, unknown>;
+                  if (typeof rec.messageId === 'string' && rec.messageId.trim()) {
+                    messageId = rec.messageId.trim();
+                  } else if (typeof rec.id === 'string' && rec.id.trim()) {
+                    messageId = rec.id.trim();
+                  }
                 }
               } catch {
                 // Non-JSON 2xx response is valid for generic webhooks.

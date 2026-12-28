@@ -1,13 +1,16 @@
-import { sanitizeNotificationHeaders } from './ssrf.ts';
+import { hasControlChars, sanitizeNotificationHeaders, stripControlCharsForLog } from './ssrf.ts';
 
 export const MAX_EMAIL_RECIPIENTS = 50;
 export const MAX_EMAIL_SUBJECT_LENGTH = 998;
 
-const CONTROL_CHAR_RE = /[\r\n\0]/;
 const BARE_EMAIL_RE =
   /^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]{1,64}@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$/;
 
-const MAILBOX_WITH_NAME_RE = /^([^<>"]{1,128}|"[^<>"]{1,128}")\s*<([^<>\s]+)>$/;
+// Unquoted display names forbid RFC 5322 specials (`,`, `;`, `:`, `@`, `\`, `<`, `>`, `"`)
+// while quoted display names may contain commas (e.g. `"Doe, John" <john@example.com>`).
+// Control characters are rejected up front via `hasControlChars`.
+const MAILBOX_WITH_NAME_RE =
+  /^(?:([A-Za-z0-9 .!#$%&'*+/=?^_`{|}~-]{1,128})|"([^<>\\"]{1,128})")\s*<([^<>\s]+)>$/;
 
 const RESERVED_EMAIL_HEADERS = new Set([
   'from',
@@ -29,7 +32,7 @@ const RESERVED_EMAIL_HEADERS = new Set([
 
 export function isValidBareEmail(raw: string): boolean {
   const trimmed = raw.trim();
-  if (!trimmed || trimmed.length > 254 || CONTROL_CHAR_RE.test(trimmed)) {
+  if (!trimmed || trimmed.length > 254 || hasControlChars(trimmed)) {
     return false;
   }
   const atIdx = trimmed.indexOf('@');
@@ -45,7 +48,7 @@ export function isValidBareEmail(raw: string): boolean {
 
 export function isValidMailboxAddress(raw: string): boolean {
   const trimmed = raw.trim();
-  if (!trimmed || trimmed.length > 320 || CONTROL_CHAR_RE.test(trimmed)) {
+  if (!trimmed || trimmed.length > 320 || hasControlChars(trimmed)) {
     return false;
   }
   if (isValidBareEmail(trimmed)) {
@@ -55,7 +58,11 @@ export function isValidMailboxAddress(raw: string): boolean {
   if (!match) {
     return false;
   }
-  return isValidBareEmail(match[2]!);
+  const unquotedName = match[1];
+  if (unquotedName !== undefined && unquotedName.trim().length === 0) {
+    return false;
+  }
+  return isValidBareEmail(match[3]!);
 }
 
 export function validateEmailRecipients(
@@ -83,18 +90,57 @@ export function validateEmailRecipients(
     if (!isValidMailboxAddress(addr)) {
       return {
         ok: false,
-        reason: `Invalid email address in ${label}: "${addr.replace(CONTROL_CHAR_RE, '')}"`,
+        reason: `Invalid email address in ${label}: "${stripControlCharsForLog(addr)}"`,
       };
     }
   }
   return { ok: true, addresses: cleaned };
 }
 
+/**
+ * Split comma/semicolon-separated recipient strings while preserving commas inside
+ * quoted display names (e.g. `"Doe, John" <john@example.com>, ops@example.com`).
+ */
 export function parseEmailRecipientString(raw: string): readonly string[] {
-  return raw
-    .split(/[,;]+/)
-    .map((part) => part.trim())
-    .filter((part) => part.length > 0);
+  const parts: string[] = [];
+  let current = '';
+  let inQuotes = false;
+  let angleDepth = 0;
+
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i]!;
+    if (ch === '"' && angleDepth === 0) {
+      inQuotes = !inQuotes;
+      current += ch;
+      continue;
+    }
+    if (!inQuotes) {
+      if (ch === '<') {
+        angleDepth += 1;
+        current += ch;
+        continue;
+      }
+      if (ch === '>' && angleDepth > 0) {
+        angleDepth -= 1;
+        current += ch;
+        continue;
+      }
+      if ((ch === ',' || ch === ';') && angleDepth === 0) {
+        const trimmed = current.trim();
+        if (trimmed.length > 0) {
+          parts.push(trimmed);
+        }
+        current = '';
+        continue;
+      }
+    }
+    current += ch;
+  }
+  const tail = current.trim();
+  if (tail.length > 0) {
+    parts.push(tail);
+  }
+  return parts;
 }
 
 export function validateEmailSubject(
@@ -102,8 +148,8 @@ export function validateEmailSubject(
 ):
   | { readonly ok: true; readonly subject: string }
   | { readonly ok: false; readonly reason: string } {
-  if (CONTROL_CHAR_RE.test(rawSubject)) {
-    return { ok: false, reason: 'Email subject must not contain CR, LF, or NUL characters' };
+  if (hasControlChars(rawSubject)) {
+    return { ok: false, reason: 'Email subject must not contain control characters' };
   }
   const trimmed = rawSubject.trim();
   if (!trimmed) {

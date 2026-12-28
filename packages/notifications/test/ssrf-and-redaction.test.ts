@@ -6,7 +6,9 @@ import {
   extractNotificationSecrets,
   isBlockedNotificationHostname,
   isPrivateOrReservedIp,
+  isValidMailboxAddress,
   MAX_NOTIFICATION_RESPONSE_BODY_BYTES,
+  parseEmailRecipientString,
   parseRetryAfterMs,
   redactNotificationSecrets,
   redactStructuredFields,
@@ -62,6 +64,9 @@ describe('notifications SSRF guards & IP classification', () => {
     for (const ip of allowed) {
       assert.equal(isPrivateOrReservedIp(ip), false, `Expected public IPv4 ${ip} to be allowed`);
     }
+    // Fail-closed for non-IP inputs
+    assert.equal(isPrivateOrReservedIp('not-an-ip'), true);
+    assert.equal(isPrivateOrReservedIp(''), true);
   });
 
   test('blocks private, loopback, IPv4-mapped, SIIT, NAT64, 6to4, Teredo, ULA, and link-local IPv6', () => {
@@ -145,9 +150,17 @@ describe('notifications SSRF guards & IP classification', () => {
       validateNotificationUrl('http://127.0.0.1:8080/hook', { allowPrivateNetworkUrls: true }).ok,
       true,
     );
+    // Explicit requireHttps must NOT be silently downgraded by allowPrivateNetworkUrls
+    assert.equal(
+      validateNotificationUrl('http://127.0.0.1:8080/hook', {
+        allowPrivateNetworkUrls: true,
+        requireHttps: true,
+      }).ok,
+      false,
+    );
   });
 
-  test('assertResolvedHostSafe blocks DNS rebinding, dual-stack private IP, and malformed DNS results', async () => {
+  test('assertResolvedHostSafe blocks DNS rebinding, dual-stack private IP, and returns normalized IPs', async () => {
     const privateResolved = await assertResolvedHostSafe('rebind.example.com', {
       resolveHostname: async () => ['93.184.216.34', '10.0.0.5'],
     });
@@ -164,7 +177,7 @@ describe('notifications SSRF guards & IP classification', () => {
     assert.equal(empty.ok, false);
 
     const safe = await assertResolvedHostSafe('hooks.example.com', {
-      resolveHostname: async () => ['93.184.216.34'],
+      resolveHostname: async () => [' 93.184.216.34 '],
     });
     assert.equal(safe.ok, true);
     if (safe.ok) {
@@ -172,8 +185,10 @@ describe('notifications SSRF guards & IP classification', () => {
     }
   });
 
-  test('sanitizeNotificationHeaders blocks forbidden, reserved, duplicate, and CRLF headers', () => {
+  test('sanitizeNotificationHeaders blocks forbidden, prototype, reserved, duplicate, and control-char headers', () => {
     assert.equal(sanitizeNotificationHeaders({ Host: 'evil.com' }).ok, false);
+    assert.equal(sanitizeNotificationHeaders({ constructor: 'bad' }).ok, false);
+    assert.equal(sanitizeNotificationHeaders({ 'X-Ansi': 'ok\x1b[31m' }).ok, false);
     assert.equal(
       sanitizeNotificationHeaders({ 'X-Custom': 'ok', 'X-Sig': 'bad' }, new Set(['x-sig'])).ok,
       false,
@@ -188,7 +203,20 @@ describe('notifications SSRF guards & IP classification', () => {
     }
   });
 
-  test('pinned socket HTTP transport blocks 3xx redirects, bounds response size, enforces timeouts, and honors AbortSignal', async () => {
+  test('pinned socket HTTP transport requires pinnedAddresses for public hosts, blocks 3xx redirects, bounds response size, enforces timeouts, and honors AbortSignal', async () => {
+    // Unpinned non-literal hostname must fail closed when allowPrivateNetworkUrls is not enabled
+    await assert.rejects(
+      () =>
+        requestHttpBounded({
+          method: 'POST',
+          url: new URL('https://hooks.example.com/test'),
+          headers: { 'content-type': 'application/json' },
+          body: '{}',
+          timeoutMs: 1000,
+        }),
+      /requires validated pinnedAddresses/,
+    );
+
     await withLocalServer(
       (req, res) => {
         if (req.url === '/redirect') {
@@ -222,6 +250,7 @@ describe('notifications SSRF guards & IP classification', () => {
               headers: { 'content-type': 'application/json' },
               body: '{}',
               timeoutMs: 1000,
+              allowPrivateNetworkUrls: true,
             }),
           /Redirect response \(HTTP 302\) blocked/,
         );
@@ -232,6 +261,7 @@ describe('notifications SSRF guards & IP classification', () => {
           headers: { 'content-type': 'application/json' },
           body: '{}',
           timeoutMs: 2000,
+          allowPrivateNetworkUrls: true,
         });
         assert.equal(huge.ok, true);
         assert.equal(huge.bodyText.length, MAX_NOTIFICATION_RESPONSE_BODY_BYTES);
@@ -244,12 +274,14 @@ describe('notifications SSRF guards & IP classification', () => {
               headers: { 'content-type': 'application/json' },
               body: '{}',
               timeoutMs: 60,
+              allowPrivateNetworkUrls: true,
             }),
           /timed out/,
         );
 
         const ac = new AbortController();
-        ac.abort(new Error('caller cancelled'));
+        const originalReason = new Error('caller cancelled');
+        ac.abort(originalReason);
         await assert.rejects(
           () =>
             requestHttpBounded({
@@ -258,10 +290,13 @@ describe('notifications SSRF guards & IP classification', () => {
               headers: { 'content-type': 'application/json' },
               body: '{}',
               timeoutMs: 1000,
+              allowPrivateNetworkUrls: true,
               signal: ac.signal,
             }),
           /caller cancelled/,
         );
+        // Must NOT mutate caller-owned signal.reason
+        assert.equal(originalReason.name, 'Error');
 
         const okRes = await requestHttpBounded({
           method: 'POST',
@@ -269,11 +304,24 @@ describe('notifications SSRF guards & IP classification', () => {
           headers: { 'content-type': 'application/json' },
           body: '{}',
           timeoutMs: 1000,
+          allowPrivateNetworkUrls: true,
         });
         assert.equal(okRes.ok, true);
         assert.equal(okRes.retryAfterMs, 7000);
       },
     );
+  });
+
+  test('email recipient parser preserves quoted display names and rejects unquoted specials', () => {
+    assert.deepEqual(
+      parseEmailRecipientString(
+        '"Doe, John" <john@example.com>, ops@example.com; lead@example.com',
+      ),
+      ['"Doe, John" <john@example.com>', 'ops@example.com', 'lead@example.com'],
+    );
+    assert.equal(isValidMailboxAddress('"Doe, John" <john@example.com>'), true);
+    assert.equal(isValidMailboxAddress('Doe, John <john@example.com>'), false);
+    assert.equal(isValidMailboxAddress('Alert\x1b <john@example.com>'), false);
   });
 
   test('parseRetryAfterMs handles delta seconds and HTTP-date values', () => {
@@ -324,13 +372,26 @@ describe('notifications secret redaction & URL sanitization', () => {
     assert.ok(secrets.includes('hmac-secret-1234'));
     assert.ok(secrets.includes('hdr-secret-5555'));
 
+    const sharedLeaf = { label: 'shared-ok' };
     const cyclic: Record<string, unknown> = {
       password: 'top-secret-password',
+      jwt: 'secret-jwt-value',
+      assigned: 'keep-benign-word',
+      compass: 'north',
+      createdAt: new Date(Date.UTC(2026, 0, 1)),
+      refA: sharedLeaf,
+      refB: sharedLeaf,
       nested: { note: 'leaked hmac-secret-1234 here' },
     };
     cyclic.self = cyclic;
     const out = redactStructuredFields(cyclic, secrets) as Record<string, unknown>;
     assert.equal(out.password, '[REDACTED]');
+    assert.equal(out.jwt, '[REDACTED]');
+    assert.equal(out.assigned, 'keep-benign-word');
+    assert.equal(out.compass, 'north');
+    assert.equal(out.createdAt, '2026-01-01T00:00:00.000Z');
+    assert.deepEqual(out.refA, { label: 'shared-ok' });
+    assert.deepEqual(out.refB, { label: 'shared-ok' });
     assert.equal((out.nested as Record<string, unknown>).note, 'leaked [REDACTED] here');
     assert.equal(out.self, '[CIRCULAR]');
   });

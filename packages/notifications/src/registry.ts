@@ -22,7 +22,7 @@ import {
   createWebhookNotificationProvider,
   type WebhookNotificationProviderOptions,
 } from './providers/webhook.ts';
-import { redactNotificationSecrets } from './redaction.ts';
+import { extractNotificationSecrets, redactNotificationSecrets } from './redaction.ts';
 import type {
   NotificationConnectionStatus,
   NotificationLogger,
@@ -96,7 +96,20 @@ function parseOptionalBoolEnv(
   if (raw === 'false' || raw === '0' || raw === 'no') {
     return false;
   }
-  return undefined;
+  throw new Error(`Invalid boolean value for ${key}: "${raw}" (expected true/false/1/0/yes/no)`);
+}
+
+function omitUndefined<T extends object>(obj: T | undefined): Partial<T> {
+  if (!obj) {
+    return {};
+  }
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(obj)) {
+    if (value !== undefined) {
+      out[key] = value;
+    }
+  }
+  return out as Partial<T>;
 }
 
 function resolveSharedHooksFromConfig(
@@ -186,7 +199,7 @@ export function createDefaultNotificationProviderRegistry(): NotificationProvide
     const hooks = resolveSharedHooksFromConfig(config);
     return createNoopNotificationProvider({
       ...(hooks.nowMs ? { nowMs: hooks.nowMs } : {}),
-      ...config.noop,
+      ...omitUndefined(config.noop),
     });
   });
 
@@ -195,7 +208,7 @@ export function createDefaultNotificationProviderRegistry(): NotificationProvide
     return createConsoleNotificationProvider({
       ...(hooks.nowMs ? { nowMs: hooks.nowMs } : {}),
       ...(config.logger ? { logger: config.logger } : {}),
-      ...config.console,
+      ...omitUndefined(config.console),
     });
   });
 
@@ -209,7 +222,7 @@ export function createDefaultNotificationProviderRegistry(): NotificationProvide
         ? { from: readEnv(env, 'NOTIFICATION_FROM_EMAIL') }
         : {}),
       ...(readEnv(env, 'RESEND_BASE_URL') ? { baseUrl: readEnv(env, 'RESEND_BASE_URL') } : {}),
-      ...config.resend,
+      ...omitUndefined(config.resend),
     });
   });
 
@@ -228,7 +241,7 @@ export function createDefaultNotificationProviderRegistry(): NotificationProvide
       ...(readEnv(env, 'SMTP_USER') ? { user: readEnv(env, 'SMTP_USER') } : {}),
       ...(readEnv(env, 'SMTP_PASS') ? { pass: readEnv(env, 'SMTP_PASS') } : {}),
       ...(fromEnv ? { from: fromEnv } : {}),
-      ...config.smtp,
+      ...omitUndefined(config.smtp),
     });
   });
 
@@ -243,7 +256,7 @@ export function createDefaultNotificationProviderRegistry(): NotificationProvide
       ...hooks,
       ...(defaultUrl ? { defaultUrl } : {}),
       ...(defaultSecret ? { defaultSecret } : {}),
-      ...config.webhook,
+      ...omitUndefined(config.webhook),
     });
   });
 
@@ -262,7 +275,7 @@ export function createDefaultNotificationProviderRegistry(): NotificationProvide
       ...hooks,
       ...(defaultWebhookUrl ? { defaultWebhookUrl } : {}),
       ...(defaultWebhookSecret ? { defaultWebhookSecret } : {}),
-      ...config.feishu,
+      ...omitUndefined(config.feishu),
     });
   });
 
@@ -290,17 +303,20 @@ export interface NotificationServiceOptions {
   readonly provider: NotificationProvider;
   readonly defaultFrom?: string;
   readonly logger?: NotificationLogger;
+  readonly extraSecretsToRedact?: readonly string[];
 }
 
 export class NotificationService {
   readonly provider: NotificationProvider;
   private readonly defaultFrom?: string;
   private readonly logger?: NotificationLogger;
+  private readonly extraSecrets: readonly string[];
 
   constructor(options: NotificationServiceOptions) {
     this.provider = options.provider;
     this.defaultFrom = options.defaultFrom?.trim() || undefined;
     this.logger = options.logger;
+    this.extraSecrets = options.extraSecretsToRedact ?? [];
   }
 
   get providerId(): NotificationProviderId {
@@ -310,6 +326,14 @@ export class NotificationService {
   async send(message: NotificationMessage, signal?: AbortSignal): Promise<NotificationSendResult> {
     const effectiveMessage: NotificationMessage =
       !message.from && this.defaultFrom ? { ...message, from: this.defaultFrom } : message;
+
+    const messageSecrets = [
+      ...this.extraSecrets,
+      ...extractNotificationSecrets(undefined, undefined, effectiveMessage.headers),
+      ...effectiveMessage.to.flatMap((dest) =>
+        /^https?:\/\//i.test(dest.trim()) ? extractNotificationSecrets(dest) : [],
+      ),
+    ];
 
     try {
       const result = await this.provider.send(effectiveMessage, signal);
@@ -326,7 +350,7 @@ export class NotificationService {
       return result;
     } catch (err) {
       const rawErr = err instanceof Error ? err.message : String(err);
-      const redacted = redactNotificationSecrets(rawErr);
+      const redacted = redactNotificationSecrets(rawErr, messageSecrets);
       this.logger?.error('notification.send.exception', {
         providerId: this.provider.id,
         channel: this.provider.channel,
@@ -357,7 +381,7 @@ export class NotificationService {
       const rawErr = err instanceof Error ? err.message : String(err);
       return {
         ok: false,
-        detail: redactNotificationSecrets(rawErr),
+        detail: redactNotificationSecrets(rawErr, this.extraSecrets),
       };
     }
   }

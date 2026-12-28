@@ -1,7 +1,29 @@
 const SENSITIVE_HEADER_NAME_RE = /(?:auth|token|secret|key|cookie|sign|password|credential|pass)/i;
 
-const SENSITIVE_FIELD_KEY_RE =
-  /(?:authorization|password|passwd|pass|secret|token|api[-_]?key|cookie|credential|private[-_]?key|dsn|webhook[-_]?url|sign(?:ature)?)/i;
+const SENSITIVE_FIELD_KEY_EXACT = new Set([
+  'auth',
+  'authorization',
+  'bearer',
+  'cookie',
+  'credential',
+  'credentials',
+  'dsn',
+  'jwt',
+  'key',
+  'otp',
+  'pass',
+  'passwd',
+  'password',
+  'pin',
+  'secret',
+  'session',
+  'sign',
+  'signature',
+  'token',
+]);
+
+const SENSITIVE_FIELD_KEY_COMPOUND_RE =
+  /(?:^|[-_])(?:auth(?:orization)?|pass(?:word|wd)?|secret|token|api[-_]?key|private[-_]?key|access[-_]?key|client[-_]?secret|cookie|credential|dsn|webhook[-_]?url|jwt|session[-_]?id|bearer|otp|pin|signature)(?:$|[-_])/i;
 
 const CAPABILITY_PATH_PREFIXES = [
   '/open-apis/bot/v2/hook/',
@@ -11,6 +33,19 @@ const CAPABILITY_PATH_PREFIXES = [
   '/services/',
   '/incoming/',
 ] as const;
+
+function isSensitiveFieldKey(key: string): boolean {
+  const normalized = key.trim().toLowerCase();
+  if (!normalized) {
+    return false;
+  }
+  if (SENSITIVE_FIELD_KEY_EXACT.has(normalized)) {
+    return true;
+  }
+  // Split camelCase boundaries before matching compound names (e.g. apiKey -> api_key)
+  const snake = key.replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase();
+  return SENSITIVE_FIELD_KEY_COMPOUND_RE.test(snake);
+}
 
 export function sanitizeNotificationUrl(rawUrl: string): string {
   try {
@@ -63,6 +98,17 @@ export function extractNotificationSecrets(
           // Ignore malformed percent-encoding.
         }
       }
+      if (parsed.username && parsed.username.length >= 4) {
+        secrets.push(parsed.username);
+        try {
+          const decoded = decodeURIComponent(parsed.username);
+          if (decoded && decoded !== parsed.username) {
+            secrets.push(decoded);
+          }
+        } catch {
+          // Ignore malformed percent-encoding.
+        }
+      }
       if (parsed.search && parsed.search.length > 1) {
         secrets.push(parsed.search.slice(1));
         for (const val of parsed.searchParams.values()) {
@@ -86,6 +132,13 @@ export function extractNotificationSecrets(
               secrets.push(trimmedSeg);
             }
           }
+        }
+      }
+      // Also capture high-entropy path segments outside known capability prefixes.
+      for (const seg of parsed.pathname.split('/')) {
+        const trimmedSeg = seg.trim();
+        if (trimmedSeg.length >= 24 && /[0-9]/.test(trimmedSeg) && /[a-zA-Z]/.test(trimmedSeg)) {
+          secrets.push(trimmedSeg);
         }
       }
     } catch {
@@ -137,7 +190,11 @@ export function redactNotificationSecrets(
       '$1[REDACTED]:[REDACTED]@',
     )
     .replace(
-      /([?&](?:key|token|secret|api_?key|password|access_token|auth)=)[^&\s"'<>]+/gi,
+      /\b((?:smtps?|https?|postgres(?:ql)?|redis|amqps?):\/\/)([^:\s/@]+)@/gi,
+      '$1[REDACTED]@',
+    )
+    .replace(
+      /([?&](?:key|token|secret|api_?key|access_?key|client_?secret|password|access_?token|auth|sig(?:nature)?)=)[^&\s"'<>]+/gi,
       '$1[REDACTED]',
     )
     .replace(/\b((?:Bearer|Basic)\s+)[A-Za-z0-9._~+/=-]+/gi, '$1[REDACTED]')
@@ -145,6 +202,7 @@ export function redactNotificationSecrets(
       /((?:authorization|x-(?:goog-)?api-key|x-webhook-secret|x-(?:report|notification)-signature-256)\s*[:=]\s*)[^\s,;'"<>]+/gi,
       '$1[REDACTED]',
     )
+    .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, '[REDACTED]')
     .replace(/\bre_[A-Za-z0-9_-]{8,}\b/g, '[REDACTED]')
     .replace(/\bsk-[A-Za-z0-9_-]{8,}\b/g, '[REDACTED]')
     .replace(/\bAIza[A-Za-z0-9_-]{12,}\b/g, '[REDACTED]')
@@ -159,7 +217,8 @@ export function redactStructuredFields(
   extraSecrets: readonly (string | undefined)[] = [],
   maxDepth = 6,
 ): unknown {
-  const seen = new WeakSet<object>();
+  // Track only active ancestors so shared non-circular DAG references serialize properly.
+  const ancestors = new Set<object>();
 
   const walk = (node: unknown, depth: number): unknown => {
     if (typeof node === 'string') {
@@ -168,27 +227,47 @@ export function redactStructuredFields(
     if (node === null || typeof node !== 'object') {
       return node;
     }
+    if (node instanceof Date) {
+      return Number.isNaN(node.getTime()) ? '[INVALID_DATE]' : node.toISOString();
+    }
+    if (node instanceof Uint8Array || Buffer.isBuffer(node)) {
+      return `[BINARY:${node.byteLength}B]`;
+    }
     if (depth >= maxDepth) {
       return '[TRUNCATED]';
     }
-    if (seen.has(node)) {
+    if (ancestors.has(node)) {
       return '[CIRCULAR]';
     }
-    seen.add(node);
-
-    if (Array.isArray(node)) {
-      return node.map((item) => walk(item, depth + 1));
-    }
-
-    const out: Record<string, unknown> = {};
-    for (const [key, val] of Object.entries(node as Record<string, unknown>)) {
-      if (SENSITIVE_FIELD_KEY_RE.test(key)) {
-        out[key] = '[REDACTED]';
-      } else {
-        out[key] = walk(val, depth + 1);
+    ancestors.add(node);
+    try {
+      if (Array.isArray(node)) {
+        return node.map((item) => walk(item, depth + 1));
       }
+      if (node instanceof Set) {
+        return Array.from(node, (item) => walk(item, depth + 1));
+      }
+      if (node instanceof Map) {
+        const mapped: Record<string, unknown> = {};
+        for (const [k, v] of node.entries()) {
+          const keyStr = String(k);
+          mapped[keyStr] = isSensitiveFieldKey(keyStr) ? '[REDACTED]' : walk(v, depth + 1);
+        }
+        return mapped;
+      }
+
+      const out: Record<string, unknown> = {};
+      for (const [key, val] of Object.entries(node as Record<string, unknown>)) {
+        if (isSensitiveFieldKey(key)) {
+          out[key] = '[REDACTED]';
+        } else {
+          out[key] = walk(val, depth + 1);
+        }
+      }
+      return out;
+    } finally {
+      ancestors.delete(node);
     }
-    return out;
   };
 
   return walk(value, 0);

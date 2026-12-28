@@ -35,12 +35,35 @@ function createDefaultConsoleLogger(): NotificationLogger {
   };
 }
 
-function sanitizeRecipientForLog(recipient: string): string {
+function sanitizeRecipientForLog(recipient: string, secrets: readonly string[]): string {
   const trimmed = recipient.trim();
   if (/^https?:\/\//i.test(trimmed)) {
     return sanitizeNotificationUrl(trimmed);
   }
-  return redactNotificationSecrets(trimmed);
+  const colonIdx = trimmed.indexOf(':');
+  if (colonIdx > 0) {
+    const prefix = trimmed.slice(0, colonIdx).trim();
+    const rest = trimmed.slice(colonIdx + 1).trim();
+    if (/^https?:\/\//i.test(rest)) {
+      return `${prefix}:${sanitizeNotificationUrl(rest)}`;
+    }
+  }
+  return redactNotificationSecrets(trimmed, secrets);
+}
+
+function extractRecipientUrlSecrets(recipient: string): readonly string[] {
+  const trimmed = recipient.trim();
+  if (/^https?:\/\//i.test(trimmed)) {
+    return extractNotificationSecrets(trimmed);
+  }
+  const colonIdx = trimmed.indexOf(':');
+  if (colonIdx > 0) {
+    const rest = trimmed.slice(colonIdx + 1).trim();
+    if (/^https?:\/\//i.test(rest)) {
+      return extractNotificationSecrets(rest);
+    }
+  }
+  return [];
 }
 
 export function createConsoleNotificationProvider(
@@ -71,31 +94,36 @@ export function createConsoleNotificationProvider(
       }
 
       const headerSecrets = extractNotificationSecrets(undefined, undefined, message.headers);
-      const urlSecrets = message.to.flatMap((dest) =>
-        /^https?:\/\//i.test(dest.trim()) ? extractNotificationSecrets(dest) : [],
-      );
+      const urlSecrets = message.to.flatMap(extractRecipientUrlSecrets);
       const allSecrets = [...headerSecrets, ...urlSecrets];
       const messageId = nextId();
 
-      const fields = redactStructuredFields(
+      // Redact BEFORE truncating so secrets straddling the preview boundary cannot leak a prefix.
+      const redactedText = redactNotificationSecrets(message.text, allSecrets);
+      const redactedIdem = message.idempotencyKey
+        ? redactNotificationSecrets(message.idempotencyKey, allSecrets).slice(0, 64)
+        : null;
+
+      const rawFields = redactStructuredFields(
         {
           providerId: 'console',
           messageId,
-          idempotencyKey: message.idempotencyKey ?? null,
-          from: message.from ?? null,
-          to: message.to.map(sanitizeRecipientForLog),
+          idempotencyKey: redactedIdem,
+          from: message.from ? redactNotificationSecrets(message.from, allSecrets) : null,
+          to: message.to.map((dest) => sanitizeRecipientForLog(dest, allSecrets)),
           subject: redactNotificationSecrets(message.subject, allSecrets),
-          textPreview: redactNotificationSecrets(
-            message.text.slice(0, MAX_TEXT_PREVIEW_CHARS),
-            allSecrets,
-          ),
+          textPreview: redactedText.slice(0, MAX_TEXT_PREVIEW_CHARS),
           hasHtml: Boolean(message.html),
           templateId: message.templateId ?? null,
           metadata: message.metadata ?? null,
           sentAt,
         },
         allSecrets,
-      ) as Readonly<Record<string, unknown>>;
+      );
+      const fields: Readonly<Record<string, unknown>> =
+        rawFields !== null && typeof rawFields === 'object' && !Array.isArray(rawFields)
+          ? (rawFields as Readonly<Record<string, unknown>>)
+          : { providerId: 'console', messageId, sentAt };
 
       logger.info('notification.console.sent', fields);
 

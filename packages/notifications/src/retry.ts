@@ -1,3 +1,4 @@
+import { createNormalizedAbortError } from './ssrf.ts';
 import type { NotificationRetryPolicy } from './types.ts';
 
 export const DEFAULT_RETRY_MAX_ATTEMPTS = 1;
@@ -16,9 +17,7 @@ export interface NormalizedRetryPolicy {
 
 export function defaultRetrySleep(ms: number, signal?: AbortSignal): Promise<void> {
   if (signal?.aborted) {
-    return Promise.reject(
-      signal.reason instanceof Error ? signal.reason : new Error('Notification retry aborted'),
-    );
+    return Promise.reject(createNormalizedAbortError(signal, 'Notification retry aborted'));
   }
   if (ms <= 0) {
     return Promise.resolve();
@@ -26,16 +25,12 @@ export function defaultRetrySleep(ms: number, signal?: AbortSignal): Promise<voi
   return new Promise<void>((resolve, reject) => {
     const onAbort = () => {
       clearTimeout(timer);
-      const err =
-        signal?.reason instanceof Error ? signal.reason : new Error('Notification retry aborted');
-      err.name = 'AbortError';
-      reject(err);
+      reject(createNormalizedAbortError(signal, 'Notification retry aborted'));
     };
     const timer = setTimeout(() => {
       signal?.removeEventListener('abort', onAbort);
       resolve();
     }, ms);
-    timer.unref?.();
     signal?.addEventListener('abort', onAbort, { once: true });
   });
 }

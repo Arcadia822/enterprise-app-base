@@ -36,8 +36,10 @@ export interface FeishuNotificationProviderOptions extends NotificationRuntimeHo
 }
 
 export function isTrustedFeishuNotificationWebhookUrl(url: URL): boolean {
+  const isDefaultHttpsPort = url.port === '' || url.port === '443';
   return (
     url.protocol === 'https:' &&
+    isDefaultHttpsPort &&
     TRUSTED_FEISHU_WEBHOOK_HOSTS.has(url.hostname.toLowerCase()) &&
     url.pathname.startsWith('/open-apis/bot/v2/hook/')
   );
@@ -75,6 +77,36 @@ export function buildFeishuNotificationCard(
   };
 }
 
+function parseFeishuResponseCode(
+  rec: Record<string, unknown>,
+):
+  | { readonly valid: true; readonly code: number; readonly msg?: string }
+  | { readonly valid: false } {
+  const hasCode = Object.hasOwn(rec, 'code') && rec.code !== undefined;
+  const hasStatusCode = Object.hasOwn(rec, 'StatusCode') && rec.StatusCode !== undefined;
+  const rawCode = hasCode ? rec.code : hasStatusCode ? rec.StatusCode : undefined;
+
+  if (rawCode === undefined) {
+    return { valid: false };
+  }
+  let numericCode: number | null = null;
+  if (typeof rawCode === 'number' && Number.isInteger(rawCode)) {
+    numericCode = rawCode;
+  } else if (typeof rawCode === 'string' && /^-?\d+$/.test(rawCode.trim())) {
+    numericCode = Number.parseInt(rawCode.trim(), 10);
+  }
+  if (numericCode === null) {
+    return { valid: false };
+  }
+  const msg =
+    typeof rec.msg === 'string'
+      ? rec.msg
+      : typeof rec.StatusMessage === 'string'
+        ? rec.StatusMessage
+        : undefined;
+  return { valid: true, code: numericCode, ...(msg ? { msg } : {}) };
+}
+
 export function createFeishuNotificationProvider(
   options: FeishuNotificationProviderOptions = {},
 ): NotificationProvider {
@@ -110,6 +142,14 @@ export function createFeishuNotificationProvider(
   ): { readonly url?: string; readonly secret?: string; readonly error?: string } => {
     const trimmedTargets = message.to.map((t) => t.trim()).filter((t) => t.length > 0);
     const urlTargets = trimmedTargets.filter((t) => /^[a-z][a-z0-9+.-]*:\/\//i.test(t));
+    const nonUrlTargets = trimmedTargets.filter((t) => !/^[a-z][a-z0-9+.-]*:\/\//i.test(t));
+
+    if (nonUrlTargets.length > 0) {
+      return {
+        error:
+          'Feishu webhook provider requires only an https:// webhook URL in message.to (non-URL recipients are not supported)',
+      };
+    }
     if (urlTargets.length > 1) {
       return {
         error: 'Feishu provider accepts at most one explicit webhook URL per message',
@@ -120,12 +160,6 @@ export function createFeishuNotificationProvider(
         url: urlTargets[0],
         // Never attach default webhook secret to a caller-supplied URL.
         secret: undefined,
-      };
-    }
-    if (trimmedTargets.length > 0) {
-      return {
-        error:
-          'Feishu webhook provider requires an https:// webhook URL in message.to (non-URL recipients are not supported)',
       };
     }
     if (options.defaultWebhookUrl?.trim()) {
@@ -237,15 +271,16 @@ export function createFeishuNotificationProvider(
               },
               body: JSON.stringify(body),
               timeoutMs,
+              allowPrivateNetworkUrls: allowPrivate,
               ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
               ...(pinnedAddresses ? { pinnedAddresses } : {}),
               ...(signal ? { signal } : {}),
               nowMs: nowFn,
             });
             if (!response.ok) {
-              const preview = redactNotificationSecrets(
-                response.bodyText.slice(0, MAX_ERROR_BODY_PREVIEW_CHARS),
-                secretsToRedact,
+              const preview = redactNotificationSecrets(response.bodyText, secretsToRedact).slice(
+                0,
+                MAX_ERROR_BODY_PREVIEW_CHARS,
               );
               return {
                 retryable: isRetryableHttpStatus(response.status),
@@ -266,45 +301,86 @@ export function createFeishuNotificationProvider(
             }
 
             let messageId: string | undefined;
-            if (response.bodyText.trim().length > 0) {
+            const trimmedBody = response.bodyText.trim();
+            if (trimmedBody.length > 0) {
+              let parsed: unknown;
               try {
-                const parsed = JSON.parse(response.bodyText) as Record<string, unknown>;
-                const code =
-                  typeof parsed.code === 'number'
-                    ? parsed.code
-                    : typeof parsed.StatusCode === 'number'
-                      ? parsed.StatusCode
-                      : 0;
-                if (code !== 0) {
-                  const msg =
-                    typeof parsed.msg === 'string'
-                      ? parsed.msg
-                      : typeof parsed.StatusMessage === 'string'
-                        ? parsed.StatusMessage
-                        : 'Feishu webhook rejected message';
-                  return {
-                    retryable: RETRYABLE_FEISHU_CODES.has(code),
-                    value: {
-                      ok: false,
-                      providerId: 'feishu',
-                      channel: 'feishu',
-                      statusCode: response.status,
-                      endpointSanitized: urlCheck.sanitized,
-                      errorCode: `FEISHU_${code}`,
-                      errorMessage: redactNotificationSecrets(
-                        `Feishu webhook error (code=${code}): ${msg}`,
-                        secretsToRedact,
-                      ),
-                      sentAt: new Date(nowFn()).toISOString(),
-                    },
-                  };
-                }
-                const data = parsed.data as Record<string, unknown> | undefined;
-                if (typeof data?.message_id === 'string' && data.message_id.trim()) {
-                  messageId = data.message_id.trim();
-                }
+                parsed = JSON.parse(trimmedBody);
               } catch {
-                // Non-JSON 2xx response tolerated.
+                const preview = redactNotificationSecrets(trimmedBody, secretsToRedact).slice(
+                  0,
+                  MAX_ERROR_BODY_PREVIEW_CHARS,
+                );
+                return {
+                  retryable: false,
+                  value: {
+                    ok: false,
+                    providerId: 'feishu',
+                    channel: 'feishu',
+                    statusCode: response.status,
+                    endpointSanitized: urlCheck.sanitized,
+                    errorCode: 'FEISHU_INVALID_RESPONSE',
+                    errorMessage: `Feishu webhook returned non-JSON 2xx body: ${preview}`,
+                    sentAt: new Date(nowFn()).toISOString(),
+                  },
+                };
+              }
+              if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+                return {
+                  retryable: false,
+                  value: {
+                    ok: false,
+                    providerId: 'feishu',
+                    channel: 'feishu',
+                    statusCode: response.status,
+                    endpointSanitized: urlCheck.sanitized,
+                    errorCode: 'FEISHU_INVALID_RESPONSE',
+                    errorMessage: 'Feishu webhook returned non-object JSON payload',
+                    sentAt: new Date(nowFn()).toISOString(),
+                  },
+                };
+              }
+              const rec = parsed as Record<string, unknown>;
+              const codeInfo = parseFeishuResponseCode(rec);
+              if (!codeInfo.valid) {
+                return {
+                  retryable: false,
+                  value: {
+                    ok: false,
+                    providerId: 'feishu',
+                    channel: 'feishu',
+                    statusCode: response.status,
+                    endpointSanitized: urlCheck.sanitized,
+                    errorCode: 'FEISHU_INVALID_RESPONSE',
+                    errorMessage: 'Feishu webhook response missing valid numeric code/StatusCode',
+                    sentAt: new Date(nowFn()).toISOString(),
+                  },
+                };
+              }
+              if (codeInfo.code !== 0) {
+                return {
+                  retryable: RETRYABLE_FEISHU_CODES.has(codeInfo.code),
+                  value: {
+                    ok: false,
+                    providerId: 'feishu',
+                    channel: 'feishu',
+                    statusCode: response.status,
+                    endpointSanitized: urlCheck.sanitized,
+                    errorCode: `FEISHU_${codeInfo.code}`,
+                    errorMessage: redactNotificationSecrets(
+                      `Feishu webhook error (code=${codeInfo.code}): ${codeInfo.msg ?? 'Feishu webhook rejected message'}`,
+                      secretsToRedact,
+                    ),
+                    sentAt: new Date(nowFn()).toISOString(),
+                  },
+                };
+              }
+              const data = rec.data;
+              if (data !== null && typeof data === 'object' && !Array.isArray(data)) {
+                const rawMsgId = (data as Record<string, unknown>).message_id;
+                if (typeof rawMsgId === 'string' && rawMsgId.trim()) {
+                  messageId = rawMsgId.trim();
+                }
               }
             }
 

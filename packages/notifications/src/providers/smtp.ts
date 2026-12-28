@@ -8,6 +8,8 @@ import { extractNotificationSecrets, redactNotificationSecrets } from '../redact
 import { executeWithRetry, isAbortError, isRetryableNetworkError } from '../retry.ts';
 import {
   assertResolvedHostSafe,
+  createNormalizedAbortError,
+  hasControlChars,
   isBlockedNotificationHostname,
   normalizeNotificationTimeoutMs,
 } from '../ssrf.ts';
@@ -77,7 +79,7 @@ function parseSmtpConfig(
   const from = options.from?.trim() || undefined;
   const rawUrl = options.url?.trim();
   if (rawUrl) {
-    if (/[\r\n\0]/.test(rawUrl)) {
+    if (hasControlChars(rawUrl)) {
       return { ok: false, reason: 'SMTP URL contains invalid control characters' };
     }
     let parsed: URL;
@@ -117,6 +119,9 @@ function parseSmtpConfig(
         pass = parsed.password;
       }
     }
+    if ((user && hasControlChars(user)) || (pass && hasControlChars(pass))) {
+      return { ok: false, reason: 'SMTP credentials contain invalid control characters' };
+    }
     return {
       ok: true,
       config: {
@@ -134,7 +139,7 @@ function parseSmtpConfig(
   if (!host) {
     return { ok: false, reason: 'SMTP provider requires host (SMTP_HOST) or url (SMTP_URL)' };
   }
-  if (/[\r\n\0\s]/.test(host)) {
+  if (hasControlChars(host) || /\s/.test(host)) {
     return { ok: false, reason: 'SMTP host contains invalid characters' };
   }
   const secure = options.secure === true;
@@ -144,6 +149,9 @@ function parseSmtpConfig(
   }
   const user = options.user?.trim();
   const pass = options.pass?.trim();
+  if ((user && hasControlChars(user)) || (pass && hasControlChars(pass))) {
+    return { ok: false, reason: 'SMTP credentials contain invalid control characters' };
+  }
   return {
     ok: true,
     config: {
@@ -167,10 +175,7 @@ async function runWithTimeoutAndAbort<T>(
   fn: (attemptSignal: AbortSignal) => Promise<T>,
 ): Promise<T> {
   if (signal?.aborted) {
-    const err =
-      signal.reason instanceof Error ? signal.reason : new Error('Notification request aborted');
-    err.name = 'AbortError';
-    throw err;
+    throw createNormalizedAbortError(signal);
   }
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -190,11 +195,7 @@ async function runWithTimeoutAndAbort<T>(
       };
 
       onExternalAbort = () => {
-        const abortErr =
-          signal?.reason instanceof Error
-            ? signal.reason
-            : new Error('Notification request aborted');
-        abortErr.name = 'AbortError';
+        const abortErr = createNormalizedAbortError(signal);
         controller.abort(abortErr);
         settle(abortErr);
       };
@@ -408,7 +409,7 @@ export function createSmtpNotificationProvider(
         message.idempotencyKey !== undefined &&
         (message.idempotencyKey.length === 0 ||
           message.idempotencyKey.length > 256 ||
-          /[\r\n\0]/.test(message.idempotencyKey))
+          hasControlChars(message.idempotencyKey))
       ) {
         return {
           ok: false,
@@ -565,6 +566,14 @@ export function createSmtpNotificationProvider(
       const config = parsedConfig.config;
       const endpointSanitized = formatSanitizedSmtpEndpoint(config);
 
+      if (!allowPrivate && isBlockedNotificationHostname(config.host)) {
+        return {
+          ok: false,
+          detail: `SSRF guard blocked private, loopback, link-local, or metadata SMTP host "${config.host}"`,
+        };
+      }
+
+      let resolvedAddresses: readonly string[] | undefined;
       if (!allowPrivate) {
         const dnsCheck = await assertResolvedHostSafe(config.host, {
           allowPrivateNetworkUrls: allowPrivate,
@@ -573,10 +582,15 @@ export function createSmtpNotificationProvider(
         if (!dnsCheck.ok) {
           return { ok: false, detail: redactNotificationSecrets(dnsCheck.reason, baseSecrets) };
         }
+        resolvedAddresses = dnsCheck.addresses;
       }
 
+      const effectiveConfig: ResolvedSmtpConfig = resolvedAddresses
+        ? { ...config, resolvedAddresses }
+        : config;
+
       try {
-        const transport = await resolveTransport(config);
+        const transport = await resolveTransport(effectiveConfig);
         if (!transport) {
           return {
             ok: false,

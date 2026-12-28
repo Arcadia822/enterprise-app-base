@@ -192,6 +192,22 @@ describe('resend email notification provider', () => {
     assert.equal(http401.attempts, 1); // Never retries 401
     assert.equal(http401.errorMessage?.includes(secretKey), false);
 
+    // Redact BEFORE truncating so secrets straddling 240-char preview boundary cannot leak a prefix
+    const boundaryProvider = createResendNotificationProvider({
+      apiKey: secretKey,
+      from: 'alerts@example.com',
+      resolveHostname: PUBLIC_DNS,
+      fetchImpl: (async () =>
+        new Response(`${'x'.repeat(232)}${secretKey}`, { status: 500 })) as typeof fetch,
+    });
+    const boundaryRes = await boundaryProvider.send({
+      to: ['alice@example.com'],
+      subject: 'Boundary test',
+      text: 'Body',
+    });
+    assert.equal(boundaryRes.ok, false);
+    assert.equal(boundaryRes.errorMessage?.includes('re_live_'), false);
+
     const ssrfProvider = createResendNotificationProvider({
       apiKey: secretKey,
       from: 'alerts@example.com',
@@ -279,6 +295,9 @@ describe('smtp email notification provider', () => {
     });
     assert.equal(ssrfRes.ok, false);
     assert.equal(ssrfRes.errorCode, 'SSRF_BLOCKED');
+
+    const ssrfVerify = await ssrfSmtp.verifyConnection?.();
+    assert.equal(ssrfVerify?.ok, false);
 
     const noTransport = createSmtpNotificationProvider({
       host: 'smtp.example.com',
@@ -412,7 +431,7 @@ describe('webhook & feishu notification providers', () => {
     assert.equal(lastBody.timestamp, '1700000123');
     assert.equal(lastBody.sign, signFeishuNotificationWebhook('1700000123', secret));
 
-    // Untrusted host must be rejected by default.
+    // Untrusted host and non-default port must be rejected by default.
     const untrustedRes = await provider.send({
       to: ['https://evil.example.com/open-apis/bot/v2/hook/abc'],
       subject: 'Evil',
@@ -420,6 +439,23 @@ describe('webhook & feishu notification providers', () => {
     });
     assert.equal(untrustedRes.ok, false);
     assert.equal(untrustedRes.errorCode, 'SSRF_BLOCKED');
+
+    const badPortRes = await provider.send({
+      to: ['https://open.feishu.cn:8443/open-apis/bot/v2/hook/abc'],
+      subject: 'Bad port',
+      text: 'Blocked',
+    });
+    assert.equal(badPortRes.ok, false);
+    assert.equal(badPortRes.errorCode, 'SSRF_BLOCKED');
+
+    // Mixed URL + non-URL recipients must be rejected instead of silently dropping non-URL entries.
+    const mixedRes = await provider.send({
+      to: [hookUrl, 'chat_id:oc_12345'],
+      subject: 'Mixed',
+      text: 'Blocked',
+    });
+    assert.equal(mixedRes.ok, false);
+    assert.equal(mixedRes.errorCode, 'INVALID_TARGET');
 
     // Non-URL recipients must fail closed instead of silently hijacking defaultWebhookUrl.
     const nonUrlRes = await provider.send({
@@ -430,9 +466,27 @@ describe('webhook & feishu notification providers', () => {
     assert.equal(nonUrlRes.ok, false);
     assert.equal(nonUrlRes.errorCode, 'INVALID_TARGET');
 
-    // Non-http URL scheme in webhook message.to must NOT silently fall back to defaultUrl.
+    // String non-zero code or non-JSON 2xx from Feishu must NOT be treated as success.
+    const badCodeFeishu = createFeishuNotificationProvider({
+      defaultWebhookUrl: hookUrl,
+      resolveHostname: PUBLIC_DNS,
+      fetchImpl: (async () =>
+        new Response(JSON.stringify({ code: '19024', msg: 'bad token' }), {
+          status: 200,
+        })) as typeof fetch,
+    });
+    const badCodeRes = await badCodeFeishu.send({
+      to: [],
+      subject: 'String code',
+      text: 'Body',
+    });
+    assert.equal(badCodeRes.ok, false);
+    assert.equal(badCodeRes.errorCode, 'FEISHU_19024');
+
+    // Non-http URL scheme and plaintext http:// in webhook must fail closed by default.
     const webhookWithDefault = createWebhookNotificationProvider({
       defaultUrl: 'https://hooks.example.com/webhooks/default',
+      signatureHeader: 'x-custom-sig',
       resolveHostname: PUBLIC_DNS,
       fetchImpl: (async () => {
         throw new Error('fetch should not be called');
@@ -445,6 +499,24 @@ describe('webhook & feishu notification providers', () => {
     });
     assert.equal(ftpRes.ok, false);
     assert.equal(ftpRes.errorCode, 'SSRF_BLOCKED');
+
+    const plaintextHttpRes = await webhookWithDefault.send({
+      to: ['http://hooks.example.com/hook'],
+      subject: 'Plaintext HTTP',
+      text: 'Blocked by default requireHttps',
+    });
+    assert.equal(plaintextHttpRes.ok, false);
+    assert.equal(plaintextHttpRes.errorCode, 'SSRF_BLOCKED');
+
+    // Default signature header remains reserved even when signatureHeader is customized.
+    const spoofedSigHeader = await webhookWithDefault.send({
+      to: [],
+      subject: 'Header spoof',
+      text: 'Blocked',
+      headers: { 'x-notification-signature-256': 'sha256=forged' },
+    });
+    assert.equal(spoofedSigHeader.ok, false);
+    assert.equal(spoofedSigHeader.errorCode, 'INVALID_HEADERS');
   });
 
   test('clamps maliciously large Retry-After headers to maxDelayMs', async () => {

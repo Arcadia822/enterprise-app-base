@@ -13,6 +13,7 @@ import {
 } from '../retry.ts';
 import {
   assertResolvedHostSafe,
+  hasControlChars,
   MAX_ERROR_BODY_PREVIEW_CHARS,
   normalizeNotificationTimeoutMs,
   requestHttpBounded,
@@ -35,7 +36,7 @@ export interface ResendNotificationProviderOptions extends NotificationRuntimeHo
 }
 
 function isSafeIdempotencyKey(key: string): boolean {
-  return key.length > 0 && key.length <= 256 && !/[\r\n\0]/.test(key);
+  return key.length > 0 && key.length <= 256 && !hasControlChars(key);
 }
 
 export function createResendNotificationProvider(
@@ -51,7 +52,7 @@ export function createResendNotificationProvider(
   const resolveEndpointUrl = (pathSegment: string) => {
     const baseCheck = validateNotificationUrl(rawBaseUrl, {
       allowPrivateNetworkUrls: allowPrivate,
-      requireHttps: true,
+      requireHttps: !allowPrivate,
       disallowQueryOrHash: true,
     });
     if (!baseCheck.ok) {
@@ -87,14 +88,14 @@ export function createResendNotificationProvider(
           sentAt,
         };
       }
-      if (!apiKey) {
+      if (!apiKey || hasControlChars(apiKey)) {
         return {
           ok: false,
           providerId: 'resend',
           channel: 'email',
           attempts: 0,
           errorCode: 'INVALID_CONFIG',
-          errorMessage: 'Resend provider requires a non-empty apiKey (RESEND_API_KEY)',
+          errorMessage: 'Resend provider requires a valid apiKey (RESEND_API_KEY)',
           sentAt,
         };
       }
@@ -279,15 +280,17 @@ export function createResendNotificationProvider(
               headers: requestHeaders,
               body: rawBody,
               timeoutMs,
+              allowPrivateNetworkUrls: allowPrivate,
               ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
               ...(pinnedAddresses ? { pinnedAddresses } : {}),
               ...(signal ? { signal } : {}),
               nowMs: nowFn,
             });
             if (!response.ok) {
-              const preview = redactNotificationSecrets(
-                response.bodyText.slice(0, MAX_ERROR_BODY_PREVIEW_CHARS),
-                secretsToRedact,
+              // Redact before truncating so secrets straddling the preview boundary cannot leak.
+              const preview = redactNotificationSecrets(response.bodyText, secretsToRedact).slice(
+                0,
+                MAX_ERROR_BODY_PREVIEW_CHARS,
               );
               return {
                 retryable: isRetryableHttpStatus(response.status),
@@ -310,9 +313,12 @@ export function createResendNotificationProvider(
             let messageId: string | undefined;
             if (response.bodyText.trim().length > 0) {
               try {
-                const parsed = JSON.parse(response.bodyText) as Record<string, unknown>;
-                if (typeof parsed.id === 'string' && parsed.id.trim().length > 0) {
-                  messageId = parsed.id.trim();
+                const parsed: unknown = JSON.parse(response.bodyText);
+                if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                  const idVal = (parsed as Record<string, unknown>).id;
+                  if (typeof idVal === 'string' && idVal.trim().length > 0) {
+                    messageId = idVal.trim();
+                  }
                 }
               } catch {
                 // Non-JSON 2xx response tolerated.
@@ -354,8 +360,8 @@ export function createResendNotificationProvider(
 
     async verifyConnection(): Promise<NotificationConnectionStatus> {
       const secretsToRedact = extractNotificationSecrets(undefined, apiKey);
-      if (!apiKey) {
-        return { ok: false, detail: 'Resend apiKey (RESEND_API_KEY) is not configured' };
+      if (!apiKey || hasControlChars(apiKey)) {
+        return { ok: false, detail: 'Resend apiKey (RESEND_API_KEY) is missing or invalid' };
       }
       if (!defaultFrom || !isValidMailboxAddress(defaultFrom)) {
         return {
@@ -389,14 +395,15 @@ export function createResendNotificationProvider(
             authorization: `Bearer ${apiKey}`,
           },
           timeoutMs,
+          allowPrivateNetworkUrls: allowPrivate,
           ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
           ...(pinnedAddresses ? { pinnedAddresses } : {}),
           nowMs: nowFn,
         });
         if (!resp.ok) {
-          const preview = redactNotificationSecrets(
-            resp.bodyText.slice(0, MAX_ERROR_BODY_PREVIEW_CHARS),
-            secretsToRedact,
+          const preview = redactNotificationSecrets(resp.bodyText, secretsToRedact).slice(
+            0,
+            MAX_ERROR_BODY_PREVIEW_CHARS,
           );
           return {
             ok: false,

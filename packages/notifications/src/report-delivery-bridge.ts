@@ -18,8 +18,10 @@ import {
   sanitizeNotificationUrl,
 } from './redaction.ts';
 import {
+  hasControlChars,
   normalizeNotificationTimeoutMs,
   sanitizeNotificationHeaders,
+  stripControlCharsForLog,
   validateNotificationUrl,
 } from './ssrf.ts';
 import type { NotificationChannel, NotificationMessage, NotificationProvider } from './types.ts';
@@ -71,10 +73,9 @@ function sanitizeDestinationText(destination: string): string {
 export function formatReportDeliveryAsNotification(
   payload: ReportDeliveryPayload,
 ): Pick<NotificationMessage, 'subject' | 'text' | 'html' | 'metadata'> {
-  const title = (payload.analysis?.title?.trim() || payload.routine.name).replace(
-    /[\r\n\0]+/g,
-    ' ',
-  );
+  const title = stripControlCharsForLog(
+    payload.analysis?.title?.trim() || payload.routine.name,
+  ).trim();
   const summary = payload.analysis?.summary?.trim() || payload.summary;
   const highlights = payload.analysis?.highlights ?? [];
   const metrics = payload.snapshot?.metrics ?? [];
@@ -156,6 +157,7 @@ export interface NotificationReportDeliveryAdapterOptions {
   readonly defaultUrl?: string;
   readonly from?: string;
   readonly allowPrivateNetworkUrls?: boolean;
+  readonly requireHttps?: boolean;
   readonly allowCustomWebhookHosts?: boolean;
   readonly formatPayload?: (
     payload: ReportDeliveryPayload,
@@ -221,7 +223,8 @@ export function createNotificationReportDeliveryAdapter(
     const envUrl =
       channel === 'feishu'
         ? (readEnv(env, 'NOTIFICATION_FEISHU_WEBHOOK_URL') ??
-          readEnv(env, 'REPORT_FEISHU_WEBHOOK_URL'))
+          readEnv(env, 'REPORT_FEISHU_WEBHOOK_URL') ??
+          readEnv(env, 'FEISHU_REPORT_WEBHOOK_URL'))
         : (readEnv(env, 'NOTIFICATION_WEBHOOK_URL') ?? readEnv(env, 'REPORT_WEBHOOK_URL'));
     if (envUrl) {
       return { url: envUrl };
@@ -255,6 +258,14 @@ export function createNotificationReportDeliveryAdapter(
     }
 
     if (channel === 'webhook' || channel === 'feishu') {
+      // Fail closed if caller requests per-target signing secret that generic NotificationMessage cannot carry.
+      if (target.secret?.trim()) {
+        return {
+          valid: false,
+          reason:
+            'Per-target secret signing is not supported by generic NotificationProvider bridge; configure provider defaultSecret or use a dedicated webhook/Feishu ReportDeliveryAdapter',
+        };
+      }
       const resolved = resolveUrlTarget(target, ctx?.env);
       if (resolved.invalidRecipientError) {
         return { valid: false, reason: resolved.invalidRecipientError };
@@ -265,9 +276,10 @@ export function createNotificationReportDeliveryAdapter(
           reason: `Notification channel "${adapterId}" requires a target URL`,
         };
       }
+      const requireHttps = options.requireHttps ?? !allowPrivate;
       const urlCheck = validateNotificationUrl(resolved.url, {
         allowPrivateNetworkUrls: allowPrivate,
-        requireHttps: channel === 'feishu' && !allowPrivate,
+        requireHttps,
       });
       if (!urlCheck.ok) {
         return { valid: false, reason: urlCheck.reason };
@@ -294,11 +306,15 @@ export function createNotificationReportDeliveryAdapter(
       return { valid: true };
     }
 
-    if (target.recipient && /[\r\n\0]/.test(target.recipient)) {
+    if (target.recipient && hasControlChars(target.recipient)) {
       return {
         valid: false,
         reason: 'Delivery recipient contains invalid control characters',
       };
+    }
+    const headerCheck = sanitizeNotificationHeaders(target.headers);
+    if (!headerCheck.ok) {
+      return { valid: false, reason: headerCheck.reason };
     }
     return { valid: true };
   };
@@ -339,7 +355,8 @@ export function createNotificationReportDeliveryAdapter(
       let endpointSanitized: string | null = null;
       if (channel === 'email') {
         to = resolveEmailTargets(target, ctx.env);
-        endpointSanitized = to.length === 1 ? to[0]! : `email:${to.length} recipients`;
+        // Never expose raw recipient PII in endpointSanitized.
+        endpointSanitized = `email:${to.length} recipient${to.length === 1 ? '' : 's'}`;
       } else if (channel === 'webhook' || channel === 'feishu') {
         const resolved = resolveUrlTarget(target, ctx.env);
         // Only pass explicit target.url in message.to so defaultUrl+defaultSecret stays isolated.
@@ -350,49 +367,59 @@ export function createNotificationReportDeliveryAdapter(
         endpointSanitized = adapterId;
       }
 
-      const provider = options.resolveProvider ? options.resolveProvider(ctx) : options.provider!;
-
-      if (ctx.dryRun) {
-        return {
-          channel: adapterId,
-          status: 'skipped',
-          deliveredAt,
-          messageId: null,
-          endpointSanitized,
-          error: null,
-          details: {
-            dryRun: true,
-            providerId: provider.id,
-            recipientCount: to.length,
-          },
-        };
-      }
-
-      const formatted = formatter(payload, target, ctx);
-      const message: NotificationMessage = {
-        idempotencyKey: ctx.idempotencyKey,
-        to,
-        ...(options.from ? { from: options.from } : {}),
-        subject: formatted.subject,
-        text: formatted.text,
-        ...(formatted.html !== undefined ? { html: formatted.html } : {}),
-        ...(target.headers ? { headers: target.headers } : {}),
-        ...(formatted.metadata ? { metadata: formatted.metadata } : {}),
-      };
-
       const controller = new AbortController();
       let timer: ReturnType<typeof setTimeout> | undefined;
-      if (ctx.timeoutMs !== undefined) {
-        const effectiveTimeoutMs = normalizeNotificationTimeoutMs(ctx.timeoutMs);
-        timer = setTimeout(() => {
-          const timeoutErr = new Error(`Report delivery timed out after ${effectiveTimeoutMs}ms`);
-          timeoutErr.name = 'TimeoutError';
-          controller.abort(timeoutErr);
-        }, effectiveTimeoutMs);
-        timer.unref?.();
-      }
 
       try {
+        const provider = options.resolveProvider ? options.resolveProvider(ctx) : options.provider!;
+
+        if (ctx.dryRun) {
+          return {
+            channel: adapterId,
+            status: 'skipped',
+            deliveredAt,
+            messageId: null,
+            endpointSanitized,
+            error: null,
+            details: {
+              dryRun: true,
+              providerId: provider.id,
+              recipientCount: to.length,
+            },
+          };
+        }
+
+        const formatted = formatter(payload, target, ctx);
+        const sanitizedTargetHeaders =
+          channel === 'email'
+            ? sanitizeEmailCustomHeaders(target.headers)
+            : channel === 'webhook' || channel === 'feishu'
+              ? sanitizeNotificationHeaders(target.headers, RESERVED_WEBHOOK_BRIDGE_HEADERS)
+              : sanitizeNotificationHeaders(target.headers);
+
+        const message: NotificationMessage = {
+          idempotencyKey: ctx.idempotencyKey,
+          to,
+          ...(options.from ? { from: options.from } : {}),
+          subject: formatted.subject,
+          text: formatted.text,
+          ...(formatted.html !== undefined ? { html: formatted.html } : {}),
+          ...(sanitizedTargetHeaders.ok && Object.keys(sanitizedTargetHeaders.headers).length > 0
+            ? { headers: sanitizedTargetHeaders.headers }
+            : {}),
+          ...(formatted.metadata ? { metadata: formatted.metadata } : {}),
+        };
+
+        if (ctx.timeoutMs !== undefined) {
+          const effectiveTimeoutMs = normalizeNotificationTimeoutMs(ctx.timeoutMs);
+          timer = setTimeout(() => {
+            const timeoutErr = new Error(`Report delivery timed out after ${effectiveTimeoutMs}ms`);
+            timeoutErr.name = 'TimeoutError';
+            controller.abort(timeoutErr);
+          }, effectiveTimeoutMs);
+          timer.unref?.();
+        }
+
         const result = await provider.send(message, controller.signal);
         const finalEndpoint = result.endpointSanitized ?? endpointSanitized;
         if (!result.ok) {
@@ -424,10 +451,10 @@ export function createNotificationReportDeliveryAdapter(
           endpointSanitized: finalEndpoint,
           error: null,
           details: {
+            ...result.details,
             providerId: result.providerId,
             recipientCount: to.length,
             ...(result.attempts !== undefined ? { attempts: result.attempts } : {}),
-            ...result.details,
           },
         };
       } catch (err) {
