@@ -203,6 +203,9 @@ catalogs:
     '@radix-ui/react-tooltip':
       specifier: ^1.1.0
       version: 1.4.4
+    '@tanstack/react-query':
+      specifier: ^5.90.0
+      version: 5.108.11
     '@types/node':
       specifier: ^22.15.0
       version: 22.20.8
@@ -474,6 +477,9 @@ importers:
       '@local-bi/contracts':
         specifier: workspace:*
         version: link:../contracts
+      '@tanstack/react-query':
+        specifier: 'catalog:'
+        version: 5.108.11(@types/react@19.3.4)(react@19.3.1)
     devDependencies:
       '@types/node':
         specifier: 'catalog:'
@@ -508,6 +514,9 @@ importers:
       '@radix-ui/react-dropdown-menu':
         specifier: 'catalog:'
         version: 2.2.4(@types/react-dom@19.3.0(@types/react@19.3.4))(@types/react@19.3.4)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
+      '@tanstack/react-query':
+        specifier: 'catalog:'
+        version: 5.108.11(@types/react@19.3.4)(react@19.3.1)
       lucide-react:
         specifier: 'catalog:'
         version: 0.511.0(react@19.3.1)
@@ -1746,6 +1755,18 @@ packages:
     resolution: {integrity: sha512-YYcodNoko0rmfbnCZIy5m9TXIHNy1c5AxtQBANLZqvUQCVY5EmV4rZNQes15IIk/xJg9ISV0FVie4IzdWTOe8Q==}
     cpu: [x64]
     os: [win32]
+
+  '@tanstack/query-core@5.108.11':
+    resolution: {integrity: sha512-+sNEl9tmsH9Zb2uQYH72ykLzINthofxFpaJP0F4vXpER7ok+EDXeJDq4bv50rMEpADd/RsTWuVkFecUOmnfbhQ==}
+
+  '@tanstack/react-query@5.108.11':
+    resolution: {integrity: sha512-ehgquVaqgCi8s+HfFvqKx/EZkiO3+RdO969OsdRI5EyIN1jiHXRGymWcGyOapIaP+573eNsqOaNwzprciAKJNg==}
+    peerDependencies:
+      '@types/react': ^18 || ^19
+      react: ^18 || ^19
+    peerDependenciesMeta:
+      '@types/react':
+        optional: true
 
   '@turbo/darwin-64@2.11.17':
     resolution: {integrity: sha512-MpAFeWLH3DSXtT/N47Ix8LceqMuFXiPc9PBkRSu7vcx+0rUcQwzWP0SOfhxeceKxcoyT15H4LTxKb8JCwtrE8Q==}
@@ -3267,6 +3288,15 @@ snapshots:
 
   '@rollup/rollup-win32-x64-msvc@4.71.1':
     optional: true
+
+  '@tanstack/query-core@5.108.11': {}
+
+  '@tanstack/react-query@5.108.11(@types/react@19.3.4)(react@19.3.1)':
+    dependencies:
+      '@tanstack/query-core': 5.108.11
+      react: 19.3.1
+    optionalDependencies:
+      '@types/react': 19.3.4
 
   '@turbo/darwin-64@2.11.17':
     optional: true

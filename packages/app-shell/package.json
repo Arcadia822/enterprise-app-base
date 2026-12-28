@@ -23,6 +23,7 @@
     "./avatar-url": "./src/avatar-url.ts",
     "./reports-client": "./src/reports-client.ts",
     "./reports-pdf": "./src/reports-pdf.ts",
+    "./query": "./src/query.ts",
     "./shell.css": "./src/shell.css"
   },
   "scripts": {
@@ -31,7 +32,8 @@
   },
   "dependencies": {
     "@local-bi/bi-shell": "workspace:*",
-    "@local-bi/contracts": "workspace:*"
+    "@local-bi/contracts": "workspace:*",
+    "@tanstack/react-query": "catalog:"
   },
   "peerDependencies": {
     "react": "catalog:",

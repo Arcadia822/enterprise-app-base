@@ -25,6 +25,7 @@
     "./avatar-url": "./src/components/workbench/AvatarUrl.ts",
     "./reports-client": "./src/data/reports-client.ts",
     "./reports-pdf": "./src/pages/reports-pdf.ts",
+    "./query": "./src/query/index.ts",
     "./shell.css": "./src/shell.css"
   },
   "scripts": {
@@ -36,6 +37,7 @@
     "@local-bi/contracts": "workspace:*",
     "@local-bi/ui-kit": "workspace:*",
     "@radix-ui/react-dropdown-menu": "catalog:",
+    "@tanstack/react-query": "catalog:",
     "lucide-react": "catalog:",
     "motion": "catalog:"
   },
