@@ -121,19 +121,26 @@ describe('W1b: pnpm catalog, Turborepo, and Oxlint/Oxfmt base toolchain', () => 
     expect(rootPkg.scripts['format:write']).toBe('node scripts/run-oxfmt.mjs --write');
     expect(rootPkg.scripts['verify:foundation']).toContain('pnpm run lint:ox');
 
-    // Unguarded repo-wide format:write and shared */src writes must fail closed (exit 2)
+    // Unguarded repo-wide format:write, ancestor dirs, globs, and shared */src writes must fail closed (exit 2)
     const unguardedWrite = spawnSync('node', ['scripts/run-oxfmt.mjs', '--write'], {
       cwd: REPO_ROOT,
       encoding: 'utf-8',
     });
     expect(unguardedWrite.status).toBe(2);
 
-    const sharedSrcWrite = spawnSync(
-      'node',
-      ['scripts/run-oxfmt.mjs', '--write', 'packages/contracts/src/index.ts'],
-      { cwd: REPO_ROOT, encoding: 'utf-8' },
-    );
-    expect(sharedSrcWrite.status).toBe(2);
+    for (const blockedTarget of [
+      'packages/contracts/src/index.ts',
+      'packages/ui-kit',
+      'apps/web',
+      'packages/*/src',
+      '.',
+    ]) {
+      const blockedWrite = spawnSync('node', ['scripts/run-oxfmt.mjs', '--write', blockedTarget], {
+        cwd: REPO_ROOT,
+        encoding: 'utf-8',
+      });
+      expect(blockedWrite.status, `Expected exit 2 for --write ${blockedTarget}`).toBe(2);
+    }
   });
 
   test('.turbo is excluded from .gitignore, .dockerignore, cleanliness audit, and leakage scanner', () => {

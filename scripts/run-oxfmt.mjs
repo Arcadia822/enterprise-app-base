@@ -21,8 +21,23 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, '..');
 
+const PROTECTED_SHARED_SRC_ROOTS = [
+  'packages/contracts/src',
+  'packages/platform-core/src',
+  'packages/analytics-core/src',
+  'packages/mcp-bridge/src',
+  'packages/ui-kit/src',
+  'packages/bi-shell/src',
+  'packages/app-shell/src',
+  'apps/api/src',
+  'apps/web/src',
+  'apps/status-page/src',
+];
+
 const PROTECTED_SHARED_SRC_RE =
   /^(?:packages\/(?:contracts|platform-core|analytics-core|mcp-bridge|ui-kit|bi-shell|app-shell)|apps\/(?:api|web|status-page))\/src(?:\/|$)/;
+
+const GLOB_META_RE = /[*?[\]{}]/;
 
 const FORMATTABLE_EXTS = new Set([
   '.ts',
@@ -45,6 +60,19 @@ function normalizeRelPath(rawPath) {
 
 function isProtectedSharedSrc(relPath) {
   return PROTECTED_SHARED_SRC_RE.test(relPath);
+}
+
+function overlapsProtectedSharedSrc(rawTarget) {
+  if (GLOB_META_RE.test(rawTarget)) {
+    return true;
+  }
+  const rel = normalizeRelPath(rawTarget).replace(/\/+$/, '');
+  if (rel === '' || rel === '.' || rel === '..' || rel.startsWith('../')) {
+    return true;
+  }
+  return PROTECTED_SHARED_SRC_ROOTS.some(
+    (root) => rel === root || rel.startsWith(`${root}/`) || root.startsWith(`${rel}/`),
+  );
 }
 
 function collectChangedFiles() {
@@ -115,19 +143,10 @@ function main() {
   }
 
   if (mode === '--write' && !allowSharedSrc) {
-    const blocked = resolvedTargets.filter((t) => {
-      const rel = normalizeRelPath(t);
-      return (
-        rel === '' ||
-        rel === '.' ||
-        rel === 'packages' ||
-        rel === 'apps' ||
-        isProtectedSharedSrc(rel)
-      );
-    });
+    const blocked = resolvedTargets.filter((t) => overlapsProtectedSharedSrc(t));
     if (blocked.length > 0) {
       console.error(
-        `[run-oxfmt] Refusing --write on parity-protected shared */src path(s): ${blocked.join(', ')} (pass --allow-shared-src only during an explicit coordinated parity wave).`,
+        `[run-oxfmt] Refusing --write on parity-protected shared */src path(s) or glob(s): ${blocked.join(', ')} (pass --allow-shared-src only during an explicit coordinated parity wave).`,
       );
       process.exit(2);
     }

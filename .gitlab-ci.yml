@@ -59,8 +59,14 @@ lint-and-test:
     - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
     - if: '$CI_COMMIT_BRANCH =~ /^release\/.*/'
   script:
-    - if [ "$(pnpm --version 2>/dev/null || true)" != "12.16.1" ] && command -v corepack >/dev/null 2>&1; then
-        corepack enable && corepack prepare pnpm@12.16.1 --activate;
+    - |
+      if [ "$(pnpm --version 2>/dev/null || true)" != "12.16.1" ]; then
+        if command -v corepack >/dev/null 2>&1; then
+          corepack enable && corepack prepare pnpm@12.16.1 --activate
+        else
+          echo "ERROR: pnpm 12.16.1 required for workspace catalog/lockfile, found $(pnpm --version 2>/dev/null || echo none) and corepack is unavailable" >&2
+          exit 1
+        fi
       fi
     - pnpm install --frozen-lockfile
     - pnpm run verify:foundation
