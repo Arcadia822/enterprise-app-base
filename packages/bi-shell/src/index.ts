@@ -1,5 +1,6 @@
 export * from './shell.ts';
 export * from './layouts.ts';
+export * from './docs/index.ts';
 export * from './workbench.ts';
 export * from './reports.ts';
 export * from './permissions.ts';

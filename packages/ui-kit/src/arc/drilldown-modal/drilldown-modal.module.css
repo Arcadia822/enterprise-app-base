@@ -311,6 +311,28 @@
   border-radius: 0;
 }
 
+/* Keep the modal ScrollArea viewport as the single unified 2D scroll container so <thead>
+ * remains sticky on vertical scroll while scrolling horizontally in lockstep with <tbody>
+ * rows without dual-scroll friction at any viewport width. */
+.tableScroll [data-table-wrapper] {
+  width: max-content;
+  min-width: 100%;
+  max-width: none;
+  border: 0;
+  border-radius: 0;
+  overflow: visible;
+}
+
+.tableScroll [data-table-scroller] {
+  overflow: visible;
+}
+
+.tableScroll [data-table-footer] {
+  position: sticky;
+  left: 0;
+  max-width: 100%;
+}
+
 .paginationBar {
   display: flex;
   flex-wrap: wrap;

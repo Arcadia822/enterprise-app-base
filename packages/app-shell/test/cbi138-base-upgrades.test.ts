@@ -180,7 +180,7 @@ describe('CBI-138: Enterprise App Base upgrades', () => {
     );
   });
 
-  test('2. AppSidebarFooter renders strictly single-line Agent banner & user row (no two-line subtitles)', () => {
+  test('2. AppSidebarFooter renders multi-line brand-accented AI Agent promo card banner and strictly single-line user row', () => {
     const html = renderToStaticMarkup(
       React.createElement(AppSidebarFooter, {
         brandName: '运维工作台',
@@ -198,8 +198,10 @@ describe('CBI-138: Enterprise App Base upgrades', () => {
       }),
     );
 
-    assert.match(html, /使用我的 Agent/);
-    assert.doesNotMatch(html, /访问 运维工作台/, 'Agent banner must not render a second subtitle line');
+    assert.match(html, /接入我的 AI Agent/);
+    assert.match(html, /一键连接 · 随时对话查数与问口径/);
+    assert.match(html, /去接入 ↗/);
+    assert.match(html, /data-agent-banner-cta/);
     assert.match(html, /Alex Chen/);
     assert.doesNotMatch(
       html,

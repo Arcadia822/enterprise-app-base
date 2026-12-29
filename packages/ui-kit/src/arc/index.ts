@@ -20,3 +20,4 @@ export * from "./date-picker/index.ts";
 export * from "./date-range-picker/index.ts";
 export * from "./form-layout/index.ts";
 export * from "./field-badges/index.ts";
+export * from "./chart-doc-link/index.ts";

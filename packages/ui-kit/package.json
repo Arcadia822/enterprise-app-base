@@ -69,6 +69,7 @@
     "./arc/entity-relation": "./src/arc/entity-relation/index.ts",
     "./arc/entity-ref-cell": "./src/arc/entity-ref-cell/index.ts",
     "./arc/drilldown-modal": "./src/arc/drilldown-modal/index.ts",
+    "./arc/chart-doc-link": "./src/arc/chart-doc-link/index.ts",
     "./arc": "./src/arc/index.ts",
     "./arc/*": "./src/arc/*"
   },

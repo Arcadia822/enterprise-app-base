@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type MouseEvent } from 'react';
 import {
   Activity,
   ArrowUpRight,
@@ -31,6 +31,122 @@ import type { SettingsSectionId, SettingsUserDisplay } from './SettingsModal.tsx
 import styles from './AppSidebarFooter.module.css';
 
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
+
+export interface SanitizedDocsUrl {
+  readonly href: string;
+  readonly isSameOrigin: boolean;
+}
+
+/**
+ * Validates a documentation link fail-closed:
+ * - Allows same-origin relative paths starting with a single `/` (e.g. `"/docs"`, `"/docs/overview#metric"`),
+ *   rejecting protocol-relative `//` and backslashes.
+ * - Allows absolute `http://` or `https://` URLs without embedded credentials.
+ * - Rejects `javascript:`, `data:`, `vbscript:`, `file:`, control characters, and bare relative paths.
+ */
+export function sanitizeDocsUrl(rawUrl: string | null | undefined): SanitizedDocsUrl | null {
+  if (typeof rawUrl !== 'string') return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || CONTROL_CHAR_RE.test(trimmed) || trimmed.includes('\\')) return null;
+
+  if (trimmed.startsWith('/')) {
+    if (trimmed.startsWith('//')) {
+      return null;
+    }
+    try {
+      const parsed = new URL(trimmed, 'https://same-origin.invalid');
+      if (
+        parsed.origin !== 'https://same-origin.invalid' ||
+        !parsed.pathname.startsWith('/') ||
+        parsed.pathname.startsWith('//')
+      ) {
+        return null;
+      }
+      return {
+        href: `${parsed.pathname}${parsed.search}${parsed.hash}`,
+        isSameOrigin: true,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return null;
+    }
+    if (!parsed.hostname || parsed.username || parsed.password) {
+      return null;
+    }
+    return {
+      href: parsed.toString(),
+      isSameOrigin: false,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export interface DocsMenuEntryProps {
+  readonly locale: Locale;
+  readonly docsUrl?: string | null;
+  readonly onNavigate?: (url: string, event: MouseEvent<HTMLAnchorElement>) => void;
+  readonly openSameOriginInNewTab?: boolean;
+  readonly onAfterSelect?: () => void;
+}
+
+export function DocsMenuEntry({
+  locale,
+  docsUrl,
+  onNavigate,
+  openSameOriginInNewTab,
+  onAfterSelect,
+}: DocsMenuEntryProps) {
+  const isZh = locale === 'zh';
+  const resolved = sanitizeDocsUrl(docsUrl);
+  if (!resolved) {
+    return null;
+  }
+
+  const openInNewTab = resolved.isSameOrigin
+    ? (openSameOriginInNewTab ?? !onNavigate)
+    : true;
+
+  return (
+    <a
+      className={styles.menuItem}
+      href={resolved.href}
+      target={openInNewTab ? '_blank' : undefined}
+      rel={openInNewTab ? 'noopener noreferrer' : undefined}
+      data-testid="sidebar-docs-link"
+      data-docs-link-mode={resolved.isSameOrigin ? 'same-origin' : 'external'}
+      onClick={(event) => {
+        if (resolved.isSameOrigin && onNavigate && !openInNewTab) {
+          const isModified =
+            event.metaKey ||
+            event.ctrlKey ||
+            event.shiftKey ||
+            event.altKey ||
+            (typeof event.button === 'number' && event.button !== 0);
+          if (!isModified) {
+            event.preventDefault();
+            onAfterSelect?.();
+            onNavigate(resolved.href, event);
+            return;
+          }
+        }
+        onAfterSelect?.();
+      }}
+    >
+      <BookOpen size={15} strokeWidth={1.75} className={styles.menuItemIcon} aria-hidden="true" />
+      <span className={styles.menuItemLabel}>{isZh ? '使用文档' : 'Documentation'}</span>
+      {openInNewTab ? (
+        <ArrowUpRight size={14} strokeWidth={1.75} className={styles.menuChevron} aria-hidden="true" />
+      ) : null}
+    </a>
+  );
+}
 
 /**
  * Validates an external standalone StatusPage URL fail-closed:
@@ -163,20 +279,22 @@ export function AppSidebarFooterCollapsed({
   const isZh = locale === 'zh';
   const settingsLabel = isZh ? '设置 (⌘,)' : 'Settings (⌘,)';
   const permissionsLabel = isZh ? '权限管理' : 'Permissions';
-  const agentLabel = isZh ? `使用我的 Agent 访问 ${brandName}` : `Use my Agent with ${brandName}`;
+  const agentLabel = isZh
+    ? `接入我的 AI Agent · ${brandName}`
+    : `Connect My AI Agent · ${brandName}`;
 
   return (
     <div className={styles.collapsedWrap}>
       {aiEnabled ? (
         <button
           type="button"
-          className={styles.gearBtn}
+          className={styles.agentCollapsedBtn}
           onClick={() => setAgentOpen(true)}
           aria-label={agentLabel}
           title={agentLabel}
           data-agent-access-banner=""
         >
-          <Bot size={16} strokeWidth={1.75} aria-hidden="true" />
+          <Bot size={16} strokeWidth={1.85} aria-hidden="true" />
         </button>
       ) : null}
       {onOpenPermissions ? (
@@ -231,7 +349,9 @@ export interface AppSidebarFooterProps {
   readonly onLogout?: () => void | Promise<void>;
   readonly signingOut?: boolean;
   readonly authEnabled?: boolean;
-  readonly docsUrl?: string;
+  readonly docsUrl?: string | null;
+  readonly onNavigateDocs?: (url: string, event: MouseEvent<HTMLAnchorElement>) => void;
+  readonly docsOpenInNewTab?: boolean;
   readonly statusPageUrl?: string | null;
   readonly onOpenStatus?: () => void;
   readonly supportsMcpWrite?: boolean;
@@ -254,6 +374,8 @@ export function AppSidebarFooter({
   signingOut = false,
   authEnabled = true,
   docsUrl,
+  onNavigateDocs,
+  docsOpenInNewTab,
   statusPageUrl,
   onOpenStatus,
   supportsMcpWrite = true,
@@ -284,9 +406,15 @@ export function AppSidebarFooter({
     { id: 'system', label: isZh ? '跟随系统' : 'System', icon: Monitor },
   ];
 
-  const bannerTitle = isZh ? '使用我的 Agent' : 'Use Your Agent';
+  const bannerTitle = isZh ? '接入我的 AI Agent' : 'Connect My AI Agent';
+  const bannerSubtitle = isZh
+    ? '一键连接 · 随时对话查数与问口径'
+    : '1-click MCP · Live metrics & rules';
+  const bannerCta = isZh ? '去接入 ↗' : 'Connect ↗';
+  const resolvedDocsUrl = sanitizeDocsUrl(docsUrl);
   const externalStatusUrl = resolveConfiguredStatusPageUrl(statusPageUrl);
   const showStatusEntry = Boolean(externalStatusUrl || onOpenStatus);
+  const showDocsEntry = Boolean(resolvedDocsUrl);
 
   return (
     <div className={styles.footerStack}>
@@ -295,11 +423,21 @@ export function AppSidebarFooter({
           type="button"
           className={styles.agentBanner}
           onClick={() => setAgentOpen(true)}
+          aria-label={`${bannerTitle} · ${bannerSubtitle}`}
           data-agent-access-banner=""
         >
-          <Bot size={14} strokeWidth={1.75} className={styles.agentBannerIcon} aria-hidden="true" />
-          <span className={styles.agentBannerTitle}>{bannerTitle}</span>
-          <ArrowUpRight size={14} strokeWidth={1.75} className={styles.agentBannerChevron} aria-hidden="true" />
+          <span className={styles.agentBannerTop}>
+            <span className={styles.agentBannerBadge} aria-hidden="true">
+              <Bot size={14} strokeWidth={1.9} className={styles.agentBannerIcon} />
+            </span>
+            <span className={styles.agentBannerTitle}>{bannerTitle}</span>
+          </span>
+          <span className={styles.agentBannerSubtitle}>{bannerSubtitle}</span>
+          <span className={styles.agentBannerFooter} aria-hidden="true">
+            <span className={styles.agentBannerCta} data-agent-banner-cta="">
+              {bannerCta}
+            </span>
+          </span>
         </button>
       ) : null}
 
@@ -497,22 +635,21 @@ export function AppSidebarFooter({
                 </PopoverContent>
               </Popover>
 
-              {(docsUrl || showStatusEntry) && (
+              {(showDocsEntry || showStatusEntry) && (
                 <>
                   <div className={styles.separator} role="separator" />
-                  {docsUrl && (
-                    <a
-                      className={styles.menuItem}
-                      href={docsUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      onClick={() => setMenuOpen(false)}
-                    >
-                      <BookOpen size={15} strokeWidth={1.75} className={styles.menuItemIcon} aria-hidden="true" />
-                      <span className={styles.menuItemLabel}>{isZh ? '使用文档' : 'Documentation'}</span>
-                      <ArrowUpRight size={14} strokeWidth={1.75} className={styles.menuChevron} aria-hidden="true" />
-                    </a>
-                  )}
+                  <DocsMenuEntry
+                    locale={locale}
+                    docsUrl={docsUrl}
+                    onNavigate={onNavigateDocs}
+                    openSameOriginInNewTab={docsOpenInNewTab}
+                    onAfterSelect={() => {
+                      setMenuOpen(false);
+                      if (screenShell?.compact) {
+                        screenShell.closeSidebar();
+                      }
+                    }}
+                  />
                   <StatusPageMenuEntry
                     locale={locale}
                     statusPageUrl={statusPageUrl}

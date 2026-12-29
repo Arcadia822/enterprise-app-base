@@ -406,6 +406,8 @@ describe('BASE-WAVE0: Permissions UX, Mobile Table, Bilingual Brand/Title, Zero-
       }),
     );
     assert.doesNotMatch(shellHtml, /data-agent-access-banner/);
+    assert.doesNotMatch(shellHtml, /接入我的 AI Agent/);
+    assert.doesNotMatch(shellHtml, /Connect My AI Agent/);
     assert.doesNotMatch(shellHtml, /使用我的 Agent/);
     assert.doesNotMatch(shellHtml, /Use Your Agent/);
     assert.doesNotMatch(shellHtml, /AI 助手/);

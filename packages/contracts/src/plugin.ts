@@ -265,7 +265,7 @@ export interface DomainShellConfig {
   readonly useNotifications?: (
     runtime: BiShellRuntimeContext,
   ) => DomainShellNotificationsConfig | null | undefined;
-  /** Optional external documentation link shown in the default sidebar footer menu. */
+  /** Optional same-origin (`/docs`) or external (`https://...`) documentation link shown in the default sidebar footer user menu. */
   readonly docsUrl?: string;
   /** Optional standalone external StatusPage URL (http:// or https://); when unset, falls back to in-app /status view. */
   readonly statusPageUrl?: string;

@@ -1,0 +1,76 @@
+.link {
+  position: relative;
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: calc(var(--radius-control) - 4px);
+  background: transparent;
+  color: var(--text-muted);
+  text-decoration: none;
+  line-height: 1;
+  cursor: pointer;
+  touch-action: manipulation;
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-tap-highlight-color: transparent;
+  transition:
+    color var(--chart-doc-duration, var(--duration-fast)) var(--ease-standard),
+    background-color var(--chart-doc-duration, var(--duration-fast)) var(--ease-standard),
+    border-color var(--chart-doc-duration, var(--duration-fast)) var(--ease-standard),
+    opacity var(--chart-doc-duration, var(--duration-fast)) var(--ease-standard);
+}
+
+.sm {
+  width: 24px;
+  height: 24px;
+}
+
+.md {
+  width: 28px;
+  height: 28px;
+}
+
+.icon {
+  flex: none;
+  display: block;
+}
+
+.link:focus-visible {
+  color: var(--foreground);
+  background: var(--surface-muted);
+  outline: var(--focus-outline-width, 2px) solid var(--focus-outline, var(--accent-strong));
+  outline-offset: var(--focus-outline-offset, 2px);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .link:hover {
+    color: var(--foreground);
+    background: var(--surface-muted);
+    border-color: var(--border-subtle);
+  }
+}
+
+.link:active {
+  color: var(--foreground);
+  background: color-mix(in oklab, var(--accent) 12%, var(--surface-muted));
+}
+
+@media (pointer: coarse) {
+  .link::after {
+    position: absolute;
+    inset: -6px;
+    content: "";
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .link {
+    transition: none;
+  }
+}
+
+:global(:root[data-reduce-motion="true"]) .link {
+  transition: none;
+}
