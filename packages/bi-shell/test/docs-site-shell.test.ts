@@ -257,6 +257,9 @@ describe('DocsSiteShell & @local-bi/app-shell/docs', () => {
 
     // Header & controls
     assert.ok(html.includes('Metrics &amp; Rules Docs'));
+    assert.ok(html.includes('data-testid="docs-mobile-nav-toggle"'));
+    assert.equal(html.includes('docs-sidebar-collapse-toggle'), false);
+    assert.equal(html.includes('data-sidebar-collapsed'), false);
     assert.ok(html.includes('data-testid="docs-search-input"'));
     assert.ok(html.includes('data-testid="docs-back-to-app"'));
     assert.ok(html.includes('data-testid="docs-theme-toggle"'));
@@ -363,18 +366,36 @@ describe('DocsSiteShell & @local-bi/app-shell/docs', () => {
       url: '/docs/overview#gross-margin',
     });
 
-    // Desktop sidebar collapse toggle hides nav tree and toggles aria-expanded
-    const sidebarCollapseBtn = findByAttr(
+    // Desktop does NOT render sidebar collapse toggle or data-sidebar-collapsed attribute
+    assert.equal(
+      findByAttr(dom.rootContainer, 'data-testid', 'docs-sidebar-collapse-toggle').length,
+      0,
+    );
+    const shellRoot = findByAttr(dom.rootContainer, 'data-docs-site-shell', '')[0];
+    assert.ok(shellRoot);
+    assert.equal(shellRoot.getAttribute('data-sidebar-collapsed'), null);
+
+    // Mobile drawer toggle (< 840px) remains intact and opens/closes the mobile drawer
+    const mobileNavToggle = findByAttr(
       dom.rootContainer,
       'data-testid',
-      'docs-sidebar-collapse-toggle',
+      'docs-mobile-nav-toggle',
     )[0];
-    assert.ok(sidebarCollapseBtn);
-    assert.equal(sidebarCollapseBtn.getAttribute('aria-expanded'), 'true');
+    assert.ok(mobileNavToggle);
+    assert.equal(mobileNavToggle.getAttribute('aria-expanded'), 'false');
+    assert.equal(findByAttr(dom.rootContainer, 'data-testid', 'docs-mobile-drawer').length, 0);
+
     await act(async () => {
-      sidebarCollapseBtn.dispatchEvent({ type: 'click', bubbles: true });
+      mobileNavToggle.dispatchEvent({ type: 'click', bubbles: true });
     });
-    assert.equal(sidebarCollapseBtn.getAttribute('aria-expanded'), 'false');
+    assert.equal(mobileNavToggle.getAttribute('aria-expanded'), 'true');
+    assert.equal(findByAttr(dom.rootContainer, 'data-testid', 'docs-mobile-drawer').length, 1);
+
+    await act(async () => {
+      mobileNavToggle.dispatchEvent({ type: 'click', bubbles: true });
+    });
+    assert.equal(mobileNavToggle.getAttribute('aria-expanded'), 'false');
+    assert.equal(findByAttr(dom.rootContainer, 'data-testid', 'docs-mobile-drawer').length, 0);
 
     // Theme, locale, and Back to App controls
     const themeBtn = findByAttr(dom.rootContainer, 'data-testid', 'docs-theme-toggle')[0];
@@ -848,5 +869,107 @@ describe('AppSidebarFooter same-origin docsUrl support & fail-closed sanitizatio
     // Zero legacy label remnants in AppSidebarFooter
     const legacyZhDocsLabel = '\u4f7f\u7528\u6587\u6863';
     assert.equal(footerSrc.includes(legacyZhDocsLabel), false);
+  });
+
+  test('DocsSiteShell.module.css enforces sidebar/TOC overflow containment, CJK wrapping, widened grid, typography scale, and zero desktop collapse rules', () => {
+    const docsCss = fs.readFileSync(
+      path.join(REPO_ROOT, 'packages/bi-shell/src/docs/DocsSiteShell.module.css'),
+      'utf8',
+    );
+
+    const extractRuleBody = (selector: string): string => {
+      const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const match = docsCss.match(new RegExp(`(?:^|\\n)${escaped}\\s*\\{([^}]*)\\}`));
+      assert.ok(match?.[1], `Expected CSS rule for ${selector}`);
+      return match[1];
+    };
+
+    // 1. Implicit grid track containment on nav & TOC lists
+    for (const sel of ['.navTree', '.navCategory', '.navPageList', '.tocList']) {
+      const body = extractRuleBody(sel);
+      assert.match(body, /grid-template-columns:\s*minmax\(0,\s*1fr\);/, `${sel} must constrain grid track`);
+      assert.match(body, /width:\s*100%;/, `${sel} must set width: 100%`);
+      assert.match(body, /max-width:\s*100%;/, `${sel} must set max-width: 100%`);
+      assert.match(body, /min-width:\s*0;/, `${sel} must set min-width: 0`);
+    }
+
+    // 2. Sidebar and TOC outer containers clip overflow cleanly
+    for (const sel of ['.sidebar', '.tocAside']) {
+      const body = extractRuleBody(sel);
+      assert.match(body, /overflow:\s*hidden;/, `${sel} must set overflow: hidden`);
+      assert.match(body, /max-width:\s*100%;/, `${sel} must set max-width: 100%`);
+    }
+
+    // 3. Scroll wrappers, viewports, items, and .tocAside nav constrain width
+    for (const sel of [
+      '.sidebarScroll',
+      '.tocScroll',
+      '.sidebarViewport',
+      '.tocViewport',
+      '.navPageItem',
+      '.tocItem',
+      '.tocAside nav',
+    ]) {
+      const body = extractRuleBody(sel);
+      assert.match(body, /width:\s*100%;/, `${sel} must set width: 100%`);
+      assert.match(body, /max-width:\s*100%;/, `${sel} must set max-width: 100%`);
+      assert.match(body, /min-width:\s*0;/, `${sel} must set min-width: 0`);
+    }
+    assert.match(extractRuleBody('.sidebarViewport'), /box-sizing:\s*border-box;/);
+    assert.match(extractRuleBody('.tocViewport'), /box-sizing:\s*border-box;/);
+
+    // 4. Natural CJK wrapping on nav & TOC text (no nowrap clipping)
+    for (const sel of ['.navCategoryTitle', '.navPageLabel', '.tocLink']) {
+      const body = extractRuleBody(sel);
+      assert.equal(/white-space:\s*nowrap/.test(body), false, `${sel} must not use white-space: nowrap`);
+      assert.equal(/text-overflow:\s*ellipsis/.test(body), false, `${sel} must not truncate with ellipsis`);
+      assert.equal(/overflow:\s*hidden/.test(body), false, `${sel} must not clip wrapped lines`);
+      assert.match(body, /white-space:\s*normal;/, `${sel} must set white-space: normal`);
+      assert.match(body, /overflow-wrap:\s*anywhere;/, `${sel} must set overflow-wrap: anywhere`);
+      assert.match(body, /word-break:\s*break-word;/, `${sel} must set word-break: break-word`);
+    }
+
+    // 5. Widened ultrawide 3-column grid, 1280px & 1120px breakpoints, tightened article width
+    const bodyGrid = extractRuleBody('.bodyGrid');
+    assert.match(
+      bodyGrid,
+      /grid-template-columns:\s*clamp\(296px,\s*18vw,\s*360px\)\s+minmax\(0,\s*1fr\)\s+clamp\(276px,\s*16vw,\s*340px\);/,
+    );
+    assert.match(
+      docsCss,
+      /@media\s*\(max-width:\s*1280px\)\s*\{[\s\S]*?\.bodyGrid\s*\{[^}]*grid-template-columns:\s*272px\s+minmax\(0,\s*1fr\)\s+244px;/,
+    );
+    assert.match(
+      docsCss,
+      /@media\s*\(max-width:\s*1120px\)\s*\{[\s\S]*?\.bodyGrid\s*\{[^}]*grid-template-columns:\s*264px\s+minmax\(0,\s*1fr\);/,
+    );
+    assert.match(extractRuleBody('.article'), /max-width:\s*760px;/);
+    assert.match(
+      extractRuleBody('.mainViewport'),
+      /padding:\s*var\(--space-8\)\s+var\(--space-10\)\s+var\(--space-16\);/,
+    );
+
+    // 6. CJK typography scale calibration, fluid formula sizing/padding, & zero negative margin on .tocLink
+    assert.match(extractRuleBody('.root'), /letter-spacing:\s*0;/);
+    assert.match(
+      extractRuleBody('.pageTitle'),
+      /font-size:\s*clamp\(1\.5rem,\s*1\.35rem\s*\+\s*0\.5vw,\s*1\.75rem\);/,
+    );
+    assert.match(extractRuleBody('.sectionTitle'), /font-size:\s*1\.125rem;/);
+    assert.match(extractRuleBody('.paragraph'), /line-height:\s*1\.8;/);
+    assert.match(
+      extractRuleBody('.formulaMath'),
+      /padding:\s*var\(--space-5\)\s+var\(--space-6\);/,
+    );
+    assert.match(
+      extractRuleBody('.formulaMath :global(.katex)'),
+      /font-size:\s*clamp\(0\.9rem,\s*0\.85rem\s*\+\s*0\.18vw,\s*1\.02rem\);/,
+    );
+    assert.equal(/margin-left:\s*-/.test(extractRuleBody('.tocLink')), false);
+
+    // 7. Zero desktop sidebar collapse remnants
+    assert.equal(docsCss.includes('.desktopCollapseBtn'), false);
+    assert.equal(docsCss.includes('data-sidebar-collapsed'), false);
+    assert.equal(docsCss.includes('data-collapsed="true"'), false);
   });
 });

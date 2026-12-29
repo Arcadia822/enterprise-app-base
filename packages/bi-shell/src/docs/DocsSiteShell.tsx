@@ -25,8 +25,6 @@ import {
   Link2,
   Menu,
   Moon,
-  PanelLeftClose,
-  PanelLeftOpen,
   Search,
   Sun,
   X,
@@ -406,8 +404,7 @@ export function DocsSiteShell({
       ? flatPages[activePageIndex + 1]
       : null;
 
-  // Sidebar states: desktop collapse + mobile drawer + per-category collapse
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  // Sidebar states: mobile drawer + per-category collapse
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [collapsedCategories, setCollapsedCategories] = useState<ReadonlySet<string>>(() => {
     const initial = new Set<string>();
@@ -422,7 +419,6 @@ export function DocsSiteShell({
   // Search & focus refs
   const searchInputId = useId();
   const searchListboxId = useId();
-  const sidebarNavId = useId();
   const mobileDrawerId = useId();
   const searchContainerRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
@@ -964,7 +960,6 @@ export function DocsSiteShell({
       className={[styles.root, className].filter(Boolean).join(' ')}
       data-docs-site-shell=""
       data-theme-mode={theme}
-      data-sidebar-collapsed={sidebarCollapsed ? 'true' : 'false'}
       data-reduced-motion={reducedMotion ? 'true' : 'false'}
     >
       <header className={styles.header}>
@@ -984,31 +979,6 @@ export function DocsSiteShell({
               <X size={16} strokeWidth={1.75} aria-hidden="true" />
             ) : (
               <Menu size={16} strokeWidth={1.75} aria-hidden="true" />
-            )}
-          </IconButton>
-
-          <IconButton
-            variant="ghost"
-            size="md"
-            className={styles.desktopCollapseBtn}
-            aria-label={
-              sidebarCollapsed
-                ? isZh
-                  ? '展开左侧目录'
-                  : 'Expand sidebar navigation'
-                : isZh
-                  ? '收起左侧目录'
-                  : 'Collapse sidebar navigation'
-            }
-            aria-expanded={!sidebarCollapsed}
-            aria-controls={sidebarNavId}
-            data-testid="docs-sidebar-collapse-toggle"
-            onClick={() => setSidebarCollapsed((prev) => !prev)}
-          >
-            {sidebarCollapsed ? (
-              <PanelLeftOpen size={16} strokeWidth={1.75} aria-hidden="true" />
-            ) : (
-              <PanelLeftClose size={16} strokeWidth={1.75} aria-hidden="true" />
             )}
           </IconButton>
 
@@ -1202,13 +1172,8 @@ export function DocsSiteShell({
       </header>
 
       <div className={styles.bodyGrid}>
-        <aside
-          id={sidebarNavId}
-          className={styles.sidebar}
-          data-collapsed={sidebarCollapsed ? 'true' : 'false'}
-          aria-hidden={sidebarCollapsed || undefined}
-        >
-          {!sidebarCollapsed ? sidebarContent : null}
+        <aside className={styles.sidebar}>
+          {sidebarContent}
         </aside>
 
         {mobileNavOpen && (

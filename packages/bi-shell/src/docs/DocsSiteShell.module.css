@@ -10,7 +10,7 @@
   background: var(--background);
   color: var(--foreground);
   font-family: var(--font-body);
-  letter-spacing: var(--tracking-body);
+  letter-spacing: 0;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
 }
@@ -72,10 +72,6 @@
 
 .mobileMenuBtn {
   display: none;
-}
-
-.desktopCollapseBtn {
-  display: inline-grid;
 }
 
 /* ==========================================================================
@@ -335,7 +331,7 @@
  * ========================================================================== */
 .bodyGrid {
   display: grid;
-  grid-template-columns: 260px minmax(0, 1fr) 232px;
+  grid-template-columns: clamp(296px, 18vw, 360px) minmax(0, 1fr) clamp(276px, 16vw, 340px);
   flex: 1 1 auto;
   min-height: 0;
   min-width: 0;
@@ -343,40 +339,48 @@
   overflow: hidden;
 }
 
-.root[data-sidebar-collapsed="true"] .bodyGrid {
-  grid-template-columns: 0px minmax(0, 1fr) 232px;
-}
-
 /* Left Sidebar */
 .sidebar {
   min-width: 0;
   min-height: 0;
+  max-width: 100%;
   height: 100%;
   border-right: 1px solid var(--border-subtle);
   background: var(--background);
   overflow: hidden;
 }
 
-.sidebar[data-collapsed="true"] {
-  border-right: 0;
-}
-
 .sidebarScroll {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
   height: 100%;
 }
 
 .sidebarViewport {
-  padding: var(--space-5) var(--space-3) var(--space-8);
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  padding: var(--space-5) var(--space-4) var(--space-8);
 }
 
 .navTree {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: var(--space-5);
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
 }
 
 .navCategory {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: var(--space-1);
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
 }
 
 .navCategoryToggle {
@@ -384,6 +388,9 @@
   align-items: center;
   gap: var(--space-1);
   width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
   min-height: 28px;
   padding: var(--space-1) var(--space-2);
   border: 0;
@@ -393,8 +400,8 @@
   font-family: var(--font-body);
   font-size: var(--text-xs);
   font-weight: 600;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
+  letter-spacing: 0.02em;
+  text-transform: none;
   text-align: left;
   cursor: pointer;
   transition:
@@ -410,9 +417,9 @@
 .navCategoryTitle {
   flex: 1 1 auto;
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .navPageList {
@@ -420,25 +427,35 @@
   margin: 0;
   padding: 0;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 2px;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
 }
 
 .navPageItem {
   margin: 0;
   padding: 0;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
 }
 
 .navPageLink {
   position: relative;
   display: flex;
-  align-items: center;
-  min-height: 34px;
-  padding: var(--space-1) var(--space-3);
+  align-items: flex-start;
+  width: 100%;
+  max-width: 100%;
+  box-sizing: border-box;
+  min-height: 32px;
+  padding: 6px 12px;
   border-radius: calc(var(--radius-control) - 6px);
   color: var(--text-secondary);
   font-size: var(--text-sm);
   font-weight: 450;
-  line-height: 1.35;
+  line-height: 1.45;
   text-decoration: none;
   transition:
     background-color var(--duration-fast) var(--ease-standard),
@@ -448,9 +465,9 @@
 .navPageLabel {
   flex: 1 1 auto;
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .navPageLink[data-active="true"] {
@@ -463,8 +480,8 @@
   content: "";
   position: absolute;
   left: 0;
-  top: 7px;
-  bottom: 7px;
+  top: 6px;
+  bottom: 6px;
   width: 2px;
   border-radius: var(--radius-pill);
   background: var(--accent-strong);
@@ -528,11 +545,11 @@
 }
 
 .mainViewport {
-  padding: var(--space-8) var(--space-8) var(--space-16);
+  padding: var(--space-8) var(--space-10) var(--space-16);
 }
 
 .article {
-  max-width: 800px;
+  max-width: 760px;
   width: 100%;
   min-width: 0;
   margin: 0 auto;
@@ -560,26 +577,26 @@
 .pageTitle {
   margin: 0;
   font-family: var(--font-display);
-  font-size: var(--text-3xl);
+  font-size: clamp(1.5rem, 1.35rem + 0.5vw, 1.75rem);
   font-weight: 650;
-  line-height: 1.18;
-  letter-spacing: var(--tracking-display);
+  line-height: 1.32;
+  letter-spacing: -0.01em;
   color: var(--foreground);
   overflow-wrap: anywhere;
 }
 
 .pageSubtitle {
   margin: 0;
-  font-size: var(--text-lg);
+  font-size: var(--text-base);
   font-weight: 450;
-  line-height: 1.5;
+  line-height: 1.65;
   color: var(--text-secondary);
 }
 
 .pageDescription {
   margin: 0;
   font-size: var(--text-base);
-  line-height: 1.7;
+  line-height: 1.75;
   color: var(--text-secondary);
 }
 
@@ -645,10 +662,10 @@
 .sectionTitle {
   margin: 0;
   font-family: var(--font-display);
-  font-size: var(--text-xl);
+  font-size: 1.125rem;
   font-weight: 600;
-  line-height: 1.3;
-  letter-spacing: var(--tracking-display);
+  line-height: 1.4;
+  letter-spacing: -0.005em;
   color: var(--foreground);
   overflow-wrap: anywhere;
 }
@@ -679,7 +696,7 @@
   margin: 0 0 var(--space-4);
   font-size: var(--text-sm);
   color: var(--text-secondary);
-  line-height: 1.65;
+  line-height: 1.7;
 }
 
 .sectionBlocks {
@@ -695,7 +712,7 @@
 .paragraph {
   margin: 0;
   font-size: var(--text-base);
-  line-height: 1.75;
+  line-height: 1.8;
   color: var(--foreground);
   overflow-wrap: anywhere;
 }
@@ -768,7 +785,7 @@
   box-sizing: border-box;
   min-width: 100%;
   width: max-content;
-  padding: var(--space-6) var(--space-6);
+  padding: var(--space-5) var(--space-6);
   color: var(--foreground);
   text-align: center;
   line-height: 1.5;
@@ -780,7 +797,7 @@
 
 .formulaMath :global(.katex) {
   color: var(--foreground);
-  font-size: 1.08rem;
+  font-size: clamp(0.9rem, 0.85rem + 0.18vw, 1.02rem);
 }
 
 .formulaMath :global(.katex-error),
@@ -942,7 +959,7 @@
   display: grid;
   gap: var(--space-2);
   font-size: var(--text-base);
-  line-height: 1.7;
+  line-height: 1.8;
   color: var(--foreground);
   overflow-wrap: anywhere;
 }
@@ -1059,17 +1076,32 @@
 .tocAside {
   min-width: 0;
   min-height: 0;
+  max-width: 100%;
   height: 100%;
   border-left: 1px solid var(--border-subtle);
   background: var(--background);
+  overflow: hidden;
 }
 
 .tocScroll {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
   height: 100%;
 }
 
 .tocViewport {
-  padding: var(--space-6) var(--space-4);
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  padding: var(--space-6) var(--space-4) var(--space-8);
+}
+
+.tocAside nav {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
 }
 
 .tocTitle {
@@ -1077,8 +1109,8 @@
   font-size: var(--text-xs);
   font-weight: 600;
   color: var(--text-muted);
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
+  letter-spacing: 0.02em;
+  text-transform: none;
 }
 
 .tocList {
@@ -1086,27 +1118,36 @@
   margin: 0;
   padding: 0;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 2px;
-  border-left: 1px solid var(--border-subtle);
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  box-shadow: inset 1px 0 0 var(--border-subtle);
 }
 
 .tocItem {
   margin: 0;
   padding: 0;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
 }
 
 .tocLink {
   display: block;
-  padding: var(--space-1) var(--space-3);
-  margin-left: -1px;
+  width: 100%;
+  max-width: 100%;
+  box-sizing: border-box;
+  padding: 5px 12px;
   border-left: 2px solid transparent;
-  font-size: var(--text-xs);
+  font-size: var(--text-sm);
   line-height: 1.5;
   color: var(--text-secondary);
   text-decoration: none;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
   transition:
     color var(--duration-fast) var(--ease-standard),
     border-color var(--duration-fast) var(--ease-standard);
@@ -1204,17 +1245,19 @@
 /* ==========================================================================
  * Responsive Breakpoints
  * ========================================================================== */
+@media (max-width: 1280px) {
+  .bodyGrid {
+    grid-template-columns: 272px minmax(0, 1fr) 244px;
+  }
+}
+
 @media (max-width: 1120px) {
   .header {
     grid-template-columns: minmax(0, auto) minmax(200px, 1fr) auto;
   }
 
   .bodyGrid {
-    grid-template-columns: 244px minmax(0, 1fr);
-  }
-
-  .root[data-sidebar-collapsed="true"] .bodyGrid {
-    grid-template-columns: 0px minmax(0, 1fr);
+    grid-template-columns: 264px minmax(0, 1fr);
   }
 
   .tocAside {
@@ -1233,12 +1276,7 @@
     display: inline-grid;
   }
 
-  .desktopCollapseBtn {
-    display: none;
-  }
-
-  .bodyGrid,
-  .root[data-sidebar-collapsed="true"] .bodyGrid {
+  .bodyGrid {
     grid-template-columns: minmax(0, 1fr);
   }
 
