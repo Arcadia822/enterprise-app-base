@@ -8,3 +8,9 @@ export {
   type OrgTreePickerMode,
   type OrgTreePickerProps,
 } from "./org-tree-picker";
+export {
+  OrgScopeSelect,
+  resolveOrgScopeDisplayLabel,
+  type OrgScopeSelectProps,
+  type ResolvedOrgScopeDisplay,
+} from "./org-scope-select";

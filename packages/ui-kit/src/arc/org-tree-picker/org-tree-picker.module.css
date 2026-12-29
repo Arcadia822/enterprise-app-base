@@ -209,6 +209,16 @@
   color: var(--text-secondary);
 }
 
+:global(:root[data-contrast="high"]) .row[data-active="true"] {
+  outline: 1px solid var(--foreground);
+  outline-offset: -1px;
+}
+
+:global(:root[data-contrast="high"]) .checkboxIndicator,
+:global(:root[data-contrast="high"]) .radioIndicator {
+  border-color: var(--foreground);
+}
+
 @media (prefers-reduced-motion: reduce) {
   .row,
   .chevronButton,
@@ -216,4 +226,11 @@
   .radioIndicator {
     transition: none;
   }
+}
+
+:global(:root[data-reduce-motion="true"]) .row,
+:global(:root[data-reduce-motion="true"]) .chevronButton,
+:global(:root[data-reduce-motion="true"]) .checkboxIndicator,
+:global(:root[data-reduce-motion="true"]) .radioIndicator {
+  transition: none;
 }

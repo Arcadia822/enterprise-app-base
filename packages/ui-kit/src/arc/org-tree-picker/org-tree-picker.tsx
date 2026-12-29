@@ -3,7 +3,7 @@
 import { useCallback, useMemo, useState } from "react";
 import type { CSSProperties } from "react";
 import { Check, ChevronDown, ChevronRight } from "lucide-react";
-import { ScrollArea } from "../scroll-area";
+import { ScrollArea, type ScrollOverscrollBehavior } from "../scroll-area";
 import { SearchField } from "../search-field/search-field";
 import styles from "./org-tree-picker.module.css";
 
@@ -33,6 +33,9 @@ export interface OrgTreePickerProps {
   readonly ariaLabel?: string;
   readonly disabled?: boolean;
   readonly defaultExpandAll?: boolean;
+  readonly defaultExpandedIds?: readonly string[];
+  readonly autoExpandSelectedAncestors?: boolean;
+  readonly overscroll?: ScrollOverscrollBehavior;
   readonly optionTestIdPrefix?: string;
   readonly expandTestIdPrefix?: string;
   readonly scrollClassName?: string;
@@ -192,6 +195,9 @@ export function OrgTreePicker({
   ariaLabel = "Organization tree",
   disabled = false,
   defaultExpandAll = true,
+  defaultExpandedIds,
+  autoExpandSelectedAncestors = false,
+  overscroll = "auto",
   optionTestIdPrefix,
   expandTestIdPrefix,
   scrollClassName,
@@ -204,6 +210,19 @@ export function OrgTreePicker({
 
   const hierarchy = useMemo(() => buildOrgTreeHierarchy(nodes), [nodes]);
   const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
+  const defaultExpandedSet = useMemo(() => {
+    const expanded = new Set<string>(defaultExpandedIds ?? []);
+    if (autoExpandSelectedAncestors) {
+      for (const selectedId of selectedIds) {
+        const entry = hierarchy.nodeById.get(selectedId);
+        if (!entry) continue;
+        for (const ancestorId of entry.ancestorIds) {
+          expanded.add(ancestorId);
+        }
+      }
+    }
+    return expanded;
+  }, [autoExpandSelectedAncestors, defaultExpandedIds, hierarchy.nodeById, selectedIds]);
 
   const effectiveThreshold = searchThreshold ?? 6;
   const showSearch =
@@ -250,11 +269,12 @@ export function OrgTreePicker({
         : item.children;
 
       const hasVisibleChildren = visibleChildren.length > 0;
+      const isDefaultExpanded = defaultExpandAll || defaultExpandedSet.has(item.id);
       const isExpanded = !hasVisibleChildren
         ? false
         : searchFilter
           ? (searchExpandOverrides[item.id] ?? searchFilter.autoExpandedIds.has(item.id))
-          : (manualExpandState[item.id] ?? defaultExpandAll);
+          : (manualExpandState[item.id] ?? isDefaultExpanded);
 
       rows.push({
         item,
@@ -276,6 +296,7 @@ export function OrgTreePicker({
     return rows;
   }, [
     defaultExpandAll,
+    defaultExpandedSet,
     hierarchy.roots,
     manualExpandState,
     searchExpandOverrides,
@@ -343,6 +364,7 @@ export function OrgTreePicker({
       ) : (
         <ScrollArea
           axis="vertical"
+          overscroll={overscroll}
           className={[styles.treeScroll, scrollClassName].filter(Boolean).join(" ")}
         >
           <div className={styles.treeList} role="group" aria-label={ariaLabel}>
