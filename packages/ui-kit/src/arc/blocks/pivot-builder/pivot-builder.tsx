@@ -1,6 +1,6 @@
 "use client";
 
-import { Fragment, useEffect, useId, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
+import { Fragment, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import * as Menu from "@radix-ui/react-dropdown-menu";
 import { AnimatePresence, LayoutGroup, animate, motion, useMotionValue, useReducedMotion } from "motion/react";
@@ -352,15 +352,25 @@ function PivotTable({ result, collapsed, onToggle, onToggleAll, reduce, locale, 
   </AnimatePresence>;
 }
 
+const DESKTOP_VIEWPORT_LOCK_MIN_WIDTH = 880;
+const useIsomorphicLayoutEffect = typeof window !== "undefined" ? useLayoutEffect : useEffect;
+
 /** The result window eases to the height of whatever it shows, so a swap, a collapse, or the empty state never resizes the card in one frame. */
-function useWindowHeight(reduce: boolean) {
+function useWindowHeight(reduce: boolean, disabled: boolean) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const sizerRef = useRef<HTMLDivElement>(null);
   const height = useMotionValue<number | "auto">("auto");
   const measured = useRef(false);
   useEffect(() => {
     const scroll = scrollRef.current, sizer = sizerRef.current;
+    if (disabled) {
+      measured.current = false;
+      height.jump("auto");
+      scroll?.style.removeProperty("height");
+      return;
+    }
     if (!scroll || !sizer) return;
+    let activeAnimation: ReturnType<typeof animate> | null = null;
     const fit = () => {
       const cap = parseFloat(getComputedStyle(scroll).maxHeight) || Infinity;
       // A horizontal scrollbar takes room of its own; leave space for it so the window never scrolls vertically by a few pixels.
@@ -368,15 +378,23 @@ function useWindowHeight(reduce: boolean) {
       const target = Math.min(sizer.offsetHeight + bar, cap);
       const current = height.get();
       if (current === target) return;
+      activeAnimation?.stop();
       if (!measured.current || reduce || current === "auto") height.jump(target);
-      else animate(height, target, spring.smooth);
+      else activeAnimation = animate(height, target, spring.smooth);
       measured.current = true;
     };
+    if (typeof ResizeObserver !== "function") {
+      fit();
+      return () => { activeAnimation?.stop(); };
+    }
     const observer = new ResizeObserver(fit);
     observer.observe(sizer);
     fit();
-    return () => observer.disconnect();
-  }, [height, reduce]);
+    return () => {
+      activeAnimation?.stop();
+      observer.disconnect();
+    };
+  }, [disabled, height, reduce]);
   return { scrollRef, sizerRef, height };
 }
 
@@ -455,6 +473,7 @@ export function PivotBuilder({
   const [announcement, setAnnouncement] = useState("");
   const [exported, setExported] = useState(false);
   const [swaps, setSwaps] = useState(0);
+  const [isDesktopContainer, setIsDesktopContainer] = useState(true);
 
   const dragRef = useRef<DragInfo | null>(null);
   const press = useRef<Press | null>(null);
@@ -464,7 +483,32 @@ export function PivotBuilder({
   const suppressMenuCloseFocusRef = useRef(false);
   const exportTimer = useRef(0);
   const x = useMotionValue(0), y = useMotionValue(0), ghostOpacity = useMotionValue(1), ghostScale = useMotionValue(1);
-  const { scrollRef, sizerRef, height: windowHeight } = useWindowHeight(reduce);
+
+  useIsomorphicLayoutEffect(() => {
+    if (!viewportLocked) return;
+    const root = rootRef.current;
+    if (!root) return;
+    const syncWidth = (width?: number) => {
+      const measuredWidth = width ?? root.getBoundingClientRect().width ?? root.clientWidth;
+      if (measuredWidth > 0) {
+        setIsDesktopContainer(measuredWidth >= DESKTOP_VIEWPORT_LOCK_MIN_WIDTH);
+      }
+    };
+    syncWidth();
+    if (typeof ResizeObserver !== "function") return;
+    const observer = new ResizeObserver(entries => {
+      const entry = entries[0];
+      const inlineSize = Array.isArray(entry?.contentBoxSize)
+        ? entry.contentBoxSize[0]?.inlineSize
+        : entry?.contentRect.width;
+      syncWidth(inlineSize ?? entry?.contentRect.width);
+    });
+    observer.observe(root);
+    return () => observer.disconnect();
+  }, [viewportLocked]);
+
+  const fillViewportHeight = viewportLocked && isDesktopContainer;
+  const { scrollRef, sizerRef, height: windowHeight } = useWindowHeight(reduce, fillViewportHeight);
 
   const byId = useMemo(() => new Map(fields.map(f => [f.id, f])), [fields]);
   const canAcceptFilterField = (field?: PivotField): boolean => {
@@ -952,6 +996,7 @@ export function PivotBuilder({
         <ScrollArea
           axis="vertical"
           className={styles.mainScroll}
+          viewportClassName={styles.mainScrollViewport}
           data-testid="pivot-main-scroll"
         >
           <div className={styles.main}>
@@ -987,7 +1032,7 @@ export function PivotBuilder({
 
             <section className={styles.tableCard} data-bi-panel="true" aria-label={copy.resultAria}>
               <div className={styles.scrollWrap}>
-                <motion.div ref={scrollRef} className={styles.scroll} style={{ height: windowHeight }} tabIndex={0} role="region" aria-label={copy.pivotScrollAria} data-empty={empty || noMatch ? "" : undefined}>
+                <motion.div ref={scrollRef} className={styles.scroll} style={fillViewportHeight ? undefined : { height: windowHeight }} tabIndex={0} role="region" aria-label={copy.pivotScrollAria} data-empty={empty || noMatch ? "" : undefined}>
                   <div ref={sizerRef} className={styles.sizer}>
                   {empty || noMatch
                     ? <div className={styles.emptyWrap}>
