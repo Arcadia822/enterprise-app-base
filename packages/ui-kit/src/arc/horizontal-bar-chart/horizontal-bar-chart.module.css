@@ -252,6 +252,16 @@
   font-size: var(--text-sm);
 }
 
+.truncatedHint {
+  margin: 0;
+  padding: 0 var(--space-2);
+  font-size: var(--text-xs);
+  line-height: var(--leading-body);
+  color: var(--text-muted);
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
 .srOnly {
   position: absolute;
   width: 1px;
@@ -299,6 +309,10 @@
   .trackCell {
     grid-area: track;
     height: 16px;
+  }
+
+  .truncatedHint {
+    padding: 0 var(--space-1);
   }
 }
 

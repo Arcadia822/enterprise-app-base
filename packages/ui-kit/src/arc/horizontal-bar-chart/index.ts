@@ -1,4 +1,5 @@
 export {
+  DEFAULT_HORIZONTAL_BAR_MAX_ITEMS,
   HorizontalBarChart,
   default,
   type HorizontalBarChartProps,

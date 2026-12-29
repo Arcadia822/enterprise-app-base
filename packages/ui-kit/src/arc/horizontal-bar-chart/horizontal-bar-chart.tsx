@@ -1,6 +1,7 @@
 "use client";
 
 import {
+  useEffect,
   useId,
   useMemo,
   useRef,
@@ -10,6 +11,8 @@ import {
   type ReactNode,
 } from "react";
 import styles from "./horizontal-bar-chart.module.css";
+
+export const DEFAULT_HORIZONTAL_BAR_MAX_ITEMS = 10;
 
 export interface HorizontalBarDatum {
   key: string;
@@ -36,10 +39,29 @@ export interface HorizontalBarChartProps {
   onBarClick?: (datum: HorizontalBarDatum) => void;
   emptyLabel?: string;
   labelWidth?: number;
+  /**
+   * Maximum number of rows rendered. Defaults to {@link DEFAULT_HORIZONTAL_BAR_MAX_ITEMS} (10).
+   * Pass `Infinity` (or any non-finite / non-positive value) to disable truncation and render all rows.
+   * When truncated, bar scaling (`min`/`max`/`span`) and the `average` reference line are computed over
+   * the visible slice so displayed bars scale cleanly without hidden-row distortion.
+   */
+  maxItems?: number;
+  /**
+   * Whether to show the subtle truncation meta hint below the bar list when rows are capped.
+   * Defaults to `true`.
+   */
+  showTruncatedHint?: boolean;
+  /**
+   * Custom formatter for the truncation meta hint when `data.length` exceeds `maxItems`.
+   * Defaults to `(shown, total) => \`Top ${shown} / ${total}\``.
+   */
+  formatTruncatedLabel?: (shown: number, total: number) => string;
   className?: string;
 }
 
 const grouped = new Intl.NumberFormat("en-US", { maximumFractionDigits: 1 });
+const defaultFormatTruncatedLabel = (shown: number, total: number): string =>
+  `Top ${shown} / ${total}`;
 
 export function HorizontalBarChart({
   data,
@@ -53,20 +75,40 @@ export function HorizontalBarChart({
   onBarClick,
   emptyLabel = "No data",
   labelWidth,
+  maxItems = DEFAULT_HORIZONTAL_BAR_MAX_ITEMS,
+  showTruncatedHint = true,
+  formatTruncatedLabel = defaultFormatTruncatedLabel,
   className,
 }: HorizontalBarChartProps) {
   const titleId = useId();
   const listRef = useRef<HTMLUListElement>(null);
   const [activeKey, setActiveKey] = useState<string | null>(null);
 
+  const resolvedMaxItems =
+    typeof maxItems === "number" && Number.isFinite(maxItems)
+      ? Math.floor(maxItems)
+      : undefined;
+
+  const visibleData = useMemo(
+    () =>
+      resolvedMaxItems !== undefined && resolvedMaxItems > 0 && data.length > resolvedMaxItems
+        ? data.slice(0, resolvedMaxItems)
+        : data,
+    [data, resolvedMaxItems],
+  );
+
+  const isTruncated = visibleData.length < data.length;
+
+  // Compute scale (min/max/span) and average over visibleData so displayed bars
+  // fill the track cleanly and the average indicator aligns with the rendered rows.
   const stats = useMemo(() => {
-    if (data.length === 0) {
+    if (visibleData.length === 0) {
       return { min: 0, max: 1, span: 1, average: 0, hasNegative: false };
     }
     let min = 0;
     let max = 0;
     let sum = 0;
-    for (const item of data) {
+    for (const item of visibleData) {
       if (item.value < min) min = item.value;
       if (item.value > max) max = item.value;
       sum += item.value;
@@ -76,14 +118,14 @@ export function HorizontalBarChart({
       min,
       max,
       span,
-      average: sum / data.length,
+      average: sum / visibleData.length,
       hasNegative: min < 0,
     };
-  }, [data]);
+  }, [visibleData]);
 
   const zeroPct = stats.hasNegative ? ((0 - stats.min) / stats.span) * 100 : 0;
   const avgPct = Math.max(0, Math.min(100, ((stats.average - stats.min) / stats.span) * 100));
-  const showAvgIndicator = showAverage && data.length >= 2;
+  const showAvgIndicator = showAverage && visibleData.length >= 2;
 
   const onRowKeyDown = (event: KeyboardEvent<HTMLButtonElement>, index: number) => {
     const buttons = Array.from(
@@ -104,9 +146,18 @@ export function HorizontalBarChart({
   };
 
   const hasLeading = useMemo(
-    () => data.some((item) => Boolean(item.leading)),
-    [data],
+    () => visibleData.some((item) => Boolean(item.leading)),
+    [visibleData],
   );
+
+  const hasActiveVisible =
+    activeKey !== null && visibleData.some((item) => item.key === activeKey);
+
+  useEffect(() => {
+    if (activeKey !== null && !hasActiveVisible) {
+      setActiveKey(null);
+    }
+  }, [activeKey, hasActiveVisible]);
 
   const resolvedLabelWidth =
     typeof labelWidth === "number" && Number.isFinite(labelWidth) && labelWidth > 0
@@ -122,10 +173,10 @@ export function HorizontalBarChart({
     <ul
       ref={listRef}
       className={styles.list}
-      data-hovering={activeKey !== null ? "true" : undefined}
+      data-hovering={hasActiveVisible ? "true" : undefined}
       onPointerLeave={() => setActiveKey(null)}
     >
-      {data.map((item, idx) => {
+      {visibleData.map((item, idx) => {
         const clickable = Boolean(onBarClick) && item.interactive !== false;
         const primaryText = item.formattedValue ?? formatValue(item.value);
         const isActive = activeKey === item.key;
@@ -242,12 +293,13 @@ export function HorizontalBarChart({
       aria-labelledby={titleId}
       data-orientation="horizontal"
       data-has-leading={hasLeading ? "true" : undefined}
+      data-truncated={isTruncated ? "true" : undefined}
     >
       <figcaption id={titleId} className={styles.srOnly}>
         {period ? `${label}, ${period}` : label}
       </figcaption>
 
-      {(showAvgIndicator || period) && data.length > 0 && (
+      {(showAvgIndicator || period) && visibleData.length > 0 && (
         <div className={styles.header}>
           {showAvgIndicator ? (
             <span className={styles.avgSummary}>
@@ -262,13 +314,24 @@ export function HorizontalBarChart({
         </div>
       )}
 
-      {data.length === 0 ? (
+      {visibleData.length === 0 ? (
         <p className={styles.empty}>{emptyLabel}</p>
       ) : (
         listContent
       )}
 
-      {data.length > 0 && (
+      {isTruncated && showTruncatedHint && (
+        <p
+          className={styles.truncatedHint}
+          data-testid="horizontal-bar-chart-truncated-hint"
+          data-shown={String(visibleData.length)}
+          data-total={String(data.length)}
+        >
+          {formatTruncatedLabel(visibleData.length, data.length)}
+        </p>
+      )}
+
+      {visibleData.length > 0 && (
         <div className={styles.srOnly}>
           <table>
             <caption>{period ? `${label}, ${period}` : label}</caption>
@@ -279,7 +342,7 @@ export function HorizontalBarChart({
               </tr>
             </thead>
             <tbody>
-              {data.map((item) => (
+              {visibleData.map((item) => (
                 <tr key={item.key}>
                   <th scope="row">{item.label}</th>
                   <td>
