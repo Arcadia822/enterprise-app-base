@@ -6,105 +6,92 @@
 }
 
 .agentBanner {
-  --focus-outline-offset: -2px;
-  display: grid;
-  gap: var(--space-1);
+  --focus-outline-offset: 2px;
+  position: relative;
+  display: block;
   width: 100%;
   min-width: 0;
   max-width: 100%;
   overflow: hidden;
-  padding: var(--space-2) var(--space-3);
-  border: 1px solid color-mix(in oklab, var(--accent) 30%, var(--border));
-  border-radius: calc(var(--radius-control) - 2px);
-  background: linear-gradient(
-    135deg,
-    color-mix(in oklab, var(--accent) 14%, var(--surface)) 0%,
-    color-mix(in oklab, var(--accent) 6%, var(--surface-muted)) 100%
-  );
-  color: var(--foreground);
+  padding: var(--space-4);
+  border: 0;
+  border-radius: calc(var(--radius-control) + 1px);
+  background: oklch(36.5% 0.068 202);
+  color: oklch(100% 0 0);
   font-family: var(--font-body);
   text-align: left;
   cursor: pointer;
-  box-shadow: var(--shadow-resting);
   transition:
     background-color var(--duration-fast) var(--ease-standard),
-    border-color var(--duration-fast) var(--ease-standard),
     box-shadow var(--duration-fast) var(--ease-standard);
 }
 
 .agentBanner:focus-visible {
-  border-color: var(--accent-strong);
-  box-shadow: 0 0 0 2px var(--accent-subtle), var(--shadow-resting);
+  box-shadow: 0 0 0 2px var(--surface), 0 0 0 4px oklch(36.5% 0.068 202);
 }
 
-.agentBannerTop {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
+.agentBannerWatermark {
+  position: absolute;
+  top: -16px;
+  right: -18px;
+  width: 148px;
+  height: 148px;
+  color: oklch(100% 0 0 / 0.075);
+  pointer-events: none;
+  z-index: 0;
+}
+
+.agentBannerContent {
+  position: relative;
+  z-index: 1;
+  display: grid;
+  gap: 10px;
   min-width: 0;
-}
-
-.agentBannerBadge {
-  display: inline-grid;
-  place-items: center;
-  width: 24px;
-  height: 24px;
-  flex: none;
-  border-radius: calc(var(--radius-control) - 6px);
-  border: 1px solid color-mix(in oklab, var(--accent) 32%, transparent);
-  background: color-mix(in oklab, var(--accent) 18%, var(--surface));
-  color: var(--accent-strong);
-}
-
-.agentBannerIcon {
-  flex: none;
-  color: inherit;
 }
 
 .agentBannerTitle {
-  flex: 1 1 auto;
   min-width: 0;
-  color: var(--foreground);
-  font-size: var(--text-xs);
+  color: oklch(100% 0 0);
+  font-family: var(--font-display);
+  font-size: 0.96875rem;
   font-weight: 650;
-  line-height: 1.3;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  line-height: 1.28;
+  letter-spacing: -0.015em;
+  overflow-wrap: break-word;
 }
 
 .agentBannerSubtitle {
   min-width: 0;
-  color: var(--text-secondary);
+  color: oklch(100% 0 0 / 0.78);
   font-size: var(--text-xs);
-  font-weight: 450;
-  line-height: 1.35;
+  font-weight: 400;
+  line-height: 1.5;
   overflow-wrap: break-word;
-}
-
-.agentBannerFooter {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  min-width: 0;
-  margin-top: 2px;
 }
 
 .agentBannerCta {
   display: inline-flex;
   align-items: center;
-  padding: 2px var(--space-2);
+  justify-content: center;
+  gap: 6px;
+  width: 100%;
+  height: 36px;
+  margin-top: 4px;
+  padding: 0 var(--space-3);
   border-radius: var(--radius-pill);
-  border: 1px solid color-mix(in oklab, var(--accent) 28%, transparent);
-  background: color-mix(in oklab, var(--accent) 14%, var(--surface));
-  color: var(--accent-strong);
-  font-size: var(--text-xs);
-  font-weight: 600;
-  line-height: 1.2;
+  border: 0;
+  background: oklch(100% 0 0 / 0.14);
+  color: oklch(100% 0 0);
+  font-size: var(--text-sm);
+  font-weight: 550;
+  line-height: 1;
   white-space: nowrap;
-  transition:
-    background-color var(--duration-fast) var(--ease-standard),
-    border-color var(--duration-fast) var(--ease-standard);
+  transition: background-color var(--duration-fast) var(--ease-standard);
+}
+
+.agentBannerCtaIcon {
+  flex: none;
+  color: inherit;
 }
 
 .agentCollapsedBtn {
@@ -112,49 +99,44 @@
   position: relative;
   display: inline-grid;
   place-items: center;
-  width: var(--control-height-sm);
-  height: var(--control-height-sm);
+  width: 36px;
+  height: 36px;
   flex: none;
   padding: 0;
-  border: 1px solid color-mix(in oklab, var(--accent) 34%, var(--border));
-  border-radius: calc(var(--radius-control) - var(--space-1));
-  background: linear-gradient(
-    135deg,
-    color-mix(in oklab, var(--accent) 18%, var(--surface)) 0%,
-    color-mix(in oklab, var(--accent) 8%, var(--surface-muted)) 100%
-  );
-  color: var(--accent-strong);
+  border: 0;
+  border-radius: calc(var(--radius-control) - 4px);
+  background: oklch(36.5% 0.068 202);
+  color: oklch(100% 0 0);
   cursor: pointer;
   transition:
     background-color var(--duration-fast) var(--ease-standard),
-    border-color var(--duration-fast) var(--ease-standard),
-    color var(--duration-fast) var(--ease-standard),
     box-shadow var(--duration-fast) var(--ease-standard);
 }
 
 .agentCollapsedBtn:focus-visible {
-  border-color: var(--accent-strong);
-  box-shadow: 0 0 0 2px var(--accent-subtle);
+  box-shadow: 0 0 0 2px var(--surface), 0 0 0 4px oklch(36.5% 0.068 202);
 }
 
-:global(:root[data-theme="dark"]) .agentBanner {
-  border-color: color-mix(in oklab, var(--accent) 36%, var(--border));
-  background: linear-gradient(
-    135deg,
-    color-mix(in oklab, var(--accent) 16%, var(--surface)) 0%,
-    color-mix(in oklab, var(--accent) 7%, var(--surface-muted)) 100%
-  );
+:global(:root[data-theme="dark"]) .agentBanner,
+:global(:root[data-theme="dark"]) .agentCollapsedBtn {
+  background: oklch(33% 0.066 202);
+  box-shadow: inset 0 1px 0 oklch(100% 0 0 / 0.08);
 }
 
 :global(:root[data-contrast="high"]) .agentBanner,
 :global(:root[data-contrast="high"]) .agentCollapsedBtn {
-  border-color: var(--accent-strong);
-  background: var(--surface);
+  border: 2px solid var(--foreground);
+  background: oklch(26% 0.055 202);
+  box-shadow: none;
+}
+
+:global(:root[data-contrast="high"]) .agentBannerSubtitle {
+  color: oklch(100% 0 0 / 0.92);
 }
 
 :global(:root[data-contrast="high"]) .agentBannerCta {
-  border-color: var(--accent-strong);
-  background: var(--surface-muted);
+  border: 1px solid oklch(100% 0 0 / 0.65);
+  background: oklch(100% 0 0 / 0.2);
 }
 
 .permissionsWrap {
@@ -162,44 +144,53 @@
   border-top: 1px solid var(--border-subtle);
 }
 
+/* Unified with ScreenShell primary sidebar item geometry & state tokens (--ss-row, --ss-hover, --ss-active) */
 .permissionsNavBtn {
   --focus-outline-offset: -2px;
   position: relative;
   display: flex;
   align-items: center;
-  gap: var(--space-2);
+  gap: 10px;
   width: 100%;
   min-width: 0;
-  height: var(--control-height-sm);
-  padding: 0 var(--space-2);
-  border: 1px solid transparent;
-  border-radius: calc(var(--radius-control) - var(--space-1));
+  height: var(--ss-row, 32px);
+  padding: 0 10px 0 12px;
+  border: 0;
+  border-radius: calc(var(--radius-control) - 6px);
   background: transparent;
   color: var(--text-secondary);
   font-family: var(--font-body);
   font-size: var(--text-sm);
-  font-weight: 500;
+  font-weight: 400;
   text-align: left;
   cursor: pointer;
   transition: background-color var(--duration-fast) var(--ease-standard),
-    color var(--duration-fast) var(--ease-standard),
-    border-color var(--duration-fast) var(--ease-standard);
+    color var(--duration-fast) var(--ease-standard);
+}
+
+.permissionsNavBtn:active {
+  background: var(--ss-hover, color-mix(in oklab, var(--foreground) 4.5%, transparent));
+  color: var(--foreground);
 }
 
 .permissionsNavBtn:focus-visible {
-  background: color-mix(in oklab, var(--foreground) 6%, transparent);
+  background: var(--ss-hover, color-mix(in oklab, var(--foreground) 4.5%, transparent));
   color: var(--foreground);
 }
 
 .permissionsNavBtn[data-active="true"] {
-  background: var(--accent-subtle);
-  color: var(--accent-strong, var(--accent));
-  border-color: color-mix(in oklab, var(--accent) 26%, transparent);
+  background: var(--ss-active, color-mix(in oklab, var(--foreground) 7.5%, transparent));
+  color: var(--foreground);
+  border: 0;
 }
 
 .permissionsNavIcon {
   flex: none;
-  color: inherit;
+  color: var(--text-muted);
+}
+
+.permissionsNavBtn[data-active="true"] .permissionsNavIcon {
+  color: var(--accent);
 }
 
 .permissionsNavLabel {
@@ -216,29 +207,33 @@
   position: relative;
   display: inline-grid;
   place-items: center;
-  width: var(--control-height-sm);
-  height: var(--control-height-sm);
+  width: 40px;
+  height: var(--ss-row, 32px);
   flex: none;
   padding: 0;
-  border: 1px solid transparent;
-  border-radius: calc(var(--radius-control) - var(--space-1));
+  border: 0;
+  border-radius: calc(var(--radius-control) - 6px);
   background: transparent;
-  color: var(--text-secondary);
+  color: var(--text-muted);
   cursor: pointer;
   transition: background-color var(--duration-fast) var(--ease-standard),
-    color var(--duration-fast) var(--ease-standard),
-    border-color var(--duration-fast) var(--ease-standard);
+    color var(--duration-fast) var(--ease-standard);
+}
+
+.permissionsCollapsedBtn:active {
+  background: var(--ss-hover, color-mix(in oklab, var(--foreground) 4.5%, transparent));
+  color: var(--foreground);
 }
 
 .permissionsCollapsedBtn:focus-visible {
-  background: color-mix(in oklab, var(--foreground) 6%, transparent);
+  background: var(--ss-hover, color-mix(in oklab, var(--foreground) 4.5%, transparent));
   color: var(--foreground);
 }
 
 .permissionsCollapsedBtn[data-active="true"] {
-  background: var(--accent-subtle);
-  color: var(--accent-strong, var(--accent));
-  border-color: color-mix(in oklab, var(--accent) 26%, transparent);
+  background: var(--ss-active, color-mix(in oklab, var(--foreground) 7.5%, transparent));
+  color: var(--accent);
+  border: 0;
 }
 
 .footerRow {
@@ -556,38 +551,44 @@
 
 @media (hover: hover) and (pointer: fine) {
   .agentBanner:hover {
-    border-color: color-mix(in oklab, var(--accent) 48%, var(--border-strong));
-    background: linear-gradient(
-      135deg,
-      color-mix(in oklab, var(--accent) 20%, var(--surface)) 0%,
-      color-mix(in oklab, var(--accent) 10%, var(--surface-muted)) 100%
-    );
-    box-shadow: var(--shadow-raised);
+    background: oklch(38.5% 0.07 202);
   }
   .agentBanner:hover .agentBannerCta {
-    border-color: color-mix(in oklab, var(--accent) 44%, transparent);
-    background: color-mix(in oklab, var(--accent) 22%, var(--surface));
+    background: oklch(100% 0 0 / 0.22);
   }
   .agentCollapsedBtn:hover {
-    border-color: color-mix(in oklab, var(--accent) 52%, var(--border-strong));
-    background: linear-gradient(
-      135deg,
-      color-mix(in oklab, var(--accent) 24%, var(--surface)) 0%,
-      color-mix(in oklab, var(--accent) 12%, var(--surface-muted)) 100%
-    );
-    box-shadow: var(--shadow-resting);
+    background: oklch(40% 0.072 202);
   }
-  .permissionsNavBtn:hover,
-  .permissionsCollapsedBtn:hover,
-  .userTrigger:hover,
-  .gearBtn:hover {
-    background: color-mix(in oklab, var(--foreground) 6%, transparent);
+  :global(:root[data-theme="dark"]) .agentBanner:hover,
+  :global(:root[data-theme="dark"]) .agentCollapsedBtn:hover {
+    background: oklch(36% 0.068 202);
+  }
+  .permissionsNavBtn:hover {
+    background: var(--ss-hover, color-mix(in oklab, var(--foreground) 4.5%, transparent));
     color: var(--foreground);
   }
-  .permissionsNavBtn[data-active="true"]:hover,
+  .permissionsNavBtn:hover .permissionsNavIcon {
+    color: var(--text-secondary);
+  }
+  .permissionsCollapsedBtn:hover {
+    background: var(--ss-hover, color-mix(in oklab, var(--foreground) 4.5%, transparent));
+    color: var(--text-secondary);
+  }
+  .permissionsNavBtn[data-active="true"]:hover {
+    background: var(--ss-active, color-mix(in oklab, var(--foreground) 7.5%, transparent));
+    color: var(--foreground);
+  }
+  .permissionsNavBtn[data-active="true"]:hover .permissionsNavIcon {
+    color: var(--accent);
+  }
   .permissionsCollapsedBtn[data-active="true"]:hover {
-    background: var(--accent-subtle);
-    color: var(--accent-strong, var(--accent));
+    background: var(--ss-active, color-mix(in oklab, var(--foreground) 7.5%, transparent));
+    color: var(--accent);
+  }
+  .userTrigger:hover,
+  .gearBtn:hover {
+    background: var(--ss-hover, color-mix(in oklab, var(--foreground) 4.5%, transparent));
+    color: var(--foreground);
   }
   .menuHeaderBtn:hover,
   .menuItem:hover {

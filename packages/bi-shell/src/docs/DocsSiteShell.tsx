@@ -32,8 +32,11 @@ import {
   X,
 } from 'lucide-react';
 import type { Locale } from '@local-bi/contracts';
+import { Button } from '@local-bi/ui-kit/arc/button';
+import { IconButton } from '@local-bi/ui-kit/arc/icon-button';
 import { ScrollArea } from '@local-bi/ui-kit/arc/scroll-area';
 import { useEffectiveReducedMotion } from '@local-bi/ui-kit/motion';
+import { DocsDisplayFormula, DocsInlineMathText } from './katex-math.tsx';
 import {
   buildDocsPath,
   findDocsPage,
@@ -154,29 +157,52 @@ function isModifiedClick(event: MouseEvent<HTMLAnchorElement>): boolean {
   );
 }
 
+function isEditableEventTarget(target: EventTarget | null): boolean {
+  if (!target || typeof target !== 'object') return false;
+  const el = target as { tagName?: string; isContentEditable?: boolean };
+  if (el.isContentEditable) return true;
+  const tag = typeof el.tagName === 'string' ? el.tagName.toUpperCase() : '';
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+}
+
 function DocsBlockView({ block, locale }: { readonly block: DocsBlock; readonly locale: Locale }) {
   switch (block.type) {
     case 'paragraph':
-      return <p className={styles.paragraph}>{resolveDocsText(block.text, locale)}</p>;
+      return (
+        <p className={styles.paragraph}>
+          <DocsInlineMathText
+            text={resolveDocsText(block.text, locale)}
+            mathClassName={styles.inlineMath}
+          />
+        </p>
+      );
 
     case 'formula': {
       const label = resolveDocsText(block.label, locale);
       const caption = resolveDocsText(block.caption, locale);
-      const expr = resolveDocsText(block.expression, locale);
+      const formulaText =
+        resolveDocsText(block.latex, locale) || resolveDocsText(block.expression, locale);
+      const badgeText = block.language || (block.latex ? 'LaTeX' : '');
       return (
         <figure className={styles.formulaBlock} data-docs-block="formula">
-          {(label || block.language) && (
-            <div className={styles.codeHeader}>
-              {label ? <span className={styles.codeLabel}>{label}</span> : <span />}
-              {block.language ? <span className={styles.codeLang}>{block.language}</span> : null}
+          {(label || badgeText) && (
+            <div className={styles.blockHeader}>
+              {label ? <span className={styles.blockLabel}>{label}</span> : <span />}
+              {badgeText ? <span className={styles.blockLang}>{badgeText}</span> : null}
             </div>
           )}
           <ScrollArea axis="horizontal" overscroll="contain" className={styles.horizontalScroll}>
-            <pre className={styles.formulaPre}>
-              <code>{expr}</code>
-            </pre>
+            <DocsDisplayFormula
+              formula={formulaText}
+              className={styles.formulaMath}
+              fallbackClassName={styles.formulaPre}
+            />
           </ScrollArea>
-          {caption ? <figcaption className={styles.blockCaption}>{caption}</figcaption> : null}
+          {caption ? (
+            <figcaption className={styles.blockCaption}>
+              <DocsInlineMathText text={caption} mathClassName={styles.inlineMath} />
+            </figcaption>
+          ) : null}
         </figure>
       );
     }
@@ -187,9 +213,9 @@ function DocsBlockView({ block, locale }: { readonly block: DocsBlock; readonly 
       return (
         <figure className={styles.codeBlock} data-docs-block="code">
           {(label || block.language) && (
-            <div className={styles.codeHeader}>
-              {label ? <span className={styles.codeLabel}>{label}</span> : <span />}
-              {block.language ? <span className={styles.codeLang}>{block.language}</span> : null}
+            <div className={styles.blockHeader}>
+              {label ? <span className={styles.blockLabel}>{label}</span> : <span />}
+              {block.language ? <span className={styles.blockLang}>{block.language}</span> : null}
             </div>
           )}
           <ScrollArea axis="horizontal" overscroll="contain" className={styles.horizontalScroll}>
@@ -197,7 +223,11 @@ function DocsBlockView({ block, locale }: { readonly block: DocsBlock; readonly 
               <code>{block.code}</code>
             </pre>
           </ScrollArea>
-          {caption ? <figcaption className={styles.blockCaption}>{caption}</figcaption> : null}
+          {caption ? (
+            <figcaption className={styles.blockCaption}>
+              <DocsInlineMathText text={caption} mathClassName={styles.inlineMath} />
+            </figcaption>
+          ) : null}
         </figure>
       );
     }
@@ -208,12 +238,19 @@ function DocsBlockView({ block, locale }: { readonly block: DocsBlock; readonly 
         <div className={styles.tableWrap} data-docs-block="table">
           <ScrollArea axis="horizontal" overscroll="contain" className={styles.horizontalScroll}>
             <table className={styles.table}>
-              {caption ? <caption className={styles.tableCaption}>{caption}</caption> : null}
+              {caption ? (
+                <caption className={styles.tableCaption}>
+                  <DocsInlineMathText text={caption} mathClassName={styles.inlineMath} />
+                </caption>
+              ) : null}
               <thead>
                 <tr>
                   {block.headers.map((header, idx) => (
                     <th key={idx} scope="col">
-                      {resolveDocsText(header, locale)}
+                      <DocsInlineMathText
+                        text={resolveDocsText(header, locale)}
+                        mathClassName={styles.inlineMath}
+                      />
                     </th>
                   ))}
                 </tr>
@@ -222,7 +259,12 @@ function DocsBlockView({ block, locale }: { readonly block: DocsBlock; readonly 
                 {block.rows.map((row, rowIdx) => (
                   <tr key={rowIdx}>
                     {row.map((cell, cellIdx) => (
-                      <td key={cellIdx}>{resolveDocsText(cell, locale)}</td>
+                      <td key={cellIdx}>
+                        <DocsInlineMathText
+                          text={resolveDocsText(cell, locale)}
+                          mathClassName={styles.inlineMath}
+                        />
+                      </td>
                     ))}
                   </tr>
                 ))}
@@ -246,11 +288,17 @@ function DocsBlockView({ block, locale }: { readonly block: DocsBlock; readonly 
           role="note"
         >
           <span className={styles.calloutIcon} aria-hidden="true">
-            <Icon size={16} strokeWidth={1.75} />
+            <Icon size={15} strokeWidth={1.85} />
           </span>
           <div className={styles.calloutBody}>
-            {title ? <div className={styles.calloutTitle}>{title}</div> : null}
-            <p className={styles.calloutText}>{text}</p>
+            {title ? (
+              <div className={styles.calloutTitle}>
+                <DocsInlineMathText text={title} mathClassName={styles.inlineMath} />
+              </div>
+            ) : null}
+            <p className={styles.calloutText}>
+              <DocsInlineMathText text={text} mathClassName={styles.inlineMath} />
+            </p>
           </div>
         </aside>
       );
@@ -261,7 +309,12 @@ function DocsBlockView({ block, locale }: { readonly block: DocsBlock; readonly 
       return (
         <ListTag className={block.ordered ? styles.orderedList : styles.unorderedList}>
           {block.items.map((item, idx) => (
-            <li key={idx}>{resolveDocsText(item, locale)}</li>
+            <li key={idx}>
+              <DocsInlineMathText
+                text={resolveDocsText(item, locale)}
+                mathClassName={styles.inlineMath}
+              />
+            </li>
           ))}
         </ListTag>
       );
@@ -272,8 +325,18 @@ function DocsBlockView({ block, locale }: { readonly block: DocsBlock; readonly 
         <dl className={styles.definitionList} data-docs-block="definitionList">
           {block.items.map((item, idx) => (
             <div key={idx} className={styles.definitionRow}>
-              <dt className={styles.definitionTerm}>{resolveDocsText(item.term, locale)}</dt>
-              <dd className={styles.definitionDesc}>{resolveDocsText(item.description, locale)}</dd>
+              <dt className={styles.definitionTerm}>
+                <DocsInlineMathText
+                  text={resolveDocsText(item.term, locale)}
+                  mathClassName={styles.inlineMath}
+                />
+              </dt>
+              <dd className={styles.definitionDesc}>
+                <DocsInlineMathText
+                  text={resolveDocsText(item.description, locale)}
+                  mathClassName={styles.inlineMath}
+                />
+              </dd>
             </div>
           ))}
         </dl>
@@ -412,6 +475,37 @@ export function DocsSiteShell({
   useEffect(() => {
     setActiveResultIdx(0);
   }, [searchQuery, locale]);
+
+  // Global keyboard shortcut (`/` or `⌘K` / `Ctrl+K`) focuses docs search cleanly
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') {
+      return;
+    }
+    const handleGlobalKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.defaultPrevented) return;
+      const isCmdK =
+        (event.metaKey || event.ctrlKey) &&
+        !event.altKey &&
+        typeof event.key === 'string' &&
+        event.key.toLowerCase() === 'k';
+      const isSlash =
+        event.key === '/' &&
+        !event.metaKey &&
+        !event.ctrlKey &&
+        !event.altKey &&
+        !isEditableEventTarget(event.target);
+
+      if (isCmdK || isSlash) {
+        event.preventDefault();
+        searchInputRef.current?.focus();
+        searchInputRef.current?.select?.();
+      }
+    };
+    window.addEventListener('keydown', handleGlobalKeyDown);
+    return () => {
+      window.removeEventListener('keydown', handleGlobalKeyDown);
+    };
+  }, []);
 
   // Close search dropdown on outside pointer click (works for both mouse & touch)
   useEffect(() => {
@@ -824,9 +918,9 @@ export function DocsSiteShell({
                 onClick={() => handleToggleCategory(category.id)}
               >
                 {isCollapsed ? (
-                  <ChevronRight size={14} strokeWidth={1.75} aria-hidden="true" />
+                  <ChevronRight size={13} strokeWidth={2} className={styles.navChevron} aria-hidden="true" />
                 ) : (
-                  <ChevronDown size={14} strokeWidth={1.75} aria-hidden="true" />
+                  <ChevronDown size={13} strokeWidth={2} className={styles.navChevron} aria-hidden="true" />
                 )}
                 <span className={styles.navCategoryTitle}>{catTitle}</span>
               </button>
@@ -851,7 +945,7 @@ export function DocsSiteShell({
                             navigateToTarget(page.slug);
                           }}
                         >
-                          {pageLabel}
+                          <span className={styles.navPageLabel}>{pageLabel}</span>
                         </a>
                       </li>
                     );
@@ -875,10 +969,11 @@ export function DocsSiteShell({
     >
       <header className={styles.header}>
         <div className={styles.headerLeft}>
-          <button
+          <IconButton
             ref={mobileToggleRef}
-            type="button"
-            className={`${styles.iconBtn} ${styles.mobileMenuBtn}`}
+            variant="ghost"
+            size="md"
+            className={styles.mobileMenuBtn}
             aria-label={isZh ? '切换文档导航' : 'Toggle documentation navigation'}
             aria-expanded={mobileNavOpen}
             aria-controls={mobileNavOpen ? mobileDrawerId : undefined}
@@ -890,11 +985,12 @@ export function DocsSiteShell({
             ) : (
               <Menu size={16} strokeWidth={1.75} aria-hidden="true" />
             )}
-          </button>
+          </IconButton>
 
-          <button
-            type="button"
-            className={`${styles.iconBtn} ${styles.desktopCollapseBtn}`}
+          <IconButton
+            variant="ghost"
+            size="md"
+            className={styles.desktopCollapseBtn}
             aria-label={
               sidebarCollapsed
                 ? isZh
@@ -914,11 +1010,11 @@ export function DocsSiteShell({
             ) : (
               <PanelLeftClose size={16} strokeWidth={1.75} aria-hidden="true" />
             )}
-          </button>
+          </IconButton>
 
           <div className={styles.brand}>
             <span className={styles.brandMark} aria-hidden="true">
-              {brandMark ?? <BookOpen size={16} strokeWidth={1.75} />}
+              {brandMark ?? <BookOpen size={15} strokeWidth={1.85} />}
             </span>
             <span className={styles.brandTitle}>{headerTitle}</span>
           </div>
@@ -964,7 +1060,11 @@ export function DocsSiteShell({
               >
                 <X size={13} strokeWidth={1.75} aria-hidden="true" />
               </button>
-            ) : null}
+            ) : (
+              <kbd className={styles.searchShortcutHint} aria-hidden="true">
+                /
+              </kbd>
+            )}
           </div>
 
           {showSearchDropdown && (
@@ -1041,25 +1141,30 @@ export function DocsSiteShell({
 
         <div className={styles.headerActions}>
           {onBackToApp ? (
-            <button
+            <Button
               type="button"
+              variant="secondary"
+              size="sm"
               className={styles.backBtn}
               data-testid="docs-back-to-app"
               onClick={onBackToApp}
             >
               <ArrowLeft size={14} strokeWidth={1.75} aria-hidden="true" />
-              <span>{isZh ? '返回应用' : 'Back to App'}</span>
-            </button>
+              <span className={styles.backLabel}>{isZh ? '返回应用' : 'Back to App'}</span>
+            </Button>
           ) : (
-            <a href={safeAppHref} className={styles.backBtn} data-testid="docs-back-to-app">
+            <a href={safeAppHref} className={styles.backLink} data-testid="docs-back-to-app">
               <ArrowLeft size={14} strokeWidth={1.75} aria-hidden="true" />
-              <span>{isZh ? '返回应用' : 'Back to App'}</span>
+              <span className={styles.backLabel}>{isZh ? '返回应用' : 'Back to App'}</span>
             </a>
           )}
 
-          <button
-            type="button"
-            className={styles.iconBtn}
+          <div className={styles.actionDivider} aria-hidden="true" />
+
+          <IconButton
+            variant="ghost"
+            size="md"
+            className={styles.headerIconBtn}
             aria-label={
               theme === 'dark'
                 ? isZh
@@ -1078,10 +1183,12 @@ export function DocsSiteShell({
             ) : (
               <Moon size={15} strokeWidth={1.75} aria-hidden="true" />
             )}
-          </button>
+          </IconButton>
 
-          <button
+          <Button
             type="button"
+            variant="ghost"
+            size="sm"
             className={styles.localeBtn}
             aria-label={isZh ? 'Switch language to English' : '切换语言为简体中文'}
             data-testid="docs-locale-toggle"
@@ -1090,7 +1197,7 @@ export function DocsSiteShell({
           >
             <Globe size={14} strokeWidth={1.75} aria-hidden="true" />
             <span>{isZh ? 'EN' : '中文'}</span>
-          </button>
+          </Button>
         </div>
       </header>
 
@@ -1119,16 +1226,21 @@ export function DocsSiteShell({
               aria-label={isZh ? '文档导航' : 'Docs navigation'}
             >
               <div className={styles.mobileDrawerHeader}>
-                <span className={styles.mobileDrawerTitle}>{headerTitle}</span>
-                <button
+                <div className={styles.brand}>
+                  <span className={styles.brandMark} aria-hidden="true">
+                    {brandMark ?? <BookOpen size={15} strokeWidth={1.85} />}
+                  </span>
+                  <span className={styles.mobileDrawerTitle}>{headerTitle}</span>
+                </div>
+                <IconButton
                   ref={mobileCloseRef}
-                  type="button"
-                  className={styles.iconBtn}
+                  variant="ghost"
+                  size="md"
                   aria-label={isZh ? '关闭导航' : 'Close navigation'}
                   onClick={() => setMobileNavOpen(false)}
                 >
                   <X size={16} strokeWidth={1.75} aria-hidden="true" />
-                </button>
+                </IconButton>
               </div>
               {sidebarContent}
             </aside>
@@ -1154,18 +1266,24 @@ export function DocsSiteShell({
                   <h1 className={styles.pageTitle}>{resolveDocsText(activePage.title, locale)}</h1>
                   {activePage.subtitle ? (
                     <p className={styles.pageSubtitle}>
-                      {resolveDocsText(activePage.subtitle, locale)}
+                      <DocsInlineMathText
+                        text={resolveDocsText(activePage.subtitle, locale)}
+                        mathClassName={styles.inlineMath}
+                      />
                     </p>
                   ) : null}
                   {activePage.description ? (
                     <p className={styles.pageDescription}>
-                      {resolveDocsText(activePage.description, locale)}
+                      <DocsInlineMathText
+                        text={resolveDocsText(activePage.description, locale)}
+                        mathClassName={styles.inlineMath}
+                      />
                     </p>
                   ) : null}
                   {activePage.updatedAt ? (
                     <div className={styles.pageMeta}>
                       {isZh ? '最后更新：' : 'Last updated: '}
-                      {activePage.updatedAt}
+                      <time dateTime={activePage.updatedAt}>{activePage.updatedAt}</time>
                     </div>
                   ) : null}
                 </header>
@@ -1190,8 +1308,9 @@ export function DocsSiteShell({
                       >
                         <div className={styles.sectionHeader}>
                           <h2 className={styles.sectionTitle}>{sectionTitle}</h2>
-                          <button
-                            type="button"
+                          <IconButton
+                            variant="ghost"
+                            size="sm"
                             className={styles.copyAnchorBtn}
                             aria-label={copyLabel}
                             title={isCopied ? (isZh ? '已复制链接' : 'Link copied') : copyLabel}
@@ -1204,12 +1323,15 @@ export function DocsSiteShell({
                             ) : (
                               <Link2 size={14} strokeWidth={1.75} aria-hidden="true" />
                             )}
-                          </button>
+                          </IconButton>
                         </div>
 
                         {section.summary ? (
                           <p className={styles.sectionSummary}>
-                            {resolveDocsText(section.summary, locale)}
+                            <DocsInlineMathText
+                              text={resolveDocsText(section.summary, locale)}
+                              mathClassName={styles.inlineMath}
+                            />
                           </p>
                         ) : null}
 

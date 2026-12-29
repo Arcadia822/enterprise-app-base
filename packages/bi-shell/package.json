@@ -4,7 +4,8 @@
   "private": true,
   "type": "module",
   "sideEffects": [
-    "./src/shell.css"
+    "./src/shell.css",
+    "*.css"
   ],
   "exports": {
     ".": "./src/index.ts",
@@ -40,6 +41,7 @@
     "@local-bi/ui-kit": "workspace:*",
     "@radix-ui/react-dropdown-menu": "catalog:",
     "@tanstack/react-query": "catalog:",
+    "katex": "catalog:",
     "lucide-react": "catalog:",
     "motion": "catalog:"
   },
@@ -48,6 +50,7 @@
     "react-dom": "catalog:"
   },
   "devDependencies": {
+    "@types/katex": "catalog:",
     "@types/node": "catalog:",
     "@types/react": "catalog:",
     "@types/react-dom": "catalog:",

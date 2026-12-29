@@ -212,6 +212,9 @@ catalogs:
     '@tanstack/react-query':
       specifier: ^5.90.0
       version: 5.108.11
+    '@types/katex':
+      specifier: ^0.16.7
+      version: 0.16.8
     '@types/node':
       specifier: ^22.15.0
       version: 22.20.8
@@ -236,6 +239,9 @@ catalogs:
     hono:
       specifier: ^4.13.28
       version: 4.13.28
+    katex:
+      specifier: ^0.16.22
+      version: 0.16.47
     lucide-react:
       specifier: ^0.511.0
       version: 0.511.0
@@ -532,6 +538,9 @@ importers:
       '@tanstack/react-query':
         specifier: 'catalog:'
         version: 5.108.11(@types/react@19.3.4)(react@19.3.1)
+      katex:
+        specifier: 'catalog:'
+        version: 0.16.47
       lucide-react:
         specifier: 'catalog:'
         version: 0.511.0(react@19.3.1)
@@ -539,6 +548,9 @@ importers:
         specifier: 'catalog:'
         version: 12.43.0(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
     devDependencies:
+      '@types/katex':
+        specifier: 'catalog:'
+        version: 0.16.8
       '@types/node':
         specifier: 'catalog:'
         version: 22.20.8
@@ -1896,6 +1908,9 @@ packages:
   '@types/estree@1.0.11':
     resolution: {integrity: sha512-YBdNe5JcjYR0sPhJW1QIeRCmI11YhYvaRuGCs9+WCeTTb+Yhb2BE2XMe5/wAqF10FK5g3+q1PDhQABfT7aX0gg==}
 
+  '@types/katex@0.16.8':
+    resolution: {integrity: sha512-trgaNyfU+Xh2Tc+ABIb44a5AYUpicB3uwirOioeOkNPPbmgRNtcWyDeeFRzjPZENO9Vq8gvVqfhaaXWLlevVwg==}
+
   '@types/node@20.3.0':
     resolution: {integrity: sha512-cumHmIAf6On83X7yP+LrsEyUOf/YlociZelmpRYaGFydoaPdxdt80MAbu6vWerQT2COCp2nPvHdsbD7tHn/YlQ==}
 
@@ -1973,6 +1988,10 @@ packages:
   command-line-usage@7.0.1:
     resolution: {integrity: sha512-NCyznE//MuTjwi3y84QVUGEOT+P5oto1e1Pk/jFPVdPPfsG03qpTIl3yw6etR+v73d0lXsoojRpvbru2sqePxQ==}
     engines: {node: '>=12.20.0'}
+
+  commander@8.3.0:
+    resolution: {integrity: sha512-OkTL9umf+He2DZkUq8f8J9of7yL6RJKI24dVITBmNfZBmri9zYZQrKkuXiKhyfPSu8tUhnVBB1iKXevvnlR4Ww==}
+    engines: {node: '>= 12'}
 
   convert-source-map@2.0.0:
     resolution: {integrity: sha512-Kvp459HrV2FEJ1CAsi1Ku+MY3kasH19TFykTz2xWmMeq6bk2NU3XXvfJ+Q61m0xktWwt+1HSYf3JZsTms3aRJg==}
@@ -2171,6 +2190,10 @@ packages:
   json5@2.2.3:
     resolution: {integrity: sha512-XmOWe7eyHYH14cLdVPoyg+GOH3rYX++KpzrylJwSW98t3Nk+U8XOl8FWKOgwtzdb8lXGf6zYwDUzeHMWfxasyg==}
     engines: {node: '>=6'}
+    hasBin: true
+
+  katex@0.16.47:
+    resolution: {integrity: sha512-Eeo8Ys1doU1z+x8AZsPpQu+p/QcZBI5PeOo7QGQdy2x2m0MU/hYagBbGOmXwr5KVbEfVuWv9LpnQWeehogurjg==}
     hasBin: true
 
   lodash.camelcase@4.3.0:
@@ -3454,6 +3477,8 @@ snapshots:
 
   '@types/estree@1.0.11': {}
 
+  '@types/katex@0.16.8': {}
+
   '@types/node@20.3.0': {}
 
   '@types/node@22.20.8':
@@ -3554,6 +3579,8 @@ snapshots:
     transitivePeerDependencies:
       - '@75lb/nature'
 
+  commander@8.3.0: {}
+
   convert-source-map@2.0.0: {}
 
   csstype@3.2.4: {}
@@ -3646,6 +3673,10 @@ snapshots:
   json-bignum@0.0.3: {}
 
   json5@2.2.3: {}
+
+  katex@0.16.47:
+    dependencies:
+      commander: 8.3.0
 
   lodash.camelcase@4.3.0: {}
 

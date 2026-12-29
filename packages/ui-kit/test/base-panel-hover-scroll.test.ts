@@ -577,7 +577,7 @@ describe('BASE-PANEL-HOVER-SCROLL: Scroll chaining & unified Base dashboard pane
     assert.match(biShellLayouts, /BI_PANEL_SURFACE_CLASS/);
   });
 
-  test('5. foundation.css and factory-themes.css define opt-out-safe light/dark/high-contrast/reduced-motion/tone-aware panel hover contract with zero layout shift', () => {
+  test('5. foundation.css and factory-themes.css remove panel :hover highlight while keeping :focus-visible, tone-aware, high-contrast, reduced-motion, and scrollbar rules intact', () => {
     const foundationCss = readRel(UI_KIT_SRC, 'arc/foundation.css');
     const factoryThemesCss = readRel(UI_KIT_SRC, 'theme/factory-themes.css');
 
@@ -594,8 +594,8 @@ describe('BASE-PANEL-HOVER-SCROLL: Scroll chaining & unified Base dashboard pane
       assert.ok(foundationCss.includes(`${token}:`), `foundation.css must define ${token}`);
     }
 
-    // Hover & focus rules evaluate var(--panel-hover-ring) / var(--panel-scroll-hover-ring) directly
-    // so semantic [data-tone] and per-panel ring overrides take effect on box-shadow
+    // Focus-visible rules evaluate var(--panel-hover-ring) / var(--panel-scroll-hover-ring) directly
+    // so semantic [data-tone] and per-panel ring overrides take effect on keyboard focus
     assert.ok(
       foundationCss.includes('box-shadow: 0 0 0 1px var(--panel-hover-ring), var(--panel-hover-elevation);'),
     );
@@ -611,15 +611,34 @@ describe('BASE-PANEL-HOVER-SCROLL: Scroll chaining & unified Base dashboard pane
     assert.ok(foundationCss.includes(canonicalSelector));
     assert.doesNotMatch(foundationCss, /:is\(\[data-bi-panel\]:not\(\[data-bi-panel="false"\]\),/);
 
-    // Semantic tone borders enhanced on hover/focus
+    // Panel :hover highlight rules MUST be removed (pointer hover stays calm),
+    // while :focus-visible keyboard accessibility outline/ring remains intact.
+    const panelSection = foundationCss.slice(
+      foundationCss.indexOf('Unified Base Dashboard Panel'),
+    );
+    assert.doesNotMatch(
+      panelSection,
+      /:hover\b/,
+      'Panel :hover border/ring/shadow highlight rules must be removed from foundation.css',
+    );
+    assert.ok(
+      panelSection.includes(':focus-visible') && panelSection.includes(':has(:focus-visible)'),
+      'Keyboard :focus-visible panel rules must remain intact',
+    );
+    assert.ok(
+      foundationCss.includes(':focus-visible {\n  outline:'),
+      'Global keyboard :focus-visible outline must remain intact',
+    );
+
+    // Semantic tone borders preserved for keyboard focus
     for (const tone of ['danger', 'warning', 'success']) {
       assert.ok(
         foundationCss.includes(`${canonicalSelector}[data-tone="${tone}"]`),
-        `foundation.css must preserve semantic hover border for data-tone="${tone}"`,
+        `foundation.css must preserve semantic border tokens for data-tone="${tone}"`,
       );
     }
 
-    // Nested auto-nested suppresses hover, focus-visible, focus-within, and scrollable variants
+    // Nested auto-nested suppresses focus-visible, focus-within, and scrollable focus variants
     assert.ok(foundationCss.includes('[data-bi-panel="auto-nested"]:is('));
     assert.ok(foundationCss.includes(':has([data-scroll-area][data-scrollable="true"]):is(:focus-visible, :has(:focus-visible))'));
 
@@ -640,11 +659,8 @@ describe('BASE-PANEL-HOVER-SCROLL: Scroll chaining & unified Base dashboard pane
     assert.match(foundationCss, /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[^}]*transition:\s*none;/);
     assert.match(foundationCss, /:root\[data-reduce-motion="true"\][^}]*transition:\s*none;/);
 
-    // Zero layout shift: panel hover block must not use transform
-    const panelSection = foundationCss.slice(
-      foundationCss.indexOf('Unified Base Dashboard Panel Hover'),
-    );
-    assert.doesNotMatch(panelSection, /\btransform\s*:/, 'Base panel hover must not shift layout via transform');
+    // Zero layout shift: panel block must not use transform
+    assert.doesNotMatch(panelSection, /\btransform\s*:/, 'Base panel rules must not shift layout via transform');
   });
 
   test('6. Runtime ScrollArea + ScrollThumb lifecycle updates data-scrollable, clears data-scroll-focus, and avoids stuck flags across axis switches and shrinking', () => {

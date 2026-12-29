@@ -199,9 +199,10 @@ describe('CBI-138: Enterprise App Base upgrades', () => {
     );
 
     assert.match(html, /接入我的 AI Agent/);
-    assert.match(html, /一键连接 · 随时对话查数与问口径/);
-    assert.match(html, /去接入 ↗/);
+    assert.match(html, /在你的 AI 助手中直接提问查数、核对指标口径并生成分析结论。/);
+    assert.match(html, /立即接入/);
     assert.match(html, /data-agent-banner-cta/);
+    assert.doesNotMatch(html, /MCP/, 'Sidebar banner must stay plain business copy without MCP jargon');
     assert.match(html, /Alex Chen/);
     assert.doesNotMatch(
       html,

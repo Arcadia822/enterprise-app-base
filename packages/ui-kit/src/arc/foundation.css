@@ -235,19 +235,19 @@
 }
 
 /* ==========================================================================
- * Unified Base Dashboard Panel Hover & Scroll-Cue Contract
+ * Unified Base Dashboard Panel Focus & Scroll-Cue Contract
  * Applies cleanly to Base panel primitives ([data-bi-panel]), opt-in surfaces
  * (.bi-panel-surface), and dashboard card panels ([data-surface="card"]).
  * Any surface can opt out explicitly via `data-bi-panel="false"`.
- * Keep resting panel borders at specificity <= (0,2,0) (e.g. `.panel[data-surface="card"]`),
- * or customize `--panel-hover-border` / `--panel-hover-ring` directly.
- * Zero layout shift: transitions border-color, box-shadow, and background-color.
+ * Pointer hover intentionally leaves resting panel borders quiet; keyboard
+ * navigation (:focus-visible / :has(:focus-visible)) keeps a clear semantic
+ * focus outline/ring with zero layout shift.
  * ========================================================================== */
 :is([data-bi-panel], .bi-panel-surface, [data-surface="card"]):not([data-bi-panel="false"]) {
   transition: var(--panel-transition);
 }
 
-/* Preserve and enhance semantic status borders on KPI/status panels rather than washing them out. */
+/* Preserve and enhance semantic status borders on KPI/status panels under keyboard focus. */
 :is([data-bi-panel], .bi-panel-surface, [data-surface="card"]):not([data-bi-panel="false"])[data-tone="danger"] {
   --panel-hover-border: color-mix(in oklab, var(--danger) 68%, var(--border-strong));
   --panel-hover-ring: color-mix(in oklab, var(--danger) 14%, transparent);
@@ -269,25 +269,8 @@
   --panel-scroll-hover-ring: color-mix(in oklab, var(--success) 22%, transparent);
 }
 
-@media (hover: hover) and (pointer: fine) {
-  :is([data-bi-panel], .bi-panel-surface, [data-surface="card"]):not([data-bi-panel="false"]):hover {
-    border-color: var(--panel-hover-border);
-    box-shadow: 0 0 0 1px var(--panel-hover-ring), var(--panel-hover-elevation);
-  }
-
-  /* Clearer emphasis when hovering a panel that contains active scroll overflow so the user
-   * can immediately tell which panel's internal scroll area wheel input will act on. */
-  :is([data-bi-panel], .bi-panel-surface, [data-surface="card"]):not([data-bi-panel="false"]):is(
-      [data-scrollable="true"],
-      :has([data-scroll-area][data-scrollable="true"])
-    ):hover {
-    border-color: var(--panel-scroll-hover-border);
-    box-shadow: 0 0 0 2px var(--panel-scroll-hover-ring), var(--panel-hover-elevation);
-  }
-}
-
-/* Keyboard navigation: mirror panel emphasis on focus-visible / keyboard focus-within without
- * leaving a stuck ring on pointer clicks. */
+/* Keyboard navigation: keep panel emphasis on focus-visible / keyboard focus-within without
+ * leaving a stuck ring on pointer clicks or firing border highlights on pointer hover. */
 :is([data-bi-panel], .bi-panel-surface, [data-surface="card"]):not([data-bi-panel="false"]):is(
     :focus-visible,
     :has(:focus-visible)
@@ -304,8 +287,8 @@
   box-shadow: 0 0 0 2px var(--panel-scroll-hover-ring), var(--panel-hover-elevation);
 }
 
-/* Prevent double hover/focus chrome when an auto-nested panel primitive (e.g. SortableDataTable)
- * sits inside an enclosing dashboard card panel, including scrollable and keyboard-focus states. */
+/* Prevent double focus chrome when an auto-nested panel primitive (e.g. SortableDataTable)
+ * sits inside an enclosing dashboard card panel, including scrollable keyboard-focus states. */
 :is([data-bi-panel], .bi-panel-surface, [data-surface="card"]):not([data-bi-panel="false"])
   [data-bi-panel="auto-nested"] {
   transition: none;
@@ -313,11 +296,8 @@
 
 :is([data-bi-panel], .bi-panel-surface, [data-surface="card"]):not([data-bi-panel="false"])
   [data-bi-panel="auto-nested"]:is(
-    :hover,
     :focus-visible,
     :has(:focus-visible),
-    [data-scrollable="true"]:hover,
-    :has([data-scroll-area][data-scrollable="true"]):hover,
     [data-scrollable="true"]:is(:focus-visible, :has(:focus-visible)),
     :has([data-scroll-area][data-scrollable="true"]):is(:focus-visible, :has(:focus-visible))
   ) {

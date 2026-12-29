@@ -1,5 +1,10 @@
 export { DocsSiteShell, default, type DocsSiteShellProps } from './DocsSiteShell.tsx';
 export {
+  parseInlineMathSegments,
+  renderKatexToHtml,
+  type InlineMathSegment,
+} from './katex-math.tsx';
+export {
   buildDocsPath,
   findDocsPage,
   flattenDocsPages,

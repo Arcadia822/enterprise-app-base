@@ -1265,7 +1265,7 @@ describe('CBI-119: @local-bi/app-shell extraction, arc unification, and legacy u
     assert.match(biHtml, /status-domain-thresholds/);
   });
 
-  test('7. AgentAccessDialog documents mcp:read & opt-in --allow-write mcp:write and CopyButton works in Radix Dialog FocusScope', async () => {
+  test('7. AgentAccessDialog uses plain business copy without scope/MCP jargon and CopyButton works in Radix Dialog FocusScope', async () => {
     const writes: string[] = [];
     activeDom = installDomHarness({
       href: 'https://ops.acme.test/',
@@ -1289,14 +1289,37 @@ describe('CBI-119: @local-bi/app-shell extraction, arc unification, and legacy u
 
     const dialog = findByAttr(activeDom.body, 'role', 'dialog')[0];
     assert.ok(dialog, 'AgentAccessDialog must render dialog role');
+    assert.equal(
+      findByAttr(dialog, 'data-testid', 'agent-scope-notes').length,
+      0,
+      'Authorization scope notes block must be completely removed from AgentAccessDialog',
+    );
     const dialogText = collectText(dialog);
     assert.match(dialogText, /https:\/\/ops\.acme\.test\/agent-guide\/mcp\.md/);
-    assert.match(dialogText, /mcp:read/);
-    assert.match(dialogText, /mcp:write/);
-    assert.match(dialogText, /--allow-write/);
+    assert.doesNotMatch(dialogText, /mcp:read|mcp:write|--allow-write|controlled server endpoints|device revocation/i);
     assert.doesNotMatch(dialogText, /Claude Code|Cursor|Workbuddy|mcpServers/i);
 
-    const copyBtn = findByAttr(dialog, 'data-testid', 'agent-prompt-copy-btn')[0];
+    // Also check Chinese business copy is jargon-free
+    await act(async () => {
+      activeRoot!.render(
+        React.createElement(AgentAccessDialog, {
+          open: true,
+          onOpenChange: () => {},
+          locale: 'zh',
+          brandName: '运营工作台',
+          supportsWriteScope: true,
+        }),
+      );
+      await flushMicrotasks();
+    });
+    const zhDialog = findByAttr(activeDom.body, 'role', 'dialog')[0];
+    assert.ok(zhDialog);
+    assert.equal(findByAttr(zhDialog, 'data-testid', 'agent-scope-notes').length, 0);
+    const zhDialogText = collectText(zhDialog);
+    assert.match(zhDialogText, /像聊天一样随时查数/);
+    assert.doesNotMatch(zhDialogText, /MCP 协议|mcp:read|mcp:write|--allow-write|服务端受控接口|设备会话|吊销|设备授权页/);
+
+    const copyBtn = findByAttr(zhDialog, 'data-testid', 'agent-prompt-copy-btn')[0];
     assert.ok(copyBtn, 'CopyButton must render inside AgentAccessDialog');
     await act(async () => {
       copyBtn.dispatchEvent({ type: 'click', bubbles: true });

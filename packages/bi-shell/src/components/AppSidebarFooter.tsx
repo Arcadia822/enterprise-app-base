@@ -6,6 +6,7 @@ import {
   Bot,
   Check,
   ChevronRight,
+  ExternalLink,
   Globe,
   LogOut,
   Monitor,
@@ -140,7 +141,7 @@ export function DocsMenuEntry({
       }}
     >
       <BookOpen size={15} strokeWidth={1.75} className={styles.menuItemIcon} aria-hidden="true" />
-      <span className={styles.menuItemLabel}>{isZh ? '使用文档' : 'Documentation'}</span>
+      <span className={styles.menuItemLabel}>{isZh ? '文档' : 'Docs'}</span>
       {openInNewTab ? (
         <ArrowUpRight size={14} strokeWidth={1.75} className={styles.menuChevron} aria-hidden="true" />
       ) : null}
@@ -408,9 +409,9 @@ export function AppSidebarFooter({
 
   const bannerTitle = isZh ? '接入我的 AI Agent' : 'Connect My AI Agent';
   const bannerSubtitle = isZh
-    ? '一键连接 · 随时对话查数与问口径'
-    : '1-click MCP · Live metrics & rules';
-  const bannerCta = isZh ? '去接入 ↗' : 'Connect ↗';
+    ? '在你的 AI 助手中直接提问查数、核对指标口径并生成分析结论。'
+    : 'Ask questions, verify metrics, and get instant insights right inside your AI assistant.';
+  const bannerCta = isZh ? '立即接入' : 'Connect Now';
   const resolvedDocsUrl = sanitizeDocsUrl(docsUrl);
   const externalStatusUrl = resolveConfiguredStatusPageUrl(statusPageUrl);
   const showStatusEntry = Boolean(externalStatusUrl || onOpenStatus);
@@ -426,16 +427,40 @@ export function AppSidebarFooter({
           aria-label={`${bannerTitle} · ${bannerSubtitle}`}
           data-agent-access-banner=""
         >
-          <span className={styles.agentBannerTop}>
-            <span className={styles.agentBannerBadge} aria-hidden="true">
-              <Bot size={14} strokeWidth={1.9} className={styles.agentBannerIcon} />
-            </span>
+          <svg
+            className={styles.agentBannerWatermark}
+            viewBox="0 0 140 140"
+            fill="none"
+            aria-hidden="true"
+          >
+            <path
+              d="M36 96V56c0-18 14-32 32-32s32 14 32 32v34c0 12 10 22 22 22h10"
+              stroke="currentColor"
+              strokeWidth="12"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+            <path
+              d="M12 110V56C12 25 37 0 68 0s56 25 56 56v30"
+              stroke="currentColor"
+              strokeWidth="12"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+            <path
+              d="M60 88V58c0-6 4-10 10-10s10 4 10 10v32c0 24 20 44 44 44"
+              stroke="currentColor"
+              strokeWidth="12"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          </svg>
+          <span className={styles.agentBannerContent}>
             <span className={styles.agentBannerTitle}>{bannerTitle}</span>
-          </span>
-          <span className={styles.agentBannerSubtitle}>{bannerSubtitle}</span>
-          <span className={styles.agentBannerFooter} aria-hidden="true">
+            <span className={styles.agentBannerSubtitle}>{bannerSubtitle}</span>
             <span className={styles.agentBannerCta} data-agent-banner-cta="">
-              {bannerCta}
+              <span>{bannerCta}</span>
+              <ExternalLink size={14} strokeWidth={1.85} className={styles.agentBannerCtaIcon} aria-hidden="true" />
             </span>
           </span>
         </button>

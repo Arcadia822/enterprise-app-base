@@ -11,6 +11,8 @@ import {
   buildDocsPath,
   findDocsPage,
   normalizeDocsBasePath,
+  parseInlineMathSegments,
+  renderKatexToHtml,
   sanitizeDocsAppHref,
   searchDocsCatalog,
   type DocsCatalog,
@@ -530,7 +532,9 @@ describe('AppSidebarFooter same-origin docsUrl support & fail-closed sanitizatio
     assert.ok(sameOriginHtml.includes('href="/docs"'));
     assert.ok(sameOriginHtml.includes('target="_blank"'));
     assert.ok(sameOriginHtml.includes('rel="noopener noreferrer"'));
-    assert.ok(sameOriginHtml.includes('使用文档'));
+    assert.ok(sameOriginHtml.includes('文档'));
+    const legacyZhDocsLabel = '\u4f7f\u7528\u6587\u6863';
+    assert.equal(sameOriginHtml.includes(legacyZhDocsLabel), false);
 
     // With SPA onNavigate handler, same-origin /docs navigates cleanly without forced target="_blank"
     const spaHtml = renderToStaticMarkup(
@@ -543,7 +547,8 @@ describe('AppSidebarFooter same-origin docsUrl support & fail-closed sanitizatio
     assert.ok(spaHtml.includes('href="/docs/overview#gross-margin"'));
     assert.ok(spaHtml.includes('data-docs-link-mode="same-origin"'));
     assert.equal(spaHtml.includes('target="_blank"'), false);
-    assert.ok(spaHtml.includes('Documentation'));
+    assert.ok(spaHtml.includes('Docs'));
+    assert.equal(spaHtml.includes('Documentation'), false);
 
     // External URL always enforces target="_blank" and rel="noopener noreferrer"
     const externalHtml = renderToStaticMarkup(
@@ -641,12 +646,14 @@ describe('AppSidebarFooter same-origin docsUrl support & fail-closed sanitizatio
     assert.ok(footerHtml.includes('data-user-menu=""'));
     // Closed popover means docs link is NOT rendered in the main sidebar surface
     assert.equal(footerHtml.includes('sidebar-docs-link'), false);
-    // Upgraded English AI Agent promo card banner
+    // Reference-matched deep-teal AI Agent promo card banner with business copy (ZERO MCP jargon)
     assert.ok(footerHtml.includes('Connect My AI Agent'));
-    assert.ok(footerHtml.includes('1-click MCP · Live metrics &amp; rules'));
-    assert.ok(footerHtml.includes('Connect ↗'));
+    assert.ok(footerHtml.includes('Ask questions, verify metrics, and get instant insights right inside your AI assistant.'));
+    assert.ok(footerHtml.includes('Connect Now'));
+    assert.equal(footerHtml.includes('MCP'), false, 'Agent banner subtitle must stay plain business copy');
+    assert.equal(footerHtml.includes('agentBannerBadge'), false, 'Must not render cramped boxed icon next to banner title');
 
-    // Collapsed sidebar Agent button uses dedicated accent-tinted style & updated label
+    // Collapsed sidebar Agent button uses dedicated themed style & updated label
     const collapsedZh = renderToStaticMarkup(
       React.createElement(AppSidebarFooterCollapsed, {
         brandName: 'Acme BI',
@@ -661,11 +668,185 @@ describe('AppSidebarFooter same-origin docsUrl support & fail-closed sanitizatio
       path.join(REPO_ROOT, 'packages/bi-shell/src/components/AppSidebarFooter.module.css'),
       'utf8',
     );
+    assert.ok(footerCss.includes('.agentBannerWatermark'));
     assert.ok(footerCss.includes('.agentBannerSubtitle'));
     assert.ok(footerCss.includes('.agentBannerCta'));
     assert.ok(footerCss.includes('.agentCollapsedBtn'));
+    // Permissions nav unified with ScreenShell primary sidebar tokens (--ss-row, --ss-hover, --ss-active)
+    assert.ok(footerCss.includes('var(--ss-row, 32px)'));
+    assert.ok(footerCss.includes('var(--ss-hover,'));
+    assert.ok(footerCss.includes('var(--ss-active,'));
+    assert.equal(
+      /\.permissionsNavBtn\[data-active="true"\][^}]*--accent-subtle/.test(footerCss),
+      false,
+      'permissionsNavBtn[data-active="true"] must use ScreenShell --ss-active instead of --accent-subtle',
+    );
     assert.ok(footerCss.includes('data-contrast="high"'));
     assert.ok(footerCss.includes('data-reduce-motion="true"'));
     assert.equal(/#[0-9a-fA-F]{3,8}\b/.test(footerCss), false, 'Must not hardcode hex colors');
+  });
+
+  test('renders offline KaTeX display formulas (latex & legacy expression) and safe inline $...$ math with XSS escaping', () => {
+    const mathCatalog: DocsCatalog = {
+      title: { zh: '数学公式测试', en: 'Math Docs' },
+      defaultSlug: 'math',
+      categories: [
+        {
+          id: 'math-cat',
+          title: { zh: '公式', en: 'Formulas' },
+          pages: [
+            {
+              slug: 'math',
+              title: { zh: '指标公式', en: 'Metric Formulas' },
+              sections: [
+                {
+                  anchor: 'katex-blocks',
+                  title: { zh: 'KaTeX 块级与行内公式', en: 'KaTeX Display & Inline' },
+                  blocks: [
+                    {
+                      type: 'formula',
+                      label: { zh: '净利率 (LaTeX)', en: 'Net Margin (LaTeX)' },
+                      latex: String.raw`\text{Net Margin} = \frac{\sum_{i=1}^{n} (R_i - C_i)}{\sum_{i=1}^{n} R_i} \times 100\%`,
+                    },
+                    {
+                      type: 'formula',
+                      label: { zh: '兼容旧字段 (expression)', en: 'Legacy expression' },
+                      expression: String.raw`\alpha + \beta = \gamma`,
+                    },
+                    {
+                      type: 'paragraph',
+                      text: String.raw`当 $R > 0$ 且预算在 $100-$200（或 \$50）区间时，利润率为 $\frac{R-C}{R}$。恶意负载 <script>alert(1)</script> 与 <img src=x onerror=alert(1)> 必须转义。`,
+                    },
+                    {
+                      type: 'callout',
+                      tone: 'info',
+                      title: String.raw`公式说明 $N \ge 1$`,
+                      text: String.raw`禁止注入 $\href{javascript:alert(1)}{click}$ 与 $<script>alert(2)</script>$。`,
+                    },
+                    {
+                      type: 'table',
+                      headers: ['Metric', 'Formula'],
+                      rows: [
+                        ['Margin', String.raw`$\frac{R-C}{R}$`],
+                        ['Safe Text', '<img src=x onerror=alert(3)>'],
+                      ],
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+
+    const html = renderToStaticMarkup(
+      React.createElement(DocsSiteShell, {
+        catalog: mathCatalog,
+        activeSlug: 'math',
+        locale: 'zh',
+        theme: 'light',
+      }),
+    );
+
+    // Both `latex` and legacy `expression` render KaTeX display markup
+    assert.ok(html.includes('data-docs-katex-display=""'));
+    assert.ok(html.includes('class="katex-display"'));
+    assert.ok(html.includes('class="katex"'));
+    // Legacy expression rendered via KaTeX too (at least 2 display blocks)
+    const displayCount = (html.match(/data-docs-katex-display=""/g) ?? []).length;
+    assert.equal(displayCount, 2);
+
+    // Inline math rendered in paragraph, callout, and table
+    assert.ok(html.includes('data-docs-inline-math=""'));
+    // Currency ranges and escaped dollar stay plain text (not turned into math)
+    assert.ok(html.includes('$100-$200'));
+    assert.ok(html.includes('$50'));
+
+    // XSS payloads in plain text MUST be escaped and never injected as raw HTML
+    assert.equal(html.includes('<script>alert(1)</script>'), false);
+    assert.equal(html.includes('<script>alert(2)</script>'), false);
+    assert.equal(html.includes('<img src=x onerror=alert(1)>'), false);
+    assert.equal(html.includes('<img src=x onerror=alert(3)>'), false);
+    assert.ok(html.includes('&lt;script&gt;alert(1)&lt;/script&gt;'));
+    assert.ok(html.includes('&lt;img src=x onerror=alert(1)&gt;'));
+    // KaTeX trust: false MUST block executable href/anchor injection
+    assert.equal(/<a\b[^>]*href\s*=\s*["']?javascript:/i.test(html), false);
+    assert.equal(/href\s*=\s*["']?javascript:/i.test(html), false);
+
+    // Search indexes both `latex` and `expression`
+    const latexSearchHits = searchDocsCatalog(mathCatalog, 'Net Margin', 'zh');
+    assert.equal(latexSearchHits.length, 1);
+
+    // Direct parser edge cases
+    assert.deepEqual(parseInlineMathSegments('Cost is $100 to $200 and \\$50.'), [
+      { type: 'text', value: 'Cost is $100 to $200 and $50.' },
+    ]);
+    assert.deepEqual(parseInlineMathSegments('Value $x > 0$ done.'), [
+      { type: 'text', value: 'Value ' },
+      { type: 'math', value: 'x > 0' },
+      { type: 'text', value: ' done.' },
+    ]);
+    const untrustedHtml = renderKatexToHtml(String.raw`\href{javascript:alert(1)}{bad}`, false);
+    assert.ok(untrustedHtml !== null);
+    assert.equal(/<a\b/i.test(untrustedHtml), false);
+    assert.equal(/href\s*=/i.test(untrustedHtml), false);
+  });
+
+  test('DocsSiteShell.module.css uses zero undefined CSS tokens, zero negative section margins, and zero external CDN links', () => {
+    const foundationCss = fs.readFileSync(
+      path.join(REPO_ROOT, 'packages/ui-kit/src/arc/foundation.css'),
+      'utf8',
+    );
+    const docsCss = fs.readFileSync(
+      path.join(REPO_ROOT, 'packages/bi-shell/src/docs/DocsSiteShell.module.css'),
+      'utf8',
+    );
+    const katexMathSrc = fs.readFileSync(
+      path.join(REPO_ROOT, 'packages/bi-shell/src/docs/katex-math.tsx'),
+      'utf8',
+    );
+    const footerSrc = fs.readFileSync(
+      path.join(REPO_ROOT, 'packages/bi-shell/src/components/AppSidebarFooter.tsx'),
+      'utf8',
+    );
+
+    const definedFoundationTokens = new Set<string>();
+    for (const match of foundationCss.matchAll(/(--[a-zA-Z0-9_-]+)\s*:/g)) {
+      definedFoundationTokens.add(match[1]!);
+    }
+
+    const undefinedTokens: string[] = [];
+    for (const match of docsCss.matchAll(/var\((--[a-zA-Z0-9_-]+)/g)) {
+      const token = match[1]!;
+      if (!definedFoundationTokens.has(token)) {
+        undefinedTokens.push(token);
+      }
+    }
+
+    assert.deepEqual(
+      undefinedTokens,
+      [],
+      `DocsSiteShell.module.css references undefined CSS tokens: ${undefinedTokens.join(', ')}`,
+    );
+    assert.equal(docsCss.includes('--popover'), false, 'Must not reference undefined --popover');
+    assert.equal(
+      /margin:\s*calc\(var\(--space-4\)\s*\*\s*-1\)/.test(docsCss),
+      false,
+      'Must not use negative margins on .section',
+    );
+    assert.equal(/#[0-9a-fA-F]{3,8}\b/.test(docsCss), false, 'Must not hardcode hex colors');
+    assert.ok(docsCss.includes('prefers-reduced-motion: reduce'));
+    assert.ok(docsCss.includes('data-reduce-motion="true"'));
+    assert.ok(docsCss.includes('data-contrast="high"'));
+
+    // Offline KaTeX CSS imported locally, zero external CDN URLs
+    assert.ok(katexMathSrc.includes("import 'katex/dist/katex.min.css'"));
+    assert.equal(/https?:\/\//i.test(katexMathSrc), false);
+    assert.equal(/https?:\/\//i.test(docsCss), false);
+
+    // Zero legacy label remnants in AppSidebarFooter
+    const legacyZhDocsLabel = '\u4f7f\u7528\u6587\u6863';
+    assert.equal(footerSrc.includes(legacyZhDocsLabel), false);
   });
 });

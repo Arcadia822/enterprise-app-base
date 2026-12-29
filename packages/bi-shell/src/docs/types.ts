@@ -14,7 +14,10 @@ export interface DocsParagraphBlock {
 
 export interface DocsFormulaBlock {
   readonly type: 'formula';
-  readonly expression: DocsLocalizedText;
+  /** LaTeX source expression rendered via KaTeX in display mode. */
+  readonly latex?: DocsLocalizedText;
+  /** Backward-compatible expression field rendered via KaTeX when `latex` is omitted. */
+  readonly expression?: DocsLocalizedText;
   readonly label?: DocsLocalizedText;
   readonly language?: string;
   readonly caption?: DocsLocalizedText;
@@ -271,6 +274,7 @@ function extractBlockSearchText(block: DocsBlock, locale: Locale): string {
     case 'formula':
       return [
         resolveDocsText(block.label, locale),
+        resolveDocsText(block.latex, locale),
         resolveDocsText(block.expression, locale),
         resolveDocsText(block.caption, locale),
       ]
