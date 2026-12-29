@@ -36,7 +36,6 @@ import { Select } from '@local-bi/ui-kit/arc/select';
 import { LocalizedTimestamp, useTimezone } from '@local-bi/ui-kit/arc/localized-timestamp';
 import { ScreenShellMark } from '@local-bi/ui-kit/arc/screen-shell/screen-shell.tsx';
 import { ScrollArea } from '@local-bi/ui-kit/arc/scroll-area';
-import SegmentedControl from '@local-bi/ui-kit/arc/segmented-control/segmented-control.tsx';
 import type { ColorScheme } from '@local-bi/ui-kit/theme/factory-themes';
 import {
   DEFAULT_FALLBACK_TIMEZONE,
@@ -44,8 +43,6 @@ import {
   formatTimestampInTimezone,
 } from '@local-bi/ui-kit/timezone';
 import styles from './StatusPage.module.css';
-
-type AuditFilter = 'all' | 'passed' | 'failed';
 
 export const DEFAULT_PLATFORM_OBSERVABILITY_SPEC: DomainObservabilitySpec = {
   schemaVersion: 1,
@@ -258,17 +255,20 @@ export function mapPlatformStatusToServices(
   });
 }
 
-function batchBadgeTone(status: SanitizedBatchAuditSummary['status']): 'success' | 'danger' | 'warning' | 'info' {
+function resolveLatestSyncBadge(
+  status: SanitizedBatchAuditSummary['status'],
+  zh: boolean,
+): { readonly tone: 'success' | 'danger' | 'warning' | 'info'; readonly label: string } {
   switch (status) {
     case 'PASSED':
-      return 'success';
+      return { tone: 'success', label: zh ? '同步成功' : 'Sync Succeeded' };
     case 'FAILED':
-      return 'danger';
+      return { tone: 'danger', label: zh ? '同步失败' : 'Sync Failed' };
     case 'ROLLED_BACK':
-      return 'warning';
+      return { tone: 'warning', label: zh ? '已回滚' : 'Rolled Back' };
     case 'RUNNING':
     default:
-      return 'info';
+      return { tone: 'info', label: zh ? '同步中' : 'Syncing' };
   }
 }
 
@@ -291,6 +291,7 @@ export interface AppStatusPageProps {
   readonly skipInitialFetch?: boolean;
   /** Enable AI/MCP status lines. Set false for zero-residue no-AI deployments. Default true. */
   readonly aiEnabled?: boolean;
+  /** @deprecated Audit filter bar was removed; StatusPage now renders only the latest data sync status and errors. */
   readonly renderAuditFilterBar?: (control: ReactNode) => ReactNode;
 }
 
@@ -312,7 +313,6 @@ export function AppStatusPage({
   builtWithLabel,
   skipInitialFetch = false,
   aiEnabled = true,
-  renderAuditFilterBar,
 }: AppStatusPageProps) {
   const { timeZone } = useTimezone();
   const zh = locale === 'zh';
@@ -321,7 +321,6 @@ export function AppStatusPage({
   const [loading, setLoading] = useState(false);
   const [fetchError, setFetchError] = useState<string | null>(null);
   const [refreshSeq, setRefreshSeq] = useState(0);
-  const [auditFilter, setAuditFilter] = useState<AuditFilter>('all');
 
   const [selectedRollbackTarget, setSelectedRollbackTarget] = useState<string>('');
   const [confirmExecuteOpen, setConfirmExecuteOpen] = useState(false);
@@ -469,16 +468,13 @@ export function AppStatusPage({
     return undefined;
   }, [brandName, fetchError, hasBatchFacet, liveStatus]);
 
-  const recentBatches = useMemo(() => {
-    const batches = liveStatus?.batchHealth.recentBatches ?? [];
-    if (auditFilter === 'passed') {
-      return batches.filter((b) => b.status === 'PASSED' && b.gatesPassed);
-    }
-    if (auditFilter === 'failed') {
-      return batches.filter((b) => b.status === 'FAILED' || !b.gatesPassed);
-    }
-    return batches;
-  }, [auditFilter, liveStatus?.batchHealth.recentBatches]);
+  const latestBatch =
+    liveStatus?.batchHealth.latestBatch ?? liveStatus?.batchHealth.recentBatches[0] ?? null;
+
+  const failedGates = useMemo(
+    () => (latestBatch?.gates ?? []).filter((g) => !g.passed),
+    [latestBatch],
+  );
 
   const candidateRollbackVersions = useMemo(() => {
     if (!liveStatus) return [];
@@ -1005,133 +1001,132 @@ export function AppStatusPage({
               <div className={styles.panelHeader}>
                 <div className={styles.panelTitleWrap}>
                   <h3 className={styles.panelTitle}>
-                    {zh ? '质量闸门审计追踪（Gate 1–5）' : 'Quality-Gate Audit Trail (Gate 1–5)'}
+                    {zh ? '最近一次数据同步状态' : 'Latest Data Sync Status'}
                   </h3>
                   <p className={styles.panelSub}>
                     {zh
-                      ? '逐批展示前/后置质量闸门校验明细与行数统计'
-                      : 'Recent batch runs with Gate 1–5 pre/post-transform check outcomes and row counts'}
+                      ? '展示最近一次数据同步的执行结果与异常报错'
+                      : 'Latest data sync execution status and error details'}
                   </p>
                 </div>
-                {(() => {
-                  const auditControl = (
-                    <SegmentedControl
-                      label={zh ? '批次状态筛选' : 'Filter batch runs by status'}
-                      value={auditFilter}
-                      onValueChange={(next) => setAuditFilter(next as AuditFilter)}
-                      options={[
-                        { value: 'all', label: zh ? '全部' : 'All', testId: 'audit-filter-all' },
-                        { value: 'passed', label: zh ? '通过' : 'Passed', testId: 'audit-filter-passed' },
-                        { value: 'failed', label: zh ? '失败' : 'Failed', testId: 'audit-filter-failed' },
-                      ]}
-                    />
-                  );
-                  if (renderAuditFilterBar) {
-                    return renderAuditFilterBar(auditControl);
-                  }
-                  return (
-                    <div className={styles.auditFilterBar} data-filter-custom="">
-                      {auditControl}
-                    </div>
-                  );
-                })()}
               </div>
 
-              {recentBatches.length === 0 ? (
+              {!latestBatch ? (
                 <div className={styles.emptyState}>
-                  {zh
-                    ? '暂无符合当前筛选条件的批次审计记录。'
-                    : 'No batch audit records match the current filter.'}
+                  {zh ? '暂无数据同步记录' : 'No data sync records yet.'}
                 </div>
               ) : (
-                <div className={styles.batchList}>
-                  {recentBatches.map((batch) => {
-                    const rowEntries = Object.entries(batch.rowCounts);
-                    return (
-                      <article key={batch.batchId} className={styles.batchCard}>
-                        <div className={styles.batchTop}>
-                          <div className={styles.batchIdentity}>
-                            <span className={styles.mono}>{batch.batchId}</span>
-                            {batch.dataVersion && (
-                              <Badge size="sm" tone="neutral">
-                                {batch.dataVersion}
-                              </Badge>
-                            )}
-                            <Badge size="sm" tone={batchBadgeTone(batch.status)}>
-                              {batch.status}
+                (() => {
+                  const syncBadge = resolveLatestSyncBadge(latestBatch.status, zh);
+                  const hasSyncErrors =
+                    failedGates.length > 0 || latestBatch.status === 'FAILED';
+                  const safeBlockedStage = sanitizeDisplaySnippet(latestBatch.blockedStage);
+                  return (
+                    <article
+                      className={styles.latestSyncCard}
+                      data-testid="status-latest-sync-card"
+                    >
+                      <div className={styles.latestSyncTop}>
+                        <div className={styles.latestSyncIdentity}>
+                          <Badge size="sm" tone={syncBadge.tone}>
+                            {syncBadge.label}
+                          </Badge>
+                          {latestBatch.dataVersion && (
+                            <Badge size="sm" tone="neutral">
+                              <span className={styles.mono}>{latestBatch.dataVersion}</span>
                             </Badge>
-                            {batch.fallbackToRetained && (
-                              <Badge size="sm" tone="warning">
-                                {zh ? '保留昨日版本' : 'Retained Fallback'}
-                              </Badge>
-                            )}
-                            {batch.isSynthetic && (
-                              <Badge size="sm" tone="info">
-                                {zh ? '合成数据' : 'Synthetic'}
-                              </Badge>
-                            )}
-                          </div>
-                          <span className={styles.batchTime}>
-                            <LocalizedTimestamp
-                              value={batch.completedAt ?? batch.startedAt}
-                              locale={locale}
-                              variant="short-datetime-seconds"
-                              includeOffset
-                            />
+                          )}
+                          {latestBatch.fallbackToRetained && (
+                            <Badge size="sm" tone="warning">
+                              {zh ? '保留昨日版本' : 'Retained Previous Version'}
+                            </Badge>
+                          )}
+                          {latestBatch.isSynthetic && (
+                            <Badge size="sm" tone="info">
+                              {zh ? '合成数据' : 'Synthetic Data'}
+                            </Badge>
+                          )}
+                        </div>
+                        <span className={styles.latestSyncTime}>
+                          <LocalizedTimestamp
+                            value={latestBatch.completedAt ?? latestBatch.startedAt}
+                            locale={locale}
+                            variant="short-datetime-seconds"
+                            includeOffset
+                          />
+                        </span>
+                      </div>
+
+                      {!hasSyncErrors ? (
+                        <div className={styles.latestSyncOk} data-testid="latest-sync-ok">
+                          <CheckCircle2
+                            size={15}
+                            strokeWidth={2}
+                            className={styles.latestSyncOkIcon}
+                            aria-hidden="true"
+                          />
+                          <span>
+                            {zh
+                              ? '最近一次数据同步正常，无异常报错。'
+                              : 'Latest data sync completed with no errors.'}
                           </span>
                         </div>
-
-                        {rowEntries.length > 0 && (
-                          <div className={styles.rowCounts}>
-                            {rowEntries.map(([key, val]) => (
-                              <span key={key}>
-                                {key}: <strong>{val}</strong>
+                      ) : (
+                        <div
+                          className={styles.latestSyncErrors}
+                          data-testid="latest-sync-errors"
+                          role="alert"
+                        >
+                          {failedGates.length > 0 ? (
+                            <ul className={styles.latestSyncErrorList}>
+                              {failedGates.map((gate, idx) => {
+                                const safeDetail = sanitizeDisplaySnippet(gate.detail);
+                                const isBlocking = gate.severity === 'blocking';
+                                return (
+                                  <li
+                                    key={`${gate.gateName}-${idx}`}
+                                    className={styles.latestSyncErrorItem}
+                                  >
+                                    <Badge size="sm" tone={isBlocking ? 'danger' : 'warning'}>
+                                      {isBlocking
+                                        ? zh
+                                          ? '阻断'
+                                          : 'Blocking'
+                                        : zh
+                                          ? '告警'
+                                          : 'Warning'}
+                                    </Badge>
+                                    <span className={styles.latestSyncErrorDetail}>
+                                      {safeDetail ||
+                                        (zh
+                                          ? '数据校验未通过，未返回具体错误明细。'
+                                          : 'Validation failed without detailed error diagnostics.')}
+                                    </span>
+                                  </li>
+                                );
+                              })}
+                            </ul>
+                          ) : (
+                            <div className={styles.latestSyncErrorItem}>
+                              <Badge size="sm" tone="danger">
+                                {zh ? '阻断' : 'Blocking'}
+                              </Badge>
+                              <span className={styles.latestSyncErrorDetail}>
+                                {safeBlockedStage
+                                  ? zh
+                                    ? `数据同步执行失败（阻断阶段：${safeBlockedStage}）。`
+                                    : `Data sync failed (blocked stage: ${safeBlockedStage}).`
+                                  : zh
+                                    ? '最近一次数据同步失败，未返回具体错误明细。'
+                                    : 'Latest data sync failed without detailed error diagnostics.'}
                               </span>
-                            ))}
-                          </div>
-                        )}
-
-                        <div className={styles.gatesRow}>
-                          {batch.gates.map((gate) => {
-                            const safeDetail = sanitizeDisplaySnippet(gate.detail);
-                            return (
-                              <div
-                                key={`${batch.batchId}-${gate.gateName}`}
-                                className={styles.gatePill}
-                                title={safeDetail}
-                              >
-                                <Badge
-                                  size="sm"
-                                  tone={
-                                    gate.passed
-                                      ? 'success'
-                                      : gate.severity === 'blocking'
-                                        ? 'danger'
-                                        : 'warning'
-                                  }
-                                >
-                                  {gate.gateName}
-                                </Badge>
-                                <span>
-                                  {gate.passed
-                                    ? zh
-                                      ? '通过'
-                                      : 'PASS'
-                                    : zh
-                                      ? '阻断'
-                                      : 'FAIL'}
-                                </span>
-                                {safeDetail && (
-                                  <span className={styles.gateDetail}>{safeDetail}</span>
-                                )}
-                              </div>
-                            );
-                          })}
+                            </div>
+                          )}
                         </div>
-                      </article>
-                    );
-                  })}
-                </div>
+                      )}
+                    </article>
+                  );
+                })()
               )}
             </section>
           )}

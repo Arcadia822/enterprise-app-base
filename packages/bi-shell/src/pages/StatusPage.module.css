@@ -146,7 +146,7 @@
   padding: var(--space-2) var(--space-3);
   border-radius: calc(var(--radius-control) - 4px);
   border: 1px solid var(--border);
-  background: var(--surface-elevated, var(--surface-raised));
+  background: var(--surface-raised);
   color: var(--text-secondary);
   font-size: var(--text-xs);
 }
@@ -171,7 +171,7 @@
   padding: var(--space-3);
   border-radius: calc(var(--radius-control) - 2px);
   border: 1px solid var(--border-subtle, var(--border));
-  background: var(--surface-elevated, var(--surface-raised));
+  background: var(--surface-raised);
 }
 
 .statHead {
@@ -210,31 +210,17 @@
   font-size: var(--text-xs);
 }
 
-.auditFilterBar {
-  display: inline-flex;
-  align-items: center;
-  width: auto;
-  padding: 0;
-  background: transparent;
-}
-
-.batchList {
+.latestSyncCard {
   display: flex;
   flex-direction: column;
   gap: var(--space-3);
-}
-
-.batchCard {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-2);
-  padding: var(--space-3);
+  padding: var(--space-3) var(--space-4);
   border: 1px solid var(--border);
   border-radius: calc(var(--radius-control) - 2px);
-  background: var(--surface-elevated, var(--surface-raised));
+  background: var(--surface-raised);
 }
 
-.batchTop {
+.latestSyncTop {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -242,52 +228,75 @@
   gap: var(--space-2);
 }
 
-.batchIdentity {
+.latestSyncIdentity {
   display: inline-flex;
   flex-wrap: wrap;
   align-items: center;
   gap: var(--space-2);
 }
 
-.batchTime {
+.latestSyncTime {
   font-size: var(--text-xs);
   color: var(--text-muted);
   font-variant-numeric: tabular-nums;
 }
 
-.rowCounts {
+.latestSyncOk {
   display: flex;
-  flex-wrap: wrap;
-  gap: var(--space-3);
-  font-size: var(--text-xs);
-  color: var(--text-secondary);
-  font-variant-numeric: tabular-nums;
-}
-
-.gatesRow {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--space-2);
-}
-
-.gatePill {
-  display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 4px 8px;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
   border-radius: calc(var(--radius-control) - 4px);
-  border: 1px solid var(--border);
-  background: var(--surface);
-  font-size: var(--text-xs);
+  border: 1px solid color-mix(in oklab, var(--success) 38%, var(--border));
+  background: color-mix(in oklab, var(--success) 8%, var(--surface));
   color: var(--foreground);
+  font-size: var(--text-xs);
 }
 
-.gateDetail {
-  color: var(--text-muted);
-  max-width: 240px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+.latestSyncOkIcon {
+  flex-shrink: 0;
+  color: var(--success);
+}
+
+.latestSyncErrors {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border-radius: calc(var(--radius-control) - 4px);
+  border: 1px solid color-mix(in oklab, var(--danger) 42%, var(--border));
+  background: color-mix(in oklab, var(--danger) 7%, var(--surface));
+  font-size: var(--text-xs);
+}
+
+.latestSyncErrorList {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.latestSyncErrorItem {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.latestSyncErrorDetail {
+  min-width: 0;
+  color: var(--foreground);
+  line-height: var(--leading-body);
+  overflow-wrap: anywhere;
+}
+
+:global(:root[data-contrast="high"]) .latestSyncCard,
+:global(:root[data-contrast="high"]) .latestSyncOk,
+:global(:root[data-contrast="high"]) .latestSyncErrors {
+  border-color: var(--border-strong);
+  background: var(--surface);
 }
 
 .drillStrip {
@@ -299,7 +308,7 @@
   padding: var(--space-3);
   border-radius: calc(var(--radius-control) - 2px);
   border: 1px solid var(--border);
-  background: var(--surface-elevated, var(--surface-raised));
+  background: var(--surface-raised);
 }
 
 .drillInfo {
@@ -391,7 +400,7 @@
   padding: 10px 12px;
   border-radius: calc(var(--radius-control) - 2px);
   border: 1px solid var(--border);
-  background: var(--surface-elevated, var(--surface-raised));
+  background: var(--surface-raised);
   font-size: var(--text-xs);
 }
 
@@ -427,7 +436,7 @@
   padding: var(--space-3);
   border-radius: calc(var(--radius-control) - 2px);
   border: 1px solid var(--border);
-  background: var(--surface-elevated, var(--surface-raised));
+  background: var(--surface-raised);
 }
 
 .explanationHead {
