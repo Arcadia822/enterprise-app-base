@@ -468,7 +468,7 @@ async function main() {
       return { ok: true, ...envelope, launch };
     }
     case 'role': {
-      const charter = loadPersistentRole(flags.role);
+      const charter = loadPersistentRole(flags.role, repo);
       const groupId = flags['group-id'];
       if (groupId !== undefined && (typeof groupId !== 'string' || !/^[A-Za-z0-9_-]+$/.test(groupId))) {
         throw new EngineError('usage', '--group-id must be the AMG group ID returned by group provisioning');

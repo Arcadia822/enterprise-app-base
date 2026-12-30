@@ -14,6 +14,7 @@
 import { mkdir, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { defaultFactoryDir } from './assign-skills.ts';
+import { loadMergedConfigRaw } from './config.ts';
 import { CliError, EXIT } from './errors.ts';
 import { isPlainObject } from './types.ts';
 
@@ -446,10 +447,8 @@ export function renderClaudeSubagent(charter: SubagentCharter, explicitModel?: s
 
 /** Reads optional explicit per-subagent model overrides from `.factory/factory.yaml` (`subagents.models`). */
 async function readProjectSubagentModels(projectRoot: string): Promise<Record<string, string>> {
-  const configPath = join(projectRoot, '.factory', 'factory.yaml');
   try {
-    const raw = await readFile(configPath, 'utf8');
-    const parsed = (Bun as unknown as BunYamlApi).YAML.parse(raw);
+    const parsed = await loadMergedConfigRaw(projectRoot);
     if (!isPlainObject(parsed) || !isPlainObject(parsed.subagents)) return {};
     const models = parsed.subagents.models;
     if (!isPlainObject(models)) return {};

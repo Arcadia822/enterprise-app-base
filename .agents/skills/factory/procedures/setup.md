@@ -5,17 +5,15 @@
 `<factory>` 解析优先级：**优先使用项目内建 `.agents/skills/factory`**，不存在时回退至 `~/.agents/skills/factory`。
 `<CLI>` = `bun <factory>/scripts/factory-cli.ts --project <repo>`。
 
-## 前置依赖自检（Pre-Flight）
+## 前置依赖自检（Pre-Flight）与 Agent 自主入职优先原则
 
-在新机器上首次运行 `/factory-setup` 或 `/factory-create` 前，先检查必备 CLI（`bun`、`wt`、`tmux` 或 `tern`，完整持久模式还需 `amg` 与 `agy-amg` 插件）是否齐全。若任一依赖缺失，直接运行仓库内建的一键初始化脚本（支持 `--check-only` / `--dry-run` / `--no-amg`）：
+在新机器上首次运行 `/factory-setup` 或 `/factory-create` 前，**由入职 Agent 主动承担全部机械安装与配置工作**，而非把命令丢给人类手工复制粘贴：
 
-```bash
-./scripts/setup-digital-employees.sh --check-only   # 只读检查依赖与 assign-skills 一致性
-./scripts/setup-digital-employees.sh                # 完整持久模式（含 AMG/飞书）
-./scripts/setup-digital-employees.sh --no-amg       # 轻量无 AMG 模式（直接使用 BI Builder / Operator 子代理）
-```
+1. **自动依赖安装与 AMG 补齐**：先检查必备 CLI（`bun`、`wt`、`tmux` 或 `tern`，完整持久模式还需 `amg` 与宿主 AMG 插件）。当本机未检测到 `amg`（或缺失 `~/.gemini/config/plugins/amg` 插件），且用户**未显式选择**轻量无 AMG 模式时，setup 流程应主动完成 `amg` CLI 安装、`agy plugin install`（Antigravity `agy-amg` 插件）与 `amg setup omp`（如本机安装了 `omp`）配置，或调用项目内已有的引导脚本。
+2. **自动绑定 AMG 通道 / Vault 与生成 `.factory/local.yaml`**：由入职 Agent 按运行模式自动完成配置——若目标宿主自带人机 IM（如 `hermes` / `openclaw` / `grokbot`），直接启用 `persist.bot_mode: assistant`（跳过外部人机 IM 配置与探测，AMG 仅用于内部 A2A / Inbox 协作）；若需要外部飞书通道，由入职 Agent 主动引导 `amg lark setup`（或 `amg vault put lark app_id|app_secret`）并绑定 `amg_resource_bind`。按主机承载形态从 `.factory/local.yaml.example` 或分角色模板（`.factory/local.<role>.yaml.example`）生成本机 gitignored 的 `.factory/local.yaml`（所有持久角色均默认支持 `tmux` + `spawn_mode: independent` 独立启动，**不强依赖 `/swarm` 或 Luna**，`in-swarm` 与外部 IM 绑定均为可选项）。
+3. **人类只需提供最小必要输入**：整个入职过程中，AMG 的安装、注册与配置全部由工具链与 Agent 自主完成（无需人类在 `.env` 中手填任何内部 `AMG_*` 环境变量）；仅在启用外部飞书通道且提示时请人类提供飞书 App ID / App Secret（或扫码授权完成 `amg lark setup`）以及汇报群 / 私聊目标（`chat_id`），其余检查、安装、绑定与配置落盘均由 Agent 自动收口。
 
-> 详细双路径入职手册见 `docs/how-to/digital-employees-onboarding.md`。机器本地覆盖（`tmux`/`tern` 选择、本机路径、个人飞书绑定）请复制到 `.factory/local.yaml`（已 gitignore），参考 `.factory/local.yaml.example`。
+> 持久角色上岗、通道模式与 `.factory/local.yaml` 覆盖规则见 [../references/human-channel.md](../references/human-channel.md) 与 [../references/factory-yaml.md](../references/factory-yaml.md)。机器本地覆盖（`tmux`/`tern` 选择、`persist.bot_mode: assistant`、本机路径、可选外部 IM 通道与 Watcher 订阅绑定）请使用 `.factory/local.yaml`（已 gitignore），可参考 `.factory/local.yaml.example` 或分角色模板 `.factory/local.<role>.yaml.example`。
 
 ## 0. 共用机械步骤
 
@@ -77,7 +75,7 @@
 2. **按需读历史。** 有 task 绑定与真实 `control_task` 时才读控制请求；有外部 runtime 才读运行状态。原生会话对账真实工具句柄与报告，不因没有服务控制记录就创建 issue。
 3. **按写入点更新。** 本机模式直接用确认的活动配置与 init 的幂等校验更新，不切用户分支。已有远端配置写者时只提交真实的配置请求，由写者落盘并读回；只有实际请求存在时才记录 Factory-Request 与 applied，received 不等于 applied。存在 §1.1 的缺项时先问完再一并写入。
 4. **按使用方式验证。** 无 service 或原生当前会话模式执行 `onboarding verify`，不要求宿主采纳。外部 service 才核对新版本的健康轮次。更新不重启在途 run、不替换已有 PR，在途输入保持不变。
-5. **维护巡检。** 引用完整性：规程与 references 互相引用的文件都存在；`workflow list --json` 能列出每层定义，service 的 `workflows[].ref` 是能解析的裸 id。检查 `.factory-state/local-orders.md`（`factory-cli orders list --json`）中的运行期本地覆盖，将已稳定的长期约束沉淀进 `.factory/standing-orders.md`（每条一行、可执行）并清理已合入的本地项。运行 `bun <factory>/scripts/assign-skills.ts --project <repo> --check`（漂移时 `--write`，自动清理已退役的 `assign-operator`），并运行 `bun <factory>/scripts/sync-subagents.ts --project <repo> --check`（或 `<CLI> onboarding subagents --check --json`；漂移时 `--write`，默认同步 `.agents/agents/` 与 `.omp/agents/`，Claude 订阅可用 `--targets claude-code,omp`，仅清理含托管标记的废弃文件而不触碰用户手写自定义子代理）。当 `deployment.mode: split-server` 或已存在 `.factory/server/` 时，运行 `<CLI> onboarding bundle --check --json` 检查服务端资源漂移（漂移时执行 `<CLI> onboarding bundle --write --json` 重新生成并确认 `.factory/local.yaml` 处于 `.gitignore`）。代码化候选（输入稳定、步骤机械、验证便宜、已跑熟）作为普通任务走完整流程，不为「以后可能用到」提前做。
+5. **维护巡检。** 引用完整性：规程与 references 互相引用的文件都存在；`workflow list --json` 能列出每层定义，service 的 `workflows[].ref` 是能解析的裸 id。检查 `.factory-state/local-orders.md`（`factory-cli orders list --json`）中的运行期本地覆盖，将已稳定的长期约束沉淀进 `.factory/standing-orders.md`（每条一行、可执行）并清理已合入的本地项。运行 `bun <factory>/scripts/assign-skills.ts --project <repo> --check`（漂移时 `--write`，生成全部内置与 `.factory/agents/persistent/` 持久角色的 `assign-<role>` 并清理无章程的冗余目录），并运行 `bun <factory>/scripts/sync-subagents.ts --project <repo> --check`（或 `<CLI> onboarding subagents --check --json`；漂移时 `--write`，默认同步 `.agents/agents/` 与 `.omp/agents/`，Claude 订阅可用 `--targets claude-code,omp`，仅清理含托管标记的废弃文件而不触碰用户手写自定义子代理）。当 `deployment.mode: split-server` 或已存在 `.factory/server/` 时，运行 `<CLI> onboarding bundle --check --json` 检查服务端资源漂移（漂移时执行 `<CLI> onboarding bundle --write --json` 重新生成并确认 `.factory/local.yaml` 处于 `.gitignore`）。代码化候选（输入稳定、步骤机械、验证便宜、已跑熟）作为普通任务走完整流程，不为「以后可能用到」提前做。
 
 ### 1.0 旧 provider 迁移与一次性导入（只在显式选择时）
 
@@ -92,7 +90,7 @@
 
 沿用 §0.2 取得的 `<CLI> onboarding inspect --json`。从 `categories` 中真实支持的 runtime 行（当前原生支持 `tern` 与 `tmux`）选择候选，并读取 `runtime_candidates` 对应 provider 的 manifest traits、已有 targets 与 options；已绑定 runtime 的当前事实仍在 `runtime_traits`、`runtime_targets`、`runtime_options`。在未安装 `tern` 的新机器（macOS / Linux）上可直接选择 `tmux` 作为交互式本地执行承载（支持 `start`/`status`/`result`/`send`/`capture`/`cancel`/`release`、`interactive_session`、`human_takeover` 与 `wt` 隔离校验）。只凭已检测到可执行文件、没有 adapter 的候选（如 `herdr`、`multica`）不能选为 runtime。能力来自所选 manifest，不按 provider 名硬编码。`handoff_policy` 展示当前项目默认与显式 service 覆盖。已知的有效偏好直接沿用，只在用户要求调整时重问。
 
-1. **开发资源、Harness 与 4 档模型策略（`agy` / `omp` / `codex` / `claude-code` / `hermes`）。** 沿用已配置的目标；具体执行 harness 包含一等支持的 `agy`（支持 `plain`、`swarm`、`teamwork` 模式）、`omp`（强制显式模型）、`codex`、`claude-code`，以及适合作为独立协调宿主的 `hermes`。4 档 `model_policy`（`extreme` / `hard` / `normal` / `simple`）决定默认与分难度路由（`agy` 下 `extreme`/`hard` 优先 `swarm` + `neon` 主模型 + `hydrogen` 协作模型，`normal`/`simple` 优先 `plain` + `hydrogen`；其他 harness 按能力档位自动降级/类推）。多机手动派发在准备 worktree 前运行 `onboarding select-target --json`，从健康且有空位的目标随机选一台；本机与服务器差异路径可写入 gitignored `.factory/local.yaml` 覆盖，而不污染 `.factory/factory.yaml`。固定目标时写 `options.development.target`。不同机器的绝对路径写入各自的 `install_roots` 与 `skill_dirs`，并按需配置 `capacity`。持久角色（`luna` / `hornet` / `watcher`）的默认与分角色运行时写入 `persist.defaults` 与 `persist.agents.<role>`（`harness`、`spawn_mode`、`session_mode`、`model`、`effort`、`target`），外部监控写入 `persist.watchers[]`；service 的 `run.{target, host_target, harness, spawn_mode, session_mode, model, effort}` 各自沿用。
+1. **开发资源、Harness 与 4 档模型策略（`agy` / `omp` / `codex` / `claude-code` / `hermes`）。** 沿用已配置的目标；具体执行 harness 包含一等支持的 `agy`（支持 `plain`、`swarm`、`teamwork` 模式）、`omp`（强制显式模型）、`codex`、`claude-code`，以及适合作为独立协调宿主的 `hermes`。4 档 `model_policy`（`extreme` / `hard` / `normal` / `simple`）决定默认与分难度路由（`agy` 下 `extreme`/`hard` 优先 `swarm` + `neon` 主模型 + `hydrogen` 协作模型，`normal`/`simple` 优先 `plain` + `hydrogen`；其他 harness 按能力档位自动降级/类推）。多机手动派发在准备 worktree 前运行 `onboarding select-target --json`，从健康且有空位的目标随机选一台；本机与服务器差异路径可写入 gitignored `.factory/local.yaml` 覆盖，而不污染 `.factory/factory.yaml`。固定目标时写 `options.development.target`。不同机器的绝对路径写入各自的 `install_roots` 与 `skill_dirs`，并按需配置 `capacity`。持久角色（内置 `luna` / `hornet` / `watcher` 及项目在 `.factory/agents/persistent/` 定义的持久角色）的默认与分角色运行时写入 `persist.defaults` 与 `persist.agents.<role>`（`harness`、`spawn_mode`、`session_mode`、`model`、`effort`、`target`、`im_binding`、`channel`、`subscriptions`），三方自带 IM 宿主可设置 `persist.bot_mode: assistant`，外部监控写入 `persist.watchers[]`；service 的 `run.{target, host_target, harness, spawn_mode, session_mode, model, effort}` 各自沿用。
 2. **交互式开发会话（`options.development.interactive`）。** 所选 runtime manifest 的 `capabilities.runtime` 含 `interactive_session` 时默认 `true`（可接手交互会话），只在用户明确要求改为静默（`false`）或不支持时调整。
 3. **handoff 默认偏好（`handoff_policy.default`）。** 首次接入默认写入 `coordinator`（通过协调者 Hornet 中转），仅在用户明确要求调整时改写顶层 `handoff_policy.default` 或单 service 的 `run.handoff_policy`。有效顺序固定为本次任务显式要求 > service 覆盖 > 项目默认 > `direct`。`handoff` 数组仍是渠道路由规则，与本项无关，不改动。
 4. **独立本机展示（`options.client`）。** 默认不启用（直接复用当前 Tern），只在用户明确要求或已有 `options.client` 需要调整时配置 `daemon_socket` 与 `control` 并核实显示器 1、桌面 4 归属。

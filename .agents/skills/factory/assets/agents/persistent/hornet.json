@@ -10,7 +10,8 @@
     "Keep Luna informed of verified progress and any decisions needed while an owner runs.",
     "Never pre-triage implementation details before a Task Owner enters the workspace."
   ],
-  "hosts": ["agy", "omp", "claude-code", "openclaw", "grokbot"],
+  "hosts": ["agy", "omp", "claude-code", "openclaw", "grokbot", "hermes"],
+  "im_binding": "optional",
   "heartbeat": {
     "precheck": "node skills/factory/scripts/engine/cli.mjs reconcile",
     "wake_only_on_anomaly": true

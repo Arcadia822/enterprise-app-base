@@ -26,6 +26,22 @@ export const SERVER_BUNDLE_DEFAULTS = {
 
 export const MANAGED_STACK_TOOLS = ['tern', 'agy', 'omp', 'amg', 'bun', 'wt'] as const;
 
+function resolveCarrier(config: FactoryConfig): 'tern' | 'tmux' {
+  const bindRuntime = isPlainObject(config.bind) && typeof config.bind.runtime === 'string'
+    ? config.bind.runtime.trim()
+    : '';
+  return bindRuntime === 'tmux' ? 'tmux' : 'tern';
+}
+
+function managedStackToolsFor(config: FactoryConfig): string[] {
+  const carrier = resolveCarrier(config);
+  return [carrier, 'agy', 'omp', 'amg', 'bun', 'wt'];
+}
+
+function shellSingleQuote(value: string): string {
+  return `'${value.replaceAll("'", "'\\''")}'`;
+}
+
 export interface ServerBundleFile {
   /** Project-root-relative POSIX path. */
   path: string;
@@ -100,7 +116,7 @@ function harnessToBin(harness: string | undefined): string | null {
 }
 
 function collectRequiredTools(config: FactoryConfig): string[] {
-  const tools = new Set<string>(['git', ...MANAGED_STACK_TOOLS]);
+  const tools = new Set<string>(['git', ...managedStackToolsFor(config)]);
   const bind = isPlainObject(config.bind) ? config.bind : {};
 
   if (bind.repository === 'github') tools.add('gh');
@@ -251,15 +267,17 @@ function renderEnvctlBaseline(projectName: string, config: FactoryConfig): strin
       }),
   );
 
+  const carrier = resolveCarrier(config);
+  const stackTools = managedStackToolsFor(config);
   const doc = {
     schema_version: 1,
     project: projectName,
     template,
     server_target: serverTarget,
     secrets_provider: secretsProvider,
-    managed_stack: [...MANAGED_STACK_TOOLS],
+    managed_stack: stackTools,
     managed_stack_layout: {
-      carrier: 'tern',
+      carrier,
       harnesses: ['agy', 'omp'],
       channel: 'amg',
       runtime: ['bun', 'wt'],
@@ -286,13 +304,20 @@ function renderBootstrapScript(config: FactoryConfig): string {
       const h = agentsMap[role]!.harness;
       const resolved = h && h !== 'inherit' ? h : defaultHarness;
       return resolved === 'hermes';
-    });
+    })
+    .map((role) => role.replace(/[^A-Za-z0-9._-]/g, '_'));
   const secretsProvider = isPlainObject(config.secrets) && typeof config.secrets.provider === 'string'
     ? config.secrets.provider
     : null;
-  const dotenvFile = isPlainObject(config.secrets) && typeof config.secrets.file === 'string' && config.secrets.file.trim().length > 0
+  const carrier = resolveCarrier(config);
+  const stackTools = managedStackToolsFor(config);
+  const rawDotenvFile = isPlainObject(config.secrets) && typeof config.secrets.file === 'string' && config.secrets.file.trim().length > 0
     ? config.secrets.file.trim().replace(/^\.\//, '')
     : '.env';
+  if (/[\u0000-\u001f\u007f]/.test(rawDotenvFile)) {
+    throw new Error(`Invalid secrets.file path containing control characters: ${JSON.stringify(rawDotenvFile)}`);
+  }
+  const dotenvFile = rawDotenvFile;
 
   const lines = [
     '#!/usr/bin/env bash',
@@ -331,8 +356,8 @@ function renderBootstrapScript(config: FactoryConfig): string {
     '  fi',
     'done',
     '',
-    '# 2. Verify Factory managed execution stack (envctl -> tern + agy / omp + amg + bun + wt)',
-    `MANAGED_STACK_TOOLS=(${MANAGED_STACK_TOOLS.join(' ')})`,
+    `# 2. Verify Factory managed execution stack (envctl -> ${carrier} + agy / omp + amg + bun + wt)`,
+    `MANAGED_STACK_TOOLS=(${stackTools.join(' ')})`,
     'for bin in "${MANAGED_STACK_TOOLS[@]}"; do',
     '  if ! command -v "$bin" >/dev/null 2>&1; then',
     '    echo "warn: managed stack tool \'$bin\' not found on PATH (provision via envctl)" >&2',
@@ -349,16 +374,20 @@ function renderBootstrapScript(config: FactoryConfig): string {
     '  echo "info: envctl not on PATH; skipping envctl env doctor" >&2',
     'fi',
     '',
-    '# 3. Check ~/.agents/skills/factory (syncing if FACTORY_SKILLSET_REPO is set) and .agents/skills/assign-*',
+    '# 3. Check project-local .agents/skills/factory first, then ~/.agents/skills/factory (syncing if FACTORY_SKILLSET_REPO is set), and .agents/skills/assign-*',
     'SKILLS_HOME="${FACTORY_SKILLS_HOME:-$HOME/.agents/skills}"',
-    'FACTORY_DIR="$SKILLS_HOME/factory"',
-    'if [ ! -d "$FACTORY_DIR" ] && [ -n "${FACTORY_SKILLSET_REPO:-}" ]; then',
-    '  mkdir -p "$SKILLS_HOME"',
-    '  TMP_SKILL_SYNC="$(mktemp -d)"',
-    '  trap \'rm -rf "$TMP_SKILL_SYNC"\' EXIT',
-    '  git clone --depth 1 "$FACTORY_SKILLSET_REPO" "$TMP_SKILL_SYNC/repo"',
-    '  if [ -d "$TMP_SKILL_SYNC/repo/skills/factory" ]; then',
-    '    cp -R "$TMP_SKILL_SYNC/repo/skills/factory" "$FACTORY_DIR"',
+    'if [ -d "$PROJECT_ROOT/.agents/skills/factory/scripts" ]; then',
+    '  FACTORY_DIR="$PROJECT_ROOT/.agents/skills/factory"',
+    'else',
+    '  FACTORY_DIR="$SKILLS_HOME/factory"',
+    '  if [ ! -d "$FACTORY_DIR" ] && [ -n "${FACTORY_SKILLSET_REPO:-}" ]; then',
+    '    mkdir -p "$SKILLS_HOME"',
+    '    TMP_SKILL_SYNC="$(mktemp -d)"',
+    '    trap \'rm -rf "$TMP_SKILL_SYNC"\' EXIT',
+    '    git clone --depth 1 "$FACTORY_SKILLSET_REPO" "$TMP_SKILL_SYNC/repo"',
+    '    if [ -d "$TMP_SKILL_SYNC/repo/skills/factory" ]; then',
+    '      cp -R "$TMP_SKILL_SYNC/repo/skills/factory" "$FACTORY_DIR"',
+    '    fi',
     '  fi',
     'fi',
     'if [ ! -d "$FACTORY_DIR" ]; then',
@@ -409,8 +438,9 @@ function renderBootstrapScript(config: FactoryConfig): string {
     );
   } else if (secretsProvider === 'dotenv') {
     lines.push(
-      `if [ ! -f "$PROJECT_ROOT/${dotenvFile}" ]; then`,
-      `  echo "warn: secrets.provider=dotenv expects $PROJECT_ROOT/${dotenvFile} to exist" >&2`,
+      `DOTENV_FILE=${shellSingleQuote(dotenvFile)}`,
+      'if [ ! -f "$PROJECT_ROOT/$DOTENV_FILE" ]; then',
+      '  echo "warn: secrets.provider=dotenv expects $PROJECT_ROOT/$DOTENV_FILE to exist" >&2',
       'fi',
     );
   }

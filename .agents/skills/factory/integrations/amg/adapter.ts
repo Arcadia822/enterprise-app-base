@@ -477,6 +477,20 @@ export async function handleRequest(req: Obj, deps: AdapterDeps = {}): Promise<O
   // -------------------------------------------------------------- check
 
   if (isCheck) {
+    const factoryPersist = obj(obj(req.factory).persist);
+    if (text(factoryPersist.bot_mode) === 'assistant') {
+      return {
+        checks: [{
+          name: 'amg-internal',
+          ok: true,
+          session,
+          detail: 'persist.bot_mode=assistant: external human IM channel check skipped; AMG is scoped to internal A2A / Inbox collaboration',
+        }],
+        live_ready: true,
+        bot_mode: 'assistant',
+        channel_mode: 'assistant_internal',
+      };
+    }
     // amg_channels reports the facts per resource; a missing tool is a fact about
     // the AMG build, so it degrades the check instead of throwing.
     const configuredResource = text(cfg.resource_id);

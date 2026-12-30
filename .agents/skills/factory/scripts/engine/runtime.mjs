@@ -734,18 +734,27 @@ export async function launchRuntime({ dryRun = false, ...options }, startSession
 const ROLE_ID = /^[a-z0-9][a-z0-9-]{0,39}$/;
 
 /**
- * A persistent role's own charter. Roles are only placed in a terminal when
- * their agent really runs there; this loader never fabricates an asset.
+ * A persistent role's own charter. Prefers project-defined charters under
+ * `<repo>/.factory/agents/persistent/` before built-in Factory charters under
+ * `<factory>/assets/agents/persistent/`. Never fabricates an asset.
  */
-export function loadPersistentRole(role) {
+export function loadPersistentRole(role, repo = null) {
   if (typeof role !== 'string' || !ROLE_ID.test(role)) {
     throw new EngineError('invalid_role', `role must match ${ROLE_ID.source}: ${JSON.stringify(role)}`);
   }
-  const dir = resolve(import.meta.dirname, '..', '..', 'assets', 'agents', 'persistent');
+  const builtInDir = resolve(import.meta.dirname, '..', '..', 'assets', 'agents', 'persistent');
+  const projectDir = typeof repo === 'string' && repo.trim()
+    ? resolve(repo, '.factory', 'agents', 'persistent')
+    : null;
+  const useProject = projectDir !== null && existsSync(join(projectDir, `${role}.md`));
+  const dir = useProject ? projectDir : builtInDir;
   const charterPath = join(dir, `${role}.md`);
   if (!existsSync(charterPath)) throw new EngineError('unknown_role', `no persistent role charter at ${charterPath}`);
   let title = role;
-  const assetPath = join(dir, `${role}.json`);
+  const projectAssetPath = projectDir !== null ? join(projectDir, `${role}.json`) : null;
+  const assetPath = projectAssetPath && existsSync(projectAssetPath)
+    ? projectAssetPath
+    : join(builtInDir, `${role}.json`);
   if (existsSync(assetPath)) {
     try {
       const asset = JSON.parse(readFileSync(assetPath, 'utf8'));

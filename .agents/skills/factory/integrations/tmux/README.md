@@ -15,7 +15,7 @@ bind:
   runtime: tmux
 integrations:
   tmux:
-    session: factory-app-base
+    session: factory-my-project
     targets:
       - id: local
         host: local

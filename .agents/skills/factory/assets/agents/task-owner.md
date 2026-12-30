@@ -28,7 +28,7 @@ Use this mode when the dispatch contains a `<node-contract>` block. You are the 
 
 ## Tier-3 Subagents
 
-Built-in Tier-3 subagents live under `skills/factory/assets/agents/subagents/` (and project-specific domain subagents such as `data-sanitizer` for zero-real-data PII stripping may be added under `.factory/agents/subagents/`):
+Built-in Tier-3 subagents live under `skills/factory/assets/agents/subagents/` (and project-specific domain subagents may be added under `.factory/agents/subagents/`):
 
 - **Read-only design & investigation:** `architect` (`tier: hard`, boundaries/contracts/parallel file ownership splits), `researcher` (`tier: normal`, codebase & git-history provenance + option comparison), `sre-investigator` (runtime/CI/anomaly RCA), `operator` (envctl/config/doctor/SSH/proxy/RSI ops diagnostics).
 - **Scoped write:** `dev` (`tier: normal`, writes code and unit tests strictly within caller-assigned paths; one writer per path).

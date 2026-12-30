@@ -277,6 +277,9 @@ export function parseConfig(raw: unknown): TmuxConfig {
     }
     const id = str(entry.id, `targets[${idx}].id`);
     const host = str(entry.host, `targets[${idx}].host`);
+    if (/[\s\u0000-\u001f\u007f]/.test(host)) {
+      throw new Failure('config', `targets[${idx}].host must not contain whitespace or control characters`);
+    }
     const root = entry.root === undefined ? undefined : assertContainedPath(entry.root, `targets[${idx}].root`);
     const session = entry.session === undefined ? undefined : sanitizeSessionName(str(entry.session, `targets[${idx}].session`));
     const socketName = entry.socket_name === undefined ? undefined : str(entry.socket_name, `targets[${idx}].socket_name`);
@@ -310,8 +313,8 @@ export function parseConfig(raw: unknown): TmuxConfig {
   const session = cfg.session === undefined ? undefined : sanitizeSessionName(str(cfg.session, 'integrations.tmux.session'));
   for (const key of ['tmux_path', 'agy_path', 'omp_path', 'codex_path', 'claude_path']) {
     const val = cfg[key];
-    if (val !== undefined && (typeof val !== 'string' || !val.trim() || /[\u0000\r\n]/.test(val))) {
-      throw new Failure('config', `${key} must be a non-empty executable path or name`);
+    if (val !== undefined && (typeof val !== 'string' || !val.trim() || /[\u0000\r\n=]/.test(val))) {
+      throw new Failure('config', `${key} must be a non-empty executable path or name without "=" or control characters`);
     }
   }
   return {
@@ -466,9 +469,16 @@ async function writeFileOn(exec: TargetExecutor, target: TmuxTarget, path: strin
   if (mk.exitCode !== 0) {
     throw new Failure('provider', `mkdir ${dir} exited ${mk.exitCode}: ${mk.stderr.trim()}`, 'unknown');
   }
-  const wr = await execOn(exec, target, ['tee', path], { stdin: content, timeoutMs: TIMEOUT_QUICK }, true);
+  const tmpPath = `${path}.tmp.${process.pid}.${randomBytes(4).toString('hex')}`;
+  const wr = await execOn(exec, target, ['tee', tmpPath], { stdin: content, timeoutMs: TIMEOUT_QUICK }, true);
   if (wr.exitCode !== 0) {
+    await execOn(exec, target, ['rm', '-f', tmpPath], { timeoutMs: TIMEOUT_QUICK }, true).catch(() => undefined);
     throw new Failure('provider', `write ${path} exited ${wr.exitCode}: ${wr.stderr.trim()}`, 'unknown');
+  }
+  const mv = await execOn(exec, target, ['mv', '-f', tmpPath, path], { timeoutMs: TIMEOUT_QUICK }, true);
+  if (mv.exitCode !== 0) {
+    await execOn(exec, target, ['rm', '-f', tmpPath], { timeoutMs: TIMEOUT_QUICK }, true).catch(() => undefined);
+    throw new Failure('provider', `rename ${tmpPath} -> ${path} exited ${mv.exitCode}: ${mv.stderr.trim()}`, 'unknown');
   }
 }
 
@@ -660,6 +670,7 @@ function resolveLaunchSpec(input: Obj, cfg: TmuxConfig): {
   sessionOverride: string | null;
   windowName: string | null;
   layout: Obj | null;
+  ownerId: string | null;
   allowPrimary: boolean;
   explicitDigest: string | null;
 } {
@@ -723,6 +734,18 @@ function resolveLaunchSpec(input: Obj, cfg: TmuxConfig): {
     throw new Failure('input', `prompt_mode must be argv | send-keys | file-only (got ${JSON.stringify(rawPromptMode)})`);
   }
   const layout = isPlainObject(sessionLaunch?.layout) ? sessionLaunch.layout : null;
+  const rawOwnerId = sessionLaunch?.owner_id;
+  let ownerId: string | null = null;
+  if (rawOwnerId !== undefined) {
+    if (
+      typeof rawOwnerId !== 'string'
+      || !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(rawOwnerId)
+      || layout?.shape !== 'role'
+    ) {
+      throw new Failure('input', 'session_launch.owner_id must be a stable AMG Agent identity for a role launch');
+    }
+    ownerId = rawOwnerId;
+  }
   const sessionOverride = typeof sessionLaunch?.session === 'string' && sessionLaunch.session.trim()
     ? sanitizeSessionName(sessionLaunch.session.trim())
     : null;
@@ -745,6 +768,7 @@ function resolveLaunchSpec(input: Obj, cfg: TmuxConfig): {
     sessionOverride,
     windowName,
     layout,
+    ownerId,
     allowPrimary,
     explicitDigest,
   };
@@ -802,6 +826,7 @@ async function startRun(deps: AdapterDeps, req: Obj): Promise<Obj> {
     args: launch.args,
     prompt: launch.prompt,
     prompt_mode: launch.promptMode,
+    ...(launch.ownerId ? { owner_id: launch.ownerId } : {}),
   });
 
   if (req.dry_run === true) {
@@ -864,6 +889,7 @@ async function startRun(deps: AdapterDeps, req: Obj): Promise<Obj> {
     const cmdArgv: string[] = [
       'env',
       '--',
+      ...(launch.ownerId ? [`AMG_AGENT_ID=${launch.ownerId}`] : []),
       `FACTORY_RUN_ID=${id}`,
       `FACTORY_GENERATION=${generation}`,
       launch.command,
@@ -872,15 +898,20 @@ async function startRun(deps: AdapterDeps, req: Obj): Promise<Obj> {
     ].map(escapeTmuxArg);
 
     const safeWindowName = escapeTmuxArg(windowName);
+    const safeCwd = escapeTmuxArg(launch.cwd);
     const sessionExists = await hasSession(exec, target, cfg, session);
     const createFormat = '#{session_name}\t#{window_id}\t#{pane_id}\t#{pane_pid}';
-    // When creating a new session, set remain-on-exit atomically on the session
-    // in the same tmux RPC so fast-exiting commands retain exit status/output.
+    // Set remain-on-exit atomically on the exact newly created pane in the same
+    // tmux RPC (`-a -t =<session>:{end}` appends deterministically at `{end}`),
+    // never mutating unrelated windows and avoiding fast-exit races before tagging.
     const tmuxArgs = sessionExists
-      ? ['new-window', '-d', '-t', `=${session}`, '-n', safeWindowName, '-c', launch.cwd, '-P', '-F', createFormat, '--', ...cmdArgv]
+      ? [
+          'new-window', '-d', '-a', '-t', `=${session}:{end}`, '-n', safeWindowName, '-c', safeCwd, '-P', '-F', createFormat, '--', ...cmdArgv,
+          ';', 'set-option', '-p', '-t', `=${session}:{end}`, 'remain-on-exit', 'on',
+        ]
       : [
-          'new-session', '-d', '-s', session, '-n', safeWindowName, '-c', launch.cwd, '-P', '-F', createFormat, '--', ...cmdArgv,
-          ';', 'set-option', '-t', `=${session}`, 'remain-on-exit', 'on',
+          'new-session', '-d', '-s', session, '-n', safeWindowName, '-c', safeCwd, '-P', '-F', createFormat, '--', ...cmdArgv,
+          ';', 'set-option', '-p', '-t', `=${session}:{end}`, 'remain-on-exit', 'on',
         ];
 
     const created = await tmuxOn(exec, target, cfg, tmuxArgs, { timeoutMs: TIMEOUT_CREATE }, true);
@@ -890,14 +921,6 @@ async function startRun(deps: AdapterDeps, req: Obj): Promise<Obj> {
       throw new Failure('protocol', `tmux returned unexpected pane coordinates: ${JSON.stringify(created.stdout.trim())}`, 'unknown');
     }
     const panePid = pidRaw ? Number.parseInt(pidRaw, 10) : null;
-
-    // Tag the pane with ownership metadata and remain-on-exit so status/cancel/release
-    // never collide with recycled pane IDs after a tmux server restart.
-    await tmuxOn(exec, target, cfg, [
-      'set-option', '-p', '-t', paneId, 'remain-on-exit', 'on',
-      ';', 'set-option', '-p', '-t', paneId, '@factory_run_id', id,
-      ';', 'set-option', '-p', '-t', paneId, '@factory_generation', String(generation),
-    ], { timeoutMs: TIMEOUT_QUICK }, true);
 
     const now = new Date().toISOString();
     const record: Obj = {
@@ -911,6 +934,7 @@ async function startRun(deps: AdapterDeps, req: Obj): Promise<Obj> {
       pane_pid: panePid !== null && Number.isFinite(panePid) ? panePid : null,
       cwd: launch.cwd,
       ...(launch.repo ? { repo: launch.repo } : {}),
+      ...(launch.ownerId ? { owner_id: launch.ownerId } : {}),
       command: launch.command,
       args: launch.args,
       prompt_mode: launch.promptMode,
@@ -921,8 +945,22 @@ async function startRun(deps: AdapterDeps, req: Obj): Promise<Obj> {
       created_at: typeof existing?.created_at === 'string' ? existing.created_at : now,
       updated_at: now,
     };
-    // Persist record BEFORE optional send-keys so an error never leaves an untracked orphan pane.
-    await writeFileOn(exec, target, recordPath, stableJson(record));
+
+    try {
+      // Tag the pane with ownership metadata and remain-on-exit so status/cancel/release
+      // never collide with recycled pane IDs after a tmux server restart.
+      await tmuxOn(exec, target, cfg, [
+        'set-option', '-p', '-t', paneId, 'remain-on-exit', 'on',
+        ';', 'set-option', '-p', '-t', paneId, '@factory_run_id', id,
+        ';', 'set-option', '-p', '-t', paneId, '@factory_generation', String(generation),
+      ], { timeoutMs: TIMEOUT_QUICK }, true);
+
+      // Persist record BEFORE optional send-keys so an error never leaves an untracked orphan pane.
+      await writeFileOn(exec, target, recordPath, stableJson(record));
+    } catch (error) {
+      await execOn(exec, target, tmuxArgv(cfg, target, ['kill-pane', '-t', paneId]), { timeoutMs: TIMEOUT_QUICK }, true).catch(() => undefined);
+      throw error;
+    }
 
     if (launch.promptMode === 'send-keys' && launch.prompt.length > 0) {
       try {

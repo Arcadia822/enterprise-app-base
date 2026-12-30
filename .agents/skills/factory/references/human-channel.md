@@ -1,6 +1,6 @@
 # 持久 Agent 的上岗、人机通道与恢复
 
-本文规定 Luna 如何选择和恢复项目的人机入口。其他持久角色在 Luna 创建的项目讨论组协作。有限任务继续按所选 workflow 执行。
+本文规定所有持久角色（内置 `luna` / `hornet` / `watcher` 以及项目在 `.factory/agents/persistent/` 声明的自定义持久角色）如何独立上岗、按需选择可选外部 IM 通道或运行在 `assistant` 模式，以及如何完成跨会话恢复。有限任务继续按所选 workflow 执行。
 
 ## 1. 入口：负责项目 ≠ 执行任务
 
@@ -17,20 +17,25 @@
 3. **项目范围**：项目 checkout、身份目录与 worker worktree 是三件不同的事。worker 只在隔离 worktree 内改代码；身份目录只放 `identities/<id>.json` 等状态。
 4. **声明需要的集成**：例如 Linear。只在**真实的 harness 环境**里做最小只读查询验证，不落盘凭据、不复制真实 token；只读成功才算「可读」，写权限另行确认。
 5. **固定身份状态**：用 `identity-status --identity <id> --asset <charter>` 读回；未写过是 fresh start，按 `enroll_hint` 运行 `onboarding enroll`；`asset_changed` 先重读 charter。每轮结束前用 `identity-save` 仅写回 `cursor`/`payload`。
-6. **记录 enrollment 并对账外置持久声明**。调用 `assign-<role>` 后先为当前会话运行 `onboarding enroll --identity <role>`，再跑只读 `onboarding bootstrap`，随后运行 `onboarding reconcile --identity <role> --apply --json`。`.factory/factory.yaml` 的 `persist` 段支持 `persist.defaults`（`{harness?, spawn_mode?, session_mode?, model?, effort?, target?}`）、`persist.agents.<role>`（兼容旧字符串 `luna: factory-io-mono.luna` 与结构化对象 `{amg_agent, harness?, spawn_mode?, session_mode?, model?, effort?, target?, subscriptions?}`）、`persist.inboxes[]`、`persist.schedules[]` 与 `persist.watchers[]`。登记先核实当前会话在线，再从受信任的管理入口接入该 Agent，返回 `taken_over_sessions`、`migrated_subscriptions` 与 `cancelled_subscriptions`（跳过陈旧的 `task.rcpt.*` 终态回执订阅），并用有效 `owner_id` 写入身份状态。管理 URL 取自 `AMG_URL`、AMG 客户端配置或本地默认地址。角色没有映射时使用当前会话 owner，已有登记要求 owner 一致。
+6. **记录 enrollment 并对账外置持久声明**。调用 `assign-<role>` 后先为当前会话运行 `onboarding enroll --identity <role>`，再跑只读 `onboarding bootstrap`，随后运行 `onboarding reconcile --identity <role> --apply --json`。`.factory/factory.yaml`（合并本机覆盖 `.factory/local.yaml`）的 `persist` 段支持 `persist.bot_mode`（`external-bot` | `native-bot` | `assistant`）、`persist.defaults`（`{harness?, spawn_mode?, session_mode?, model?, effort?, target?}`）、`persist.agents.<role>`（兼容旧字符串与结构化对象 `{amg_agent, harness?, spawn_mode?, session_mode?, model?, effort?, target?, im_binding?, channel?, subscriptions?}`）、`persist.inboxes[]`、`persist.schedules[]` 与 `persist.watchers[]`。登记先核实当前会话在线，再从受信任的管理入口接入该 Agent，返回 `taken_over_sessions`、`migrated_subscriptions` 与 `cancelled_subscriptions`（跳过陈旧的 `task.rcpt.*` 终态回执订阅），并用有效 `owner_id` 写入身份状态。角色没有映射时使用当前会话 owner，已有登记要求 owner 一致。
    ```bash
-   bun skills/factory/scripts/factory-cli.ts --project <repo> onboarding enroll \
-     --identity luna \
-     --channel-provider <provider> --channel-resource <resource-id>
+   bun <factory>/scripts/factory-cli.ts --project <repo> onboarding enroll \
+     --identity <role> \
+     [--channel-provider <provider> --channel-resource <resource-id>]
    # -> data.state_path + data.enrollment（readEnrollment 事实）
    ```
-   `session` 块保存稳定 owner 和 Luna 的通道资源，重新登记会清除旧 `session_id`，并保留 `cursor`、`payload`、`asset`。首次上岗与接回均走同一登记流程。Luna 沿用已绑定资源时，先登记角色，再确认通道资源绑定到登记返回的 owner，最后用以上参数记录资源。其他角色仅登记自己的 owner。`enroll` 与 `verify` 都可用 `--identity <role>` 明确指定角色。
-   agy 宿主已导出 `ANTIGRAVITY_CONVERSATION_ID` 时，CLI 与 AMG 适配器会自动解析当前会话 ID；若宿主既未提供该变量也未导出 `AMG_SESSION_ID`，先用 `amg_session_facts` 取 `session.id` 并以 `AMG_SESSION_ID=<当前 ID>` 作为单次命令前缀。`assign-luna` 即刻赋予 Factory 角色。当前会话也可用于与 Luna 沟通。
-   Luna 已配置 Agent 名称且项目通过 `bind.channel: amg` 使用 bot channel 时，`enroll` 会在接入 Agent 后核实 `integrations.amg.resource_id` 指定的 Lark 资源确实绑定到返回的 owner，并登记该资源。显式通道参数优先。自动核实没有匹配时，保留现有记录，按第 3 节核实资源。
+   `session` 块保存稳定 owner 与该角色可选绑定的通道资源，重新登记会清除旧 `session_id`，并保留 `cursor`、`payload`、`asset`。首次上岗与接回均走同一登记流程。**任意持久角色**均可通过 `assign-<role>` + `spawn_mode: independent` 独立启动，并在需要时通过 `persist.agents.<role>.channel` / `subscriptions` 或 `--channel-provider` / `--channel-resource` 绑定外部 IM 通道（`im_binding: optional`）；未配置外部通道的非 `luna` 角色平滑以 `internal` 仅内部协作运行，零报错、零阻塞。当 `persist.bot_mode: assistant` 时，登记与对账**不配置、不要求、也不探测任何外部人机 IM 通道**，AMG 严格用于内部 A2A / Inbox / `amg_task_*` 协作。`enroll`、`bootstrap`、`reconcile` 与 `verify` 都可用 `--identity <role>` 明确指定角色。
+   agy 宿主已导出 `ANTIGRAVITY_CONVERSATION_ID` 时，CLI 与 AMG 适配器会自动解析当前会话 ID；若宿主既未提供该变量也未导出 `AMG_SESSION_ID`，先用 `amg_session_facts` 取 `session.id` 并以 `AMG_SESSION_ID=<当前 ID>` 作为单次命令前缀。`assign-<role>` 即刻赋予对应 Factory 持久角色。
+   在非 `assistant` / 非 `native-bot` 模式下，角色配置了 `persist.agents.<role>.channel` 或非 `inbox` 外部订阅（或 Luna 在 `bind.channel: amg` + `channel_mode: bot_channel` 下配置了 `integrations.amg.resource_id`）时，`enroll` 会在接入 Agent 后核实该资源确实绑定到返回的 owner，并自动登记该资源；显式通道参数优先。自动核实没有匹配时，保留现有记录，按第 3 节核实资源。
 
-## 3. 人机通道按宿主实际能力选择
+## 3. 人机通道按宿主实际能力、角色配置与 `bot_mode` 选择
 
-只有 Luna 选择对人入口。未配置外部通道时，Luna 就在用户执行 `assign-luna` 的会话中沟通。
+任意持久角色均可独立启动并按需选择人机入口（`im_binding: optional`）：非 `luna` 角色默认仅内部协作（`internal`），在 `.factory/factory.yaml` 或 `.factory/local.yaml` 中显式配置 `persist.agents.<role>.channel` / 外部 `subscriptions`（或通过 `onboarding enroll --identity <role> --channel-provider ... --channel-resource ...`）后才启用独立外部 IM 通道。未配置外部通道时，Luna 可在当前会话直接沟通，其他角色通过 AMG A2A / Inbox / 项目持久讨论组协作。
+
+- **原生 `assistant` 模式（`persist.bot_mode: assistant`）**：适用于自带人机 IM 通道的三方宿主（如 `hermes`、`openclaw`、`grokbot`）。启用 `persist.bot_mode: assistant` 后：
+  - `onboarding inspect` 返回 `recommendation: assistant_host`，**不要求、不配置也不探测**飞书 / Telegram 等外部人机通道；
+  - `onboarding verify`、`doctor`、`doctor --live`、`onboarding enroll` 与 `onboarding reconcile` 均跳过外部人机 IM 探测与订阅（`persistent.channel.state = assistant_delegated`，零缺失通道告警、零阻塞）；
+  - AMG 严格收敛于内部 A2A / 具名 Inbox / `amg_task_*` 协作与周期定时器。
 
 - **宿主已有原生用户通道**（例如宿主自己的聊天面）：默认沿用，不另绑 IM。证据只来自**当前对话宿主自己**的声明，且由真实命令产生，不手写环境变量：
   ```bash
@@ -87,7 +92,7 @@
 - `persistent.enrollment`：从 `.factory-state/identities/<id>.json` 读稳定 `owner_id` 及 Luna 的通道资源。缺 owner 记 `amg.enrollment`，owner 不一致记 `amg.owner_id`。旧 Session ID 不参与判定。
 - `persistent.project`：`cwd_is_project`（当前进程目录就是项目根，而不是 skill 目录或状态目录）、`identity_dir` = `<repo>/.factory-state/identities` 是否存在且可写。可写的 checkout 根目录不算可写的身份目录。
 - `persistent.integrations`：每个已绑定集成在**当前 harness 进程**里只读应答的结果（`harness_local: true`）。例如 Linear token 只在交互 shell 可用时，这里会失败并给出原因。
-- `persistent.channel`：`state` ∈ `unknown / not_configured / supported / bound / verified_historic / verified_current`。`historic` 的 `verified` 来自**更早的 Session**，替换 Session 不能据此宣称自己已双向可用；只有 `verified_current`（证据里的 `session_id` 等于当前 Session）才算自己的证据。IM/通道是**独立的、非阻塞的**结论，不参与 `persistent_ready`。
+- `persistent.channel`：`state` ∈ `unknown / not_configured / assistant_delegated / supported / bound / verified_historic / verified_current`。`assistant_delegated` 表示 `persist.bot_mode: assistant` 下外部人机通道交由宿主自带 IM、已跳过外部探测；`historic` 的 `verified` 来自**更早的 Session**，替换 Session 不能据此宣称自己已双向可用；只有 `verified_current`（证据里的 `session_id` 等于当前 Session）才算自己的证据。IM/通道是**独立的、非阻塞的**结论，不参与 `persistent_ready`。
 
 
 ## 4. 面向用户的项目 orchestrator 保持双工

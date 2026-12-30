@@ -710,10 +710,27 @@ async function ensureGitignoreRule(
     const activeLines = contents.split(/\r?\n/).map((line) => line.trim()).filter((line) => line.length > 0 && !line.startsWith('#'));
     if (ignored === null) {
       const hasNegation = activeLines.some((line) => line.startsWith('!'));
-      const alreadyIgnored = options.terminalOnlyWhenNoGit && hasNegation
-        ? activeLines.at(-1) === rule
-        : activeLines.includes(rule);
-      if (alreadyIgnored) return;
+      if (hasNegation) {
+        if (options.terminalOnlyWhenNoGit) {
+          if (activeLines.at(-1) === rule) return;
+        } else {
+          const clean = probePath.replace(/^\.\//, '').replace(/^\/+/, '').replace(/\/+$/, '');
+          const candidates = new Set([rule, clean, `/${clean}`, `${clean}/`, `/${clean}/`]);
+          let lastMatchIdx = -1;
+          let lastNegationIdx = -1;
+          for (let i = 0; i < activeLines.length; i += 1) {
+            const line = activeLines[i]!;
+            if (line.startsWith('!')) {
+              lastNegationIdx = i;
+            } else if (candidates.has(line)) {
+              lastMatchIdx = i;
+            }
+          }
+          if (lastMatchIdx >= 0 && lastMatchIdx > lastNegationIdx) return;
+        }
+      } else if (activeLines.includes(rule)) {
+        return;
+      }
     }
     const newline = contents.includes('\r\n') ? '\r\n' : '\n';
     const separator = contents.length === 0 || contents.endsWith('\n') ? '' : newline;
@@ -746,16 +763,18 @@ async function isGitignoreProtecting(project: string, relPath: string): Promise<
       .split(/\r?\n/)
       .map((line) => line.trim())
       .filter((line) => line.length > 0 && !line.startsWith('#'));
-    let matched = false;
+    let lastMatchIdx = -1;
+    let lastNegationIdx = -1;
     const candidates = new Set([clean, `/${clean}`, `${clean}/`, `/${clean}/`]);
-    for (const rule of rules) {
+    for (let i = 0; i < rules.length; i += 1) {
+      const rule = rules[i]!;
       if (rule.startsWith('!')) {
-        if (candidates.has(rule.slice(1))) matched = false;
+        lastNegationIdx = i;
       } else if (candidates.has(rule)) {
-        matched = true;
+        lastMatchIdx = i;
       }
     }
-    return matched;
+    return lastMatchIdx >= 0 && lastMatchIdx > lastNegationIdx;
   } catch {
     return false;
   }
@@ -1209,6 +1228,7 @@ async function handleOrders(args: ParsedArgs, tokens: string[]): Promise<Handler
  * exports.
  */
 const ONBOARDING_FLAGS: Record<string, true> = { project: true, json: true, help: true };
+const INSPECT_FLAGS: Record<string, true> = { ...ONBOARDING_FLAGS, identity: true };
 const HOST_DECLARE_FLAGS: Record<string, true> = { ...ONBOARDING_FLAGS, integration: true, export: true };
 const BOOTSTRAP_FLAGS: Record<string, true> = { ...ONBOARDING_FLAGS, identity: true, asset: true };
 const VERIFY_FLAGS: Record<string, true> = { ...ONBOARDING_FLAGS, identity: true };
@@ -1236,6 +1256,7 @@ const SUBAGENTS_FLAGS: Record<string, true> = {
 };
 
 function onboardingFlags(verb: string | undefined): Record<string, true> {
+  if (verb === 'inspect') return INSPECT_FLAGS;
   if (verb === 'host-declare') return HOST_DECLARE_FLAGS;
   if (verb === 'bootstrap') return BOOTSTRAP_FLAGS;
   if (verb === 'verify') return VERIFY_FLAGS;
@@ -1266,7 +1287,9 @@ async function handleOnboarding(args: ParsedArgs, tokens: string[]): Promise<Han
   if (tokens.length > 1) throw usageError(`多余的位置参数: ${tokens.slice(1).join(' ')}`, usage);
   const project = resolveProjectDir(flagString(args, 'project'));
   if (verb === 'inspect') {
-    const result = await inspectOnboarding(project);
+    const identity = flagString(args, 'identity');
+    const env = identity !== undefined ? { ...process.env, FACTORY_IDENTITY: identity } : process.env;
+    const result = await inspectOnboarding(project, env);
     return { data: result.data, lines: result.lines };
   }
   if (verb === 'select-target') {
@@ -1935,6 +1958,7 @@ async function handleDoctor(args: ParsedArgs): Promise<HandlerResult> {
     }
   }
 
+  const isAssistantBotMode = config.persist?.bot_mode === 'assistant';
   let liveReady: boolean | null = null;
 
   if (live) {
@@ -1942,6 +1966,17 @@ async function handleDoctor(args: ParsedArgs): Promise<HandlerResult> {
     for (const name of boundNames) {
       const manifest = load.manifests.get(name);
       const section = sections[name]!;
+      const sectionCaps = Array.isArray(section.capabilities) ? (section.capabilities as string[]) : [];
+      if (isAssistantBotMode && sectionCaps.length > 0 && sectionCaps.every((cap) => cap === 'channel')) {
+        section.check = {
+          ran: false,
+          ok: true,
+          skipped: true,
+          reason: 'assistant_mode',
+          detail: 'persist.bot_mode=assistant：跳过外部人机 IM 通道探测，AMG 仅用于内部 A2A / Inbox 协作',
+        };
+        continue;
+      }
       if (!manifest) {
         allOk = false;
         section.check = { ran: false, ok: false, detail: '缺少 manifest，无法探测' };
@@ -2028,6 +2063,7 @@ async function handleDoctor(args: ParsedArgs): Promise<HandlerResult> {
   const data = {
     project,
     config_file: configFile,
+    bot_mode: config.persist?.bot_mode ?? null,
     services: parsedServices(config).map((s) => serviceSummary(config, s)),
     live,
     config_valid: configValid,

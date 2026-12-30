@@ -5,8 +5,10 @@ import {
   isPlainObject,
   type FactoryConfig,
   type Issue,
+  type PersistBotMode,
   type PersistEffort,
   type PersistHarness,
+  type PersistImBinding,
   type PersistSessionMode,
   type PersistSpawnMode,
   type PersistWatcherType,
@@ -25,6 +27,9 @@ export const PERSIST_SPAWN_MODES: readonly PersistSpawnMode[] = ['in-swarm', 'in
 export const PERSIST_SESSION_MODES: readonly PersistSessionMode[] = ['plain', 'swarm', 'teamwork'];
 export const PERSIST_EFFORTS: readonly PersistEffort[] = ['low', 'medium', 'high', 'xhigh', 'max'];
 export const PERSIST_WATCHER_TYPES: readonly PersistWatcherType[] = ['launchd', 'systemd', 'agent', 'command'];
+export const PERSIST_BOT_MODES: readonly PersistBotMode[] = ['native-bot', 'external-bot', 'assistant'];
+export const PERSIST_IM_BINDINGS: readonly PersistImBinding[] = ['optional', 'required', 'none'];
+export const PERSIST_AGENT_CHANNEL_MODES = ['bot_channel', 'thread'] as const;
 export const TASK_TIERS: readonly TaskTier[] = ['extreme', 'hard', 'normal', 'simple'];
 export const SECRETS_PROVIDERS: readonly SecretsProvider[] = ['1password', 'dotenv'];
 
@@ -362,6 +367,12 @@ export interface NormalizedPersistentSubscription {
   enable_notify: boolean;
 }
 
+export interface NormalizedPersistentAgentChannel {
+  provider?: string;
+  resource_id?: string;
+  channel_mode?: 'bot_channel' | 'thread';
+}
+
 export interface NormalizedPersistentAgent {
   role: string;
   amg_agent: string;
@@ -371,6 +382,8 @@ export interface NormalizedPersistentAgent {
   target?: string;
   model?: string;
   effort?: PersistEffort;
+  im_binding?: PersistImBinding;
+  channel?: NormalizedPersistentAgentChannel | 'none';
   subscriptions: NormalizedPersistentSubscription[];
 }
 
@@ -506,6 +519,21 @@ export function normalizePersistentAgents(persist: unknown): Record<string, Norm
     if (isNonEmptyString(obj.model)) normalized.model = obj.model.trim();
     const effort = asEnumValue(obj.effort, PERSIST_EFFORTS);
     if (effort !== undefined) normalized.effort = effort;
+    const imBinding = asEnumValue(obj.im_binding, PERSIST_IM_BINDINGS);
+    if (imBinding !== undefined) normalized.im_binding = imBinding;
+    if (isNonEmptyString(obj.channel)) {
+      const ch = obj.channel.trim();
+      normalized.channel = ch.toLowerCase() === 'none' ? 'none' : { provider: ch };
+    } else if (isPlainObject(obj.channel)) {
+      const chObj: NormalizedPersistentAgentChannel = {};
+      if (isNonEmptyString(obj.channel.provider)) chObj.provider = obj.channel.provider.trim();
+      if (isNonEmptyString(obj.channel.resource_id)) chObj.resource_id = obj.channel.resource_id.trim();
+      const chMode = asEnumValue(obj.channel.channel_mode, PERSIST_AGENT_CHANNEL_MODES);
+      if (chMode !== undefined) chObj.channel_mode = chMode;
+      if (chObj.provider !== undefined || chObj.resource_id !== undefined || chObj.channel_mode !== undefined) {
+        normalized.channel = chObj;
+      }
+    }
     out[role] = normalized;
   }
   return out;
@@ -686,9 +714,18 @@ export function persistentAgentIssues(agents: unknown): Issue[] {
   if (!isPlainObject(agents)) {
     return [{ level: 'error', path: 'persist.agents', message: '必须是持久角色 → AMG Agent 名称或结构化配置的映射' }];
   }
+  const SAFE_PERSIST_ROLE_KEY = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
   const issues: Issue[] = [];
   for (const [role, entry] of Object.entries(agents)) {
     const base = `persist.agents.${role}`;
+    if (!SAFE_PERSIST_ROLE_KEY.test(role)) {
+      issues.push({
+        level: 'error',
+        path: base,
+        message: '角色名必须匹配 ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$（仅允许字母、数字、下划线和连字符）',
+      });
+      continue;
+    }
     if (typeof entry === 'string') {
       if (entry.trim() === '') {
         issues.push({ level: 'error', path: base, message: '必须是非空 AMG Agent 名称' });
@@ -717,9 +754,48 @@ export function persistentAgentIssues(agents: unknown): Issue[] {
     checkEnum('spawn_mode', PERSIST_SPAWN_MODES);
     checkEnum('session_mode', PERSIST_SESSION_MODES);
     checkEnum('effort', PERSIST_EFFORTS);
+    checkEnum('im_binding', PERSIST_IM_BINDINGS);
     for (const field of ['target', 'model'] as const) {
       if (entry[field] !== undefined && !isNonEmptyString(entry[field])) {
         issues.push({ level: 'error', path: `${base}.${field}`, message: '给出时必须是非空字符串' });
+      }
+    }
+    if (entry.channel !== undefined) {
+      if (typeof entry.channel === 'string') {
+        const trimmed = entry.channel.trim();
+        if (trimmed === '' || (trimmed.toLowerCase() !== 'none' && isPlaceholder(trimmed))) {
+          issues.push({ level: 'error', path: `${base}.channel`, message: '必须是非空 provider 名、"none" 或通道配置对象' });
+        }
+      } else if (isPlainObject(entry.channel)) {
+        const ch = entry.channel;
+        const allowedChannelKeys = new Set(['provider', 'resource_id', 'channel_mode']);
+        const keys = Object.keys(ch);
+        if (keys.length === 0) {
+          issues.push({ level: 'error', path: `${base}.channel`, message: '对象不能为空；至少需要 provider、resource_id 或 channel_mode 之一' });
+        }
+        for (const key of keys) {
+          if (!allowedChannelKeys.has(key)) {
+            issues.push({ level: 'warning', path: `${base}.channel.${key}`, message: '未知键；目前只认 provider / resource_id / channel_mode' });
+          }
+        }
+        if (ch.provider !== undefined && (!isNonEmptyString(ch.provider) || isPlaceholder(ch.provider))) {
+          issues.push({ level: 'error', path: `${base}.channel.provider`, message: '给出时必须是非空非占位字符串' });
+        }
+        if (ch.resource_id !== undefined && (!isNonEmptyString(ch.resource_id) || isPlaceholder(ch.resource_id))) {
+          issues.push({ level: 'error', path: `${base}.channel.resource_id`, message: '给出时必须是非空非占位字符串' });
+        }
+        if (
+          ch.channel_mode !== undefined
+          && (!isNonEmptyString(ch.channel_mode) || !(PERSIST_AGENT_CHANNEL_MODES as readonly string[]).includes(ch.channel_mode.trim()))
+        ) {
+          issues.push({
+            level: 'error',
+            path: `${base}.channel.channel_mode`,
+            message: `只能是 ${PERSIST_AGENT_CHANNEL_MODES.join(' | ')}（当前 ${JSON.stringify(ch.channel_mode)}）`,
+          });
+        }
+      } else {
+        issues.push({ level: 'error', path: `${base}.channel`, message: '必须是通道 provider 字符串（或 "none"）或对象 {provider?, resource_id?, channel_mode?}' });
       }
     }
     if (entry.subscriptions !== undefined) {
@@ -894,6 +970,7 @@ export function persistentScheduleIssues(schedules: unknown, agentRoles: Set<str
 function isSafeRelativePath(value: string): boolean {
   const trimmed = value.trim();
   if (trimmed.length === 0) return false;
+  if (/[\u0000-\u001f\u007f"'`$;|&<>]/.test(trimmed)) return false;
   if (isAbsolute(trimmed) || trimmed.startsWith('/') || trimmed.startsWith('\\') || /^[A-Za-z]:[\\/]/.test(trimmed)) {
     return false;
   }
@@ -1014,13 +1091,24 @@ function validateDeploymentSection(deployment: unknown, config: FactoryConfig, c
       ctx.error('deployment.server_target', 'server_target 必须是非空非占位字符串');
     } else {
       const targetId = deployment.server_target.trim();
-      const tern = isPlainObject(config.integrations) ? config.integrations.tern : undefined;
-      if (isPlainObject(tern) && Array.isArray(tern.targets)) {
-        const targetIds = tern.targets
+      const bindRuntime = isPlainObject(config.bind) && typeof config.bind.runtime === 'string'
+        ? config.bind.runtime.trim()
+        : null;
+      const integrations = isPlainObject(config.integrations) ? config.integrations : {};
+      const preferredProvider = bindRuntime === 'tmux' ? 'tmux' : 'tern';
+      const preferredCfg = integrations[preferredProvider];
+      const fallbackCfg = preferredProvider === 'tmux' ? integrations.tern : integrations.tmux;
+      const runtimeCfg = isPlainObject(preferredCfg) && Array.isArray(preferredCfg.targets)
+        ? { name: preferredProvider, targets: preferredCfg.targets }
+        : isPlainObject(fallbackCfg) && Array.isArray(fallbackCfg.targets)
+          ? { name: preferredProvider === 'tmux' ? 'tern' : 'tmux', targets: fallbackCfg.targets }
+          : null;
+      if (runtimeCfg) {
+        const targetIds = runtimeCfg.targets
           .filter((item): item is Record<string, unknown> => isPlainObject(item) && typeof item.id === 'string')
           .map((item) => (item.id as string).trim());
         if (!targetIds.includes(targetId)) {
-          ctx.warn('deployment.server_target', `server_target ${JSON.stringify(targetId)} 不在 integrations.tern.targets 中（已有: ${targetIds.join(', ') || '无'}）`);
+          ctx.warn('deployment.server_target', `server_target ${JSON.stringify(targetId)} 不在 integrations.${runtimeCfg.name}.targets 中（已有: ${targetIds.join(', ') || '无'}）`);
         }
       }
     }
@@ -1290,8 +1378,11 @@ export function validateConfig(raw: unknown): Issue[] {
     if (!isPlainObject(persist)) {
       error('persist', 'persist 必须是映射：{bot_mode?, defaults?, agents?, inboxes?, schedules?, watchers?}');
     } else {
-      if (persist.bot_mode !== undefined && persist.bot_mode !== 'native-bot' && persist.bot_mode !== 'external-bot') {
-        error('persist.bot_mode', `只能是 native-bot 或 external-bot（当前 ${JSON.stringify(persist.bot_mode)}）`);
+      if (
+        persist.bot_mode !== undefined
+        && (typeof persist.bot_mode !== 'string' || !(PERSIST_BOT_MODES as readonly string[]).includes(persist.bot_mode))
+      ) {
+        error('persist.bot_mode', `只能是 ${PERSIST_BOT_MODES.join(' | ')}（当前 ${JSON.stringify(persist.bot_mode)}）`);
       }
       issues.push(...persistentDefaultsIssues(persist.defaults));
       issues.push(...persistentAgentIssues(persist.agents));

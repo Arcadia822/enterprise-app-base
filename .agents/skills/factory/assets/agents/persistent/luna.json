@@ -8,6 +8,6 @@
     "Start or reuse the project's primary Hornet only. Leave other identity lifecycles and runtime routing to their designated owners.",
     "Never forward internal machine states or raw tool logs verbatim to the human."
   ],
-  "hosts": ["agy", "openclaw", "grokbot", "omp", "claude-code"],
+  "hosts": ["agy", "openclaw", "grokbot", "omp", "claude-code", "hermes"],
   "im_binding": "optional"
 }

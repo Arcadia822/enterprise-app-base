@@ -1,4 +1,4 @@
-import { constants, existsSync, readFileSync, readdirSync } from 'node:fs';
+import { constants, existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { access, realpath } from 'node:fs/promises';
 import { homedir } from 'node:os';
 /**
@@ -273,9 +273,23 @@ function registeredVerbs(capability: string): string[] {
   return getObjectSpec(capability)?.verbs.map((verb) => verb.verb) ?? [];
 }
 
+const CLEAN_GIT_ENV_PREFIX = [
+  'env',
+  '-u', 'GIT_DIR',
+  '-u', 'GIT_WORK_TREE',
+  '-u', 'GIT_COMMON_DIR',
+  '-u', 'GIT_INDEX_FILE',
+  '-u', 'GIT_OBJECT_DIRECTORY',
+  '-u', 'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+  '-u', 'GIT_PREFIX',
+  '-u', 'GIT_IMPLICIT_WORK_TREE',
+  '-u', 'GIT_CONFIG_PARAMETERS',
+  '-u', 'GIT_CONFIG_COUNT',
+] as const;
+
 async function git(project: string, args: string[]): Promise<string | null> {
   try {
-    const result = await runProcess(['git', ...args], project, 5000);
+    const result = await runProcess([...CLEAN_GIT_ENV_PREFIX, 'git', ...args], project, 5000);
     return result.exitCode === 0 ? result.stdout.trim() : null;
   } catch {
     return null;
@@ -768,7 +782,7 @@ function emptyEnrollment(detail: string): EnrollmentFacts {
 function enrollmentFromState(state: Record<string, unknown>, identity: string, path: string): EnrollmentFacts {
   const session = objOrEmpty(state.session);
   const payload = objOrEmpty(state.payload);
-  const channel = identity === DEFAULT_HUMAN_IDENTITY ? objOrEmpty(session.channel ?? payload.channel) : {};
+  const channel = objOrEmpty(session.channel ?? payload.channel);
   const ownerID = typeof session.owner_id === 'string' && session.owner_id.trim() !== '' ? session.owner_id : null;
   const provider = typeof channel.provider === 'string' && channel.provider.trim() !== '' ? channel.provider : null;
   const resourceID = typeof channel.resource_id === 'string' && channel.resource_id.trim() !== '' ? channel.resource_id : null;
@@ -834,10 +848,75 @@ export interface EnrollResult {
   cancelled_subscriptions: number;
 }
 
-async function configuredEnrollment(root: string, identity: string): Promise<{ agentName: string | null; resourceId: string | null }> {
+interface RoleExternalChannelSpec {
+  configured: boolean;
+  opted_out: boolean;
+  provider: string | null;
+  resource_id: string | null;
+  im_binding: 'optional' | 'required' | 'none' | null;
+  source: 'agent_channel' | 'agent_subscription' | 'enrollment' | 'none';
+}
+
+function roleExternalChannelSpec(
+  config: FactoryConfig | Record<string, unknown> | null | undefined,
+  identity: string,
+  enrollment?: EnrollmentFacts | null,
+): RoleExternalChannelSpec {
+  const persist = isPlainObject(config) && isPlainObject(config.persist) ? config.persist : null;
+  const normalizedAgents = normalizePersistentAgents(persist);
+  const agent = Object.hasOwn(normalizedAgents, identity) ? normalizedAgents[identity]! : null;
+  const imBinding = agent?.im_binding ?? null;
+
+  if (pinnedBotMode(isPlainObject(config) ? (config as FactoryConfig) : null) === 'assistant') {
+    return { configured: false, opted_out: false, provider: null, resource_id: null, im_binding: imBinding, source: 'none' };
+  }
+  if (agent?.channel === 'none' || imBinding === 'none') {
+    return { configured: false, opted_out: true, provider: null, resource_id: null, im_binding: imBinding ?? 'none', source: 'none' };
+  }
+  if (agent?.channel && typeof agent.channel === 'object') {
+    const provider = agent.channel.provider ?? 'lark';
+    const matchingSub = agent.subscriptions.find((sub) => sub.app === provider && sub.resource_id);
+    return {
+      configured: true,
+      opted_out: false,
+      provider,
+      resource_id: agent.channel.resource_id ?? matchingSub?.resource_id ?? null,
+      im_binding: imBinding ?? 'optional',
+      source: 'agent_channel',
+    };
+  }
+  const externalSub = agent?.subscriptions.find((sub) => sub.app !== 'inbox');
+  if (externalSub) {
+    return {
+      configured: true,
+      opted_out: false,
+      provider: externalSub.app,
+      resource_id: externalSub.resource_id ?? null,
+      im_binding: imBinding ?? 'optional',
+      source: 'agent_subscription',
+    };
+  }
+  if (enrollment && (enrollment.channel.provider !== null || enrollment.channel.resource_id !== null)) {
+    return {
+      configured: true,
+      opted_out: false,
+      provider: enrollment.channel.provider ?? 'lark',
+      resource_id: enrollment.channel.resource_id,
+      im_binding: imBinding ?? 'optional',
+      source: 'enrollment',
+    };
+  }
+  return { configured: false, opted_out: false, provider: null, resource_id: null, im_binding: imBinding, source: 'none' };
+}
+
+async function configuredEnrollment(
+  root: string,
+  identity: string,
+): Promise<{ agentName: string | null; channelProvider: string | null; resourceId: string | null; botMode: string | null; optedOut: boolean }> {
   const path = configPathFor(root);
-  const config = existsSync(path) ? objOrEmpty(await parseYamlFile(path)) : {};
-  const agents = objOrEmpty(config.persist).agents;
+  const config = existsSync(path) ? objOrEmpty(await loadMergedConfigRaw(root)) : {};
+  const persist = objOrEmpty(config.persist);
+  const agents = persist.agents;
   const issues = persistentAgentIssues(agents);
   if (issues.length > 0) {
     throw new CliError('invalid_config', renderIssues(issues), { exitCode: EXIT.usage });
@@ -845,15 +924,37 @@ async function configuredEnrollment(root: string, identity: string): Promise<{ a
   const mapping = objOrEmpty(agents);
   const agentName = Object.hasOwn(mapping, identity) ? persistentAgentName(mapping[identity]) : null;
   const amg = objOrEmpty(objOrEmpty(config.integrations).amg);
-  const botMode = objOrEmpty(config.persist).bot_mode;
-  const normalizedAgents = normalizePersistentAgents(config.persist);
-  const declaredLarkResource = normalizedAgents[identity]?.subscriptions.find((sub) => sub.app === 'lark' && sub.resource_id)?.resource_id ?? null;
-  const resourceId = agentName !== null && identity === DEFAULT_HUMAN_IDENTITY &&
-    objOrEmpty(config.bind).channel === 'amg' && botMode !== 'native-bot' &&
-    (amg.channel_mode === undefined || amg.channel_mode === 'bot_channel')
-    ? firstString(amg.resource_id)?.trim() ?? declaredLarkResource
+  const botMode = firstString(persist.bot_mode);
+  if (botMode === 'assistant' || botMode === 'native-bot') {
+    return { agentName, channelProvider: null, resourceId: null, botMode, optedOut: false };
+  }
+  const roleChannel = roleExternalChannelSpec(config, identity);
+  if (roleChannel.opted_out) {
+    return { agentName, channelProvider: null, resourceId: null, botMode, optedOut: true };
+  }
+  const amgChannelBound = objOrEmpty(config.bind).channel === 'amg'
+    && (amg.channel_mode === undefined || amg.channel_mode === 'bot_channel');
+  if (agentName !== null && roleChannel.configured) {
+    const provider = roleChannel.provider ?? 'lark';
+    const fallbackAmgRes = amgChannelBound && provider === 'lark' ? firstString(amg.resource_id)?.trim() ?? null : null;
+    return {
+      agentName,
+      channelProvider: provider,
+      resourceId: roleChannel.resource_id ?? fallbackAmgRes,
+      botMode,
+      optedOut: false,
+    };
+  }
+  const resourceId = agentName !== null && identity === DEFAULT_HUMAN_IDENTITY && amgChannelBound
+    ? firstString(amg.resource_id)?.trim() ?? null
     : null;
-  return { agentName, resourceId };
+  return {
+    agentName,
+    channelProvider: resourceId !== null ? 'lark' : null,
+    resourceId,
+    botMode,
+    optedOut: false,
+  };
 }
 
 async function attachAmgAgent(sessionId: string, agentName: string, env: HostEnv): Promise<AmgAgentAttachment> {
@@ -909,21 +1010,28 @@ async function attachAmgAgent(sessionId: string, agentName: string, env: HostEnv
   }
 }
 
-async function configuredLunaChannel(root: string, env: HostEnv, ownerId: string, resourceId: string) {
+async function configuredRoleChannel(
+  root: string,
+  env: HostEnv,
+  ownerId: string,
+  provider: string,
+  resourceId: string,
+) {
   const { channels } = await probeAmgChannels(root, env);
   const bound = channels.some((channel) =>
-    channel.app_id === 'lark' && Array.isArray(channel.resources) && channel.resources.some((resource) =>
+    channel.app_id === provider && Array.isArray(channel.resources) && channel.resources.some((resource) =>
       isPlainObject(resource) && resource.resource_id === resourceId && resource.bound === true && resource.owner_id === ownerId));
-  return bound ? { provider: 'lark', resource_id: resourceId } : null;
+  return bound ? { provider, resource_id: resourceId } : null;
 }
 
 /**
  * The only producer of the enrollment record `readEnrollment` reads. It writes
- * the verified owner and the chosen channel into `session`, merging them over
- * whatever that block already holds; `cursor`, `payload` and `asset` stay
- * untouched, so an enrollment never rewinds a running identity. The facts are
- * read back through `readEnrollment` itself, pinned to the identity just
- * written, not re-derived from the values we passed in.
+ * the verified owner and the optional chosen channel into `session`, merging
+ * them over whatever that block already holds; `cursor`, `payload` and `asset`
+ * stay untouched, so an enrollment never rewinds a running identity. Any
+ * persistent role may optionally bind an external IM channel unless
+ * `persist.bot_mode` is `assistant` (where external human IM is delegated to
+ * the host harness and AMG stays strictly internal A2A/Inbox).
  */
 export async function enrollIdentity(root: string, options: EnrollOptions, env: HostEnv): Promise<EnrollResult> {
   const stateDir = join(resolve(root), '.factory-state');
@@ -938,10 +1046,7 @@ export async function enrollIdentity(root: string, options: EnrollOptions, env: 
   }
   const channelProvider = (options.channelProvider ?? '').trim();
   const channelResource = (options.channelResource ?? '').trim();
-  if (identity !== DEFAULT_HUMAN_IDENTITY && (channelProvider !== '' || channelResource !== '')) {
-    throw new CliError('human_channel_luna_only', '项目的人机通道由 Luna 持有。', { exitCode: EXIT.usage });
-  }
-  const { agentName, resourceId } = await configuredEnrollment(root, identity);
+  const { agentName, channelProvider: configuredProvider, resourceId, botMode, optedOut } = await configuredEnrollment(root, identity);
   const { facts, detail } = await probeAmgSessionFacts(root, env);
   const currentOwner = facts?.owner_id;
   const expectedSessionId = resolveAmgSessionId(env);
@@ -965,8 +1070,12 @@ export async function enrollIdentity(root: string, options: EnrollOptions, env: 
   const ownerId = attachment.owner_id;
   const session: Record<string, unknown> = { ...previousSession, owner_id: ownerId };
   delete session.session_id;
-  if (identity !== DEFAULT_HUMAN_IDENTITY) delete session.channel;
-  if (channelProvider !== '' || channelResource !== '') {
+  if (botMode === 'assistant' || optedOut) {
+    // Assistant mode delegates external human IM to the third-party host harness
+    // (e.g. hermes / openclaw / grokbot), and im_binding: none / channel: none
+    // explicitly opts this role out of external IM binding.
+    delete session.channel;
+  } else if (channelProvider !== '' || channelResource !== '') {
     // Record only what was actually chosen; re-enrolling the same provider
     // keeps the resource already on disk unless a new one is given.
     session.channel = {
@@ -975,7 +1084,7 @@ export async function enrollIdentity(root: string, options: EnrollOptions, env: 
       ...(channelResource !== '' ? { resource_id: channelResource } : {}),
     };
   } else if (resourceId !== null) {
-    const channel = await configuredLunaChannel(root, env, ownerId, resourceId);
+    const channel = await configuredRoleChannel(root, env, ownerId, configuredProvider ?? 'lark', resourceId);
     if (channel !== null) session.channel = channel;
   }
   // Prune stale completed `task.rcpt.tsk*` subscriptions migrated from prior
@@ -1176,7 +1285,7 @@ export interface HumanChannelFacts {
   enrollment: { phase: 'not_enrolled' | 'resume'; identity: string | null; owner_id: string | null };
   /** How to discover bot_channel providers without hardcoding a vendor. */
   amg: { discovery_tool: string; binds_or_installs: false; requires_confirmation: true; gateway: 'ok' | 'not_run' | 'failed' };
-  recommendation: 'keep_native' | 'keep_configured' | 'bind_amg_bot_channel' | 'project_group';
+  recommendation: 'keep_native' | 'keep_configured' | 'bind_amg_bot_channel' | 'project_group' | 'assistant_host';
   reason: string;
 }
 
@@ -1264,15 +1373,52 @@ async function humanChannelFacts(
   bound: BoundSlot[],
   env: HostEnv,
   enrollment: EnrollmentFacts,
+  config: FactoryConfig | null = null,
 ): Promise<HumanChannelFacts> {
   const native = harnessChannelFacts(load, env);
-  const humanFacing = ((env[IDENTITY_ENV] ?? '').trim() || DEFAULT_HUMAN_IDENTITY) === DEFAULT_HUMAN_IDENTITY;
+  const chosenIdentity = (env[IDENTITY_ENV] ?? '').trim() || DEFAULT_HUMAN_IDENTITY;
+  const botMode = pinnedBotMode(config);
   const configuredProvider = bound.find((slot) => slot.capability === 'channel')?.provider ?? null;
   const declaredTraits = configuredProvider ? load.manifests.get(configuredProvider)?.capabilities?.host ?? [] : [];
   const declaredTrait = declaredTraits.includes(NATIVE_USER_CHANNEL);
-  const probe = humanFacing && configuredProvider ? await probeAmgChannels(root, env) : { gateway: 'not_run' as const, detail: null, channels: [] };
-  const owner = humanFacing && configuredProvider ? ownerChannelFacts(configuredProvider, probe, enrollment) : null;
-  const kind: HumanChannelFacts['configured']['kind'] = configuredProvider === null
+
+  if (botMode === 'assistant') {
+    const base: Omit<HumanChannelFacts, 'recommendation' | 'reason'> = {
+      native,
+      configured: { provider: null, kind: null, declared_trait: false, declared_traits: [], owner: null },
+      enrollment: {
+        phase: enrollment.phase,
+        identity: enrollment.identity,
+        owner_id: enrollment.owner_id,
+      },
+      amg: { discovery_tool: 'amg_channels', binds_or_installs: false, requires_confirmation: true, gateway: 'not_run' },
+    };
+    return {
+      ...base,
+      recommendation: 'assistant_host',
+      reason: 'persist.bot_mode=assistant：由外部宿主（如 hermes / openclaw / grokbot）自带人机 IM 通道；不配置、不要求、也不探测外部人机通道，AMG 仅用于内部 A2A / Inbox 协作。',
+    };
+  }
+
+  const roleChannel = roleExternalChannelSpec(config, chosenIdentity, enrollment);
+  const roleUsesExternalChannel = !roleChannel.opted_out && (
+    chosenIdentity === DEFAULT_HUMAN_IDENTITY
+    || roleChannel.configured
+    || roleChannel.im_binding === 'required'
+  );
+  const effectiveProvider = !roleUsesExternalChannel
+    ? null
+    : chosenIdentity === DEFAULT_HUMAN_IDENTITY
+      ? configuredProvider
+      : (roleChannel.provider ?? (roleChannel.im_binding === 'required' ? configuredProvider : null));
+
+  const probe = roleUsesExternalChannel && effectiveProvider
+    ? await probeAmgChannels(root, env)
+    : { gateway: 'not_run' as const, detail: null, channels: [] };
+  const owner = roleUsesExternalChannel && effectiveProvider
+    ? ownerChannelFacts(effectiveProvider, probe, enrollment)
+    : null;
+  const kind: HumanChannelFacts['configured']['kind'] = effectiveProvider === null
     ? null
     : owner?.state === 'amg_owner_bound'
       ? 'amg_owner_bound'
@@ -1281,7 +1427,7 @@ async function humanChannelFacts(
         : 'notification_adapter';
   const base: Omit<HumanChannelFacts, 'recommendation' | 'reason'> = {
     native,
-    configured: { provider: configuredProvider, kind, declared_trait: declaredTrait, declared_traits: declaredTraits, owner },
+    configured: { provider: effectiveProvider, kind, declared_trait: declaredTrait, declared_traits: declaredTraits, owner },
     enrollment: {
       phase: enrollment.phase,
       identity: enrollment.identity,
@@ -1289,8 +1435,12 @@ async function humanChannelFacts(
     },
     amg: { discovery_tool: 'amg_channels', binds_or_installs: false, requires_confirmation: true, gateway: probe.gateway },
   };
-  if (!humanFacing) {
-    return { ...base, recommendation: 'project_group', reason: '加入 Luna 创建的项目持久讨论组。' };
+  if (!roleUsesExternalChannel) {
+    return {
+      ...base,
+      recommendation: 'project_group',
+      reason: `角色 ${chosenIdentity} 未配置外部人机通道：默认仅使用内部 AMG（A2A / Inbox / 项目持久讨论组）协作；如需独立对接外部 IM，可在 persist.agents.${chosenIdentity}.channel 或 subscriptions 按需配置（im_binding: optional）。`,
+    };
   }
   if (native.available) {
     return {
@@ -1303,21 +1453,21 @@ async function humanChannelFacts(
     return {
       ...base,
       recommendation: 'keep_configured',
-      reason: `项目绑定的 channel: ${configuredProvider} 经 AMG 核实为 owner ${owner.owner_id} 的 bound 资源${owner.resource_id ? `（${owner.resource_id}）` : ''}：沿用该绑定，不重复接人机通道。`,
+      reason: `通道 ${effectiveProvider} 经 AMG 核实为 owner ${owner.owner_id} 的 bound 资源${owner.resource_id ? `（${owner.resource_id}）` : ''}：沿用该绑定，不重复接人机通道。`,
     };
   }
   const hostProblem = native.config_error === null ? '' : `${native.detail ?? ''} `;
   const discovery = '默认建议用 amg_channels 发现 bot_channel 提供方，经用户确认后才绑定或安装；跳过不阻断与 executor 的 AMG 通信。';
   let reason: string;
-  if (configuredProvider === null) {
+  if (effectiveProvider === null) {
     reason = `${hostProblem}当前宿主没有持久人机通道：${discovery}`;
   } else if (kind === 'declared_only') {
     const blocker = owner?.state === 'unverified'
       ? `AMG 探测不可用（${owner.detail ?? '本机 PATH 未找到 amg'}），这条绑定未核实。`
       : `AMG 未记录该 provider 到当前 enrollment owner 的 bound 资源（${owner?.state ?? 'unknown'}${owner?.detail ? `：${owner.detail}` : ''}）。`;
-    reason = `${hostProblem}项目绑定的 channel: ${configuredProvider} 只在项目侧声明 capabilities.host: [${NATIVE_USER_CHANNEL}]，这是声明，不是宿主或通道证据；${blocker}${discovery}`;
+    reason = `${hostProblem}项目绑定的 channel: ${effectiveProvider} 只在项目侧声明 capabilities.host: [${NATIVE_USER_CHANNEL}]，这是声明，不是宿主或通道证据；${blocker}${discovery}`;
   } else {
-    reason = `${hostProblem}项目绑定的 channel: ${configuredProvider} 是单向通知适配器，不是持久人机通道；${owner?.detail ?? ''}${discovery}`;
+    reason = `${hostProblem}项目绑定的 channel: ${effectiveProvider} 是单向通知适配器，不是持久人机通道；${owner?.detail ?? ''}${discovery}`;
   }
   return { ...base, recommendation: 'bind_amg_bot_channel', reason };
 }
@@ -1677,17 +1827,17 @@ function serverResourcesFacts(
  * Read-only discovery for `/factory-create`. Never writes, never calls a
  * provider, and never claims readiness: `ready` is not part of this answer.
  */
-export async function inspectOnboarding(project: string): Promise<InspectResult> {
+export async function inspectOnboarding(project: string, env: HostEnv = process.env): Promise<InspectResult> {
   const root = resolve(project);
   const [repo, config, projectProcess, harnessProbe] = await Promise.all([
-    detectRepo(root), readConfigFacts(root), discoverProjectProcess(root), probeLocalHarnesses(),
+    detectRepo(root), readConfigFacts(root), discoverProjectProcess(root), probeLocalHarnesses({ probe: { env } }),
   ]);
   const projectFacts = await detectProjectFacts(root, repo.git);
   const load = await loadManifests(root, config.parsed);
   const runtime = runtimeFacts(config.parsed, load);
   const bound = boundSlots(config.parsed);
-  const enrollment = await readEnrollment(root, process.env as HostEnv);
-  const humanChannel = await humanChannelFacts(root, load, bound, process.env as HostEnv, enrollment);
+  const enrollment = await readEnrollment(root, env);
+  const humanChannel = await humanChannelFacts(root, load, bound, env, enrollment, config.parsed);
   const recommendedPolicy = recommendModelPolicy(harnessProbe);
   const ctx: RowContext = {
     root,
@@ -1745,6 +1895,7 @@ export async function inspectOnboarding(project: string): Promise<InspectResult>
     handoff_policy: handoff,
     workflows: workflowFacts,
     project_process: projectProcess,
+    bot_mode: pinnedBotMode(config.parsed),
     human_channel: humanChannel,
     model_policy: {
       subscription_profile: recommendedPolicy.subscription_profile,
@@ -1803,24 +1954,26 @@ export async function inspectOnboarding(project: string): Promise<InspectResult>
   } else if (humanChannel.native.available && humanChannel.native.declared_by) {
     lines.push(`  宿主声明: ${humanChannel.native.declared_by} (${humanChannel.native.trait})`);
   }
-  if (humanChannel.configured.provider) {
-    const declared = humanChannel.configured.declared_trait
-      ? '项目声明 human_channel: 是（只是声明，不构成通道证据）'
-      : '项目声明 human_channel: 否';
-    const kindText = humanChannel.configured.kind === 'amg_owner_bound'
-      ? 'AMG 已核实 owner 作用域绑定'
-      : humanChannel.configured.kind === 'declared_only'
-        ? '仅项目侧声明'
-        : '单向通知适配器，不算人机通道';
-    lines.push(`  已显式绑定: ${humanChannel.configured.provider}（${declared}；判定: ${kindText}）`);
-    const owner = humanChannel.configured.owner;
-    if (owner) {
-      lines.push(
-        `  AMG owner 核实: ${owner.state}${owner.owner_id ? ` · owner ${owner.owner_id}` : ''}${owner.resource_id ? ` · resource ${owner.resource_id}` : ''}${owner.detail ? ` — ${owner.detail}` : ''}`,
-      );
+  if (humanChannel.recommendation !== 'assistant_host') {
+    if (humanChannel.configured.provider) {
+      const declared = humanChannel.configured.declared_trait
+        ? '项目声明 human_channel: 是（只是声明，不构成通道证据）'
+        : '项目声明 human_channel: 否';
+      const kindText = humanChannel.configured.kind === 'amg_owner_bound'
+        ? 'AMG 已核实 owner 作用域绑定'
+        : humanChannel.configured.kind === 'declared_only'
+          ? '仅项目侧声明'
+          : '单向通知适配器，不算人机通道';
+      lines.push(`  已显式绑定: ${humanChannel.configured.provider}（${declared}；判定: ${kindText}）`);
+      const owner = humanChannel.configured.owner;
+      if (owner) {
+        lines.push(
+          `  AMG owner 核实: ${owner.state}${owner.owner_id ? ` · owner ${owner.owner_id}` : ''}${owner.resource_id ? ` · resource ${owner.resource_id}` : ''}${owner.detail ? ` — ${owner.detail}` : ''}`,
+        );
+      }
     }
+    lines.push(`  发现方式: ${humanChannel.amg.discovery_tool}（只读；绑定/安装需用户确认）`);
   }
-  lines.push(`  发现方式: ${humanChannel.amg.discovery_tool}（只读；绑定/安装需用户确认）`);
 
   lines.push('', `原生 workflow · ${workflowFacts.effective.length} 个（${workflowFacts.roots.map((entry) => `${entry.layer}${entry.exists ? '' : ' 空'}`).join(' / ')}）`);
   if (workflowFacts.errors.length > 0) {
@@ -1985,7 +2138,7 @@ export interface PersistentFacts {
   }[];
   channel: {
     available: boolean;
-    state: 'unknown' | 'not_configured' | 'supported' | 'bound' | 'verified_historic' | 'verified_current';
+    state: 'unknown' | 'not_configured' | 'assistant_delegated' | 'supported' | 'bound' | 'verified_historic' | 'verified_current';
     current_session_id: string | null;
     historic: ChannelEvidence[];
     current_session: ChannelEvidence[];
@@ -2115,7 +2268,12 @@ async function probeAmgSessionFacts(
  * by the recorded enrollment owner, and reachable through a live endpoint.
  * Channel evidence stays a separate, non-blocking conclusion.
  */
-async function persistentFacts(root: string, checks: CheckRow[], env: HostEnv): Promise<PersistentFacts> {
+async function persistentFacts(
+  root: string,
+  checks: CheckRow[],
+  env: HostEnv,
+  config: FactoryConfig | null = null,
+): Promise<PersistentFacts> {
   const cwd = process.cwd();
   const rootReal = await realpath(root).catch(() => root);
   const cwdReal = await realpath(cwd).catch(() => cwd);
@@ -2128,12 +2286,19 @@ async function persistentFacts(root: string, checks: CheckRow[], env: HostEnv): 
     ? await access(identitiesDir, constants.W_OK).then(() => true).catch(() => false)
     : false;
   const sessionID = resolveAmgSessionId(env);
-  const humanFacing = ((env[IDENTITY_ENV] ?? '').trim() || DEFAULT_HUMAN_IDENTITY) === DEFAULT_HUMAN_IDENTITY;
-  const [probe, sessionProbe, enrollment] = await Promise.all([
-    humanFacing ? probeAmgChannels(root, env) : { gateway: 'not_run' as const, channels: [] },
+  const chosenIdentity = (env[IDENTITY_ENV] ?? '').trim() || DEFAULT_HUMAN_IDENTITY;
+  const isAssistantMode = pinnedBotMode(config) === 'assistant';
+  const [sessionProbe, enrollment] = await Promise.all([
     probeAmgSessionFacts(root, env),
     readEnrollment(root, env),
   ]);
+  const roleChannel = roleExternalChannelSpec(config, chosenIdentity, enrollment);
+  const shouldProbeExternalChannel = !isAssistantMode
+    && !roleChannel.opted_out
+    && (chosenIdentity === DEFAULT_HUMAN_IDENTITY || roleChannel.configured || roleChannel.im_binding === 'required');
+  const probe = shouldProbeExternalChannel
+    ? await probeAmgChannels(root, env)
+    : { gateway: 'not_run' as const, channels: [] };
 
   const historic: ChannelEvidence[] = [];
   const current: ChannelEvidence[] = [];
@@ -2157,12 +2322,14 @@ async function persistentFacts(root: string, checks: CheckRow[], env: HostEnv): 
     }
   }
   const state: PersistentFacts['channel']['state'] =
-    !humanFacing ? 'not_configured' : probe.gateway !== 'ok' ? 'unknown'
-      : current.length > 0 ? 'verified_current'
-        : historic.length > 0 ? 'verified_historic'
-          : bound ? 'bound'
-            : supported ? 'supported'
-              : 'not_configured';
+    isAssistantMode ? 'assistant_delegated'
+      : !shouldProbeExternalChannel ? 'not_configured'
+        : probe.gateway !== 'ok' ? 'unknown'
+          : current.length > 0 ? 'verified_current'
+            : historic.length > 0 ? 'verified_historic'
+              : bound ? 'bound'
+                : supported ? 'supported'
+                  : 'not_configured';
 
   const integrations = checks
     .filter((check) => check.capability !== 'workflow' && check.capability !== 'secrets' && !isAmgChannel(check))
@@ -2251,7 +2418,9 @@ async function persistentFacts(root: string, checks: CheckRow[], env: HostEnv): 
       current_session: current,
       detail: state === 'verified_historic'
         ? '通道的 verified 证据来自更早的 Session：新 Session 不能据此宣称自己已双向可用。'
-        : null,
+        : state === 'assistant_delegated'
+          ? 'persist.bot_mode=assistant：外部人机 IM 通道交由三方宿主自带入口，不探测外部通道，AMG 仅用于内部 A2A / Inbox 协作。'
+          : null,
     },
     blocked_by: blocked,
   };
@@ -2288,7 +2457,7 @@ function parseDotenvDefinedKeys(text: string): Set<string> {
 
 async function isDotenvIgnored(root: string, envRel: string, isGit: boolean): Promise<boolean> {
   if (isGit) {
-    const res = await runProcess(['git', 'check-ignore', '--no-index', '--quiet', '--', envRel], root, 5000);
+    const res = await runProcess([...CLEAN_GIT_ENV_PREFIX, 'git', 'check-ignore', '--no-index', '--quiet', '--', envRel], root, 5000);
     if (res.exitCode === 0) return true;
     if (res.exitCode === 1) return false;
   }
@@ -2301,15 +2470,17 @@ async function isDotenvIgnored(root: string, envRel: string, isGit: boolean): Pr
       .map((line) => line.trim())
       .filter((line) => line.length > 0 && !line.startsWith('#'));
     const candidates = new Set([envRel, `/${envRel}`, `${envRel}/`, `/${envRel}/`]);
-    let matched = false;
-    for (const rule of rules) {
+    let lastMatchIdx = -1;
+    let lastNegationIdx = -1;
+    for (let i = 0; i < rules.length; i += 1) {
+      const rule = rules[i]!;
       if (rule.startsWith('!')) {
-        if (candidates.has(rule.slice(1))) matched = false;
+        lastNegationIdx = i;
       } else if (candidates.has(rule)) {
-        matched = true;
+        lastMatchIdx = i;
       }
     }
-    return matched;
+    return lastMatchIdx >= 0 && lastMatchIdx > lastNegationIdx;
   } catch {
     return false;
   }
@@ -2361,11 +2532,22 @@ async function verifySecretsConfig(
     const gitignoreOk = await isDotenvIgnored(root, envRel, isGit);
     let gitTracked = false;
     if (isGit) {
-      const trackedRes = await runProcess(['git', 'ls-files', '--error-unmatch', '--', envRel], root, 5000);
+      const trackedRes = await runProcess([...CLEAN_GIT_ENV_PREFIX, 'git', 'ls-files', '--error-unmatch', '--', envRel], root, 5000);
       gitTracked = trackedRes.exitCode === 0;
     }
     const envPath = join(root, envRel);
-    const fileExists = existsSync(envPath);
+    let fileExists = false;
+    let envNotRegularFile = false;
+    try {
+      const st = statSync(envPath);
+      if (st.isFile()) {
+        fileExists = true;
+      } else {
+        envNotRegularFile = true;
+      }
+    } catch {
+      fileExists = false;
+    }
     const requiredEnv = Array.isArray(config.secrets.required_env)
       ? config.secrets.required_env.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
       : [];
@@ -2382,7 +2564,12 @@ async function verifySecretsConfig(
       reasons.push(reason);
       blocked.push({ scope: 'secrets.file', reason });
     }
-    if (!fileExists) {
+    let envReadFailed = false;
+    if (envNotRegularFile) {
+      const reason = `${envRel} 不是普通文件（例如指向目录）；请修正 secrets.file 路径`;
+      reasons.push(reason);
+      blocked.push({ scope: 'secrets.file', reason });
+    } else if (!fileExists) {
       const exampleHint = typeof config.secrets.example === 'string' && config.secrets.example.trim()
         ? `（可参考 ${config.secrets.example.trim()}）`
         : '';
@@ -2390,19 +2577,27 @@ async function verifySecretsConfig(
       reasons.push(reason);
       blocked.push({ scope: 'secrets.file', reason });
     } else if (requiredEnv.length > 0) {
-      const content = readFileSync(envPath, 'utf8');
-      const definedKeys = parseDotenvDefinedKeys(content);
-      for (const key of requiredEnv) {
-        if (!definedKeys.has(key)) missingRequiredEnv.push(key);
-      }
-      if (missingRequiredEnv.length > 0) {
-        const reason = `${envRel} 缺少非空环境变量定义：${missingRequiredEnv.join(', ')}`;
+      try {
+        const content = readFileSync(envPath, 'utf8');
+        const definedKeys = parseDotenvDefinedKeys(content);
+        for (const key of requiredEnv) {
+          if (!definedKeys.has(key)) missingRequiredEnv.push(key);
+        }
+        if (missingRequiredEnv.length > 0) {
+          const reason = `${envRel} 缺少非空环境变量定义：${missingRequiredEnv.join(', ')}`;
+          reasons.push(reason);
+          blocked.push({ scope: 'secrets.required_env', reason });
+        }
+      } catch (err) {
+        envReadFailed = true;
+        const msg = err instanceof Error ? err.message : String(err);
+        const reason = `无法读取本地凭据文件 ${envRel}（${msg}）`;
         reasons.push(reason);
-        blocked.push({ scope: 'secrets.required_env', reason });
+        blocked.push({ scope: 'secrets.file', reason });
       }
     }
 
-    const ok = !gitTracked && gitignoreOk && fileExists && missingRequiredEnv.length === 0;
+    const ok = !gitTracked && gitignoreOk && fileExists && !envReadFailed && missingRequiredEnv.length === 0;
     checks.push({
       id: 'secrets:dotenv',
       scope: 'secrets.file',
@@ -2479,9 +2674,16 @@ export async function verifyOnboarding(project: string, env: HostEnv = process.e
     if (workflowFacts.errors.length > 0) {
       blocked.push({ scope: 'workflow', reason: workflowFacts.errors.join('; ') });
     }
+    const isAssistantMode = pinnedBotMode(config) === 'assistant';
+    const chosenIdentity = (env[IDENTITY_ENV] ?? '').trim() || DEFAULT_HUMAN_IDENTITY;
+    const enrollmentForVerify = await readEnrollment(root, env);
+    const roleChannelForVerify = roleExternalChannelSpec(config, chosenIdentity, enrollmentForVerify);
     for (const slot of dedupeByProvider(boundSlots(config))) {
-      if (isAmgChannel(slot) &&
-        ((env[IDENTITY_ENV] ?? '').trim() || DEFAULT_HUMAN_IDENTITY) !== DEFAULT_HUMAN_IDENTITY) continue;
+      if (isAssistantMode && slot.capability === 'channel') continue;
+      if (isAmgChannel(slot)) {
+        if (roleChannelForVerify.opted_out) continue;
+        if (chosenIdentity !== DEFAULT_HUMAN_IDENTITY && !roleChannelForVerify.configured) continue;
+      }
       const check = await runProviderCheck(slot, config, root, load);
       checks.push(check);
       if (!check.ok && !isAmgChannel(check)) blocked.push({ scope: check.id, reason: check.detail ?? '未就绪' });
@@ -2493,7 +2695,7 @@ export async function verifyOnboarding(project: string, env: HostEnv = process.e
   // own AMG identity, the real working directory and identity state, and each
   // declared integration answering from this harness. They stay separate from
   // `ready`, which answers task-execution readiness only.
-  const persistent = await persistentFacts(root, checks, env);
+  const persistent = await persistentFacts(root, checks, env, config);
   const persistentReady = configured && workflowFacts.errors.length === 0 && persistent.blocked_by.length === 0;
   const followUpRecommendations = projectFacts.project_kind === 'existing'
     ? [
@@ -2775,39 +2977,65 @@ function executionFacts(load: ManifestLoad, config: FactoryConfig | null) {
 }
 
 /** The session's reply surface: who carries the human channel for this session. */
-type BotMode = 'native-bot' | 'external-bot' | 'internal';
+type BotMode = 'native-bot' | 'external-bot' | 'assistant' | 'internal';
 /** Why that surface won: the file, the host declaration, the binding, or nothing. */
 type BotSource = 'config' | 'host' | 'binding' | 'default';
 
 interface BotFacts {
   mode: BotMode;
   source: BotSource;
-  /** `host` when the session replies in its own host, else the channel provider, else `none`. */
+  /** `host` when the session replies in its own host, `assistant_host` in assistant mode, else the channel provider, else `none`. */
   human_channel: string;
   /** The bound external channel, whether or not it won the mode. */
   channel_provider: string | null;
 }
 
 /** `persist.bot_mode`, but only a value validation accepts. */
-function pinnedBotMode(config: FactoryConfig | null): BotMode | null {
+function pinnedBotMode(config: FactoryConfig | null): 'native-bot' | 'external-bot' | 'assistant' | null {
   if (!isPlainObject(config) || !isPlainObject(config.persist)) return null;
   const mode = config.persist.bot_mode;
-  return mode === 'native-bot' || mode === 'external-bot' ? mode : null;
+  return mode === 'native-bot' || mode === 'external-bot' || mode === 'assistant' ? mode : null;
 }
 
 /**
- * Resolve where this session answers the human: the file first, then the host's
- * own declaration, then a bound external channel, then the native default. The
- * bound channel is reported even when a native mode won, so a pinned native
- * session still knows which external channel exists. No probe, no write.
+ * Resolve where this session answers the human: `assistant` mode always
+ * delegates external human IM to the third-party host harness (keeping AMG
+ * strictly internal A2A/Inbox); otherwise non-Luna roles run internal-only by
+ * default UNLESS they explicitly declare an optional external IM channel or
+ * external subscription; Luna follows config > host > binding > native default.
  */
-function botFacts(config: FactoryConfig | null, load: ManifestLoad, env: HostEnv, identity: string): BotFacts {
-  if (identity !== DEFAULT_HUMAN_IDENTITY) {
-    return { mode: 'internal', source: 'default', human_channel: 'none', channel_provider: null };
+function botFacts(
+  config: FactoryConfig | null,
+  load: ManifestLoad,
+  env: HostEnv,
+  identity: string,
+  enrollment?: EnrollmentFacts | null,
+): BotFacts {
+  const pinned = pinnedBotMode(config);
+  if (pinned === 'assistant') {
+    return { mode: 'assistant', source: 'config', human_channel: 'assistant_host', channel_provider: null };
   }
   const channelProvider = firstString(config?.bind?.channel);
-  const pinned = pinnedBotMode(config);
+  const roleChannel = roleExternalChannelSpec(config, identity, enrollment);
+  if (identity !== DEFAULT_HUMAN_IDENTITY) {
+    if (!roleChannel.configured) {
+      return { mode: 'internal', source: roleChannel.opted_out ? 'config' : 'default', human_channel: 'none', channel_provider: null };
+    }
+    const provider = roleChannel.provider ?? channelProvider;
+    if (pinned === 'native-bot') {
+      return { mode: 'native-bot', source: 'config', human_channel: 'host', channel_provider: provider };
+    }
+    return {
+      mode: 'external-bot',
+      source: roleChannel.source === 'enrollment' ? 'binding' : 'config',
+      human_channel: provider ?? 'amg',
+      channel_provider: provider,
+    };
+  }
   const host = harnessChannelFacts(load, env).available;
+  if (roleChannel.opted_out) {
+    return { mode: 'native-bot', source: host ? 'host' : 'config', human_channel: 'host', channel_provider: null };
+  }
   let mode: BotMode;
   let source: BotSource;
   if (pinned !== null && (pinned !== 'external-bot' || channelProvider !== null)) {
@@ -3565,13 +3793,16 @@ export async function reconcileOnboarding(
   if (!existsSync(configPath)) {
     throw new CliError('config_missing', `缺少 ${CONFIG_RELATIVE}（项目 ${root}）`, { exitCode: EXIT.usage });
   }
-  const raw = await parseYamlFile(configPath);
+  const raw = await loadMergedConfigRaw(root);
   const issues = validateConfig(raw);
   const errors = errorIssues(issues);
   if (errors.length > 0) {
     throw new CliError('invalid_config', `factory.yaml 校验失败：\n${renderIssues(errors)}`, { exitCode: EXIT.usage });
   }
   const config = raw as FactoryConfig;
+  const isAssistantMode = pinnedBotMode(config) === 'assistant';
+  const roleChannelForReconcile = roleExternalChannelSpec(config, chosen);
+  const skipExternalImSubs = isAssistantMode || roleChannelForReconcile.opted_out;
   const declarations = persistDeclarationsFor(config, chosen);
 
   const sessionId = resolveAmgSessionId(hostEnv);
@@ -3847,8 +4078,17 @@ export async function reconcileOnboarding(
         ...(filters !== undefined ? { filters } : {}),
         enable_notify: sub.enable_notify,
       });
-    } else {
-      const resourceId = sub.resource_id ?? (sub.app === 'lark' ? defaultLarkResource ?? undefined : undefined);
+    } else if (!skipExternalImSubs) {
+      const roleChannelObj = declarations.agent?.channel && typeof declarations.agent.channel === 'object'
+        ? declarations.agent.channel
+        : null;
+      const roleChannelProvider = roleChannelObj?.provider ?? (roleChannelObj?.resource_id ? 'lark' : undefined);
+      const roleChannelResourceId = roleChannelObj?.resource_id && (roleChannelProvider === undefined || roleChannelProvider === sub.app)
+        ? roleChannelObj.resource_id
+        : undefined;
+      const resourceId = sub.resource_id
+        ?? roleChannelResourceId
+        ?? (sub.app === 'lark' && chosen === DEFAULT_HUMAN_IDENTITY ? defaultLarkResource ?? undefined : undefined);
       desiredSubs.push({
         app: sub.app,
         ...(resourceId ? { resource_id: resourceId } : {}),
@@ -4809,17 +5049,23 @@ export async function bootstrapSession(
     });
   }
   const asset = firstString(assetPath);
-  const charter = asset === null ? `assets/agents/persistent/${chosen}.md` : asset;
+  const projectCharterRel = `.factory/agents/persistent/${chosen}.md`;
+  const charter = asset !== null
+    ? asset
+    : existsSync(join(root, projectCharterRel))
+      ? projectCharterRel
+      : `assets/agents/persistent/${chosen}.md`;
 
-  const [config, orders] = await Promise.all([
+  const [config, orders, enrollment] = await Promise.all([
     readConfigFacts(root),
     loadMergedOrders(root),
+    readEnrollment(root, { ...hostEnv, [IDENTITY_ENV]: chosen }),
   ]);
   // One manifest load serves both the execution channel and the host
   // declaration behind `bot`; it reads files, never a provider.
   const load = await loadManifests(root, config.parsed);
   const execution = executionFacts(load, config.parsed);
-  const bot = botFacts(config.parsed, load, hostEnv, chosen);
+  const bot = botFacts(config.parsed, load, hostEnv, chosen, enrollment);
   const verify = await verifyFacts(root, config.exists, { ...hostEnv, [IDENTITY_ENV]: chosen });
   const identityFact = identityFacts(root, chosen, asset === null ? null : resolve(asset));
   const persistDeclarations = persistDeclarationsFor(config.parsed, chosen);
@@ -4897,16 +5143,20 @@ export async function bootstrapSession(
     ?? firstString(cursorObj?.last_round_at);
   const lastRepliedEventId = firstString(cursorObj?.last_replied_event_id)
     ?? firstString(payloadObj?.last_replied_event_id);
-  const inboundSweepRecommended = chosen === DEFAULT_HUMAN_IDENTITY
-    && (bot.channel_provider !== null || bot.mode === 'external-bot' || lastRepliedEventAt !== null);
+  const inboundSweepRecommended = bot.mode !== 'assistant' && (
+    bot.mode === 'external-bot'
+    || (chosen === DEFAULT_HUMAN_IDENTITY && (bot.channel_provider !== null || lastRepliedEventAt !== null))
+  );
   const inboundSweep: InboundSweepHint = {
     recommended: inboundSweepRecommended,
     last_replied_event_at: lastRepliedEventAt,
     last_replied_event_id: lastRepliedEventId,
     channel_provider: bot.channel_provider,
-    reason: inboundSweepRecommended
-      ? 'Check recent inbound Feishu/AMG events by timestamp even when amg_apps reports unread_count: 0'
-      : 'No external human channel or inbound cursor configured for this role',
+    reason: bot.mode === 'assistant'
+      ? 'Assistant mode delegates external human IM to the host harness; AMG is internal A2A/Inbox only'
+      : inboundSweepRecommended
+        ? 'Check recent inbound Feishu/AMG events by timestamp even when amg_apps reports unread_count: 0'
+        : 'No external human channel or inbound cursor configured for this role',
   };
 
   const nextActions = bootstrapActions({

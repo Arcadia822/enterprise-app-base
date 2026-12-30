@@ -7,7 +7,7 @@
 `<factory>` 解析优先级：**优先使用项目内建 `.agents/skills/factory`**，不存在时回退至 `~/.agents/skills/factory`。
 `<CLI>` = `bun <factory>/scripts/factory-cli.ts --project <repo>`。
 
-> 新机器请先执行 `./scripts/setup-digital-employees.sh --check-only` 检查 `bun`、`wt`、`tmux`/`tern`、`amg` 等前置依赖（见 [setup.md](setup.md)「前置依赖自检」与 `docs/how-to/digital-employees-onboarding.md`）。
+> **Agent 自主入职优先**：首次接入时，由入职 Agent 主动执行前置依赖检查与安装——若本机缺少 `amg`（且未显式选择轻量无 AMG 模式），应主动协助安装 `amg` 与宿主 AMG 插件（如 `agy-amg`），并完成 AMG 通道 / Vault 绑定与 `.factory/local.yaml` 生成（参考 `.factory/local.yaml.example` 或分角色模板 `.factory/local.<role>.yaml.example`；若运行在自带人机 IM 的三方宿主如 `hermes` / `openclaw` / `grokbot`，设置 `persist.bot_mode: assistant` 即可跳过外部 IM 通道配置与探测；无需在 `.env` 中配置任何内部 `AMG_*` 环境变量）。**非 `assistant` 模式下，人类仅需在提示时提供飞书 App ID / App Secret（或扫码授权）与汇报群 / 私聊目标**（详见 [setup.md](setup.md) 与 [../references/human-channel.md](../references/human-channel.md)）。
 
 ## 0. 入口目标
 
@@ -48,7 +48,10 @@
 - `missing` 是稳定 token 数组：`bin:<可执行文件>`、`verb:<动词>`、`no_adapter`；行可用时为空数组。
 - 未登录的候选写「待连接」，不显示成已接入。没被选中的 provider 不探问凭据。
 - 默认开发 workflow 为 `autopilot-full`。与任务条件匹配的已选项目流程可以覆盖默认值；明确只要方案或 PR 时，到请求指定的交付边界。
-- 消息通知（`channel`）先看宿主有没有原生用户通道（Grokbot / Cindy 等），有就沿用；没有或用户明确指定飞书 / 独立 `hermes` 时选 AMG `bot_channel`，即 channel mode：`lark_reply` 在同一条私聊里回复真人来信。**选定 AMG 飞书时主通道恒为 `bot_channel`，严禁因 `amg_channels` 探测为空或提到 thread 汇报就将主通道降级为 `thread`**；`lark_thread_open` 只是卡片与临时任务 lane。绑定、已验证与「人机通道就绪」不是同一件事，见 §3.1。
+- 消息通知（`channel`）按运行模式决定：
+  - **三方自带人机 IM 的宿主（`hermes` / `openclaw` / `grokbot`）**：推荐 `persist.bot_mode: assistant`，跳过外部人机 IM 配置与探测，不产生缺失通道告警，AMG 严格用于内部 A2A / Inbox / `amg_task_*` 协作。
+  - **原生宿主自带通道**：沿用宿主原生用户通道（`native-bot`）。
+  - **需要外部飞书 / IM 通道**：任一持久角色（不限于 `luna`，含 `hornet` / `watcher` 及项目在 `.factory/agents/persistent/` 声明的 `im_binding: optional` 角色）均可按需选用 AMG `bot_channel`（`lark_reply` 回复原私聊，卡片与 `mode: "update"` 走 `amg_send` `card_spec`）。**选定 AMG 飞书时主通道恒为 `bot_channel`，严禁因 `amg_channels` 探测为空或提到 thread 汇报就将主通道降级为 `thread`**；`lark_thread_open` 只是卡片与临时任务 lane。绑定、已验证与「人机通道就绪」不是同一件事，见 §3.1。
 
 ### 2.1 输出模板：按模块接入建议
 

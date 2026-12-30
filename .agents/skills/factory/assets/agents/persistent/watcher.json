@@ -8,5 +8,6 @@
     "Never post external replies or tweets on its own authority.",
     "Stay silent when there is no actionable signal."
   ],
-  "hosts": ["agy", "openclaw", "grokbot", "omp"]
+  "hosts": ["agy", "openclaw", "grokbot", "omp", "hermes"],
+  "im_binding": "optional"
 }

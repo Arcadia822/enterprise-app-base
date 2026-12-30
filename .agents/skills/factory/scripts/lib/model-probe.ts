@@ -1,5 +1,5 @@
 /**
- * Infinitary-inspired 4-tier local model probe and recommendation engine.
+ * 4-tier local model probe and recommendation engine.
  *
  * Read-only, bounded, never spawns an LLM session, and never reads or returns
  * secret token/credential contents.
@@ -12,33 +12,33 @@ import { delimiter, join } from 'node:path';
 export const TASK_TIERS = ['extreme', 'hard', 'normal', 'simple'] as const;
 export type TaskTier = (typeof TASK_TIERS)[number];
 
-export type InfinitaryBucket = 'premium' | 'high' | 'medium' | 'low';
+export type CapabilityBucket = 'premium' | 'high' | 'medium' | 'low';
 
 export interface TaskTierMeta {
   zh: string;
-  infinitary: InfinitaryBucket;
+  bucket: CapabilityBucket;
   description: string;
 }
 
 export const TASK_TIER_META: Record<TaskTier, TaskTierMeta> = {
   extreme: {
     zh: '极难',
-    infinitary: 'premium',
+    bucket: 'premium',
     description: '大型架构、高风险重构、跨模块复杂任务（优先 swarm 协作）',
   },
   hard: {
     zh: '困难',
-    infinitary: 'high',
+    bucket: 'high',
     description: '多文件实现、独立审查、复杂排障（优先 swarm 协作）',
   },
   normal: {
     zh: '普通',
-    infinitary: 'medium',
+    bucket: 'medium',
     description: '日常功能开发、单任务闭环、标准校验',
   },
   simple: {
     zh: '简单',
-    infinitary: 'low',
+    bucket: 'low',
     description: '轻量修改、文档整理、快速查询或简单修复',
   },
 };

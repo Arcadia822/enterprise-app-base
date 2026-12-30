@@ -72,7 +72,7 @@ Task Owner 在自己的任务上下文管理专业子代理。架构设计和代
 | Watcher | 持久运维群（`hornet`/`luna`）、调用 Tier-3 子代理 | 只读监控外部信号并提交 `<= 5` 条有证据的提案（`requires_authorization: true`） | 不改代码、不开 PR、不直接派 worker、不自行对外发言、不绕过只读命令守卫、连续失败 3 次即停机熔断 |
 | Operator（Tier-3 共享子代理，`assets/agents/subagents/operator.md`） | 仅回复本次调用它的上层角色（`luna` / `hornet` / `watcher` / `task-owner`，`status`/`question`） | 按需执行 `envctl`/配置/doctor/SSH/Tailscale/proxy/bot-smith 与 RSI 健康检查诊断，有实质发现时产出 `<= 5` 条提案 | 无持久会话与 AMG owner；不进 `ops_group`、不发 `handoff`、不调用 `amg_task_create`、不与其他子代理直聊；不削弱治理与合并授权；无发现时保持静默 |
 
-同一逻辑任务只有一个 owner、一个写者。评审与验证结论回到 owner；owner 决定修订或交付；只有真实人类决定才回到前台。项目特定领域子代理（例如用于零真实数据脱敏与 PII 剥离的 `data-sanitizer`）可按项目放在 `.factory/agents/subagents/` 下，遵循相同的 Tier-3 硬边界。
+同一逻辑任务只有一个 owner、一个写者。评审与验证结论回到 owner；owner 决定修订或交付；只有真实人类决定才回到前台。项目特定领域子代理可按项目放在 `.factory/agents/subagents/` 下，遵循相同的 Tier-3 硬边界。
 
 协调者兼任前台时，对话与派发同属职责：派发后在原通道给出 run 引用、owner 与预期产物，执行耗时不等于可以不回复。
 

@@ -101,6 +101,8 @@ export type PersistSpawnMode = 'in-swarm' | 'independent' | 'amg-new-session';
 export type PersistSessionMode = 'plain' | 'swarm' | 'teamwork';
 export type PersistEffort = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 export type PersistWatcherType = 'launchd' | 'systemd' | 'agent' | 'command';
+export type PersistBotMode = 'native-bot' | 'external-bot' | 'assistant';
+export type PersistImBinding = 'optional' | 'required' | 'none';
 
 export type TaskTier = 'extreme' | 'hard' | 'normal' | 'simple';
 
@@ -168,6 +170,13 @@ export interface PersistentSubscription {
   [key: string]: unknown;
 }
 
+export interface PersistentAgentChannelConfig {
+  provider?: string;
+  resource_id?: string;
+  channel_mode?: 'bot_channel' | 'thread';
+  [key: string]: unknown;
+}
+
 export interface PersistentAgentConfig {
   amg_agent: string;
   harness?: PersistHarness;
@@ -176,6 +185,8 @@ export interface PersistentAgentConfig {
   target?: string;
   model?: string;
   effort?: PersistEffort;
+  im_binding?: PersistImBinding;
+  channel?: string | PersistentAgentChannelConfig;
   subscriptions?: PersistentSubscription[];
   [key: string]: unknown;
 }
@@ -216,7 +227,7 @@ export interface PersistentWatcherConfig {
 }
 
 export interface PersistConfig {
-  bot_mode?: 'native-bot' | 'external-bot';
+  bot_mode?: PersistBotMode;
   defaults?: PersistentDefaultsConfig;
   agents?: Record<string, PersistentAgentEntry>;
   inboxes?: PersistentInboxConfig[];

@@ -32,7 +32,7 @@ function askAdapter(request) {
 }
 
 export async function startTmuxSession({
-  id, cwd, repo, command, args = [], prompt, promptMode = 'argv', session, windowName, layout, allowPrimary = false,
+  id, cwd, repo, command, args = [], prompt, promptMode = 'argv', session, windowName, layout, ownerId, allowPrimary = false,
   project, factory, config, root, target,
 }) {
   const data = await askAdapter({
@@ -55,6 +55,7 @@ export async function startTmuxSession({
         ...(session ? { session } : {}),
         ...(windowName ? { window_name: windowName } : {}),
         ...(layout ? { layout } : {}),
+        ...(ownerId ? { owner_id: ownerId } : {}),
         ...(allowPrimary ? { allow_primary: true } : {}),
       },
     },
