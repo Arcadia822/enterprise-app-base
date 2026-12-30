@@ -28,7 +28,15 @@
 .close:active { transform: scale(.96); transition: background-color var(--duration-fast) var(--ease-standard), color var(--duration-fast) var(--ease-standard), transform var(--duration-instant) var(--ease-standard); }
 .body { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: none; padding: var(--space-6); font-size: var(--text-sm); line-height: var(--leading-body); }
 .body::-webkit-scrollbar { display: none; }
-.content[data-flush="true"] .body { display: flex; flex-direction: column; overflow: hidden; padding: 0; }
+/* Flush dialogs delegate surface/scroll framing to their child (e.g. CommandPalette or split panes):
+ * keep .body overflow: visible with inherited radius so inner rounded surfaces never get corner-shadow clipped
+ * by a rectangular .body box, while standard opaque flush dialogs remain cleanly clipped by .content. */
+.content[data-flush="true"] .body { display: flex; flex-direction: column; overflow: visible; border-radius: inherit; padding: 0; }
+.content[data-flush="true"] .header + .body { border-top-left-radius: 0; border-top-right-radius: 0; }
+.content[data-flush="true"] .body:has(+ .footer) { border-bottom-left-radius: 0; border-bottom-right-radius: 0; }
+/* When a flush dialog hosts a self-framed CommandPalette surface, let the palette own border, radius, and elevation shadow
+ * without double chrome or outer overflow clipping at rounded corners. */
+.content[data-flush="true"]:has([data-command-palette]) { overflow: visible; border: 0; border-radius: var(--radius-panel); background: transparent; box-shadow: none; }
 .footer { flex: none; display: flex; align-items: center; justify-content: flex-end; gap: var(--space-2); padding: var(--space-4) var(--space-6); border-top: 1px solid var(--border); background: var(--surface-raised); }
 @media (max-width: 639px) {
   .content { width: min(calc(100vw - var(--space-4)), var(--dialog-max-width, 440px)); max-height: calc(100dvh - var(--space-4)); }

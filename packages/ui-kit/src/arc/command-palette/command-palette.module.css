@@ -1,9 +1,9 @@
 .palette {
   --palette-shadow:
-    0 0 0 1px oklch(0% 0 0 / 0.03),
-    0 4px 12px -2px oklch(0% 0 0 / 0.06),
-    0 18px 40px -8px oklch(0% 0 0 / 0.11),
-    0 36px 84px -16px oklch(0% 0 0 / 0.09);
+    0 0 0 1px oklch(0% 0 0 / 0.02),
+    0 2px 8px -2px oklch(0% 0 0 / 0.04),
+    0 10px 26px -6px oklch(0% 0 0 / 0.065),
+    0 22px 48px -12px oklch(0% 0 0 / 0.05);
   width: 100%;
   overflow: hidden;
   border: 1px solid var(--border);
@@ -15,11 +15,11 @@
 
 :global(:root[data-theme="dark"]) .palette {
   --palette-shadow:
-    0 0 0 1px oklch(0% 0 0 / 0.36),
-    inset 0 1px 0 oklch(100% 0 0 / 0.06),
-    0 8px 24px -4px oklch(0% 0 0 / 0.42),
-    0 24px 64px -12px oklch(0% 0 0 / 0.48),
-    0 48px 104px -20px oklch(0% 0 0 / 0.36);
+    0 0 0 1px oklch(0% 0 0 / 0.2),
+    inset 0 1px 0 oklch(100% 0 0 / 0.05),
+    0 6px 16px -4px oklch(0% 0 0 / 0.22),
+    0 16px 38px -10px oklch(0% 0 0 / 0.26),
+    0 28px 64px -16px oklch(0% 0 0 / 0.18);
   border-color: color-mix(in oklab, var(--border-strong) 50%, var(--border));
 }
 

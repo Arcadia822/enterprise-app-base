@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
-import { afterEach, describe, test } from 'node:test';
+import { afterEach, before, describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
@@ -14,6 +15,8 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const UI_KIT_ROOT = path.resolve(__dirname, '..');
 const PALETTE_TSX_PATH = path.join(UI_KIT_ROOT, 'src/arc/command-palette/command-palette.tsx');
 const PALETTE_CSS_PATH = path.join(UI_KIT_ROOT, 'src/arc/command-palette/command-palette.module.css');
+const DIALOG_CSS_PATH = path.join(UI_KIT_ROOT, 'src/arc/dialog/dialog.module.css');
+const DIALOG_TSX_PATH = path.join(UI_KIT_ROOT, 'src/arc/dialog/dialog.tsx');
 
 interface MiniNode {
   nodeType: number;
@@ -93,6 +96,7 @@ function installDomHarness(): {
     Event: (globalThis as Record<string, unknown>).Event,
     CustomEvent: (globalThis as Record<string, unknown>).CustomEvent,
     KeyboardEvent: (globalThis as Record<string, unknown>).KeyboardEvent,
+    NodeFilter: (globalThis as Record<string, unknown>).NodeFilter,
     ResizeObserver: (globalThis as Record<string, unknown>).ResizeObserver,
     matchMedia: (globalThis as Record<string, unknown>).matchMedia,
     requestAnimationFrame: (globalThis as Record<string, unknown>).requestAnimationFrame,
@@ -155,6 +159,17 @@ function installDomHarness(): {
     }
     get childNodes(): BaseNode[] {
       return this.children;
+    }
+    get parentElement(): MiniElement | null {
+      return this.parentNode instanceof MiniElement ? this.parentNode : null;
+    }
+    contains(other: unknown): boolean {
+      let cur = other as BaseNode | null;
+      while (cur) {
+        if (cur === this) return true;
+        cur = cur.parentNode;
+      }
+      return false;
     }
     get firstChild(): BaseNode | null {
       return this.children[0] ?? null;
@@ -224,9 +239,44 @@ function installDomHarness(): {
     scrollHeight = 342;
     scrollTop = 0;
     offsetParent: MiniElement | null = null;
+    tabIndex = 0;
+    disabled = false;
     constructor(tagName: string, doc: FakeDocument) {
       super(1, doc);
       this.tagName = tagName.toUpperCase();
+    }
+    get nodeName(): string {
+      return this.tagName;
+    }
+    get firstElementChild(): MiniElement | null {
+      return (this.children.find((c) => c instanceof MiniElement) as MiniElement | undefined) ?? null;
+    }
+    get lastElementChild(): MiniElement | null {
+      for (let i = this.children.length - 1; i >= 0; i -= 1) {
+        if (this.children[i] instanceof MiniElement) return this.children[i] as MiniElement;
+      }
+      return null;
+    }
+    insertAdjacentElement(position: string, el: MiniElement): MiniElement {
+      if (position === 'afterbegin') {
+        this.insertBefore(el, this.firstChild);
+      } else if (position === 'beforeend') {
+        this.appendChild(el);
+      } else if (position === 'beforebegin' && this.parentNode) {
+        this.parentNode.insertBefore(el, this);
+      } else if (position === 'afterend' && this.parentNode) {
+        this.parentNode.insertBefore(el, this.nextSibling);
+      }
+      return el;
+    }
+    remove() {
+      if (this.parentNode) this.parentNode.removeChild(this);
+    }
+    querySelectorAll() {
+      return [];
+    }
+    closest() {
+      return null;
     }
     get id(): string {
       return this.attributes.get('id') ?? '';
@@ -310,6 +360,17 @@ function installDomHarness(): {
     createTextNode(text: string) {
       return new MiniText(text, this);
     }
+    createComment(text: string) {
+      const comment = new BaseNode(8, this);
+      (comment as unknown as { data: string }).data = String(text);
+      return comment;
+    }
+    createTreeWalker() {
+      return {
+        currentNode: null,
+        nextNode: () => null,
+      };
+    }
     getElementById(id: string): MiniElement | null {
       const found = walkElements(this.body as unknown as MiniNode, (el) => el.getAttribute?.('id') === id);
       return (found[0] as unknown as MiniElement) ?? null;
@@ -338,11 +399,19 @@ function installDomHarness(): {
   const rootContainer = doc.createElement('div');
   doc.body.appendChild(rootContainer);
 
+  const FakeNodeFilter = {
+    SHOW_ELEMENT: 1,
+    FILTER_ACCEPT: 1,
+    FILTER_REJECT: 2,
+    FILTER_SKIP: 3,
+  };
+
   const win = {
     document: doc,
     Event: MiniEvent,
     CustomEvent: MiniEvent,
     KeyboardEvent: MiniKeyboardEvent,
+    NodeFilter: FakeNodeFilter,
     HTMLElement: MiniElement,
     HTMLIFrameElement: FakeHTMLIFrameElement,
     SVGElement: FakeSVGElement,
@@ -360,6 +429,8 @@ function installDomHarness(): {
     getComputedStyle: () => ({ getPropertyValue: () => '' }),
     requestAnimationFrame: (cb: (t: number) => void) => setTimeout(() => cb(Date.now()), 0),
     cancelAnimationFrame: (id: ReturnType<typeof setTimeout>) => clearTimeout(id),
+    setTimeout: globalThis.setTimeout.bind(globalThis),
+    clearTimeout: globalThis.clearTimeout.bind(globalThis),
     addEventListener() {},
     removeEventListener() {},
   };
@@ -376,6 +447,7 @@ function installDomHarness(): {
     Event: MiniEvent,
     CustomEvent: MiniEvent,
     KeyboardEvent: MiniKeyboardEvent,
+    NodeFilter: FakeNodeFilter,
     ResizeObserver: FakeResizeObserver,
     matchMedia: win.matchMedia,
     requestAnimationFrame: win.requestAnimationFrame,
@@ -398,6 +470,33 @@ function installDomHarness(): {
 describe('CommandPalette (ui-kit): diffuse shadow, search-first empty state, caps & desc removal', () => {
   let root: Root | null = null;
   let dom: ReturnType<typeof installDomHarness> | null = null;
+
+  before(async () => {
+    if (typeof (globalThis as { Bun?: unknown }).Bun !== 'undefined') {
+      const bunTestSpec = ['bun', 'test'].join(':');
+      const bunTest = (await import(bunTestSpec)) as {
+        mock?: { module?: (spec: string, factory: () => Record<string, unknown>) => void };
+      };
+      const makeLayoutEffectMock = () => ({
+        useLayoutEffect: (effect: React.EffectCallback, deps?: React.DependencyList) =>
+          typeof globalThis.document !== 'undefined'
+            ? React.useLayoutEffect(effect, deps)
+            : undefined,
+      });
+      try {
+        const uiKitRequire = createRequire(path.join(UI_KIT_ROOT, 'package.json'));
+        const dialogPkgPath = uiKitRequire.resolve('@radix-ui/react-dialog');
+        const portalPkgPath = createRequire(dialogPkgPath).resolve('@radix-ui/react-portal');
+        const uleJsPath = createRequire(portalPkgPath).resolve('@radix-ui/react-use-layout-effect');
+        const uleMjsPath = uleJsPath.replace(/\.js$/, '.mjs');
+        bunTest.mock?.module?.('@radix-ui/react-use-layout-effect', makeLayoutEffectMock);
+        bunTest.mock?.module?.(uleJsPath, makeLayoutEffectMock);
+        bunTest.mock?.module?.(uleMjsPath, makeLayoutEffectMock);
+      } catch {
+        bunTest.mock?.module?.('@radix-ui/react-use-layout-effect', makeLayoutEffectMock);
+      }
+    }
+  });
 
   afterEach(async () => {
     if (root) {
@@ -573,5 +672,103 @@ describe('CommandPalette (ui-kit): diffuse shadow, search-first empty state, cap
     const text = collectText(dom.rootContainer);
     assert.equal(text.includes('No results'), false, 'Empty query must not display No results');
     assert.ok(text.includes('Start typing to search'), 'Idle hint must render when emptyQueryItems is empty');
+  });
+
+  test('4. Lighter --palette-shadow in Light & Dark themes and flush DialogContent corner-shadow non-clipping contract', () => {
+    const paletteCss = fs.readFileSync(PALETTE_CSS_PATH, 'utf-8');
+    const dialogCss = fs.readFileSync(DIALOG_CSS_PATH, 'utf-8');
+    const dialogTsx = fs.readFileSync(DIALOG_TSX_PATH, 'utf-8');
+
+    const lightBlock = paletteCss.match(/\.palette\s*\{([\s\S]*?)\}/)?.[1] ?? '';
+    const darkBlock =
+      paletteCss.match(/:global\(:root\[data-theme="dark"\]\)\s*\.palette\s*\{([\s\S]*?)\}/)?.[1] ??
+      '';
+
+    const extractDarkAlphas = (block: string) =>
+      [...block.matchAll(/oklch\(0%\s+0\s+0\s*\/\s*([0-9.]+)\)/g)].map((m) => Number(m[1]));
+
+    const lightAlphas = extractDarkAlphas(lightBlock);
+    const darkAlphas = extractDarkAlphas(darkBlock);
+
+    assert.ok(lightAlphas.length >= 3, 'Light --palette-shadow must remain multi-layered');
+    assert.ok(
+      Math.max(...lightAlphas) <= 0.08,
+      `Light --palette-shadow should stay soft/airy (max alpha <= 0.08, got ${Math.max(...lightAlphas)})`,
+    );
+    assert.ok(darkAlphas.length >= 3, 'Dark --palette-shadow must remain multi-layered');
+    assert.ok(
+      Math.max(...darkAlphas) <= 0.3,
+      `Dark --palette-shadow should stay refined/lighter (max alpha <= 0.30, got ${Math.max(...darkAlphas)})`,
+    );
+
+    const flushBodyRule =
+      dialogCss.match(/\.content\[data-flush="true"\]\s+\.body\s*\{([^}]*)\}/)?.[1] ?? '';
+    assert.match(
+      flushBodyRule,
+      /overflow:\s*visible;/,
+      'Flush DialogContent .body must use overflow: visible so child rounded shadows are not corner-clipped',
+    );
+    assert.doesNotMatch(
+      flushBodyRule,
+      /overflow:\s*hidden;/,
+      'Flush DialogContent .body must not clip corner shadows with overflow: hidden',
+    );
+    assert.match(
+      flushBodyRule,
+      /border-radius:\s*inherit;/,
+      'Flush DialogContent .body must inherit border-radius for clean corner alignment',
+    );
+
+    const flushPaletteRule =
+      dialogCss.match(
+        /\.content\[data-flush="true"\]:has\(\[data-command-palette\]\)\s*\{([^}]*)\}/,
+      )?.[1] ?? '';
+    assert.match(flushPaletteRule, /overflow:\s*visible;/);
+    assert.match(flushPaletteRule, /border:\s*0;/);
+    assert.match(flushPaletteRule, /background:\s*transparent;/);
+    assert.match(flushPaletteRule, /box-shadow:\s*none;/);
+    assert.match(flushPaletteRule, /border-radius:\s*var\(--radius-panel\);/);
+
+    assert.match(
+      dialogTsx,
+      /data-flush=\{flush \? "true" : undefined\}/,
+      'DialogContent must emit data-flush="true" when flush is enabled',
+    );
+  });
+
+  test('5. Flush hideHeader DialogContent wraps CommandPalette with data-flush="true" and data-command-palette="" intact', async () => {
+    dom = installDomHarness();
+    const { Dialog, DialogContent } = await import('../src/arc/dialog/dialog.tsx');
+    const docBody = (globalThis.document as unknown as { body: MiniNode }).body;
+
+    root = createRoot(dom.rootContainer as unknown as Element);
+    await act(async () => {
+      root!.render(
+        React.createElement(
+          Dialog,
+          { open: true, modal: false },
+          React.createElement(DialogContent, {
+            title: 'Quick Command Palette',
+            description: 'Search pages and actions',
+            flush: true,
+            hideHeader: true,
+            children: React.createElement(CommandPalette, {
+              items: [{ id: 'cmd-1', label: 'Open Dashboard', group: 'Navigation' }],
+            }),
+          }),
+        ),
+      );
+      await flushMicrotasks();
+    });
+
+    const flushNodes = findByAttr(docBody, 'data-flush', 'true');
+    assert.equal(flushNodes.length, 1, 'Flush DialogContent should mount with data-flush="true"');
+    const paletteNodes = findByAttr(flushNodes[0]!, 'data-command-palette');
+    assert.equal(
+      paletteNodes.length,
+      1,
+      'CommandPalette root with data-command-palette must render inside flush DialogContent',
+    );
+    assert.ok(collectText(flushNodes[0]!).includes('Open Dashboard'));
   });
 });
