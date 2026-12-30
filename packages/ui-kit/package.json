@@ -39,6 +39,7 @@
     "./arc/treemap": "./src/arc/treemap/index.ts",
     "./arc/sunburst": "./src/arc/sunburst/index.ts",
     "./arc/blocks/ai-chat": "./src/arc/blocks/ai-chat/index.ts",
+    "./arc/blocks/funnel-builder": "./src/arc/blocks/funnel-builder/index.ts",
     "./arc/blocks/revenue-globe": "./src/arc/blocks/revenue-globe/index.ts",
     "./arc/blocks/month-calendar": "./src/arc/blocks/month-calendar/index.ts",
     "./arc/blocks/uptime-status": "./src/arc/blocks/uptime-status/index.ts",

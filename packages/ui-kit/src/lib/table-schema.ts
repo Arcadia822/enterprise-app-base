@@ -100,6 +100,9 @@ export interface OrgFieldGroupMeta {
   readonly parentField?: string;
   readonly subNodeField?: string;
   readonly pathField?: string;
+  readonly l1Field?: string;
+  readonly l2Field?: string;
+  readonly l3Field?: string;
   readonly backingFields?: readonly string[];
   readonly nodes?: readonly OrgHierarchyFieldNode[];
 }
