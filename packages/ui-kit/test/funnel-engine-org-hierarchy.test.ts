@@ -639,11 +639,16 @@ describe('Funnel engine: breakdownOrgLevel (1|2|3) & org_hierarchy exact conserv
       }
     }
 
-    // Invalid unsplit key strings must safely return null / false
+    // Invalid and structurally impossible unsplit key strings must safely return null / false
     assert.equal(isFunnelOrgUnsplitGroupKey('org-l1-hq'), false);
     assert.equal(parseFunnelOrgUnsplitGroupKey('__org_unsplit__:L9:unattributed'), null);
     assert.equal(parseFunnelOrgUnsplitGroupKey('__org_unsplit__:L2:parent:%E0%A4%A'), null);
     assert.equal(parseFunnelOrgUnsplitGroupKey('__org_unsplit__:L2:parent:'), null);
+    assert.equal(isFunnelOrgUnsplitGroupKey('__org_unsplit__:L1:parent:org-l1-hq'), false);
+    assert.equal(parseFunnelOrgUnsplitGroupKey('__org_unsplit__:L1:parent:org-l1-hq'), null);
+    assert.equal(isFunnelOrgUnsplitGroupKey('__org_unsplit__:L2:parent:a/b'), false);
+    assert.equal(parseFunnelOrgUnsplitGroupKey('__org_unsplit__:L2:parent:a/b/c'), null);
+    assert.equal(parseFunnelOrgUnsplitGroupKey('__org_unsplit__:L3:parent:a/b/c'), null);
   });
 
   test('4. Supports nodeIdField + subNodeField, explicit l1/l2/l3Field, pathField, duplicate branch names, custom unsplitOrgGroupLabel & locale', () => {
@@ -962,7 +967,374 @@ describe('Funnel engine: breakdownOrgLevel (1|2|3) & org_hierarchy exact conserv
     assert.deepEqual(emptyRes.breakdown, []);
   });
 
-  test('5. Non-org breakdown dimensions remain 100% unchanged (no orgGroup, valueOrder, rawKey, formatValue, excludeValues)', () => {
+  test('5. Prevents cross-org branch hijacking when parent token is unresolved across subNodeField, l1/l2Field, pathField & parentField', () => {
+    const partialOrgNodes: readonly OrgHierarchyFieldNode[] = [
+      { id: 'hq', label: 'HQ', level: 1 },
+      { id: 'hq-ops', label: 'Ops', parentId: 'hq', level: 2 },
+    ];
+
+    // 5a. subNodeField: unknown parent 'ExternalPartner' + child 'Ops' must NOT hijack 'hq' / 'hq-ops'
+    const subCol: TableColumnSchema = {
+      id: 'orgScope',
+      label: 'Org',
+      type: 'org_hierarchy',
+      role: 'dimension',
+      format: 'text',
+      orgFieldGroup: { nodeIdField: 'dept', subNodeField: 'subDept', nodes: partialOrgNodes },
+      isDimension: true,
+      isMeasure: false,
+      isEntityKey: false,
+      isDateField: false,
+    };
+    const subRow = { dept: 'ExternalPartner', subDept: 'Ops' };
+    const subL1 = resolveRowOrgHierarchyBreakdownGroup(subRow, {
+      breakdownDimension: 'orgScope',
+      column: subCol,
+      breakdownOrgLevel: 1,
+    });
+    const subL2 = resolveRowOrgHierarchyBreakdownGroup(subRow, {
+      breakdownDimension: 'orgScope',
+      column: subCol,
+      breakdownOrgLevel: 2,
+    });
+    assert.equal(subL1.value, 'ExternalPartner');
+    assert.equal(subL2.value, 'ExternalPartner::Ops');
+    assert.equal(subL2.orgGroup.parentNodeId, 'ExternalPartner');
+
+    // 5b. l1Field / l2Field: unknown L1 + child matching canonical L2 label must stay under ExternalPartner
+    const explicitCol: TableColumnSchema = {
+      id: 'orgExplicit',
+      label: 'Org',
+      type: 'org_hierarchy',
+      role: 'dimension',
+      format: 'text',
+      orgFieldGroup: { nodeIdField: 'l1', l1Field: 'l1', l2Field: 'l2', nodes: partialOrgNodes },
+      isDimension: true,
+      isMeasure: false,
+      isEntityKey: false,
+      isDateField: false,
+    };
+    const expRow = { l1: 'ExternalPartner', l2: 'Ops' };
+    const expL1 = resolveRowOrgHierarchyBreakdownGroup(expRow, {
+      breakdownDimension: 'orgExplicit',
+      column: explicitCol,
+      breakdownOrgLevel: 1,
+    });
+    const expL2 = resolveRowOrgHierarchyBreakdownGroup(expRow, {
+      breakdownDimension: 'orgExplicit',
+      column: explicitCol,
+      breakdownOrgLevel: 2,
+    });
+    assert.equal(expL1.value, 'ExternalPartner');
+    assert.equal(expL2.value, 'ExternalPartner::Ops');
+    assert.equal(expL2.orgGroup.parentNodeId, 'ExternalPartner');
+
+    // 5c. pathField: 'ExternalPartner / Ops' must NOT be rewritten to 'hq / hq-ops'
+    const pathCol: TableColumnSchema = {
+      id: 'orgPath',
+      label: 'Org',
+      type: 'org_hierarchy',
+      role: 'dimension',
+      format: 'text',
+      orgFieldGroup: { nodeIdField: 'missing', pathField: 'orgPath', nodes: partialOrgNodes },
+      isDimension: true,
+      isMeasure: false,
+      isEntityKey: false,
+      isDateField: false,
+    };
+    const pathRow = { orgPath: 'ExternalPartner / Ops' };
+    const pathL1 = resolveRowOrgHierarchyBreakdownGroup(pathRow, {
+      breakdownDimension: 'orgPath',
+      column: pathCol,
+      breakdownOrgLevel: 1,
+    });
+    const pathL2 = resolveRowOrgHierarchyBreakdownGroup(pathRow, {
+      breakdownDimension: 'orgPath',
+      column: pathCol,
+      breakdownOrgLevel: 2,
+    });
+    assert.equal(pathL1.value, 'ExternalPartner');
+    assert.equal(pathL2.value, 'ExternalPartner::Ops');
+    assert.equal(pathL2.orgGroup.parentNodeId, 'ExternalPartner');
+
+    // 5d. parentField: unresolved parent + child 'Ops' must NOT hijack 'hq-ops'
+    const parentCol: TableColumnSchema = {
+      id: 'deptId',
+      label: 'Org',
+      type: 'org_hierarchy',
+      role: 'dimension',
+      format: 'text',
+      orgFieldGroup: { nodeIdField: 'deptId', parentField: 'parentDeptId', nodes: partialOrgNodes },
+      isDimension: true,
+      isMeasure: false,
+      isEntityKey: false,
+      isDateField: false,
+    };
+    const parentRow = { deptId: 'Ops', parentDeptId: 'ExternalPartner' };
+    const parentL1 = resolveRowOrgHierarchyBreakdownGroup(parentRow, {
+      breakdownDimension: 'deptId',
+      column: parentCol,
+      breakdownOrgLevel: 1,
+    });
+    const parentL2 = resolveRowOrgHierarchyBreakdownGroup(parentRow, {
+      breakdownDimension: 'deptId',
+      column: parentCol,
+      breakdownOrgLevel: 2,
+    });
+    assert.equal(parentL1.value, 'ExternalPartner');
+    assert.equal(parentL2.value, 'ExternalPartner::Ops');
+    assert.equal(parentL2.orgGroup.parentNodeId, 'ExternalPartner');
+
+    // Known parent 'hq' + child 'Ops' MUST still resolve to canonical 'hq-ops'
+    const knownParentL2 = resolveRowOrgHierarchyBreakdownGroup(
+      { deptId: 'Ops', parentDeptId: 'hq' },
+      { breakdownDimension: 'deptId', column: parentCol, breakdownOrgLevel: 2 },
+    );
+    assert.equal(knownParentL2.value, 'hq-ops');
+    assert.equal(knownParentL2.orgGroup.parentNodeId, 'hq');
+
+    // Full funnel evaluation combining HQ/Ops and ExternalPartner/Ops keeps buckets strictly separate with exact conservation
+    const mixedBranchTable: TableDataset = {
+      id: 'mb',
+      label: 'MixedBranch',
+      rows: [
+        { id: '1', amount: 100, dept: 'hq', subDept: 'Ops' },
+        { id: '2', amount: 250, dept: 'ExternalPartner', subDept: 'Ops' },
+      ],
+      schema: [
+        {
+          id: 'amount',
+          label: 'Amount',
+          type: 'number',
+          role: 'measure',
+          format: 'number',
+          isDimension: false,
+          isMeasure: true,
+          isEntityKey: false,
+          isDateField: false,
+        },
+        subCol,
+      ],
+    };
+    const mbL2 = evaluateFunnel(
+      { mb: mixedBranchTable },
+      {
+        tableId: 'mb',
+        entityKeyField: null,
+        countMode: 'row_count',
+        valueField: 'amount',
+        valueAgg: 'sum',
+        progressionMode: 'independent',
+        stages: [{ id: 's', label: 'S', conditions: [] }],
+        breakdownDimension: 'orgScope',
+        breakdownOrgLevel: 2,
+        globalFilters: [],
+        metricBasis: 'value',
+      },
+    );
+    assertExactConservation(mbL2, 'cross-org-scoping-L2');
+    assert.deepEqual(
+      mbL2.breakdown.map((b) => ({ value: b.value, label: b.label, val: b.stages[0]!.value })),
+      [
+        { value: 'hq-ops', label: 'HQ / Ops', val: 100 },
+        { value: 'ExternalPartner::Ops', label: 'ExternalPartner / Ops', val: 250 },
+      ],
+    );
+  });
+
+  test('6. Covers filterContext.orgNodes fallback, multi-table stages, distinct_entity+cumulative_from_previous & breakdownExcludeValues', () => {
+    // 6a. filterContext.orgNodes fallback when schema column omits orgFieldGroup.nodes
+    const noInlineNodesDataset: TableDataset = {
+      id: 'ctx',
+      label: 'Ctx',
+      rows: [
+        { id: '1', entityId: 'E1', amount: 100, orgId: 'org-l3-north' },
+        { id: '2', entityId: 'E2', amount: 50, orgId: 'org-l1-hq' },
+      ],
+      schema: [
+        {
+          id: 'amount',
+          label: 'Amount',
+          type: 'number',
+          role: 'measure',
+          format: 'number',
+          isDimension: false,
+          isMeasure: true,
+          isEntityKey: false,
+          isDateField: false,
+        },
+        {
+          id: 'orgId',
+          label: 'Org',
+          type: 'org_hierarchy',
+          role: 'dimension',
+          format: 'text',
+          orgFieldGroup: { nodeIdField: 'orgId' },
+          isDimension: true,
+          isMeasure: false,
+          isEntityKey: false,
+          isDateField: false,
+        },
+      ],
+    };
+    const ctxL2 = evaluateFunnel(
+      { ctx: noInlineNodesDataset },
+      {
+        tableId: 'ctx',
+        entityKeyField: null,
+        countMode: 'row_count',
+        valueField: 'amount',
+        valueAgg: 'sum',
+        progressionMode: 'independent',
+        stages: [{ id: 'all', label: 'All', conditions: [] }],
+        breakdownDimension: 'orgId',
+        breakdownOrgLevel: 2,
+        globalFilters: [],
+        metricBasis: 'value',
+      },
+      { filterContext: { org: { orgNodes: SYNTHETIC_ORG_NODES } } },
+    );
+    assertExactConservation(ctxL2, 'filterContext-orgNodes-L2');
+    assert.deepEqual(
+      ctxL2.breakdown.map((b) => ({ value: b.value, label: b.label, val: b.stages[0]!.value })),
+      [
+        { value: 'org-l2-delivery', label: '交付中心', val: 100 },
+        { value: '__org_unsplit__:L2:parent:org-l1-hq', label: '集团总部 · 直属 / 未拆分', val: 50 },
+      ],
+    );
+
+    // 6b. Multi-table funnel stages (leads table -> deals table) + distinct_entity + cumulative_from_previous
+    const leadsTable: TableDataset = {
+      id: 'leads',
+      label: 'Leads',
+      defaultEntityKey: 'acctId',
+      defaultValueField: 'estValue',
+      rows: [
+        { id: 'l1', acctId: 'A1', estValue: 100, orgId: 'org-l3-north' },
+        { id: 'l2', acctId: 'A2', estValue: 200, orgId: 'org-l2-delivery' },
+        { id: 'l3', acctId: 'A3', estValue: 80, orgId: 'org-l1-sales' },
+        { id: 'l4', acctId: 'A4', estValue: 40, orgId: null },
+        // Duplicate entity row in leads with different org to exercise distinct_entity conservation
+        { id: 'l1b', acctId: 'A1', estValue: 50, orgId: 'org-l3-south' },
+      ],
+      schema: [
+        {
+          id: 'acctId',
+          label: 'Account',
+          type: 'string',
+          role: 'identifier',
+          format: 'text',
+          isDimension: true,
+          isMeasure: false,
+          isEntityKey: true,
+          isDateField: false,
+        },
+        {
+          id: 'estValue',
+          label: 'Est Value',
+          type: 'number',
+          role: 'measure',
+          format: 'number',
+          isDimension: false,
+          isMeasure: true,
+          isEntityKey: false,
+          isDateField: false,
+        },
+        buildOrgColumnSchema(),
+      ],
+    };
+    const dealsTable: TableDataset = {
+      id: 'deals',
+      label: 'Deals',
+      defaultEntityKey: 'acctId',
+      defaultValueField: 'dealValue',
+      rows: [
+        { id: 'd1', acctId: 'A1', dealValue: 140, orgId: 'org-l3-north' },
+        { id: 'd2', acctId: 'A2', dealValue: 190, orgId: 'org-l2-delivery' },
+        { id: 'd4', acctId: 'A4', dealValue: 35, orgId: '' },
+        // Entity not present in leads -> filtered out by cumulative_from_previous
+        { id: 'd5', acctId: 'A999', dealValue: 999, orgId: 'org-l3-east' },
+      ],
+      schema: [
+        {
+          id: 'acctId',
+          label: 'Account',
+          type: 'string',
+          role: 'identifier',
+          format: 'text',
+          isDimension: true,
+          isMeasure: false,
+          isEntityKey: true,
+          isDateField: false,
+        },
+        {
+          id: 'dealValue',
+          label: 'Deal Value',
+          type: 'number',
+          role: 'measure',
+          format: 'number',
+          isDimension: false,
+          isMeasure: true,
+          isEntityKey: false,
+          isDateField: false,
+        },
+        {
+          // Secondary stage omits inline nodes -> must inherit primary table's orgFieldGroup.nodes seamlessly
+          id: 'orgId',
+          label: 'Org',
+          type: 'org_hierarchy',
+          role: 'dimension',
+          format: 'text',
+          isDimension: true,
+          isMeasure: false,
+          isEntityKey: false,
+          isDateField: false,
+        },
+      ],
+    };
+
+    for (const level of [1, 2, 3] as const) {
+      const multiRes = evaluateFunnel(
+        { leads: leadsTable, deals: dealsTable },
+        {
+          tableId: 'leads',
+          entityKeyField: 'acctId',
+          countMode: 'distinct_entity',
+          valueField: null,
+          valueAgg: 'sum',
+          progressionMode: 'cumulative_from_previous',
+          stages: [
+            { id: 's-leads', label: 'Leads', tableId: 'leads', valueField: 'estValue', conditions: [] },
+            { id: 's-deals', label: 'Deals', tableId: 'deals', valueField: 'dealValue', conditions: [] },
+          ],
+          breakdownDimension: 'orgId',
+          breakdownOrgLevel: level,
+          globalFilters: [],
+          metricBasis: 'value',
+        },
+      );
+      assertExactConservation(multiRes, `multi-table-distinct-cumulative-L${level}`);
+      // Verify A999 was excluded by cumulative_from_previous
+      assert.equal(multiRes.stages[0]!.count, 4);
+      assert.equal(multiRes.stages[1]!.count, 3);
+      assert.equal(multiRes.stages[1]!.value, 365);
+    }
+
+    // 6c. breakdownExcludeValues on org_hierarchy dimension (by node ID and by unsplit key)
+    const excludedRes = evaluateFunnel(
+      { pipeline: buildMixedDataset() },
+      buildBaseConfig({
+        breakdownOrgLevel: 1,
+        breakdownExcludeValues: ['org-l1-ops', '__org_unsplit__:L1:unattributed'],
+      }),
+    );
+    assert.deepEqual(
+      excludedRes.breakdown.map((b) => b.value),
+      ['org-l1-hq', 'org-l1-sales'],
+    );
+  });
+
+  test('7. Non-org breakdown dimensions remain 100% unchanged (no orgGroup, valueOrder, rawKey, formatValue, excludeValues)', () => {
     const dataset = buildMixedDataset();
     const resDefault = evaluateFunnel(
       { pipeline: dataset },

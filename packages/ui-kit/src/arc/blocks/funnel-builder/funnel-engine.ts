@@ -309,6 +309,7 @@ export function parseFunnelOrgUnsplitGroupKey(
       return null;
     }
   }
+  if (ancestorPath.length === 0 || ancestorPath.length >= level) return null;
   return {
     level,
     isUnattributed: false,
@@ -568,9 +569,10 @@ function resolveTokenToCanonicalId(
   const trimmed = rawToken.trim();
   if (!trimmed) return null;
 
+  const normalizedParents = parentTokens.map((t) => t.trim()).filter(Boolean);
   const parentCanonicalIds = new Set<string>();
-  for (const parentTok of parentTokens) {
-    const exactParent = idLowerToId.get(parentTok.trim().toLowerCase());
+  for (const parentTok of normalizedParents) {
+    const exactParent = idLowerToId.get(parentTok.toLowerCase());
     if (exactParent) {
       parentCanonicalIds.add(exactParent);
     } else {
@@ -581,8 +583,8 @@ function resolveTokenToCanonicalId(
   }
 
   // 1. Try parent-composed canonical tokens first (matches filter-evaluator conventions).
-  if (parentTokens.length > 0) {
-    const parentCandidates = new Set<string>([...parentTokens, ...parentCanonicalIds]);
+  if (normalizedParents.length > 0) {
+    const parentCandidates = new Set<string>([...normalizedParents, ...parentCanonicalIds]);
     for (const pCandidate of parentCandidates) {
       for (const composed of [
         `${pCandidate}::${trimmed}`,
@@ -592,6 +594,11 @@ function resolveTokenToCanonicalId(
         const hit = orgIndex.resolveTokenToIds(composed);
         if (hit.length === 1) return hit[0]!;
       }
+    }
+    // Fail closed when explicit parent token(s) were supplied but did not resolve in orgNodes,
+    // preventing unscoped child lookups from hijacking an unrelated org branch.
+    if (parentCanonicalIds.size === 0) {
+      return null;
     }
   }
 
@@ -617,10 +624,6 @@ function resolveTokenToCanonicalId(
     const selfMatches = candidates.filter((id) => parentCanonicalIds.has(id));
     if (selfMatches.length === 1) return selfMatches[0]!;
 
-    // If token is an exact canonical ID in the index whose ancestor chain contains the parent, accept it.
-    if (exactId && allowedSubtree.has(exactId)) {
-      return exactId;
-    }
     return null;
   }
 
@@ -914,7 +917,16 @@ function resolveRowOrgLevels(
   // 2b. nodeIdField present without subNodeField.
   if (nodeIdTokens.length > 0) {
     const nodeTok = nodeIdTokens[0]!;
-    const resolvedNodeId = resolveTokenToCanonicalId(nodeTok, [], resolver, disambiguationHints);
+    const explicitParents =
+      parentToken && parentToken.toLowerCase() !== nodeTok.toLowerCase()
+        ? [parentToken]
+        : [];
+    const resolvedNodeId = resolveTokenToCanonicalId(
+      nodeTok,
+      explicitParents,
+      resolver,
+      disambiguationHints,
+    );
     if (resolvedNodeId) {
       return levelsFromChain(getCanonicalNodeChain(resolvedNodeId, resolver));
     }
@@ -1785,6 +1797,7 @@ export function evaluateFunnel(
         return Number.MAX_SAFE_INTEGER;
       };
 
+      // oxlint-disable-next-line unicorn/no-array-sort -- package tsconfig targets ES2022 without Array#toSorted
       const orderedGroupKeys = [...groupMetaByKey.keys()].sort((aKey, bKey) => {
         const aMeta = groupMetaByKey.get(aKey)!;
         const bMeta = groupMetaByKey.get(bKey)!;
