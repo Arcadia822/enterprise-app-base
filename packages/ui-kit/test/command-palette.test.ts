@@ -719,9 +719,26 @@ describe('CommandPalette (ui-kit): diffuse shadow, search-first empty state, cap
       'Flush DialogContent .body must inherit border-radius for clean corner alignment',
     );
 
+    const flushHeaderBodyRule =
+      dialogCss.match(/\.content\[data-flush="true"\]\s+\.header\s*\+\s*\.body\s*\{([^}]*)\}/)?.[1] ??
+      '';
+    assert.match(
+      flushHeaderBodyRule,
+      /overflow:\s*hidden;/,
+      'Flush DialogContent .body preceded by .header must re-apply overflow: hidden to protect header chrome',
+    );
+    const flushFooterBodyRule =
+      dialogCss.match(/\.content\[data-flush="true"\]\s+\.body:has\(\+\s*\.footer\)\s*\{([^}]*)\}/)?.[1] ??
+      '';
+    assert.match(
+      flushFooterBodyRule,
+      /overflow:\s*hidden;/,
+      'Flush DialogContent .body followed by .footer must re-apply overflow: hidden to protect footer chrome',
+    );
+
     const flushPaletteRule =
       dialogCss.match(
-        /\.content\[data-flush="true"\]:has\(\[data-command-palette\]\)\s*\{([^}]*)\}/,
+        /\.content\[data-flush="true"\]:has\(\[data-command-palette\]\):not\(:has\(\.header\)\):not\(:has\(\.footer\)\)\s*\{([^}]*)\}/,
       )?.[1] ?? '';
     assert.match(flushPaletteRule, /overflow:\s*visible;/);
     assert.match(flushPaletteRule, /border:\s*0;/);

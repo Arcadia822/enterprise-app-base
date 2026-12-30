@@ -486,6 +486,9 @@ export const OrgCascadeSelector = forwardRef<HTMLDivElement, OrgCascadeSelectorP
         currentKey: string,
         event: ReactKeyboardEvent<HTMLButtonElement>,
       ) => {
+        if (event.altKey || event.ctrlKey || event.metaKey) {
+          return;
+        }
         if (
           event.key !== "ArrowRight" &&
           event.key !== "ArrowLeft" &&

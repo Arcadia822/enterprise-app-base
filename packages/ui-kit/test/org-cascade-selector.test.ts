@@ -446,6 +446,16 @@ describe('OrgCascadeSelector (ui-kit): 3-row auto-expanding cascade, deep-link, 
       /:global\(:root\[data-reduce-motion="true"\]\)/,
       'OrgCascadeSelector CSS must honor user data-reduce-motion override',
     );
+    assert.match(
+      css,
+      /:global\(:root\[data-contrast="high"\]\)/,
+      'OrgCascadeSelector CSS must include high-contrast border overrides',
+    );
+    assert.match(
+      css,
+      /\.rowLabel\s*\{[\s\S]*?max-width:\s*100%;[\s\S]*?overflow:\s*hidden;[\s\S]*?text-overflow:\s*ellipsis;/,
+      '.rowLabel must guard against horizontal overflow on narrow viewports',
+    );
 
     const ssrHtml = renderToStaticMarkup(
       React.createElement(OrgCascadeSelector, {
@@ -537,6 +547,16 @@ describe('OrgCascadeSelector (ui-kit): 3-row auto-expanding cascade, deep-link, 
     assert.equal(northBtn.getAttribute?.('aria-pressed'), 'true');
     assert.equal(northBtn.getAttribute?.('data-selection-state'), 'selected');
 
+    // Click 全部交付中心 in Row 3 -> selects L2 while keeping Row 3 open with 全部交付中心 active
+    await act(async () => {
+      triggerReactHandler(row3All, 'onClick');
+      await flushMicrotasks();
+    });
+    assert.equal(findByAttr(dom.rootContainer, 'data-org-cascade-row').length, 3);
+    assert.equal(row3All.getAttribute?.('aria-pressed'), 'true');
+    assert.equal(northBtn.getAttribute?.('aria-pressed'), 'false');
+    assert.equal(deliveryBtn.getAttribute?.('data-selection-state'), 'selected');
+
     // Click 全部集团总部 in Row 2 -> Row 3 auto-collapses, Row 2 stays expanded
     await act(async () => {
       triggerReactHandler(row2All, 'onClick');
@@ -573,6 +593,7 @@ describe('OrgCascadeSelector (ui-kit): 3-row auto-expanding cascade, deep-link, 
       'l1-hq',
       'l2-delivery',
       'l3-north',
+      'l2-delivery',
       'l1-hq',
       'l1-finance',
       'l1-hq',
@@ -794,6 +815,52 @@ describe('OrgCascadeSelector (ui-kit): 3-row auto-expanding cascade, deep-link, 
     assert.equal(findByAttr(dom.rootContainer, 'aria-pressed', 'true').length, 0);
     assert.deepEqual(unresolvedCalls, ['l1-sales', 'all']);
     assert.deepEqual(selectedCalls, []);
+
+    // Case D: Recovering from an unresolved value by clicking 全部组织 succeeds cleanly
+    const recoveredCalls: string[] = [];
+    await act(async () => {
+      root!.render(
+        React.createElement(StatefulCascadeHarness, {
+          nodes: SAMPLE_ORG_NODES,
+          initialValue: 'l1-sales',
+          allowAll: true,
+          selectableNodeIds: ['l1-hq', 'l2-delivery', 'l3-north'],
+          onChangeLog: (next) => recoveredCalls.push(next),
+        }),
+      );
+      await flushMicrotasks();
+    });
+    const recoverAllBtn = findByTestId(dom.rootContainer, 'org-cascade-selector-all-option')!;
+    assert.equal(recoverAllBtn.getAttribute?.('aria-pressed'), 'false');
+    await act(async () => {
+      triggerReactHandler(recoverAllBtn, 'onClick');
+      await flushMicrotasks();
+    });
+    assert.equal(recoverAllBtn.getAttribute?.('aria-pressed'), 'true');
+    assert.equal(
+      findByTestId(dom.rootContainer, 'org-cascade-selector')?.getAttribute?.('data-unresolved-value'),
+      null,
+    );
+    assert.deepEqual(recoveredCalls, ['all']);
+
+    // Case E: allowAll=false with empty selectableNodeIds renders 0 visible rows fail-closed
+    await act(async () => {
+      root!.render(
+        React.createElement(OrgCascadeSelector, {
+          nodes: SAMPLE_ORG_NODES,
+          value: 'l1-hq',
+          allowAll: false,
+          selectableNodeIds: [],
+          onValueChange: () => {},
+        }),
+      );
+      await flushMicrotasks();
+    });
+    assert.equal(
+      findByTestId(dom.rootContainer, 'org-cascade-selector')?.getAttribute?.('data-visible-rows'),
+      '0',
+    );
+    assert.equal(findByAttr(dom.rootContainer, 'data-org-cascade-row').length, 0);
   });
 
   test('5. Keyboard navigation (ArrowRight, ArrowLeft, Home, End) moves focus cleanly within a row and skips disabled pills', async () => {
@@ -858,5 +925,46 @@ describe('OrgCascadeSelector (ui-kit): 3-row auto-expanding cascade, deep-link, 
     res = triggerReactHandler(allBtn, 'onKeyDown', { key: 'End' });
     assert.equal(res.defaultPrevented, true);
     assert.equal(dom.doc.activeElement, salesBtn);
+
+    // Modified browser shortcuts (Alt/Meta/Ctrl + Arrow/Home) must NOT be intercepted
+    salesBtn.focus?.();
+    assert.equal(
+      triggerReactHandler(salesBtn, 'onKeyDown', { key: 'ArrowLeft', altKey: true }).defaultPrevented,
+      false,
+    );
+    assert.equal(dom.doc.activeElement, salesBtn);
+    assert.equal(
+      triggerReactHandler(salesBtn, 'onKeyDown', { key: 'ArrowRight', metaKey: true }).defaultPrevented,
+      false,
+    );
+    assert.equal(dom.doc.activeElement, salesBtn);
+    assert.equal(
+      triggerReactHandler(salesBtn, 'onKeyDown', { key: 'Home', ctrlKey: true }).defaultPrevented,
+      false,
+    );
+    assert.equal(dom.doc.activeElement, salesBtn);
+
+    // Keyboard navigation works cleanly inside expanded Row 2 & Row 3 as well
+    await act(async () => {
+      root!.render(
+        React.createElement(OrgCascadeSelector, {
+          nodes: SAMPLE_ORG_NODES,
+          value: 'l3-north',
+          onValueChange: () => {},
+        }),
+      );
+      await flushMicrotasks();
+    });
+    const row2All = findByTestId(dom.rootContainer, 'org-cascade-selector-row-2-all-option')!;
+    const row2Delivery = findByTestId(dom.rootContainer, 'org-cascade-selector-option-l2-delivery')!;
+    row2All.focus?.();
+    assert.equal(triggerReactHandler(row2All, 'onKeyDown', { key: 'ArrowRight' }).defaultPrevented, true);
+    assert.equal(dom.doc.activeElement, row2Delivery);
+
+    const row3All = findByTestId(dom.rootContainer, 'org-cascade-selector-row-3-all-option')!;
+    const row3South = findByTestId(dom.rootContainer, 'org-cascade-selector-option-l3-south')!;
+    row3All.focus?.();
+    assert.equal(triggerReactHandler(row3All, 'onKeyDown', { key: 'ArrowLeft' }).defaultPrevented, true);
+    assert.equal(dom.doc.activeElement, row3South);
   });
 });

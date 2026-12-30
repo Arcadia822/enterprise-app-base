@@ -29,14 +29,15 @@
 .body { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: none; padding: var(--space-6); font-size: var(--text-sm); line-height: var(--leading-body); }
 .body::-webkit-scrollbar { display: none; }
 /* Flush dialogs delegate surface/scroll framing to their child (e.g. CommandPalette or split panes):
- * keep .body overflow: visible with inherited radius so inner rounded surfaces never get corner-shadow clipped
- * by a rectangular .body box, while standard opaque flush dialogs remain cleanly clipped by .content. */
+ * keep .body overflow: visible with inherited radius on headerless/footerless flush dialogs so inner rounded
+ * surfaces never get corner-shadow clipped by a rectangular .body box, while re-enforcing overflow: hidden
+ * whenever a header or footer is present so body content cannot paint over dialog chrome. */
 .content[data-flush="true"] .body { display: flex; flex-direction: column; overflow: visible; border-radius: inherit; padding: 0; }
-.content[data-flush="true"] .header + .body { border-top-left-radius: 0; border-top-right-radius: 0; }
-.content[data-flush="true"] .body:has(+ .footer) { border-bottom-left-radius: 0; border-bottom-right-radius: 0; }
-/* When a flush dialog hosts a self-framed CommandPalette surface, let the palette own border, radius, and elevation shadow
- * without double chrome or outer overflow clipping at rounded corners. */
-.content[data-flush="true"]:has([data-command-palette]) { overflow: visible; border: 0; border-radius: var(--radius-panel); background: transparent; box-shadow: none; }
+.content[data-flush="true"] .header + .body { overflow: hidden; border-top-left-radius: 0; border-top-right-radius: 0; }
+.content[data-flush="true"] .body:has(+ .footer) { overflow: hidden; border-bottom-left-radius: 0; border-bottom-right-radius: 0; }
+/* When a headerless, footerless flush dialog hosts a self-framed CommandPalette surface, let the palette own
+ * border, radius, and elevation shadow without double chrome or outer overflow clipping at rounded corners. */
+.content[data-flush="true"]:has([data-command-palette]):not(:has(.header)):not(:has(.footer)) { overflow: visible; border: 0; border-radius: var(--radius-panel); background: transparent; box-shadow: none; }
 .footer { flex: none; display: flex; align-items: center; justify-content: flex-end; gap: var(--space-2); padding: var(--space-4) var(--space-6); border-top: 1px solid var(--border); background: var(--surface-raised); }
 @media (max-width: 639px) {
   .content { width: min(calc(100vw - var(--space-4)), var(--dialog-max-width, 440px)); max-height: calc(100dvh - var(--space-4)); }
