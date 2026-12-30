@@ -51,6 +51,7 @@ export const RESERVED_PLATFORM_ROUTE_PREFIXES: readonly string[] = [
   '/healthz',
   '/readyz',
   '/api/status',
+  '/api/telemetry',
   '/api/meta',
   '/api/datasets',
   '/api/slices',

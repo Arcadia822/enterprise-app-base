@@ -15,3 +15,4 @@ export * from './permissions/index.ts';
 export * from './providers/index.ts';
 export * from './reports/index.ts';
 export * from './server/create-platform-server.ts';
+export * from './telemetry/index.ts';

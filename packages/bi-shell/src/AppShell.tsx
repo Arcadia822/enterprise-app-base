@@ -25,7 +25,6 @@ import { ToastStack, ToastStackProvider } from '@local-bi/ui-kit/arc/toast-stack
 import { Tooltip } from '@local-bi/ui-kit/arc/tooltip/tooltip.tsx';
 import { AppShellProvider, useAppShell, useAppShellHeaderConfig } from './AppShellContext.tsx';
 import { NotificationInboxBell } from './components/NotificationInboxBell.tsx';
-import { AppSettingsModal } from './components/SettingsModal.tsx';
 import { ErrorBoundary } from './components/ErrorBoundary.tsx';
 import {
   AppSidebarFooter,
@@ -48,6 +47,12 @@ import styles from './AppShell.module.css';
 const LazyAppPermissionsPage = lazy(() =>
   import('./pages/PermissionsPage.tsx').then((mod) => ({
     default: mod.AppPermissionsPage,
+  })),
+);
+
+const LazyAppSettingsModal = lazy(() =>
+  import('./components/SettingsModal.tsx').then((mod) => ({
+    default: mod.AppSettingsModal,
   })),
 );
 
@@ -435,7 +440,14 @@ function DefaultAppShellFrame({
   const headerConfig = useAppShellHeaderConfig();
 
   const [collapsed, setCollapsed] = useState(false);
+  const [hasOpenedSettings, setHasOpenedSettings] = useState(settingsOpen);
   const locale = runtime.locale;
+
+  useEffect(() => {
+    if (settingsOpen) {
+      setHasOpenedSettings(true);
+    }
+  }, [settingsOpen]);
   const isZh = locale === 'zh';
   const brandName = resolveBrandName(plugin.brand.name, locale);
   const brandMarkSeed = resolveBrandName(plugin.brand.name, plugin.brand.defaultLocale);
@@ -766,35 +778,39 @@ function DefaultAppShellFrame({
         </main>
       </ScreenShell>
 
-      <AppSettingsModal
-        open={settingsOpen}
-        onClose={closeSettings}
-        section={settingsSection}
-        onSectionChange={setSettingsSection}
-        locale={locale}
-        onLocaleChange={runtime.setLocale}
-        user={userDisplay}
-        privacyMask={effectivePrivacyMask}
-        privacyMaskEnabled={privacyMaskEnabled}
-        aiEnabled={aiEnabled}
-        isAuthenticated={runtime.authPhase === 'authenticated'}
-        apiBaseUrl={runtime.apiBaseUrl}
-        fetchProtected={runtime.fetchProtected}
-        fetchImpl={runtime.fetchImpl}
-        onLogout={runtime.logout}
-        appearance={appearance}
-        onAppearanceChange={setAppearance}
-        lightTheme={lightTheme}
-        onLightThemeChange={setLightTheme}
-        darkTheme={darkTheme}
-        onDarkThemeChange={setDarkTheme}
-        contrast={contrast}
-        onContrastChange={setContrast}
-        reduceMotion={reduceMotion}
-        onReduceMotionChange={setReduceMotion}
-        resolvedTimezone={resolvedTimezone}
-        onTimezoneChange={setTimezonePreference}
-      />
+      {settingsOpen || hasOpenedSettings ? (
+        <Suspense fallback={null}>
+          <LazyAppSettingsModal
+            open={settingsOpen}
+            onClose={closeSettings}
+            section={settingsSection}
+            onSectionChange={setSettingsSection}
+            locale={locale}
+            onLocaleChange={runtime.setLocale}
+            user={userDisplay}
+            privacyMask={effectivePrivacyMask}
+            privacyMaskEnabled={privacyMaskEnabled}
+            aiEnabled={aiEnabled}
+            isAuthenticated={runtime.authPhase === 'authenticated'}
+            apiBaseUrl={runtime.apiBaseUrl}
+            fetchProtected={runtime.fetchProtected}
+            fetchImpl={runtime.fetchImpl}
+            onLogout={runtime.logout}
+            appearance={appearance}
+            onAppearanceChange={setAppearance}
+            lightTheme={lightTheme}
+            onLightThemeChange={setLightTheme}
+            darkTheme={darkTheme}
+            onDarkThemeChange={setDarkTheme}
+            contrast={contrast}
+            onContrastChange={setContrast}
+            reduceMotion={reduceMotion}
+            onReduceMotionChange={setReduceMotion}
+            resolvedTimezone={resolvedTimezone}
+            onTimezoneChange={setTimezonePreference}
+          />
+        </Suspense>
+      ) : null}
     </div>
   );
 }

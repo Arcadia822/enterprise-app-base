@@ -48,6 +48,7 @@ import type {
   NotificationProviderRegistry,
   NotificationProviderResolveConfig,
 } from '../providers/index.ts';
+import type { OnRumTelemetryHook } from '../telemetry/rum.ts';
 
 export interface DomainDefaultPermissionsContext {
   readonly authProvider: AuthProviderId | string;
@@ -180,6 +181,19 @@ export interface PlatformDomainDbOptions {
   readonly pgUrl?: string;
 }
 
+export interface PlatformTelemetryOptions {
+  /** Optional zero-PII Web RUM telemetry hook invoked when `POST /api/telemetry/rum` accepts a beacon. */
+  readonly onRumTelemetry?: OnRumTelemetryHook;
+  /** Optional explicit domain route allowlist for closed-cardinality RUM route normalization. */
+  readonly allowedRoutes?: readonly string[];
+  /** Sliding-window rate-limit window duration in milliseconds (default 60_000). */
+  readonly rateLimitWindowMs?: number;
+  /** Max RUM beacons accepted per IP per window (default 60). */
+  readonly rateLimitMaxPerIp?: number;
+  /** Upper bound on tracked IP rate-limit buckets in memory (default 4096). */
+  readonly maxRateLimitBuckets?: number;
+}
+
 export interface PlatformServerOptions {
   readonly domainExtension: ApiDomainExtensionWithBackendSpi;
   readonly lakeRoot: string;
@@ -194,6 +208,9 @@ export interface PlatformServerOptions {
   readonly reports?: PlatformReportsOptions;
   readonly notifications?: PlatformNotificationsOptions;
   readonly domainDb?: PlatformDomainDbOptions;
+  readonly telemetry?: PlatformTelemetryOptions;
+  /** Shorthand zero-PII Web RUM telemetry hook for `POST /api/telemetry/rum`. */
+  readonly onRumTelemetry?: OnRumTelemetryHook;
   readonly logger?: Logger;
   readonly createDefaultPermissionsConfig?: DomainDefaultPermissionsFactory;
   /**

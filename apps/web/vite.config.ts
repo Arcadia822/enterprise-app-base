@@ -42,7 +42,9 @@ function detectDomainDefaultLocale(
   return 'zh';
 }
 
-export function resolveInitialHtmlTitle(domain: Pick<DiscoveredWebDomain, 'defaultLocale' | 'displayName'>): string {
+export function resolveInitialHtmlTitle(
+  domain: Pick<DiscoveredWebDomain, 'defaultLocale' | 'displayName'>,
+): string {
   return domain.defaultLocale === 'en'
     ? domain.displayName.en || domain.displayName.zh
     : domain.displayName.zh || domain.displayName.en;
@@ -239,8 +241,7 @@ function createActiveDomainPlugin(): Plugin {
     }
     const env = loadEnv(mode, __dirname, 'VITE_');
     const requestedDomainId =
-      (process.env.VITE_BI_DOMAIN ?? '').trim() ||
-      (env.VITE_BI_DOMAIN ?? '').trim();
+      (process.env.VITE_BI_DOMAIN ?? '').trim() || (env.VITE_BI_DOMAIN ?? '').trim();
     const domainsRoot = process.env.BI_DOMAINS_DIR?.trim()
       ? resolve(process.env.BI_DOMAINS_DIR.trim())
       : DEFAULT_DOMAINS_ROOT;
@@ -326,8 +327,7 @@ function createActiveDomainPlugin(): Plugin {
 }
 
 const apiProxyTarget =
-  process.env.VITE_API_PROXY_TARGET ??
-  `http://127.0.0.1:${process.env.API_PORT ?? '3001'}`;
+  process.env.VITE_API_PROXY_TARGET ?? `http://127.0.0.1:${process.env.API_PORT ?? '3001'}`;
 
 const apiProxy = {
   '/api': { target: apiProxyTarget, changeOrigin: false },
@@ -412,9 +412,6 @@ export function resolveVendorChunk(id: string): string | undefined {
 
   if (
     /\/domains\/[^/]+\/web\/components\/workbench\/(?:SettingsModal|DrilldownModal|AiAssistantPanel)\.tsx$/.test(
-      normalizedId,
-    ) ||
-    /\/packages\/bi-shell\/src\/components\/(?:SettingsModal|AgentAccessDialog)\.tsx$/.test(
       normalizedId,
     ) ||
     /\/packages\/ui-kit\/src\/arc\/(?:blocks\/ai-chat|ai-mascot|command-palette|drilldown-modal|sortable-data-table)\//.test(

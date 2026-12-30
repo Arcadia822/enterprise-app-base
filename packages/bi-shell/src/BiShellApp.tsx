@@ -51,6 +51,7 @@ import {
 import { DomainPluginProvider } from './domain-context.tsx';
 import { AppQueryProvider, type QueryClient } from './query/index.ts';
 import { createDomainStorage } from './storage.ts';
+import { measureRumStage } from './telemetry/rum.ts';
 
 export interface FeishuH5SsoConfig {
   readonly enabled?: boolean;
@@ -898,6 +899,15 @@ export function BiShellApp({ plugin, auth, queryClient }: BiShellAppProps) {
     }
     const seq = ++bootstrapSeqRef.current;
     const isStale = () => !mountedRef.current || bootstrapSeqRef.current !== seq;
+    const authzStartMs =
+      typeof performance !== 'undefined' && typeof performance.now === 'function'
+        ? performance.now()
+        : null;
+    const recordAuthzOnce = () => {
+      if (authzStartMs !== null) {
+        measureRumStage('authz', authzStartMs);
+      }
+    };
 
     let sessionOutcome: Awaited<ReturnType<typeof fetchCurrentSession>> | null = null;
     try {
@@ -912,10 +922,14 @@ export function BiShellApp({ plugin, auth, queryClient }: BiShellAppProps) {
     if (sessionOutcome) {
       if (sessionOutcome.authenticated) {
         const handled = await hydrateAuthenticatedSession(sessionOutcome, isStale);
+        if (handled && !isStale()) {
+          recordAuthzOnce();
+        }
         if (handled || isStale()) {
           return;
         }
       } else if (sessionOutcome.purged) {
+        recordAuthzOnce();
         if (sessionOutcome.code === 'LOGIN_NOT_ALLOWED') {
           await handleLoginNotAllowed(isStale);
         } else {
@@ -969,10 +983,14 @@ export function BiShellApp({ plugin, auth, queryClient }: BiShellAppProps) {
           }
           if (postLoginSession?.authenticated) {
             const handled = await hydrateAuthenticatedSession(postLoginSession, isStale);
+            if (handled && !isStale()) {
+              recordAuthzOnce();
+            }
             if (handled || isStale()) {
               return;
             }
           } else if (ssoOutcome.session && ssoOutcome.accessToken) {
+            recordAuthzOnce();
             enterAuthenticatedSession({
               ok: true,
               user: ssoOutcome.user,
@@ -992,6 +1010,7 @@ export function BiShellApp({ plugin, auth, queryClient }: BiShellAppProps) {
             setNoticeState({ kind: 'auth_error', code: 'silent_sso_failed' });
           }
         } else if (ssoOutcome.status === 'not_allowed') {
+          recordAuthzOnce();
           await handleLoginNotAllowed(isStale);
           return;
         } else if (ssoOutcome.status === 'failed') {
@@ -1002,6 +1021,7 @@ export function BiShellApp({ plugin, auth, queryClient }: BiShellAppProps) {
     }
 
     if (!isStale()) {
+      recordAuthzOnce();
       clearAuthRedirectPending();
       abortActiveSession('Session unauthenticated');
       authPhaseRef.current = 'unauthenticated';

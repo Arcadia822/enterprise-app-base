@@ -1,4 +1,4 @@
-import { useEffect, useState, type MouseEvent } from 'react';
+import { Suspense, lazy, useEffect, useState, type MouseEvent } from 'react';
 import {
   Activity,
   ArrowUpRight,
@@ -27,9 +27,14 @@ import { ScrollArea } from '@local-bi/ui-kit/arc/scroll-area';
 import { useOptionalScreenShell } from '@local-bi/ui-kit/arc/screen-shell/screen-shell.tsx';
 import { Tooltip } from '@local-bi/ui-kit/arc/tooltip/tooltip.tsx';
 import type { Appearance } from '@local-bi/ui-kit/theme/factory-themes';
-import { AgentAccessDialog } from './AgentAccessDialog.tsx';
 import type { SettingsSectionId, SettingsUserDisplay } from './SettingsModal.tsx';
 import styles from './AppSidebarFooter.module.css';
+
+const LazyAgentAccessDialog = lazy(() =>
+  import('./AgentAccessDialog.tsx').then((mod) => ({
+    default: mod.AgentAccessDialog,
+  })),
+);
 
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
 
@@ -277,6 +282,7 @@ export function AppSidebarFooterCollapsed({
   aiEnabled = true,
 }: AppSidebarFooterCollapsedProps) {
   const [agentOpen, setAgentOpen] = useState(false);
+  const [hasOpenedAgentDialog, setHasOpenedAgentDialog] = useState(false);
   const isZh = locale === 'zh';
   const settingsLabel = isZh ? '设置 (⌘,)' : 'Settings (⌘,)';
   const permissionsLabel = isZh ? '权限管理' : 'Permissions';
@@ -290,7 +296,10 @@ export function AppSidebarFooterCollapsed({
         <button
           type="button"
           className={styles.agentCollapsedBtn}
-          onClick={() => setAgentOpen(true)}
+          onClick={() => {
+            setHasOpenedAgentDialog(true);
+            setAgentOpen(true);
+          }}
           aria-label={agentLabel}
           title={agentLabel}
           data-agent-access-banner=""
@@ -323,14 +332,16 @@ export function AppSidebarFooterCollapsed({
       >
         <Settings size={16} strokeWidth={1.75} aria-hidden="true" />
       </button>
-      {aiEnabled ? (
-        <AgentAccessDialog
-          open={agentOpen}
-          onOpenChange={setAgentOpen}
-          locale={locale}
-          brandName={brandName}
-          supportsWriteScope={supportsMcpWrite}
-        />
+      {aiEnabled && (agentOpen || hasOpenedAgentDialog) ? (
+        <Suspense fallback={null}>
+          <LazyAgentAccessDialog
+            open={agentOpen}
+            onOpenChange={setAgentOpen}
+            locale={locale}
+            brandName={brandName}
+            supportsWriteScope={supportsMcpWrite}
+          />
+        </Suspense>
       ) : null}
     </div>
   );
@@ -385,6 +396,7 @@ export function AppSidebarFooter({
   const [menuOpen, setMenuOpen] = useState(false);
   const [langMenuOpen, setLangMenuOpen] = useState(false);
   const [agentOpen, setAgentOpen] = useState(false);
+  const [hasOpenedAgentDialog, setHasOpenedAgentDialog] = useState(false);
   const [avatarError, setAvatarError] = useState(false);
   const screenShell = useOptionalScreenShell();
 
@@ -423,7 +435,10 @@ export function AppSidebarFooter({
         <button
           type="button"
           className={styles.agentBanner}
-          onClick={() => setAgentOpen(true)}
+          onClick={() => {
+            setHasOpenedAgentDialog(true);
+            setAgentOpen(true);
+          }}
           aria-label={`${bannerTitle} · ${bannerSubtitle}`}
           data-agent-access-banner=""
         >
@@ -725,14 +740,16 @@ export function AppSidebarFooter({
         </button>
       </div>
 
-      {aiEnabled ? (
-        <AgentAccessDialog
-          open={agentOpen}
-          onOpenChange={setAgentOpen}
-          locale={locale}
-          brandName={brandName}
-          supportsWriteScope={supportsMcpWrite}
-        />
+      {aiEnabled && (agentOpen || hasOpenedAgentDialog) ? (
+        <Suspense fallback={null}>
+          <LazyAgentAccessDialog
+            open={agentOpen}
+            onOpenChange={setAgentOpen}
+            locale={locale}
+            brandName={brandName}
+            supportsWriteScope={supportsMcpWrite}
+          />
+        </Suspense>
       ) : null}
     </div>
   );

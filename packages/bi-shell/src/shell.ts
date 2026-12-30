@@ -24,3 +24,4 @@ export { ToastStack, ToastStackProvider } from '@local-bi/ui-kit/arc/toast-stack
 export * from './AppShellContext.tsx';
 export * from './AppShell.tsx';
 export * from './BiShellApp.tsx';
+export * from './telemetry/rum.ts';

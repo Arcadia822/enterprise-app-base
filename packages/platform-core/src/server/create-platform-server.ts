@@ -40,6 +40,7 @@ import { handleGranularPermissionsRoutes } from './routes/permissions-granular.t
 import { handlePermissionsAdminRoutes } from './routes/permissions-admin.ts';
 import { handleReportRoutes } from './routes/reports.ts';
 import { handleSavedViewRoutes } from './routes/saved-views.ts';
+import { handleTelemetryRumRoutes } from './routes/telemetry-rum.ts';
 import type { PlatformRouteRequest } from './routes/types.ts';
 import type {
   ApiDomainExtensionWithBackendSpi,
@@ -59,6 +60,7 @@ import type {
   PlatformReportsOptions,
   PlatformRequestHandler,
   PlatformServerOptions,
+  PlatformTelemetryOptions,
   ServerSlicePruner,
 } from './types.ts';
 
@@ -122,6 +124,7 @@ export type {
   PlatformReportsOptions,
   PlatformRequestHandler,
   PlatformServerOptions,
+  PlatformTelemetryOptions,
   ServerSlicePruner,
 };
 
@@ -132,6 +135,7 @@ interface PlatformRouteRegistration {
 
 const PLATFORM_ROUTE_REGISTRATIONS: readonly PlatformRouteRegistration[] = [
   { handler: handleHealthStatusRoutes },
+  { handler: handleTelemetryRumRoutes },
   { handler: handleAuthSessionRoutes },
   { handler: handleDomainMetaRoute },
   { handler: handleSavedViewRoutes, requiredFeature: 'savedViews' },

@@ -8,7 +8,9 @@ import {
   AppShell,
   ErrorBoundary,
   createRootErrorHandlers,
+  initWebRum,
   installChunkRecovery,
+  normalizeShellPath,
   setShellBasePath,
 } from '@local-bi/app-shell/shell';
 import { activeDomainId, resolveDomainPlugin } from './domain-registry.ts';
@@ -22,6 +24,11 @@ const runtimeBasePath = (() => {
   return match?.[1] ?? '';
 })();
 setShellBasePath(runtimeBasePath);
+initWebRum({
+  endpoint: runtimeBasePath ? `${runtimeBasePath}/api/telemetry/rum` : '/api/telemetry/rum',
+  getRoute: () =>
+    typeof window !== 'undefined' ? normalizeShellPath(window.location.pathname) : '/',
+});
 
 const activeDomain =
   (typeof import.meta.env.VITE_BI_DOMAIN === 'string'
