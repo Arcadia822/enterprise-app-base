@@ -699,6 +699,138 @@
   line-height: 1.7;
 }
 
+/* Section Source Badges */
+.sourceBadgesRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+  max-width: 100%;
+  margin: 0 0 var(--space-3);
+}
+
+.sourceBadgesLabel {
+  flex: none;
+  font-size: var(--text-xs);
+  font-weight: 500;
+  line-height: 1.4;
+  color: var(--text-muted);
+}
+
+.sourceBadgesList {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.sourceBadge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  min-width: 0;
+  min-height: 24px;
+  padding: 3px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--surface-muted);
+  color: var(--text-secondary);
+  font-family: var(--font-body);
+  font-size: var(--text-xs);
+  font-weight: 500;
+  line-height: 1.35;
+  text-decoration: none;
+  vertical-align: middle;
+  transition:
+    background-color var(--duration-fast) var(--ease-standard),
+    border-color var(--duration-fast) var(--ease-standard),
+    color var(--duration-fast) var(--ease-standard),
+    box-shadow var(--duration-fast) var(--ease-standard);
+}
+
+.sourceBadgeCompact {
+  min-height: 22px;
+  padding: 2px 8px;
+  gap: 4px;
+}
+
+.sourceBadge[data-clickable="true"] {
+  cursor: pointer;
+  color: var(--foreground);
+}
+
+.sourceBadge[data-tone="accent"] {
+  border-color: color-mix(in oklab, var(--accent) 28%, var(--border));
+  background: var(--accent-subtle);
+  color: var(--accent-strong);
+}
+
+.sourceBadge[data-tone="info"] {
+  border-color: color-mix(in oklab, var(--info) 30%, var(--border));
+  background: color-mix(in oklab, var(--info) 9%, var(--surface));
+  color: var(--info);
+}
+
+.sourceBadge[data-tone="success"] {
+  border-color: color-mix(in oklab, var(--success) 30%, var(--border));
+  background: color-mix(in oklab, var(--success) 9%, var(--surface));
+  color: var(--success);
+}
+
+.sourceBadge[data-tone="warning"] {
+  border-color: color-mix(in oklab, var(--warning) 34%, var(--border));
+  background: color-mix(in oklab, var(--warning) 10%, var(--surface));
+  color: var(--warning);
+}
+
+.sourceBadgeTag {
+  flex: none;
+  padding: 1px 5px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-subtle);
+  background: var(--surface);
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.25;
+}
+
+.sourceBadgeLabel {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.sourceBadgeExternalIcon {
+  flex: none;
+  opacity: 0.72;
+  transition:
+    opacity var(--duration-fast) var(--ease-standard),
+    transform var(--duration-fast) var(--ease-standard);
+}
+
+.root[data-theme-mode="dark"] .sourceBadge[data-tone="info"],
+:global(:root[data-theme="dark"]) .sourceBadge[data-tone="info"] {
+  background: color-mix(in oklab, var(--info) 14%, var(--surface));
+  border-color: color-mix(in oklab, var(--info) 38%, var(--border));
+}
+
+.root[data-theme-mode="dark"] .sourceBadge[data-tone="success"],
+:global(:root[data-theme="dark"]) .sourceBadge[data-tone="success"] {
+  background: color-mix(in oklab, var(--success) 14%, var(--surface));
+  border-color: color-mix(in oklab, var(--success) 38%, var(--border));
+}
+
+.root[data-theme-mode="dark"] .sourceBadge[data-tone="warning"],
+:global(:root[data-theme="dark"]) .sourceBadge[data-tone="warning"] {
+  background: color-mix(in oklab, var(--warning) 16%, var(--surface));
+  border-color: color-mix(in oklab, var(--warning) 42%, var(--border));
+}
+
 .sectionBlocks {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
@@ -830,6 +962,7 @@
 /* Tables */
 .tableWrap {
   min-width: 0;
+  max-width: 100%;
   border: 1px solid var(--border);
   border-radius: calc(var(--radius-control) - 2px);
   background: var(--surface);
@@ -838,6 +971,7 @@
 
 .table {
   width: 100%;
+  max-width: 100%;
   border-collapse: collapse;
   font-size: var(--text-sm);
   font-variant-numeric: tabular-nums;
@@ -861,7 +995,8 @@
   color: var(--text-secondary);
   background: var(--surface-muted);
   border-bottom: 1px solid var(--border);
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .table td {
@@ -870,10 +1005,66 @@
   border-bottom: 1px solid var(--border-subtle);
   vertical-align: top;
   line-height: 1.55;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .table tbody tr:last-child td {
   border-bottom: 0;
+}
+
+.tableCellRich {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.tableCellText {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.tableCellLink {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  min-width: 0;
+  color: var(--accent-strong);
+  font-weight: 500;
+  text-decoration: underline;
+  text-decoration-color: color-mix(in oklab, var(--accent-strong) 38%, transparent);
+  text-underline-offset: 2px;
+  transition:
+    color var(--duration-fast) var(--ease-standard),
+    text-decoration-color var(--duration-fast) var(--ease-standard);
+}
+
+.tableCellLinkText {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.tableCellExternalIcon {
+  flex: none;
+  opacity: 0.75;
+  transition: opacity var(--duration-fast) var(--ease-standard);
+}
+
+.tableCellBadges {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 /* Callouts (clean semantic hairline border & soft wash, no thick side-border accent) */
@@ -1193,6 +1384,21 @@
   outline: 1px solid var(--accent-strong);
 }
 
+:global(:root[data-contrast="high"]) .sourceBadge,
+:global(:root[data-contrast="high"]) .root .sourceBadge[data-tone] {
+  border-color: var(--border-strong);
+  background: var(--surface);
+  color: var(--foreground);
+}
+
+:global(:root[data-contrast="high"]) .root .sourceBadge[data-clickable="true"] {
+  border-color: var(--accent-strong);
+}
+
+:global(:root[data-contrast="high"]) .tableCellLink {
+  text-decoration-color: currentColor;
+}
+
 /* ==========================================================================
  * Hover States (Fine Pointer Only)
  * ========================================================================== */
@@ -1239,6 +1445,50 @@
     border-color: var(--border-strong);
     background: var(--surface-muted);
     box-shadow: var(--shadow-resting);
+  }
+
+  .sourceBadge[data-clickable="true"]:hover {
+    border-color: var(--border-strong);
+    background: var(--surface-raised);
+    color: var(--foreground);
+    box-shadow: var(--shadow-resting);
+  }
+
+  .sourceBadge[data-clickable="true"][data-tone="accent"]:hover {
+    border-color: color-mix(in oklab, var(--accent-strong) 45%, var(--border-strong));
+    background: color-mix(in oklab, var(--accent) 16%, var(--surface));
+    color: var(--accent-strong);
+  }
+
+  .sourceBadge[data-clickable="true"][data-tone="info"]:hover {
+    border-color: color-mix(in oklab, var(--info) 48%, var(--border-strong));
+    background: color-mix(in oklab, var(--info) 15%, var(--surface));
+    color: var(--info);
+  }
+
+  .sourceBadge[data-clickable="true"][data-tone="success"]:hover {
+    border-color: color-mix(in oklab, var(--success) 48%, var(--border-strong));
+    background: color-mix(in oklab, var(--success) 15%, var(--surface));
+    color: var(--success);
+  }
+
+  .sourceBadge[data-clickable="true"][data-tone="warning"]:hover {
+    border-color: color-mix(in oklab, var(--warning) 52%, var(--border-strong));
+    background: color-mix(in oklab, var(--warning) 16%, var(--surface));
+    color: var(--warning);
+  }
+
+  .sourceBadge[data-clickable="true"]:hover .sourceBadgeExternalIcon {
+    opacity: 1;
+    transform: translate(1px, -1px);
+  }
+
+  .tableCellLink:hover {
+    text-decoration-color: currentColor;
+  }
+
+  .tableCellLink:hover .tableCellExternalIcon {
+    opacity: 1;
   }
 }
 
@@ -1375,6 +1625,11 @@
     font-size: 0.94rem;
   }
 
+  .table th,
+  .table td {
+    padding: 8px var(--space-2);
+  }
+
   .pager,
   .articleFooter {
     padding-inline: var(--space-2);
@@ -1395,8 +1650,16 @@
   .section,
   .copyAnchorBtn,
   .pagerCard,
-  .tocLink {
+  .tocLink,
+  .sourceBadge,
+  .sourceBadgeExternalIcon,
+  .tableCellLink,
+  .tableCellExternalIcon {
     transition: none;
+  }
+
+  .sourceBadge[data-clickable="true"]:hover .sourceBadgeExternalIcon {
+    transform: none;
   }
 }
 
@@ -1410,6 +1673,16 @@
 :global(:root[data-reduce-motion="true"]) .section,
 :global(:root[data-reduce-motion="true"]) .copyAnchorBtn,
 :global(:root[data-reduce-motion="true"]) .pagerCard,
-:global(:root[data-reduce-motion="true"]) .tocLink {
+:global(:root[data-reduce-motion="true"]) .tocLink,
+:global(:root[data-reduce-motion="true"]) .sourceBadge,
+:global(:root[data-reduce-motion="true"]) .sourceBadgeExternalIcon,
+:global(:root[data-reduce-motion="true"]) .tableCellLink,
+:global(:root[data-reduce-motion="true"]) .tableCellExternalIcon {
   transition: none;
+}
+
+:global(:root[data-reduce-motion="true"])
+  .sourceBadge[data-clickable="true"]:hover
+  .sourceBadgeExternalIcon {
+  transform: none;
 }

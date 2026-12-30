@@ -19,6 +19,7 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  ExternalLink,
   Globe,
   Info,
   Lightbulb,
@@ -39,9 +40,11 @@ import {
   buildDocsPath,
   findDocsPage,
   flattenDocsPages,
+  isDocsTableStructuredCell,
   normalizeDocsBasePath,
   resolveDocsText,
   sanitizeDocsAppHref,
+  sanitizeDocsExternalHref,
   searchDocsCatalog,
   type DocsBlock,
   type DocsCatalog,
@@ -49,6 +52,8 @@ import {
   type DocsNavigationTarget,
   type DocsSearchResult,
   type DocsSection,
+  type DocsSourceBadge,
+  type DocsTableCell,
   type DocsThemeMode,
 } from './types.ts';
 import styles from './DocsSiteShell.module.css';
@@ -163,6 +168,157 @@ function isEditableEventTarget(target: EventTarget | null): boolean {
   return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
 }
 
+function DocsSourceBadgePill({
+  badge,
+  locale,
+  compact = false,
+}: {
+  readonly badge: DocsSourceBadge;
+  readonly locale: Locale;
+  readonly compact?: boolean;
+}) {
+  const label = resolveDocsText(badge.label, locale).trim();
+  if (!label) return null;
+
+  const badgeText = resolveDocsText(badge.badgeText, locale).trim();
+  const explicitTitle = resolveDocsText(badge.title, locale).trim();
+  const tone = badge.tone ?? 'neutral';
+  const safeHref = sanitizeDocsExternalHref(badge.href);
+  const badgeClassName = compact
+    ? `${styles.sourceBadge} ${styles.sourceBadgeCompact}`
+    : styles.sourceBadge;
+
+  if (safeHref) {
+    const openSuffix = locale === 'zh' ? '（新窗口打开）' : ' (opens in new tab)';
+    const accessibleLabel = explicitTitle
+      ? `${explicitTitle}${openSuffix}`
+      : badgeText
+        ? `${badgeText}: ${label}${openSuffix}`
+        : `${label}${openSuffix}`;
+
+    return (
+      <a
+        href={safeHref}
+        target="_blank"
+        rel="noopener noreferrer"
+        className={badgeClassName}
+        data-docs-source-badge=""
+        data-tone={tone}
+        data-clickable="true"
+        data-badge-id={badge.id}
+        title={explicitTitle || label}
+        aria-label={accessibleLabel}
+      >
+        {badgeText ? <span className={styles.sourceBadgeTag}>{badgeText}</span> : null}
+        <span className={styles.sourceBadgeLabel}>{label}</span>
+        <ExternalLink
+          size={11}
+          strokeWidth={1.85}
+          className={styles.sourceBadgeExternalIcon}
+          aria-hidden="true"
+        />
+      </a>
+    );
+  }
+
+  return (
+    <span
+      className={badgeClassName}
+      data-docs-source-badge=""
+      data-tone={tone}
+      data-clickable="false"
+      data-badge-id={badge.id}
+      title={explicitTitle || undefined}
+    >
+      {badgeText ? <span className={styles.sourceBadgeTag}>{badgeText}</span> : null}
+      <span className={styles.sourceBadgeLabel}>{label}</span>
+    </span>
+  );
+}
+
+function DocsTableCellView({
+  cell,
+  locale,
+}: {
+  readonly cell: DocsTableCell;
+  readonly locale: Locale;
+}) {
+  if (!isDocsTableStructuredCell(cell)) {
+    return (
+      <DocsInlineMathText
+        text={resolveDocsText(cell, locale)}
+        mathClassName={styles.inlineMath}
+      />
+    );
+  }
+
+  const rawText = resolveDocsText(cell.text, locale);
+  const trimmedText = rawText.trim();
+  const explicitTitle = resolveDocsText(cell.title, locale).trim();
+  const safeHref = sanitizeDocsExternalHref(cell.href);
+  const validBadges = (cell.badges ?? []).filter(
+    (badge) => resolveDocsText(badge.label, locale).trim().length > 0,
+  );
+  const shouldRenderLink = Boolean(safeHref && (trimmedText || validBadges.length === 0));
+
+  if (!shouldRenderLink && !trimmedText && validBadges.length === 0) {
+    return null;
+  }
+
+  const openSuffix = locale === 'zh' ? '（新窗口打开）' : ' (opens in new tab)';
+
+  return (
+    <div className={styles.tableCellRich} data-docs-table-cell="structured">
+      {shouldRenderLink && safeHref ? (
+        <a
+          href={safeHref}
+          target="_blank"
+          rel="noopener noreferrer"
+          className={styles.tableCellLink}
+          data-docs-table-link=""
+          title={explicitTitle || trimmedText || safeHref}
+          aria-label={
+            explicitTitle
+              ? `${explicitTitle}${openSuffix}`
+              : `${trimmedText || safeHref}${openSuffix}`
+          }
+        >
+          <span className={styles.tableCellLinkText}>
+            {trimmedText ? (
+              <DocsInlineMathText text={rawText} mathClassName={styles.inlineMath} />
+            ) : (
+              safeHref
+            )}
+          </span>
+          <ExternalLink
+            size={12}
+            strokeWidth={1.85}
+            className={styles.tableCellExternalIcon}
+            aria-hidden="true"
+          />
+        </a>
+      ) : trimmedText ? (
+        <span className={styles.tableCellText} title={explicitTitle || undefined}>
+          <DocsInlineMathText text={rawText} mathClassName={styles.inlineMath} />
+        </span>
+      ) : null}
+
+      {validBadges.length > 0 ? (
+        <div className={styles.tableCellBadges} data-docs-table-badges="">
+          {validBadges.map((badge, badgeIdx) => (
+            <DocsSourceBadgePill
+              key={badge.id ?? `${badgeIdx}-${resolveDocsText(badge.label, locale)}`}
+              badge={badge}
+              locale={locale}
+              compact
+            />
+          ))}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 function DocsBlockView({ block, locale }: { readonly block: DocsBlock; readonly locale: Locale }) {
   switch (block.type) {
     case 'paragraph':
@@ -258,10 +414,7 @@ function DocsBlockView({ block, locale }: { readonly block: DocsBlock; readonly 
                   <tr key={rowIdx}>
                     {row.map((cell, cellIdx) => (
                       <td key={cellIdx}>
-                        <DocsInlineMathText
-                          text={resolveDocsText(cell, locale)}
-                          mathClassName={styles.inlineMath}
-                        />
+                        <DocsTableCellView cell={cell} locale={locale} />
                       </td>
                     ))}
                   </tr>
@@ -1261,6 +1414,15 @@ export function DocsSiteShell({
                     const copyLabel = isZh
                       ? `复制「${sectionTitle}」锚点链接`
                       : `Copy anchor link for ${sectionTitle}`;
+                    const validSourceBadges = (section.sourceBadges ?? []).filter(
+                      (badge) => resolveDocsText(badge.label, locale).trim().length > 0,
+                    );
+                    const sourceBadgesPrefix =
+                      section.sourceBadgesLabel !== undefined
+                        ? resolveDocsText(section.sourceBadgesLabel, locale).trim()
+                        : isZh
+                          ? '数据来源'
+                          : 'Sources';
 
                     return (
                       <section
@@ -1290,6 +1452,31 @@ export function DocsSiteShell({
                             )}
                           </IconButton>
                         </div>
+
+                        {validSourceBadges.length > 0 ? (
+                          <div
+                            className={styles.sourceBadgesRow}
+                            data-docs-source-badges={section.anchor}
+                            role="group"
+                            aria-label={sourceBadgesPrefix || (isZh ? '数据来源' : 'Sources')}
+                          >
+                            {sourceBadgesPrefix ? (
+                              <span className={styles.sourceBadgesLabel}>{sourceBadgesPrefix}</span>
+                            ) : null}
+                            <div className={styles.sourceBadgesList}>
+                              {validSourceBadges.map((badge, badgeIdx) => (
+                                <DocsSourceBadgePill
+                                  key={
+                                    badge.id ??
+                                    `${badgeIdx}-${resolveDocsText(badge.label, locale)}`
+                                  }
+                                  badge={badge}
+                                  locale={locale}
+                                />
+                              ))}
+                            </div>
+                          </div>
+                        ) : null}
 
                         {section.summary ? (
                           <p className={styles.sectionSummary}>

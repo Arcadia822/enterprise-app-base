@@ -31,11 +31,38 @@ export interface DocsCodeBlock {
   readonly caption?: DocsLocalizedText;
 }
 
+export type DocsSourceBadgeTone = 'neutral' | 'accent' | 'info' | 'success' | 'warning';
+
+export interface DocsSourceBadge {
+  readonly id?: string;
+  readonly label: DocsLocalizedText;
+  readonly href?: string;
+  readonly title?: DocsLocalizedText;
+  readonly badgeText?: DocsLocalizedText;
+  readonly tone?: DocsSourceBadgeTone;
+}
+
+export interface DocsTableBadgeCell {
+  readonly badges: readonly DocsSourceBadge[];
+  readonly text?: DocsLocalizedText;
+  readonly href?: string;
+  readonly title?: DocsLocalizedText;
+}
+
+export interface DocsTableRichCell {
+  readonly text?: DocsLocalizedText;
+  readonly href?: string;
+  readonly title?: DocsLocalizedText;
+  readonly badges?: readonly DocsSourceBadge[];
+}
+
+export type DocsTableCell = DocsLocalizedText | DocsTableBadgeCell | DocsTableRichCell;
+
 export interface DocsTableBlock {
   readonly type: 'table';
   readonly caption?: DocsLocalizedText;
   readonly headers: readonly DocsLocalizedText[];
-  readonly rows: readonly (readonly DocsLocalizedText[])[];
+  readonly rows: readonly (readonly DocsTableCell[])[];
 }
 
 export type DocsCalloutTone = 'info' | 'tip' | 'warning';
@@ -76,6 +103,8 @@ export interface DocsSection {
   readonly anchor: string;
   readonly title: DocsLocalizedText;
   readonly summary?: DocsLocalizedText;
+  readonly sourceBadgesLabel?: DocsLocalizedText;
+  readonly sourceBadges?: readonly DocsSourceBadge[];
   readonly keywords?: readonly string[];
   readonly blocks: readonly DocsBlock[];
 }
@@ -128,11 +157,65 @@ export interface DocsSearchResult {
 
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
 const SAFE_ANCHOR_RAW_RE = /^[A-Za-z0-9_\-:.]+$/;
+const HTTP_OR_HTTPS_PREFIX_RE = /^https?:\/\//i;
+
+function isDocsLocalizedObject(
+  value: unknown,
+): value is { readonly zh: string; readonly en: string } {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    typeof (value as { zh?: unknown }).zh === 'string' &&
+    typeof (value as { en?: unknown }).en === 'string'
+  );
+}
+
+export function isDocsTableStructuredCell(
+  cell: DocsTableCell,
+): cell is DocsTableBadgeCell | DocsTableRichCell {
+  return typeof cell === 'object' && cell !== null && !isDocsLocalizedObject(cell);
+}
 
 export function resolveDocsText(text: DocsLocalizedText | undefined, locale: Locale): string {
   if (text == null) return '';
   if (typeof text === 'string') return text;
-  return locale === 'zh' ? text.zh : text.en;
+  if (isDocsLocalizedObject(text)) {
+    return locale === 'zh' ? text.zh : text.en;
+  }
+  return '';
+}
+
+/**
+ * Strict fail-closed external URL sanitizer for documentation source badges and table links.
+ * Permits ONLY absolute `https://` and `http://` URLs with a non-empty hostname and no embedded
+ * credentials, control characters, internal whitespace, or backslashes.
+ */
+export function sanitizeDocsExternalHref(raw?: string): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  if (CONTROL_CHAR_RE.test(raw)) return undefined;
+  const trimmed = raw.trim();
+  if (
+    !trimmed ||
+    /\s/.test(trimmed) ||
+    trimmed.includes('\\') ||
+    !HTTP_OR_HTTPS_PREFIX_RE.test(trimmed)
+  ) {
+    return undefined;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (
+      (parsed.protocol === 'https:' || parsed.protocol === 'http:') &&
+      parsed.hostname.length > 0 &&
+      !parsed.username &&
+      !parsed.password
+    ) {
+      return parsed.toString();
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
 }
 
 export function normalizeDocsBasePath(basePath: unknown = '/docs'): string {
@@ -267,6 +350,34 @@ export function findDocsPage(
   return flat[0] ?? null;
 }
 
+function extractSourceBadgesSearchText(
+  badges: readonly DocsSourceBadge[] | undefined,
+  locale: Locale,
+): string {
+  if (!badges || badges.length === 0) return '';
+  return badges
+    .flatMap((badge) => [
+      resolveDocsText(badge.label, locale),
+      resolveDocsText(badge.badgeText, locale),
+      resolveDocsText(badge.title, locale),
+    ])
+    .filter(Boolean)
+    .join(' ');
+}
+
+function extractTableCellSearchText(cell: DocsTableCell, locale: Locale): string {
+  if (!isDocsTableStructuredCell(cell)) {
+    return resolveDocsText(cell, locale);
+  }
+  return [
+    resolveDocsText(cell.text, locale),
+    resolveDocsText(cell.title, locale),
+    extractSourceBadgesSearchText(cell.badges, locale),
+  ]
+    .filter(Boolean)
+    .join(' ');
+}
+
 function extractBlockSearchText(block: DocsBlock, locale: Locale): string {
   switch (block.type) {
     case 'paragraph':
@@ -292,7 +403,9 @@ function extractBlockSearchText(block: DocsBlock, locale: Locale): string {
       return [
         resolveDocsText(block.caption, locale),
         ...block.headers.map((h) => resolveDocsText(h, locale)),
-        ...block.rows.flatMap((row) => row.map((cell) => resolveDocsText(cell, locale))),
+        ...block.rows.flatMap((row) =>
+          row.map((cell) => extractTableCellSearchText(cell, locale)),
+        ),
       ]
         .filter(Boolean)
         .join(' ');
@@ -380,6 +493,8 @@ export function searchDocsCatalog(
       for (const section of page.sections) {
         const sectionTitle = resolveDocsText(section.title, locale);
         const sectionSummary = resolveDocsText(section.summary, locale);
+        const sectionSourceBadgesLabel = resolveDocsText(section.sourceBadgesLabel, locale);
+        const sectionSourceBadgesText = extractSourceBadgesSearchText(section.sourceBadges, locale);
         const sectionKeywords = (section.keywords ?? []).join(' ');
         const blocksText = section.blocks
           .map((block) => extractBlockSearchText(block, locale))
@@ -389,6 +504,8 @@ export function searchDocsCatalog(
         const sectionOwnHaystack = [
           sectionTitle,
           sectionSummary,
+          sectionSourceBadgesLabel,
+          sectionSourceBadgesText,
           sectionKeywords,
           section.anchor,
           blocksText,
@@ -410,6 +527,7 @@ export function searchDocsCatalog(
         const lowerTitle = sectionTitle.toLowerCase();
         const lowerPageTitle = pageTitle.toLowerCase();
         const lowerKeywords = `${sectionKeywords} ${pageKeywords}`.toLowerCase();
+        const lowerSourceBadges = sectionSourceBadgesText.toLowerCase();
         const lowerBlocks = blocksText.toLowerCase();
 
         let score = 12;
@@ -417,10 +535,15 @@ export function searchDocsCatalog(
           if (lowerTitle.includes(token)) score += 32;
           if (lowerPageTitle.includes(token)) score += 18;
           if (lowerKeywords.includes(token)) score += 18;
+          if (lowerSourceBadges.includes(token)) score += 16;
           if (lowerBlocks.includes(token)) score += 10;
         }
 
-        const snippetSource = blocksText || sectionSummary || pageDescription || pageSubtitle;
+        const snippetSource =
+          [blocksText, sectionSourceBadgesText].filter(Boolean).join(' ') ||
+          sectionSummary ||
+          pageDescription ||
+          pageSubtitle;
         results.push({
           id: `${page.slug}#${section.anchor}`,
           categoryId: category.id,

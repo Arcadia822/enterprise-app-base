@@ -10,18 +10,26 @@ import {
   DocsSiteShell,
   buildDocsPath,
   findDocsPage,
+  isDocsTableStructuredCell,
   normalizeDocsBasePath,
   parseInlineMathSegments,
   renderKatexToHtml,
   sanitizeDocsAppHref,
+  sanitizeDocsExternalHref,
   searchDocsCatalog,
   type DocsCatalog,
   type DocsNavigationTarget,
+  type DocsSourceBadge,
+  type DocsTableCell,
 } from '../src/docs/index.ts';
 import {
   DocsSiteShell as AppShellDocsSiteShell,
+  sanitizeDocsExternalHref as appShellSanitizeDocsExternalHref,
   searchDocsCatalog as appShellSearchDocsCatalog,
 } from '../../app-shell/src/docs.ts';
+import {
+  sanitizeDocsExternalHref as biShellRootSanitizeDocsExternalHref,
+} from '../src/index.ts';
 import {
   AppSidebarFooter,
   AppSidebarFooterCollapsed,
@@ -971,5 +979,425 @@ describe('AppSidebarFooter same-origin docsUrl support & fail-closed sanitizatio
     assert.equal(docsCss.includes('.desktopCollapseBtn'), false);
     assert.equal(docsCss.includes('data-sidebar-collapsed'), false);
     assert.equal(docsCss.includes('data-collapsed="true"'), false);
+  });
+
+  test('sanitizeDocsExternalHref strictly allows absolute http(s) URLs and fails closed on unsafe or malformed inputs', () => {
+    assert.equal(appShellSanitizeDocsExternalHref, sanitizeDocsExternalHref);
+    assert.equal(biShellRootSanitizeDocsExternalHref, sanitizeDocsExternalHref);
+
+    // Valid absolute https:// and http:// URLs
+    assert.equal(
+      sanitizeDocsExternalHref('https://docs.example.com/tables/orders?view=summary#top'),
+      'https://docs.example.com/tables/orders?view=summary#top',
+    );
+    assert.equal(
+      sanitizeDocsExternalHref('  https://example.org/data-catalog  '),
+      'https://example.org/data-catalog',
+    );
+    assert.equal(
+      sanitizeDocsExternalHref('http://127.0.0.1:4173/reference'),
+      'http://127.0.0.1:4173/reference',
+    );
+    assert.equal(
+      sanitizeDocsExternalHref('HTTPS://EXAMPLE.COM/Case-Preserved/Path'),
+      'https://example.com/Case-Preserved/Path',
+    );
+
+    // Fail-closed rejections
+    const rejectedInputs: Array<string | undefined> = [
+      undefined,
+      '',
+      '   ',
+      'javascript:alert(1)',
+      'JAVASCRIPT:alert(document.domain)',
+      'java\tscript:alert(1)',
+      'data:text/html,<script>alert(1)</script>',
+      'data:application/json,{}',
+      'vbscript:msgbox(1)',
+      'file:///etc/passwd',
+      'ftp://files.example.com/export.csv',
+      '//evil.example/path',
+      '///evil.example/path',
+      '/relative/path',
+      'relative/path',
+      'https:example.com/missing-slashes',
+      'https://example.com/path with space',
+      'https://example.com/newline\nheader',
+      'https://example.com/cr\rheader',
+      'https://example.com/null\u0000byte',
+      'https://example.com/tab\tchar',
+      '\nhttps://example.com/leading-newline',
+      'https://example.com/trailing-cr\r',
+      'https://user:pass@example.com/secret',
+      'https://trusted.example@evil.example/',
+      'https://example.com\\backslash',
+      'https://',
+      'http://',
+      'not a valid url',
+    ];
+
+    for (const raw of rejectedInputs) {
+      assert.equal(
+        sanitizeDocsExternalHref(raw),
+        undefined,
+        `sanitizeDocsExternalHref must reject: ${JSON.stringify(raw)}`,
+      );
+    }
+  });
+
+  test('renders section.sourceBadges and structured DocsTableBlock cells cleanly with fail-closed links and full-text search', async () => {
+    const badges: readonly DocsSourceBadge[] = [
+      {
+        id: 'orders-source',
+        label: { zh: '订单明细主表', en: 'Orders Ledger' },
+        badgeText: { zh: '主表', en: 'Primary' },
+        href: 'https://catalog.example.com/tables/orders?view=daily',
+        title: { zh: '打开订单明细主表', en: 'Open Orders Ledger' },
+        tone: 'info',
+      },
+      {
+        id: 'local-snapshot',
+        label: { zh: '日结快照视图', en: 'Daily Snapshot View' },
+        tone: 'success',
+      },
+      {
+        id: 'unsafe-js',
+        label: { zh: '恶意脚本来源', en: 'Malicious Script Source' },
+        href: 'javascript:alert(1)',
+        tone: 'warning',
+      },
+      {
+        id: 'unsafe-proto-rel',
+        label: { zh: '协议相对来源', en: 'Protocol Relative Source' },
+        href: '//evil.example/leak',
+        tone: 'accent',
+      },
+    ];
+
+    const tableRows: readonly (readonly DocsTableCell[])[] = [
+      [
+        'net_revenue',
+        {
+          text: { zh: '财务汇总表', en: 'Finance Summary Table' },
+          href: 'https://catalog.example.com/tables/finance-summary',
+          title: { zh: '查看财务汇总表', en: 'Inspect Finance Summary Table' },
+        },
+        {
+          badges: [
+            {
+              id: 'cell-badge-ok',
+              label: { zh: '收入原表', en: 'Revenue Raw Sheet' },
+              href: 'https://catalog.example.com/sheets/revenue-raw',
+              tone: 'accent',
+            },
+            {
+              id: 'cell-badge-unsafe',
+              label: { zh: '不可信数据源', en: 'Untrusted Feed' },
+              href: 'data:text/html,<script>alert(1)</script>',
+              tone: 'neutral',
+            },
+          ],
+        },
+      ],
+      [
+        { zh: '成本字段', en: 'Cost Column' },
+        {
+          text: { zh: '仅文本链接降级', en: 'Downgraded Link Text' },
+          href: 'vbscript:msgbox(1)',
+        },
+        {
+          text: { zh: '混合说明', en: 'Combined Note' },
+          href: 'http://127.0.0.1:4173/cost-ledger',
+          badges: [
+            {
+              id: 'cell-badge-static',
+              label: { zh: '只读核对表', en: 'Readonly Audit Sheet' },
+              tone: 'info',
+            },
+          ],
+        },
+      ],
+    ];
+
+    assert.equal(isDocsTableStructuredCell('net_revenue'), false);
+    assert.equal(isDocsTableStructuredCell({ zh: '成本字段', en: 'Cost Column' }), false);
+    assert.equal(isDocsTableStructuredCell({ text: 'Sheet', href: 'https://example.com' }), true);
+    assert.equal(isDocsTableStructuredCell({ badges: [{ label: 'Source' }] }), true);
+
+    const richCatalog: DocsCatalog = {
+      title: { zh: '数据口径手册', en: 'Data Rules Handbook' },
+      defaultSlug: 'lineage',
+      categories: [
+        {
+          id: 'lineage-cat',
+          title: { zh: '数据血缘', en: 'Data Lineage' },
+          pages: [
+            {
+              slug: 'lineage',
+              title: { zh: '来源与字段映射', en: 'Sources & Field Mapping' },
+              sections: [
+                {
+                  anchor: 'revenue-lineage',
+                  title: { zh: '收入口径来源', en: 'Revenue Lineage' },
+                  sourceBadgesLabel: { zh: '数据来源', en: 'Data Sources' },
+                  sourceBadges: badges,
+                  summary: { zh: '列出关联源表与字段映射。', en: 'Lists upstream sources and mapping.' },
+                  blocks: [
+                    {
+                      type: 'table',
+                      caption: { zh: '核心字段来源矩阵', en: 'Core Field Source Matrix' },
+                      headers: [
+                        { zh: '指标字段', en: 'Metric Field' },
+                        { zh: '目标明细表', en: 'Target Table' },
+                        { zh: '上游来源', en: 'Upstream Sources' },
+                      ],
+                      rows: tableRows,
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+
+    // 1. SSR verification: clickable <a> with target/rel & external-link SVG vs non-clickable <span>
+    const html = renderToStaticMarkup(
+      React.createElement(DocsSiteShell, {
+        catalog: richCatalog,
+        activeSlug: 'lineage',
+        locale: 'en',
+        theme: 'dark',
+      }),
+    );
+
+    assert.ok(html.includes('data-docs-source-badges="revenue-lineage"'));
+    assert.ok(html.includes('Data Sources'));
+    assert.ok(
+      html.includes(
+        '<a href="https://catalog.example.com/tables/orders?view=daily" target="_blank" rel="noopener noreferrer"',
+      ),
+    );
+    assert.ok(html.includes('data-badge-id="orders-source"'));
+    assert.ok(html.includes('Primary'));
+    assert.ok(html.includes('Orders Ledger'));
+    assert.ok(html.includes('aria-label="Open Orders Ledger (opens in new tab)"'));
+
+    // Non-clickable badges (missing href or unsafe href) MUST render as <span> with data-clickable="false"
+    assert.match(
+      html,
+      /<span[^>]*data-docs-source-badge=""[^>]*data-tone="success"[^>]*data-clickable="false"[^>]*data-badge-id="local-snapshot"/,
+    );
+    assert.match(
+      html,
+      /<span[^>]*data-docs-source-badge=""[^>]*data-tone="warning"[^>]*data-clickable="false"[^>]*data-badge-id="unsafe-js"/,
+    );
+    assert.match(
+      html,
+      /<span[^>]*data-docs-source-badge=""[^>]*data-tone="accent"[^>]*data-clickable="false"[^>]*data-badge-id="unsafe-proto-rel"/,
+    );
+
+    // Zero unsafe hrefs anywhere in rendered HTML
+    assert.equal(/href\s*=\s*["']?\s*(javascript|data|vbscript|file):/i.test(html), false);
+    assert.equal(/href\s*=\s*["']?\/\/evil\.example/i.test(html), false);
+
+    // Structured table cells: plain string, localized text, clickable cell link, downgraded link text, and cell badges
+    assert.ok(html.includes('net_revenue'));
+    assert.ok(html.includes('Cost Column'));
+    assert.ok(
+      html.includes(
+        '<a href="https://catalog.example.com/tables/finance-summary" target="_blank" rel="noopener noreferrer"',
+      ),
+    );
+    assert.ok(html.includes('Finance Summary Table'));
+    assert.ok(
+      html.includes(
+        '<a href="https://catalog.example.com/sheets/revenue-raw" target="_blank" rel="noopener noreferrer"',
+      ),
+    );
+    assert.ok(html.includes('Revenue Raw Sheet'));
+    assert.ok(html.includes('Downgraded Link Text'));
+    assert.ok(html.includes('Combined Note'));
+    assert.ok(html.includes('href="http://127.0.0.1:4173/cost-ledger"'));
+    assert.ok(html.includes('Readonly Audit Sheet'));
+    assert.ok(html.includes('Untrusted Feed'));
+
+    // 2. DOM verification: check exact element tags, SVG external-link icons, and live search filtering
+    const dom = installMinimalDom({ lang: 'zh' });
+    activeCleanup = dom.cleanup;
+
+    activeRoot = createRoot(dom.rootContainer as unknown as Element);
+    await act(async () => {
+      activeRoot?.render(
+        React.createElement(DocsSiteShell, {
+          catalog: richCatalog,
+          activeSlug: 'lineage',
+          locale: 'zh',
+          theme: 'light',
+        }),
+      );
+    });
+
+    const ordersBadgeEl = findByAttr(dom.rootContainer, 'data-badge-id', 'orders-source')[0];
+    assert.ok(ordersBadgeEl);
+    assert.equal(ordersBadgeEl.tagName, 'A');
+    assert.equal(
+      ordersBadgeEl.getAttribute('href'),
+      'https://catalog.example.com/tables/orders?view=daily',
+    );
+    assert.equal(ordersBadgeEl.getAttribute('target'), '_blank');
+    assert.equal(ordersBadgeEl.getAttribute('rel'), 'noopener noreferrer');
+    assert.equal(ordersBadgeEl.getAttribute('data-clickable'), 'true');
+    // Clickable badge includes external-link SVG icon
+    assert.ok(ordersBadgeEl.querySelectorAll('svg').length >= 1);
+
+    const unsafeJsBadgeEl = findByAttr(dom.rootContainer, 'data-badge-id', 'unsafe-js')[0];
+    assert.ok(unsafeJsBadgeEl);
+    assert.equal(unsafeJsBadgeEl.tagName, 'SPAN');
+    assert.equal(unsafeJsBadgeEl.getAttribute('href'), null);
+    assert.equal(unsafeJsBadgeEl.getAttribute('data-clickable'), 'false');
+    // Non-clickable badge does NOT include external-link SVG icon
+    assert.equal(unsafeJsBadgeEl.querySelectorAll('svg').length, 0);
+
+    const staticSnapshotEl = findByAttr(dom.rootContainer, 'data-badge-id', 'local-snapshot')[0];
+    assert.ok(staticSnapshotEl);
+    assert.equal(staticSnapshotEl.tagName, 'SPAN');
+    assert.equal(staticSnapshotEl.getAttribute('data-clickable'), 'false');
+    assert.equal(staticSnapshotEl.querySelectorAll('svg').length, 0);
+
+    // Search indexing works across section.sourceBadges AND structured table cells (text + badges) without crashing
+    const badgeSearchZh = searchDocsCatalog(richCatalog, '订单明细主表', 'zh');
+    assert.equal(badgeSearchZh.length, 1);
+    assert.equal(badgeSearchZh[0]?.sectionAnchor, 'revenue-lineage');
+
+    const badgeSearchEn = searchDocsCatalog(richCatalog, 'Daily Snapshot View', 'en');
+    assert.equal(badgeSearchEn.length, 1);
+    assert.equal(badgeSearchEn[0]?.sectionAnchor, 'revenue-lineage');
+
+    const cellTextSearch = searchDocsCatalog(richCatalog, 'Finance Summary Table', 'en');
+    assert.equal(cellTextSearch.length, 1);
+    assert.equal(cellTextSearch[0]?.sectionAnchor, 'revenue-lineage');
+
+    const cellBadgeSearch = searchDocsCatalog(richCatalog, '只读核对表', 'zh');
+    assert.equal(cellBadgeSearch.length, 1);
+    assert.equal(cellBadgeSearch[0]?.sectionAnchor, 'revenue-lineage');
+
+    // Interactive DOM search input finds structured table badge cleanly
+    const searchInput = findByAttr(dom.rootContainer, 'data-testid', 'docs-search-input')[0];
+    assert.ok(searchInput);
+    await act(async () => {
+      setInputValue(searchInput, '收入原表');
+    });
+    const hit = findByAttr(dom.rootContainer, 'data-testid', 'docs-search-result-0')[0];
+    assert.ok(hit, 'Expected live search dropdown to match structured table cell badge');
+    assert.equal(hit.getAttribute('href'), '/docs/lineage#revenue-lineage');
+
+    // 3. Edge cases: default omitted sourceBadgesLabel, empty sourceBadgesLabel: '', and href-only cell with '$'
+    const edgeCatalog: DocsCatalog = {
+      title: { zh: '边界测试', en: 'Edge Cases' },
+      defaultSlug: 'edges',
+      categories: [
+        {
+          id: 'edge-cat',
+          title: { zh: '边界', en: 'Edges' },
+          pages: [
+            {
+              slug: 'edges',
+              title: { zh: '来源与空文本链接', en: 'Badges & Href-Only Cells' },
+              sections: [
+                {
+                  anchor: 'default-prefix',
+                  title: { zh: '默认前缀', en: 'Default Prefix' },
+                  sourceBadges: [{ label: { zh: '默认源', en: 'Default Source' } }],
+                  blocks: [
+                    {
+                      type: 'table',
+                      headers: ['Reference'],
+                      rows: [[{ href: 'https://catalog.example.com/view/$a$/$b$' }]],
+                    },
+                  ],
+                },
+                {
+                  anchor: 'no-prefix',
+                  title: { zh: '隐藏前缀', en: 'Hidden Prefix' },
+                  sourceBadgesLabel: '',
+                  sourceBadges: [{ label: { zh: '无前缀源', en: 'Prefixless Source' } }],
+                  blocks: [],
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+
+    const edgeHtmlZh = renderToStaticMarkup(
+      React.createElement(DocsSiteShell, { catalog: edgeCatalog, activeSlug: 'edges', locale: 'zh' }),
+    );
+    // Default omitted prefix renders once (for default-prefix) and is suppressed when sourceBadgesLabel === ''
+    assert.equal((edgeHtmlZh.match(/>数据来源<\/span>/g) ?? []).length, 1);
+    assert.ok(edgeHtmlZh.includes('data-docs-source-badges="no-prefix"'));
+    assert.ok(edgeHtmlZh.includes('无前缀源'));
+    assert.ok(edgeHtmlZh.includes('href="https://catalog.example.com/view/$a$/$b$"'));
+    assert.ok(edgeHtmlZh.includes('>https://catalog.example.com/view/$a$/$b$</span>'));
+    assert.equal(edgeHtmlZh.includes('data-docs-inline-math=""'), false);
+
+    const edgeHtmlEn = renderToStaticMarkup(
+      React.createElement(DocsSiteShell, { catalog: edgeCatalog, activeSlug: 'edges', locale: 'en' }),
+    );
+    assert.equal((edgeHtmlEn.match(/>Sources<\/span>/g) ?? []).length, 1);
+    assert.ok(edgeHtmlEn.includes('Prefixless Source'));
+  });
+
+  test('DocsSiteShell.module.css enforces source badge & structured table cell wrapping, dark/high-contrast themes, and reduced-motion rules', () => {
+    const docsCss = fs.readFileSync(
+      path.join(REPO_ROOT, 'packages/bi-shell/src/docs/DocsSiteShell.module.css'),
+      'utf8',
+    );
+
+    const extractRuleBody = (selector: string): string => {
+      const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const match = docsCss.match(new RegExp(`(?:^|\\n)${escaped}\\s*\\{([^}]*)\\}`));
+      assert.ok(match?.[1], `Expected CSS rule for ${selector}`);
+      return match[1];
+    };
+
+    // Flex-wrap and zero-overflow containment on source badges and table cells
+    for (const sel of ['.sourceBadgesRow', '.sourceBadgesList', '.tableCellBadges']) {
+      const body = extractRuleBody(sel);
+      assert.match(body, /flex-wrap:\s*wrap;/, `${sel} must set flex-wrap: wrap`);
+      assert.match(body, /min-width:\s*0;/, `${sel} must set min-width: 0`);
+      assert.match(body, /max-width:\s*100%;/, `${sel} must set max-width: 100%`);
+    }
+
+    const tableTd = extractRuleBody('.table td');
+    assert.match(tableTd, /min-width:\s*0;/);
+    assert.match(tableTd, /overflow-wrap:\s*anywhere;/);
+
+    const tableTh = extractRuleBody('.table th');
+    assert.equal(/white-space:\s*nowrap/.test(tableTh), false);
+    assert.match(tableTh, /overflow-wrap:\s*anywhere;/);
+
+    const tableWrap = extractRuleBody('.tableWrap');
+    assert.match(tableWrap, /min-width:\s*0;/);
+    assert.match(tableWrap, /max-width:\s*100%;/);
+
+    // Semantic tone variants, dark-theme tuning, high-contrast overrides, and reduced-motion rules
+    for (const tone of ['accent', 'info', 'success', 'warning']) {
+      assert.ok(docsCss.includes(`.sourceBadge[data-tone="${tone}"]`));
+    }
+    assert.ok(docsCss.includes('.root[data-theme-mode="dark"] .sourceBadge[data-tone="info"]'));
+    assert.ok(docsCss.includes(':global(:root[data-theme="dark"]) .sourceBadge[data-tone="info"]'));
+    assert.ok(docsCss.includes(':global(:root[data-contrast="high"]) .sourceBadge'));
+    assert.ok(docsCss.includes(':global(:root[data-contrast="high"]) .tableCellLink'));
+    assert.match(
+      docsCss,
+      /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[\s\S]*?\.sourceBadge[\s\S]*?\.tableCellLink[\s\S]*?transition:\s*none;/,
+    );
+    assert.match(
+      docsCss,
+      /:global\(:root\[data-reduce-motion="true"\]\)\s*\.sourceBadge[\s\S]*?transition:\s*none;/,
+    );
   });
 });
