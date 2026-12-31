@@ -77,6 +77,161 @@ export type SortableDataTableProps<T extends Record<string, unknown>> = {
   getRowTestId?: (row: T, index: number) => string;
 };
 
+export interface ColumnWidthSpec {
+  readonly key: string;
+  readonly explicitWidth?: number | string;
+  readonly measuredWidth: number;
+}
+
+export interface LockedColumnLayout {
+  readonly widths: Record<string, number>;
+  readonly tableWidth: number;
+  readonly needsHorizontalScroll: boolean;
+}
+
+const MIN_AUTO_COL_WIDTH = 72;
+const MIN_EXPLICIT_COL_WIDTH = 40;
+const SELECT_COL_WIDTH = 44;
+
+function parseExplicitPixelWidth(
+  width: number | string | undefined,
+  referenceWidth: number,
+): number | null {
+  if (typeof width === "number") {
+    return Number.isFinite(width) && width > 0
+      ? Math.max(MIN_EXPLICIT_COL_WIDTH, Math.round(width))
+      : null;
+  }
+  if (typeof width === "string") {
+    const trimmed = width.trim();
+    const pxMatch = /^(\d+(?:\.\d+)?)px$/i.exec(trimmed);
+    if (pxMatch) {
+      const parsed = Number.parseFloat(pxMatch[1]!);
+      return Number.isFinite(parsed) && parsed > 0
+        ? Math.max(MIN_EXPLICIT_COL_WIDTH, Math.round(parsed))
+        : null;
+    }
+    const pctMatch = /^(\d+(?:\.\d+)?)%$/.exec(trimmed);
+    if (pctMatch && referenceWidth > 0) {
+      const parsed = Number.parseFloat(pctMatch[1]!);
+      return Number.isFinite(parsed) && parsed > 0
+        ? Math.max(MIN_EXPLICIT_COL_WIDTH, Math.round((parsed / 100) * referenceWidth))
+        : null;
+    }
+  }
+  return null;
+}
+
+/**
+ * Computes deterministic pixel column widths and total table width from measured header widths.
+ * - Clamps auto columns between a readable floor and a sensible ceiling so single long cells
+ *   truncate cleanly via `text-overflow: ellipsis` instead of starving sibling columns.
+ * - Fills 100% of `containerWidth` (or `minTableWidth`) when columns fit, distributing slack
+ *   proportionally across flexible columns.
+ * - When columns genuinely exceed `containerWidth`, locks the table to the exact real sum of
+ *   pixel column widths (`needsHorizontalScroll: true`), avoiding percentage-based fixed-table
+ *   intrinsic blow-up.
+ */
+export function computeLockedColumnLayout(params: {
+  readonly columns: readonly ColumnWidthSpec[];
+  readonly containerWidth: number;
+  readonly minTableWidth?: number;
+  readonly selectable?: boolean;
+}): LockedColumnLayout | null {
+  const { columns, containerWidth, minTableWidth = 0, selectable = false } = params;
+  if (columns.length === 0 || !Number.isFinite(containerWidth) || containerWidth <= 0) {
+    return null;
+  }
+
+  const floorContainer = Math.floor(containerWidth);
+  if (floorContainer <= 0) return null;
+
+  const effectiveMinWidth = Math.max(
+    floorContainer,
+    Number.isFinite(minTableWidth) && minTableWidth > 0 ? Math.ceil(minTableWidth) : 0,
+  );
+  const selectWidth = selectable ? SELECT_COL_WIDTH : 0;
+  const maxAutoColWidth =
+    columns.length > 1
+      ? Math.max(240, Math.min(380, Math.round(effectiveMinWidth * 0.42)))
+      : Math.max(240, effectiveMinWidth - selectWidth);
+
+  const entries = columns.map((col) => {
+    const explicitPx = parseExplicitPixelWidth(col.explicitWidth, effectiveMinWidth);
+    const hasExplicit = col.explicitWidth !== undefined && explicitPx !== null;
+    const raw = Number.isFinite(col.measuredWidth) && col.measuredWidth > 0 ? col.measuredWidth : 0;
+    let width: number;
+    if (hasExplicit) {
+      width = explicitPx;
+    } else if (col.explicitWidth !== undefined) {
+      width = Math.max(MIN_EXPLICIT_COL_WIDTH, Math.round(raw || MIN_AUTO_COL_WIDTH));
+    } else {
+      const clampedRaw = Math.round(raw || MIN_AUTO_COL_WIDTH);
+      width = Math.min(maxAutoColWidth, Math.max(MIN_AUTO_COL_WIDTH, clampedRaw));
+    }
+    return {
+      key: col.key,
+      flexible: col.explicitWidth === undefined,
+      width,
+    };
+  });
+
+  let sum = selectWidth + entries.reduce((acc, entry) => acc + entry.width, 0);
+
+  if (sum < effectiveMinWidth) {
+    const slack = effectiveMinWidth - sum;
+    const targets = entries.some((entry) => entry.flexible)
+      ? entries.filter((entry) => entry.flexible)
+      : entries;
+    const targetSum = targets.reduce((acc, entry) => acc + entry.width, 0);
+    let distributed = 0;
+    for (let i = 0; i < targets.length; i += 1) {
+      const entry = targets[i]!;
+      const share =
+        i === targets.length - 1
+          ? slack - distributed
+          : targetSum > 0
+            ? Math.floor((slack * entry.width) / targetSum)
+            : Math.floor(slack / targets.length);
+      entry.width += share;
+      distributed += share;
+    }
+    sum = selectWidth + entries.reduce((acc, entry) => acc + entry.width, 0);
+  }
+
+  const widths: Record<string, number> = {};
+  for (const entry of entries) {
+    widths[entry.key] = entry.width;
+  }
+
+  return {
+    widths,
+    tableWidth: sum,
+    needsHorizontalScroll: sum > floorContainer,
+  };
+}
+
+function readLayoutWidth(el: HTMLElement): number {
+  const rectWidth = el.getBoundingClientRect().width;
+  if (!Number.isFinite(rectWidth) || rectWidth <= 0) return 0;
+  const offsetWidth = el.offsetWidth;
+  // Prefer unscaled offsetWidth so CSS transform: scale(...) on an opening Dialog
+  // does not skew measured widths.
+  return Number.isFinite(offsetWidth) && offsetWidth > 0 ? offsetWidth : rectWidth;
+}
+
+function readContainerWidth(scroller: HTMLElement): number {
+  const rectWidth = scroller.getBoundingClientRect().width;
+  if (!Number.isFinite(rectWidth) || rectWidth <= 0) return 0;
+  if (Number.isFinite(scroller.clientWidth) && scroller.clientWidth > 0) {
+    return scroller.clientWidth;
+  }
+  if (Number.isFinite(scroller.offsetWidth) && scroller.offsetWidth > 0) {
+    return scroller.offsetWidth;
+  }
+  return rectWidth;
+}
+
 const collator = new Intl.Collator("en", { numeric: true, sensitivity: "base" });
 const isEmpty = (value: unknown) => value == null || value === "";
 const comparable = (value: unknown) => value instanceof Date ? value.getTime() : value;
@@ -217,26 +372,130 @@ export function SortableDataTable<T extends Record<string, unknown>>({ rows, col
   const selectedCount = keys.filter(key => selection.has(key)).length;
   const allSelected = keys.length > 0 && selectedCount === keys.length;
 
-  // Measure the natural column widths once, then hold them with a fixed layout so nothing reflows while rows move.
-  const signature = [selectable ? "select" : "", ...columns.map(column => column.key)].join("\u0000");
-  const [locked, setLocked] = useState<{ signature: string; widths: Record<string, number> } | null>(null);
-  const widths = locked?.signature === signature ? locked.widths : null;
+  const hasRows = sortedRows.length > 0;
+  // Invariant under sorting (same rows, different order), while resetting measurement if
+  // rows transition from empty/sparse to populated columns.
+  const populatedColumnsSignature = useMemo(
+    () =>
+      hasRows
+        ? columns
+            .map((column) =>
+              sortedRows.some((row) => !isEmpty(row[column.key])) ? "1" : "0",
+            )
+            .join("")
+        : "",
+    [columns, hasRows, sortedRows],
+  );
+
+  // Measure the natural column widths once rows & container width are ready, then hold them
+  // with an explicit pixel fixed layout so sorting never reflows columns and modal tables
+  // never hit Blink's intrinsic max-content width blow-up.
+  const signature = [
+    selectable ? "select" : "",
+    hasRows ? "rows" : "empty",
+    populatedColumnsSignature,
+    ...columns.map((column) => `${column.key}=${column.width ?? ""}`),
+  ].join("\u0000");
+
+  const [locked, setLocked] = useState<{
+    signature: string;
+    layout: LockedColumnLayout;
+  } | null>(null);
+  const lockedLayout = hasRows && locked?.signature === signature ? locked.layout : null;
+
   useLayoutEffect(() => {
     const table = tableRef.current;
-    if (!table || widths) return;
+    const scroller = scrollerRef.current;
+    if (!hasRows || !table || !scroller || lockedLayout) return;
+
+    let cancelled = false;
+    let rafId = 0;
+    let rafRetries = 0;
+    const MAX_TRANSFORM_RETRIES = 30;
+
     const measure = () => {
-      const total = table.getBoundingClientRect().width;
-      if (!total || getComputedStyle(table).display !== "table") return false;
-      const next: Record<string, number> = {};
-      table.querySelectorAll<HTMLElement>("thead th[data-key]").forEach(cell => { next[cell.dataset.key ?? ""] = cell.getBoundingClientRect().width / total * 100; });
-      setLocked({ signature, widths: next });
+      if (cancelled) return true;
+      const tableStyle = getComputedStyle(table);
+      if (tableStyle.display !== "table") return false;
+      const containerWidth = readContainerWidth(scroller);
+      const tableRectWidth = table.getBoundingClientRect().width;
+      if (containerWidth <= 0 || tableRectWidth <= 0) {
+        if (table.offsetWidth > 0 && tableRectWidth <= 0 && rafRetries < MAX_TRANSFORM_RETRIES) {
+          rafRetries += 1;
+          rafId = requestAnimationFrame(() => {
+            if (!cancelled) measure();
+          });
+        }
+        return false;
+      }
+
+      const cells = Array.from(table.querySelectorAll<HTMLElement>("thead th[data-key]"));
+      if (cells.length !== columns.length) return false;
+
+      const measuredByKey = new Map<string, number>();
+      for (const cell of cells) {
+        const key = cell.dataset.key ?? "";
+        const width = readLayoutWidth(cell);
+        if (!key || width <= 0) return false;
+        measuredByKey.set(key, width);
+      }
+
+      const specs: ColumnWidthSpec[] = [];
+      for (const column of columns) {
+        const measuredWidth = measuredByKey.get(column.key);
+        if (!measuredWidth || measuredWidth <= 0) return false;
+        specs.push({
+          key: column.key,
+          explicitWidth: column.width,
+          measuredWidth,
+        });
+      }
+
+      const parsedMinWidth = Number.parseFloat(tableStyle.minWidth ?? "");
+      const minTableWidth = Number.isFinite(parsedMinWidth) && parsedMinWidth > 0 ? parsedMinWidth : 0;
+      const layout = computeLockedColumnLayout({
+        columns: specs,
+        containerWidth,
+        minTableWidth,
+        selectable,
+      });
+      if (!layout) return false;
+
+      setLocked({ signature, layout });
       return true;
     };
+
     if (measure()) return;
-    const observer = new ResizeObserver(() => { if (measure()) observer.disconnect(); });
+    const observer = new ResizeObserver(() => {
+      if (measure()) observer.disconnect();
+    });
     observer.observe(table);
+    observer.observe(scroller);
+    return () => {
+      cancelled = true;
+      if (rafId) cancelAnimationFrame(rafId);
+      observer.disconnect();
+    };
+  }, [columns, hasRows, lockedLayout, selectable, signature]);
+
+  // Re-measure cleanly whenever the enclosing scroller viewport genuinely resizes
+  // (e.g. window resize, sidebar toggle, or Dialog finishing layout expansion).
+  useLayoutEffect(() => {
+    const scroller = scrollerRef.current;
+    if (!hasRows || !scroller || !lockedLayout) return;
+
+    const baselineWidth = Math.floor(readContainerWidth(scroller));
+    if (baselineWidth <= 0) return;
+
+    const observer = new ResizeObserver(() => {
+      const nextWidth = Math.floor(readContainerWidth(scroller));
+      if (nextWidth > 0 && Math.abs(nextWidth - baselineWidth) > 1) {
+        setLocked(null);
+      }
+    });
+    observer.observe(scroller);
     return () => observer.disconnect();
-  }, [signature, widths]);
+  }, [hasRows, lockedLayout]);
 
   // A still tint under the sorted column fills the gaps that open while rows pass each other.
   const [band, setBand] = useState<{ left: number; width: number } | null>(null);
@@ -252,7 +511,7 @@ export function SortableDataTable<T extends Record<string, unknown>>({ rows, col
     const observer = new ResizeObserver(update);
     observer.observe(table);
     return () => observer.disconnect();
-  }, [sort?.key, widths]);
+  }, [sort?.key, lockedLayout]);
 
   const shownCount = selectedCount || keys.length;
   const noun = selectedCount ? "selected" : keys.length === 1 ? itemName.one : itemName.other;
@@ -333,11 +592,39 @@ export function SortableDataTable<T extends Record<string, unknown>>({ rows, col
     <div className={styles.scrollerWrap}>
       <div ref={scrollerRef} className={styles.scroller} data-table-scroller="">
         {band ? <span className={styles.band} style={{ left: band.left, width: band.width }} aria-hidden="true" /> : null}
-        <table ref={tableRef} role="table" data-testid={tableTestId} className={styles.table} data-fixed={widths ? "" : undefined} data-selectable={selectable || undefined}>
+        <table
+          ref={tableRef}
+          role="table"
+          data-testid={tableTestId}
+          className={styles.table}
+          data-fixed={lockedLayout ? "" : undefined}
+          data-selectable={selectable || undefined}
+          style={
+            lockedLayout?.needsHorizontalScroll
+              ? {
+                  width: `${lockedLayout.tableWidth}px`,
+                  minWidth: `${lockedLayout.tableWidth}px`,
+                }
+              : undefined
+          }
+        >
           <caption>{caption}</caption>
           <colgroup>
             {selectable ? <col className={styles.selectCol} /> : null}
-            {columns.map((column, index) => <col key={column.key} style={{ width: column.width !== undefined ? (typeof column.width === "number" ? `${column.width}px` : column.width) : widths && index > 0 ? `${widths[column.key]}%` : undefined }} />)}
+            {columns.map((column) => (
+              <col
+                key={column.key}
+                style={{
+                  width: lockedLayout
+                    ? `${lockedLayout.widths[column.key]}px`
+                    : column.width !== undefined
+                      ? typeof column.width === "number"
+                        ? `${column.width}px`
+                        : column.width
+                      : undefined,
+                }}
+              />
+            ))}
           </colgroup>
           <thead role="rowgroup"><tr role="row">
             {selectable ? <th scope="col" role="columnheader" className={styles.selectCell}><SelectBox inputRef={selectAllRef} checked={allSelected} mixed={selectedCount > 0 && !allSelected} label="Select all rows" nav="head" reduced={reduced} onToggle={() => commit(allSelected ? new Set() : new Set(keys))} /></th> : null}

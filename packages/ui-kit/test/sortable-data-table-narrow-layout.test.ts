@@ -69,17 +69,23 @@ describe('SortableDataTable narrow-screen unified aligned table regression', () 
     );
   });
 
-  test('DrilldownModal unifies 2D scrolling on its ScrollArea viewport to preserve sticky headers without dual-scroll friction', () => {
+  test('DrilldownModal unifies 2D scrolling on its ScrollArea viewport without width: max-content Blink fixed-table blow-up', () => {
     const modalCss = fs.readFileSync(
       path.join(UI_KIT_SRC, 'arc/drilldown-modal/drilldown-modal.module.css'),
       'utf8',
     );
+    const modalCssNoComments = modalCss.replace(/\/\*[\s\S]*?\*\//g, '');
 
-    assert.ok(modalCss.includes('.tableScroll [data-table-wrapper]'));
-    assert.ok(modalCss.includes('width: max-content;'));
-    assert.ok(modalCss.includes('min-width: 100%;'));
-    assert.ok(modalCss.includes('.tableScroll [data-table-scroller]'));
-    assert.ok(modalCss.includes('overflow: visible;'));
+    assert.ok(modalCssNoComments.includes('.tableScroll [data-table-wrapper]'));
+    assert.equal(
+      /width\s*:\s*max-content/i.test(modalCssNoComments),
+      false,
+      'drilldown-modal.module.css must NOT set width: max-content around a table-layout: fixed table (triggers Blink ~960,000px blow-up)',
+    );
+    assert.ok(modalCssNoComments.includes('width: 100%;'));
+    assert.ok(modalCssNoComments.includes('min-width: 100%;'));
+    assert.ok(modalCssNoComments.includes('.tableScroll [data-table-scroller]'));
+    assert.ok(modalCssNoComments.includes('overflow: visible;'));
   });
 
   test('renders true unified <table>/<thead>/<tbody> with data-table-wrapper and data-table-scroller attributes', () => {

@@ -29,12 +29,6 @@ export * from './arc/entity-ref-cell/index.ts';
 export * from './arc/chart-doc-link/index.ts';
 export * from './arc/chart-legend/index.ts';
 export * from './arc/org-tree-picker/index.ts';
-export type {
-  DrilldownColumn,
-  DrilldownEmptyStateConfig,
-  DrilldownExportPayload,
-  DrilldownModalLabels,
-  DrilldownModalProps,
-} from './arc/drilldown-modal/index.ts';
+export * from './arc/drilldown-modal/index.ts';
 export * from './theme/factory-themes.ts';
 export * from './motion.ts';

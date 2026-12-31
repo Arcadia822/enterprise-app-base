@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
-import { afterEach, describe, test } from 'node:test';
+import { afterEach, before as beforeAll, describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
@@ -734,11 +735,42 @@ const SAMPLE_COLUMNS: DrilldownColumn<SampleOrderRow>[] = [
   },
 ];
 
+function makeLayoutEffectMock() {
+  return {
+    useLayoutEffect: (effect: React.EffectCallback, deps?: React.DependencyList) =>
+      typeof globalThis.document !== 'undefined' ? React.useLayoutEffect(effect, deps) : undefined,
+  };
+}
+
 describe('Platform-Generic DrilldownModal (CBI-98)', () => {
+  beforeAll(async () => {
+    if (typeof (globalThis as { Bun?: unknown }).Bun !== 'undefined') {
+      const bunTestSpec = ['bun', 'test'].join(':');
+      const bunTest = (await import(bunTestSpec)) as {
+        mock?: { module?: (spec: string, factory: () => Record<string, unknown>) => void };
+      };
+      try {
+        const uiKitRequire = createRequire(path.join(UI_KIT_ROOT, 'package.json'));
+        const dialogPkgPath = uiKitRequire.resolve('@radix-ui/react-dialog');
+        const portalPkgPath = createRequire(dialogPkgPath).resolve('@radix-ui/react-portal');
+        const uleJsPath = createRequire(portalPkgPath).resolve('@radix-ui/react-use-layout-effect');
+        const uleMjsPath = uleJsPath.replace(/\.js$/, '.mjs');
+        bunTest.mock?.module?.('@radix-ui/react-use-layout-effect', makeLayoutEffectMock);
+        bunTest.mock?.module?.(uleJsPath, makeLayoutEffectMock);
+        bunTest.mock?.module?.(uleMjsPath, makeLayoutEffectMock);
+      } catch {
+        bunTest.mock?.module?.('@radix-ui/react-use-layout-effect', makeLayoutEffectMock);
+      }
+    }
+  });
+
   test('1. Platform boundary guardrails: zero domain hardcoding, zero reverse imports, zero native scrollbars', () => {
     const files = [
       'src/arc/drilldown-modal/drilldown-modal.tsx',
       'src/arc/drilldown-modal/drilldown-modal.module.css',
+      'src/arc/drilldown-modal/drilldown-summary-bar.tsx',
+      'src/arc/drilldown-modal/drilldown-summary-bar.module.css',
+      'src/arc/drilldown-modal/chart-drilldown-modal.tsx',
       'src/arc/drilldown-modal/index.ts',
     ];
     const forbiddenDomainPattern = new RegExp(
@@ -1224,5 +1256,89 @@ describe('Platform-Generic DrilldownModal (CBI-98)', () => {
       0,
       'Quick Search must NOT fall back to searching hidden columns when visible columns have searchable: false',
     );
+  });
+
+  test('6. ChartDrilldownModal mounts DrilldownSummaryBar in DOM, omits ghost header when empty, and lets customHeader override summaryItems', async () => {
+    const harness = installDomHarness();
+    cleanups.push(harness.cleanup);
+    const { ChartDrilldownModal } = await import('../src/arc/drilldown-modal/index.ts');
+
+    let root: Root | null = null;
+    cleanups.push(() => {
+      if (root) {
+        act(() => root?.unmount());
+        root = null;
+      }
+    });
+
+    // 6a. With summaryItems -> renders DrilldownSummaryBar with zero buttons/AI/date meta
+    await act(async () => {
+      root = createRoot(harness.rootContainer as unknown as Element);
+      root.render(
+        React.createElement(ChartDrilldownModal<SampleOrderRow>, {
+          open: true,
+          onOpenChange: () => {},
+          title: 'Chart Order Drilldown',
+          rows: SAMPLE_ROWS,
+          columns: SAMPLE_COLUMNS,
+          rowKey: 'id',
+          summaryItems: [
+            { key: 'count', label: 'Orders', value: '3', tone: 'default', testId: 'kpi-count' },
+            { key: 'volume', label: 'Volume', value: '$16,500', tone: 'positive', testId: 'kpi-volume' },
+          ],
+          summaryBarTestId: 'chart-summary-strip',
+          summaryBarAriaLabel: 'Order metrics',
+        }),
+      );
+      await flushMicrotasks();
+    });
+
+    const headerSlot = findByAttr(harness.body, 'data-testid', 'drilldown-custom-header')[0]!;
+    assert.ok(headerSlot, 'Expected drilldown-custom-header when summaryItems is non-empty');
+    const summaryBar = findByAttr(headerSlot, 'data-testid', 'chart-summary-strip')[0]!;
+    assert.ok(summaryBar, 'Expected DrilldownSummaryBar mounted inside customHeader slot');
+    assert.equal(summaryBar.getAttribute?.('aria-label'), 'Order metrics');
+    assert.equal(findByTag(summaryBar, 'button').length, 0, 'Summary bar must render zero buttons');
+    assert.ok(collectText(findByAttr(summaryBar, 'data-testid', 'kpi-volume')[0]!).includes('$16,500'));
+
+    // 6b. With empty summaryItems -> NO ghost drilldown-custom-header
+    await act(async () => {
+      root!.render(
+        React.createElement(ChartDrilldownModal<SampleOrderRow>, {
+          open: true,
+          onOpenChange: () => {},
+          title: 'Chart Order Drilldown',
+          rows: SAMPLE_ROWS,
+          columns: SAMPLE_COLUMNS,
+          rowKey: 'id',
+          summaryItems: [],
+        }),
+      );
+      await flushMicrotasks();
+    });
+    assert.equal(
+      findByAttr(harness.body, 'data-testid', 'drilldown-custom-header').length,
+      0,
+      'Empty summaryItems must not render a ghost drilldown-custom-header strip',
+    );
+
+    // 6c. With customHeader + summaryItems -> customHeader wins cleanly
+    await act(async () => {
+      root!.render(
+        React.createElement(ChartDrilldownModal<SampleOrderRow>, {
+          open: true,
+          onOpenChange: () => {},
+          title: 'Chart Order Drilldown',
+          rows: SAMPLE_ROWS,
+          columns: SAMPLE_COLUMNS,
+          rowKey: 'id',
+          summaryItems: [{ key: 'count', label: 'Orders', value: '3' }],
+          customHeader: React.createElement('div', { 'data-testid': 'override-header' }, 'Custom Banner'),
+        }),
+      );
+      await flushMicrotasks();
+    });
+    assert.equal(findByAttr(harness.body, 'data-testid', 'override-header').length, 1);
+    assert.equal(findByAttr(harness.body, 'data-testid', 'drilldown-summary-bar').length, 0);
   });
 });

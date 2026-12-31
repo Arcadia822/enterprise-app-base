@@ -58,6 +58,20 @@ export {
   type ImageCompareProps,
 } from '@local-bi/ui-kit/arc/image-compare';
 export {
+  ChartDrilldownModal,
+  DrilldownModal,
+  DrilldownSummaryBar,
+  type ChartDrilldownModalProps,
+  type DrilldownColumn,
+  type DrilldownEmptyStateConfig,
+  type DrilldownExportPayload,
+  type DrilldownModalLabels,
+  type DrilldownModalProps,
+  type DrilldownSummaryBarProps,
+  type DrilldownSummaryItem,
+  type DrilldownSummaryTone,
+} from '@local-bi/ui-kit/arc/drilldown-modal';
+export {
   BI_PANEL_ATTR,
   BI_PANEL_SURFACE_CLASS,
   DashboardPanel,

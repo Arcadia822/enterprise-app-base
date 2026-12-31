@@ -313,9 +313,11 @@
 
 /* Keep the modal ScrollArea viewport as the single unified 2D scroll container so <thead>
  * remains sticky on vertical scroll while scrolling horizontally in lockstep with <tbody>
- * rows without dual-scroll friction at any viewport width. */
+ * rows without dual-scroll friction at any viewport width.
+ * Keep width: 100% (never width: max-content) on the wrapper so a fixed-layout <table>
+ * never triggers Blink's intrinsic max-content width blow-up (~960,000px phantom whitespace). */
 .tableScroll [data-table-wrapper] {
-  width: max-content;
+  width: 100%;
   min-width: 100%;
   max-width: none;
   border: 0;
