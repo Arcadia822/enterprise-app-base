@@ -488,10 +488,7 @@ export type RouteVariantSchemaMap<
  * Returns `false` for unknown routes, inherited prototype keys, missing/malformed
  * schema entries, or undeclared variants.
  */
-export function routeDeclaresVariant<
-  TRouteId extends string,
-  TVariantKey extends string,
->(
+export function routeDeclaresVariant<TRouteId extends string, TVariantKey extends string>(
   route: TRouteId,
   variant: TVariantKey,
   schemas: RouteVariantSchemaMap<TRouteId, TVariantKey>,
@@ -502,7 +499,8 @@ export function routeDeclaresVariant<
     typeof variant !== 'string' ||
     variant.length === 0 ||
     !schemas ||
-    typeof schemas !== 'object'
+    typeof schemas !== 'object' ||
+    Array.isArray(schemas)
   ) {
     return false;
   }
@@ -510,7 +508,13 @@ export function routeDeclaresVariant<
     return false;
   }
   const routeSchema = schemas[route];
-  if (!routeSchema || !Array.isArray(routeSchema.variants)) {
+  if (
+    !routeSchema ||
+    typeof routeSchema !== 'object' ||
+    Array.isArray(routeSchema) ||
+    !Object.hasOwn(routeSchema, 'variants') ||
+    !Array.isArray(routeSchema.variants)
+  ) {
     return false;
   }
   return routeSchema.variants.includes(variant);
@@ -549,7 +553,7 @@ export function resolveEffectiveRouteVariant<
 export interface ResolveEffectiveRouteVariantsParams<
   TRouteId extends string,
   TVariantKey extends string,
-  TValues extends Record<TVariantKey, unknown>,
+  TValues extends object,
 > {
   readonly route: TRouteId;
   readonly schemas: RouteVariantSchemaMap<TRouteId, TVariantKey>;
@@ -565,21 +569,24 @@ export interface ResolveEffectiveRouteVariantsParams<
 export function resolveEffectiveRouteVariants<
   TRouteId extends string,
   TVariantKey extends string,
-  TValues extends Record<TVariantKey, unknown>,
+  TValues extends object,
 >(params: ResolveEffectiveRouteVariantsParams<TRouteId, TVariantKey, TValues>): TValues {
   const resolved: Record<string, unknown> = {};
   const hasRememberedObj = Boolean(
-    params.rememberedValues && typeof params.rememberedValues === 'object',
+    params.rememberedValues &&
+    typeof params.rememberedValues === 'object' &&
+    !Array.isArray(params.rememberedValues),
   );
   const defaultObj =
-    params.defaultValues && typeof params.defaultValues === 'object'
+    params.defaultValues &&
+    typeof params.defaultValues === 'object' &&
+    !Array.isArray(params.defaultValues)
       ? params.defaultValues
       : ({} as Readonly<TValues>);
 
   for (const key of Object.keys(defaultObj)) {
     const defaultValue = (defaultObj as Record<string, unknown>)[key];
-    const hasRememberedKey =
-      hasRememberedObj && Object.hasOwn(params.rememberedValues, key);
+    const hasRememberedKey = hasRememberedObj && Object.hasOwn(params.rememberedValues, key);
     const effectiveValue = hasRememberedKey
       ? resolveEffectiveRouteVariant({
           route: params.route,
@@ -608,10 +615,7 @@ export function resolveEffectiveRouteVariants<
  * that does not declare `variant` (even with a narrower RLS allowlist) never overwrites
  * the user's background remembered choice.
  */
-export function shouldClampRememberedVariant<
-  TRouteId extends string,
-  TVariantKey extends string,
->(
+export function shouldClampRememberedVariant<TRouteId extends string, TVariantKey extends string>(
   route: TRouteId,
   variant: TVariantKey,
   schemas: RouteVariantSchemaMap<TRouteId, TVariantKey>,

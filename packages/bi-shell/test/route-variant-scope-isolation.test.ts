@@ -337,9 +337,44 @@ describe('Cross-route shared variant scope isolation (@local-bi/bi-shell)', () =
       dateRange: customRange,
       periodExpense: 'cash',
     });
+
+    // Supports interface state with default RouteVariantSchemaMap (<string, string>) without index signature
+    const genericSchemas: RouteVariantSchemaMap = {
+      'route-a': { variants: ['bu', 'dateRange'] },
+    };
+    const onGeneric = resolveEffectiveRouteVariants({
+      route: 'route-a',
+      schemas: genericSchemas,
+      rememberedValues: remembered,
+      defaultValues: DEFAULT_VARIANTS,
+    });
+    const genericBu: string = onGeneric.bu;
+    const genericRange: SampleDateRangeState = onGeneric.dateRange;
+    const genericExpense: SamplePeriodExpenseMode = onGeneric.periodExpense;
+    assert.equal(genericBu, 'unit-east');
+    assert.equal(genericRange, customRange);
+    assert.equal(genericExpense, 'cash');
+
+    // Supports subset batch resolution against an app-wide schema map (e.g. only bu + dateRange)
+    interface SubsetVariants {
+      readonly bu: string;
+      readonly dateRange: SampleDateRangeState;
+    }
+    const subsetRemembered: SubsetVariants = { bu: 'unit-west', dateRange: customRange };
+    const subsetDefaults: SubsetVariants = { bu: 'all', dateRange: DEFAULT_DATE_RANGE };
+    const resolvedSubset = resolveEffectiveRouteVariants({
+      route: 'route-date-only',
+      schemas: SAMPLE_ROUTE_SCHEMAS,
+      rememberedValues: subsetRemembered,
+      defaultValues: subsetDefaults,
+    });
+    assert.deepEqual(resolvedSubset, {
+      bu: 'all',
+      dateRange: customRange,
+    });
   });
 
-  test('fail-closed edge cases: unknown routes, prototype keys, malformed schemas, null-prototype maps, and partial runtime rememberedValues', () => {
+  test('fail-closed edge cases: unknown routes, prototype keys, inherited variants, array inputs, null-prototype maps, and partial runtime rememberedValues', () => {
     // Unknown route fails closed (both typed cast and string-keyed schema maps)
     const unknownRoute = 'unknown-route' as SampleRouteId;
     assert.equal(routeDeclaresVariant(unknownRoute, 'bu', SAMPLE_ROUTE_SCHEMAS), false);
@@ -371,13 +406,42 @@ describe('Cross-route shared variant scope isolation (@local-bi/bi-shell)', () =
     const dynamicRouteSchemas: RouteVariantSchemaMap<string, SampleVariantKey> = {
       'route-a': { variants: ['bu'] },
     };
-    assert.equal(routeDeclaresVariant('unregistered-dynamic-route', 'bu', dynamicRouteSchemas), false);
+    assert.equal(
+      routeDeclaresVariant('unregistered-dynamic-route', 'bu', dynamicRouteSchemas),
+      false,
+    );
 
-    // Inherited prototype keys and prototype-chain routes fail closed
+    // Inherited prototype keys on schemas, routeSchema.variants, and rememberedValues all fail closed
     const protoSchemas = Object.create({
       inheritedRoute: { variants: ['bu'] },
     }) as RouteVariantSchemaMap<string, SampleVariantKey>;
     assert.equal(routeDeclaresVariant('inheritedRoute', 'bu', protoSchemas), false);
+
+    const inheritedVariantsEntry = Object.create({
+      variants: ['bu'],
+    }) as RouteVariantSchema<SampleVariantKey>;
+    const schemasWithInheritedVariants: RouteVariantSchemaMap<'route-proto', SampleVariantKey> = {
+      'route-proto': inheritedVariantsEntry,
+    };
+    assert.equal(routeDeclaresVariant('route-proto', 'bu', schemasWithInheritedVariants), false);
+    assert.equal(
+      shouldClampRememberedVariant('route-proto', 'bu', schemasWithInheritedVariants),
+      false,
+    );
+
+    const inheritedRemembered = Object.create({
+      bu: 'inherited-unit',
+    }) as Record<'bu', string>;
+    assert.deepEqual(
+      resolveEffectiveRouteVariants({
+        route: 'route-a',
+        schemas: SAMPLE_ROUTE_SCHEMAS,
+        rememberedValues: inheritedRemembered,
+        defaultValues: { bu: 'all' },
+      }),
+      { bu: 'all' },
+    );
+
     for (const protoKey of ['toString', 'constructor', '__proto__', 'valueOf', 'hasOwnProperty']) {
       assert.equal(
         routeDeclaresVariant(protoKey as SampleRouteId, 'bu', SAMPLE_ROUTE_SCHEMAS),
@@ -389,15 +453,27 @@ describe('Cross-route shared variant scope isolation (@local-bi/bi-shell)', () =
       );
     }
 
-    // Empty route/variant or malformed runtime schema entries fail closed
+    // Empty route/variant, array inputs, or malformed runtime schema entries fail closed
     assert.equal(routeDeclaresVariant('' as SampleRouteId, 'bu', SAMPLE_ROUTE_SCHEMAS), false);
-    assert.equal(routeDeclaresVariant('route-a', '' as SampleVariantKey, SAMPLE_ROUTE_SCHEMAS), false);
+    assert.equal(
+      routeDeclaresVariant('route-a', '' as SampleVariantKey, SAMPLE_ROUTE_SCHEMAS),
+      false,
+    );
+    const arraySchemas = [{ variants: ['bu'] }] as unknown as RouteVariantSchemaMap<
+      string,
+      SampleVariantKey
+    >;
+    assert.equal(routeDeclaresVariant('0', 'bu', arraySchemas), false);
+    assert.equal(shouldClampRememberedVariant('0', 'bu', arraySchemas), false);
+
     const malformedSchemas = {
       nullSchema: null as unknown as RouteVariantSchema<SampleVariantKey>,
       badVariants: { variants: 'bu' as unknown as readonly SampleVariantKey[] },
+      arrayEntry: [] as unknown as RouteVariantSchema<SampleVariantKey>,
     };
     assert.equal(routeDeclaresVariant('nullSchema', 'bu', malformedSchemas), false);
     assert.equal(routeDeclaresVariant('badVariants', 'bu', malformedSchemas), false);
+    assert.equal(routeDeclaresVariant('arrayEntry', 'bu', malformedSchemas), false);
     assert.equal(
       routeDeclaresVariant(
         'route-a',
@@ -405,6 +481,26 @@ describe('Cross-route shared variant scope isolation (@local-bi/bi-shell)', () =
         null as unknown as RouteVariantSchemaMap<SampleRouteId, SampleVariantKey>,
       ),
       false,
+    );
+
+    // Array-typed runtime rememberedValues/defaultValues fail closed without reading array indices
+    assert.deepEqual(
+      resolveEffectiveRouteVariants({
+        route: 'route-a',
+        schemas: SAMPLE_ROUTE_SCHEMAS,
+        rememberedValues: ['unit-north'] as unknown as { bu: string },
+        defaultValues: { bu: 'all' },
+      }),
+      { bu: 'all' },
+    );
+    assert.deepEqual(
+      resolveEffectiveRouteVariants({
+        route: 'route-a',
+        schemas: SAMPLE_ROUTE_SCHEMAS,
+        rememberedValues: { bu: 'unit-north' },
+        defaultValues: ['all'] as unknown as { bu: string },
+      }),
+      {},
     );
 
     // Null-prototype schema and value maps work cleanly without throwing
@@ -416,18 +512,31 @@ describe('Cross-route shared variant scope isolation (@local-bi/bi-shell)', () =
     assert.equal(routeDeclaresVariant('route-a', 'bu', nullProtoSchemas), true);
     assert.equal(routeDeclaresVariant('route-a', 'dateRange', nullProtoSchemas), false);
 
+    const nullProtoRemembered = Object.create(null) as Record<'bu' | 'dateRange', string>;
+    nullProtoRemembered.bu = 'unit-null-proto';
+    nullProtoRemembered.dateRange = 'custom-range';
+    const nullProtoDefaults = Object.create(null) as Record<'bu' | 'dateRange', string>;
+    nullProtoDefaults.bu = 'all';
+    nullProtoDefaults.dateRange = 'default-range';
+    assert.deepEqual(
+      resolveEffectiveRouteVariants({
+        route: 'route-a',
+        schemas: nullProtoSchemas,
+        rememberedValues: nullProtoRemembered,
+        defaultValues: nullProtoDefaults,
+      }),
+      { bu: 'unit-null-proto', dateRange: 'default-range' },
+    );
+
     // Partial runtime rememberedValues falls back to defaultValues for missing keys,
     // ignores extra undeclared keys, and preserves explicit own `undefined` values on declared variants
-    const twoVariantSchemas: RouteVariantSchemaMap<'route-a', 'bu' | 'dateRange'> = {
-      'route-a': { variants: ['bu', 'dateRange'] },
-    };
     const partialRemembered = {
       bu: undefined,
       extraLeak: 'should-not-appear',
     } as unknown as Record<'bu' | 'dateRange', string | undefined>;
     const resolvedPartial = resolveEffectiveRouteVariants({
       route: 'route-a',
-      schemas: twoVariantSchemas,
+      schemas: SAMPLE_ROUTE_SCHEMAS,
       rememberedValues: partialRemembered,
       defaultValues: { bu: 'all', dateRange: 'default-range' },
     });
