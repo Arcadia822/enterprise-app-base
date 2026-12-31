@@ -67,4 +67,4 @@ node scripts/audit-base-cleanliness.mjs
 VITE_BI_DOMAIN=<id> pnpm run build:web
 ```
 
-When a change also edits shared code in the 15 base `*/src` directories, follow `.agents/skills/verify-base-parity/SKILL.md` and run `pnpm run verify:foundation`.
+When a change also edits shared code in the 15 base `*/src` directories, verify 0-diff base parity with downstream repositories and run `pnpm run verify:foundation`.

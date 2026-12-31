@@ -50,7 +50,6 @@ const EXPECTED_MICRO_SKILLS = [
   'add-a-ui-primitive',
   'add-an-api-route',
   'add-a-migration',
-  'verify-base-parity',
 ] as const;
 
 const REQUIRED_SECTIONS = [
@@ -97,8 +96,8 @@ function parseSkillFrontmatter(content: string): {
   };
 }
 
-describe('W1a: 8 concise 4-section micro-skills', () => {
-  test('all 8 micro-skills exist with valid frontmatter, 4-section contract, and ~40-line budget', () => {
+describe('W1a: 7 concise 4-section micro-skills', () => {
+  test('all 7 micro-skills exist with valid frontmatter, 4-section contract, and ~40-line budget', () => {
     for (const skillName of EXPECTED_MICRO_SKILLS) {
       const skillPath = path.join(REPO_ROOT, '.agents', 'skills', skillName, 'SKILL.md');
       expect(existsSync(skillPath)).toBe(true);

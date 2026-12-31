@@ -123,7 +123,6 @@ Run targeted checks while iterating:
 
 ## Documentation
 
-- **How-to guides:** [Digital employee onboarding](docs/how-to/digital-employees-onboarding.md)
 - **Reference:** [Configuration reference](docs/reference/configuration.md), [Domain triple-store reference](docs/reference/domain-triple-store.md), [Data model contracts](packages/data-model/src/index.ts), [Control-plane Drizzle schemas](packages/platform-core/src/control-plane/schema/index.ts)
 - **Explanation:** [Platform architecture](docs/explanation/architecture.md)
 - **Architecture RFCs and roadmap:** [ESM workflow engine RFC](docs/architecture/esm-workflow-engine-rfc.md), [Next-phase roadmap](docs/architecture/next-phase-roadmap.md)
