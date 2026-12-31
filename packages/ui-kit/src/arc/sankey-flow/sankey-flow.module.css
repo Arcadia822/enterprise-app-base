@@ -74,3 +74,5 @@
   .band, .node, .tooltip, .nodeLabel, .flowToggle, .flowIcon span { transition: none; }
   .flowToggle[aria-pressed="true"] .flowIcon span { animation: none; }
 }
+:global(:root[data-reduce-motion="true"]) :is(.flowToggle, .flowIcon span) { transition: none; }
+:global(:root[data-reduce-motion="true"]) .flowToggle[aria-pressed="true"] .flowIcon span { animation: none; }

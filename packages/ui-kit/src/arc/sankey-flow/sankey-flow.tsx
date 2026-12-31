@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent, type PointerEvent, type Ref } from "react";
 import { animate, motion, useInView, useMotionValue, useReducedMotion, useSpring } from "motion/react";
 import { motionTokens } from "../lib/motion-tokens";
+import { getNumberFormatter } from "../lib/intl";
 import styles from "./sankey-flow.module.css";
 
 export interface SankeyNode {
@@ -33,6 +34,15 @@ export interface SankeyFlowProps {
   /** What the first column adds up to, used in shares such as "21% of signups". */
   totalLabel?: string;
   formatValue?: (value: number) => string;
+  /** Optional BCP 47 locale tag for default numeric and percentage formatting (defaults to "en-US"). */
+  locale?: string;
+  /** Optional localized text overrides for screen-reader table headers. */
+  labels?: {
+    fromColumn?: string;
+    toColumn?: string;
+    valueColumn?: string;
+    shareColumn?: string;
+  };
   /** Plot height in pixels. The width follows the container. */
   height?: number;
   /** Controlled flowing particles along the ribbons. */
@@ -61,8 +71,6 @@ const pour = physical(spring.smooth);
 const glide = physical(spring.snappy, .01);
 const follow = { stiffness: glide.stiffness, damping: glide.damping, restDelta: .01 };
 const NODE = 10, PAD = 14, TOP = 4, GAP = 14, SPEED = 46;
-const grouped = new Intl.NumberFormat("en-US", { maximumFractionDigits: 1 });
-const percent = new Intl.NumberFormat("en-US", { style: "percent", maximumFractionDigits: 0 });
 const clamp = (value: number, low: number, high: number) => Math.min(high, Math.max(low, value));
 const linkId = (link: SankeyLink) => `${link.source}>${link.target}`;
 
@@ -177,7 +185,10 @@ function useReducedMotionSafe() {
   return !!useReducedMotion() && hydrated;
 }
 
-export function SankeyFlow({ nodes, links, label, columns, unit = "", totalLabel = "the total", formatValue = value => grouped.format(value), height = 340, particles, defaultParticles = true, onParticlesChange, particleToggle = true, emptyLabel = "No flows yet", ref, className }: SankeyFlowProps) {
+export function SankeyFlow({ nodes, links, label, columns, unit = "", totalLabel = "the total", locale, labels, formatValue, height = 340, particles, defaultParticles = true, onParticlesChange, particleToggle = true, emptyLabel = "No flows yet", ref, className }: SankeyFlowProps) {
+  const grouped = useMemo(() => getNumberFormatter(locale, { maximumFractionDigits: 1 }), [locale]);
+  const percent = useMemo(() => getNumberFormatter(locale, { style: "percent", maximumFractionDigits: 0 }), [locale]);
+  const resolvedFormatValue = formatValue ?? ((value: number) => grouped.format(value));
   const reduced = useReducedMotionSafe();
   const figure = useRef<HTMLElement>(null);
   const plot = useRef<HTMLDivElement>(null);
@@ -207,7 +218,7 @@ export function SankeyFlow({ nodes, links, label, columns, unit = "", totalLabel
   const signature = JSON.stringify([nodes, links]);
   // The last column labels to its right, so every label has a gap of its own; the diagram leaves a gutter for them.
   const sinks = nodes.filter(node => links.some(link => link.target === node.id) && !links.some(link => link.source === node.id));
-  const gutter = clamp(Math.max(0, ...sinks.map(node => Math.max(node.label.length, formatValue(links.filter(link => link.target === node.id).reduce((sum, link) => sum + link.value, 0)).length + 1))) * 6.6 + 14, 48, 120);
+  const gutter = clamp(Math.max(0, ...sinks.map(node => Math.max(node.label.length, resolvedFormatValue(links.filter(link => link.target === node.id).reduce((sum, link) => sum + link.value, 0)).length + 1))) * 6.6 + 14, 48, 120);
   // Narrow containers turn the diagram upright: stages run top to bottom and every label gets the full width.
   const vertical = width > 0 && width < 420;
   const plotH = vertical ? Math.max(height, 480) : height;
@@ -407,7 +418,7 @@ export function SankeyFlow({ nodes, links, label, columns, unit = "", totalLabel
     setFocus({ kind: "node", id: next.id });
   };
 
-  const format = (value: number) => `${formatValue(value)}${unit ? ` ${unit}` : ""}`;
+  const format = (value: number) => `${resolvedFormatValue(value)}${unit ? ` ${unit}` : ""}`;
   const firstTotal = layout ? [...layout.boxes.values()].filter(box => box.column === 0).reduce((sum, box) => sum + box.value, 0) : 0;
   const nameOf = (id: string) => nodes.find(node => node.id === id)?.label ?? id;
   const bandsOf = (id: string, side: "source" | "target") => layout ? [...layout.bands.values()].filter(band => band[side] === id).sort((a, b) => b.value - a.value) : [];
@@ -459,7 +470,7 @@ export function SankeyFlow({ nodes, links, label, columns, unit = "", totalLabel
         <div ref={labelLayer} className={styles.labels} aria-hidden="true">
           {layout && [...layout.boxes.values()].map(box => <div key={box.id} data-label={box.id} className={styles.nodeLabel} data-lit={focusValid?.kind === "node" && focusValid.id === box.id || undefined}>
             <span className={styles.nodeName}>{box.label}</span>
-            <span className={styles.nodeValue}>{formatValue(box.value)}</span>
+            <span className={styles.nodeValue}>{resolvedFormatValue(box.value)}</span>
           </div>)}
         </div>
         <motion.div ref={tip} className={styles.tooltip} style={{ x: reduced ? tipX : tipSpringX, y: reduced ? tipY : tipSpringY }} data-on={tipBody ? true : undefined} aria-hidden="true">
@@ -482,7 +493,7 @@ export function SankeyFlow({ nodes, links, label, columns, unit = "", totalLabel
     <p className={styles.srOnly} aria-live="polite" aria-atomic="true">{announce}</p>
     {!empty && layout && <div className={styles.srOnly}><table>
       <caption>{label}</caption>
-      <thead><tr><th scope="col">From</th><th scope="col">To</th><th scope="col">Value</th><th scope="col">Share of source</th></tr></thead>
+      <thead><tr><th scope="col">{labels?.fromColumn ?? "From"}</th><th scope="col">{labels?.toColumn ?? "To"}</th><th scope="col">{labels?.valueColumn ?? "Value"}</th><th scope="col">{labels?.shareColumn ?? "Share of source"}</th></tr></thead>
       <tbody>{[...layout.bands.values()].map(band => <tr key={band.id}><th scope="row">{nameOf(band.source)}</th><td>{nameOf(band.target)}</td><td>{format(band.value)}</td><td>{percent.format(band.value / (layout.boxes.get(band.source)?.value || 1))}</td></tr>)}</tbody>
     </table></div>}
   </figure>;

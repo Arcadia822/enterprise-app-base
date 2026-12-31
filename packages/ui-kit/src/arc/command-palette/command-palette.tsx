@@ -31,6 +31,13 @@ export interface CommandPaletteProps {
   onClose?: () => void;
   label?: string;
   autoFocus?: boolean;
+  /** Optional localized text overrides for built-in palette controls and ARIA labels. */
+  labels?: {
+    clearSearch?: string;
+    close?: string;
+    closeKey?: string;
+    results?: string;
+  };
 }
 
 const enter: Transition = { duration: motionTokens.duration.standard, ease: [...motionTokens.ease.enter] };
@@ -142,6 +149,7 @@ export function CommandPalette({
   onClose,
   label = "Command palette",
   autoFocus = false,
+  labels,
 }: CommandPaletteProps) {
   const inputId = useId();
   const [query, setQuery] = useState("");
@@ -279,14 +287,14 @@ export function CommandPalette({
       <label className={styles.visuallyHidden} htmlFor={inputId}>{label}</label>
       <input ref={inputRef} id={inputId} role="combobox" aria-autocomplete="list" aria-expanded="true" aria-controls={`${inputId}-results`} aria-activedescendant={activeId ? `${inputId}-${activeId}` : undefined} value={query} onChange={event => { setQuery(event.target.value); setActiveIndex(null); }} onKeyDown={handleKeyDown} placeholder={placeholder} autoComplete="off" data-1p-ignore="true" data-lpignore="true" data-bwignore="true" data-form-type="other"/>
       <AnimatePresence mode="popLayout" initial={false}>
-        {query ? <motion.button key="clear" className={styles.clearButton} type="button" aria-label="Clear search" onClick={() => { setQuery(""); setActiveIndex(null); inputRef.current?.focus(); }} initial={reduced ? false : { opacity: 0, scale: .7, filter: `blur(${motionTokens.blur.subtle}px)` }} animate={{ opacity: 1, scale: 1, filter: "blur(0px)" }} exit={reduced ? { opacity: 0, transition: { duration: 0 } } : { opacity: 0, scale: .7, filter: `blur(${motionTokens.blur.subtle}px)`, transition: leave }} transition={reduced ? { duration: 0 } : { default: motionTokens.spring.snappy, opacity: { duration: motionTokens.duration.instant } }}><X width={15} height={15} aria-hidden="true"/></motion.button> : null}
+        {query ? <motion.button key="clear" className={styles.clearButton} type="button" aria-label={labels?.clearSearch ?? "Clear search"} onClick={() => { setQuery(""); setActiveIndex(null); inputRef.current?.focus(); }} initial={reduced ? false : { opacity: 0, scale: .7, filter: `blur(${motionTokens.blur.subtle}px)` }} animate={{ opacity: 1, scale: 1, filter: "blur(0px)" }} exit={reduced ? { opacity: 0, transition: { duration: 0 } } : { opacity: 0, scale: .7, filter: `blur(${motionTokens.blur.subtle}px)`, transition: leave }} transition={reduced ? { duration: 0 } : { default: motionTokens.spring.snappy, opacity: { duration: motionTokens.duration.instant } }}><X width={15} height={15} aria-hidden="true"/></motion.button> : null}
       </AnimatePresence>
-      {onClose ? <button className={styles.closeButton} type="button" aria-label="Close command palette" onClick={closePalette}>Esc</button> : null}
+      {onClose ? <button className={styles.closeButton} type="button" aria-label={labels?.close ?? "Close command palette"} onClick={closePalette}>{labels?.closeKey ?? "Esc"}</button> : null}
       <kbd className={styles.commandKey}>⌘ K</kbd>
     </div>
     <motion.div className={styles.resultsFrame} initial={false} animate={{ height: listHeight }} transition={reduced ? { duration: 0 } : motionTokens.spring.smooth}>
       <ScrollArea ref={scrollAreaRef} axis="vertical" overscroll="contain" className={styles.resultsScroll} viewportClassName={styles.resultsViewport}>
-        <div ref={listRef} id={`${inputId}-results`} className={styles.results} role="listbox" aria-label="Command results">
+        <div ref={listRef} id={`${inputId}-results`} className={styles.results} role="listbox" aria-label={labels?.results ?? "Command results"}>
           <motion.span className={styles.highlight} style={{ y: highlightY, height: highlightHeight, opacity: highlightOpacity }} aria-hidden="true"/>
           {filtered.length ? (
             <div key="results">

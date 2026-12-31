@@ -129,7 +129,7 @@
   line-height: var(--leading-body);
 }
 .content[data-fade="true"] {
-  animation: tabPanelFadeIn 160ms var(--ease-standard) both;
+  animation: tabPanelFadeIn var(--duration-fast) var(--ease-standard) both;
 }
 .content[data-state="inactive"] {
   pointer-events: none;

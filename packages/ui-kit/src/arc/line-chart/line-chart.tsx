@@ -4,6 +4,7 @@ import { useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, us
 import { AnimatePresence, animate, motion, useInView, useMotionValue, useMotionValueEvent, useSpring, useTransform, type MotionValue } from "motion/react";
 import { motionTokens, useEffectiveReducedMotion } from "../../motion.ts";
 import { ChartLegend, normalizeLegendKeyList, type ChartLegendItem, type ChartLegendOrientation } from "../chart-legend/index.ts";
+import { getNumberFormatter } from "../lib/intl";
 import styles from "./line-chart.module.css";
 
 export interface LineChartSeries {
@@ -42,6 +43,8 @@ export interface LineChartProps {
   height?: number;
   /** Formats values in the tooltip and data table. */
   formatValue?: (value: number, series: LineChartSeries) => string;
+  /** Optional BCP 47 locale tag for default numeric formatting (defaults to "en-US"). */
+  locale?: string;
   /** Formats the value axis. Defaults to a compact number, such as 1.2K. */
   formatTick?: (value: number) => string;
   /** Controlled hidden series keys. */
@@ -85,8 +88,6 @@ const fadeFast = { duration: duration.instant, ease: [...ease.standard] } as con
 /** Room above the top gridline, and the gap between the crosshair and its tooltip. */
 const TOP = 12, GAP = 14;
 const PALETTE = ["var(--accent)", "color-mix(in oklab, var(--foreground) 46%, var(--surface))", "color-mix(in oklab, var(--foreground) 26%, var(--surface))"];
-const grouped = new Intl.NumberFormat("en-US", { maximumFractionDigits: 1 });
-const compact = new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 1 });
 const clamp = (value: number, low: number, high: number) => Math.min(high, Math.max(low, value));
 const colorOf = (series: LineChartSeries, index: number) => series.color ?? PALETTE[Math.min(index, PALETTE.length - 1)];
 const clean = (value: number) => Number(value.toPrecision(12));
@@ -173,7 +174,10 @@ function axisPicks(data: LineChartDatum[], width: number) {
   return labeled.reverse().filter((_, rank) => rank % stride === 0).reverse();
 }
 
-export function LineChart({ data, series, label, unit = "", height = 220, formatValue, formatTick = value => compact.format(value), hiddenSeries, defaultHiddenSeries, onHiddenSeriesChange, onActiveChange, onPointClick, loading = false, emptyLabel = "No data for this range", legend, legendOrientation = "row", legendTrailing, categoryLabel = "Date", curve = "smooth", ref, className }: LineChartProps) {
+export function LineChart({ data, series, label, unit = "", height = 220, locale, formatValue, formatTick, hiddenSeries, defaultHiddenSeries, onHiddenSeriesChange, onActiveChange, onPointClick, loading = false, emptyLabel = "No data for this range", legend, legendOrientation = "row", legendTrailing, categoryLabel = "Date", curve = "smooth", ref, className }: LineChartProps) {
+  const grouped = useMemo(() => getNumberFormatter(locale, { maximumFractionDigits: 1 }), [locale]);
+  const compact = useMemo(() => getNumberFormatter(locale, { notation: "compact", maximumFractionDigits: 1 }), [locale]);
+  const resolvedFormatTick = formatTick ?? ((value: number) => compact.format(value));
   const reduced = useEffectiveReducedMotion();
   const figure = useRef<HTMLElement>(null);
   const plot = useRef<HTMLDivElement>(null);
@@ -431,7 +435,7 @@ export function LineChart({ data, series, label, unit = "", height = 220, format
         </AnimatePresence>
       </div>
       <div className={styles.gutter} aria-hidden="true">
-        <AnimatePresence initial={false}>{steady.ticks.map(value => <TickLabel key={value} value={value} scale={scale} height={height} format={formatTick} />)}</AnimatePresence>
+        <AnimatePresence initial={false}>{steady.ticks.map(value => <TickLabel key={value} value={value} scale={scale} height={height} format={resolvedFormatTick} />)}</AnimatePresence>
       </div>
       <div className={styles.axis} aria-hidden="true">
         <AnimatePresence initial={false}>

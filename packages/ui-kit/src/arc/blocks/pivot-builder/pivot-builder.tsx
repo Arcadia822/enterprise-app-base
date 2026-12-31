@@ -11,6 +11,7 @@ import {
 import { Button } from "../../button/button";
 import { EmptyState } from "../../empty-state/empty-state";
 import { motionTokens } from "../../lib/motion-tokens";
+import { getNumberFormatter } from "../../lib/intl";
 import { ScrollArea } from "../../scroll-area/scroll-area";
 import { ScrollThumb } from "../../scroll-area/scroll-thumb";
 import {
@@ -162,14 +163,16 @@ function getPivotCopy(locale: PivotLocale, implicitCountLabel?: string) {
       ? "当前筛选条件隐藏了全部成员，请至少保留一项。"
       : "Every value of a filter is hidden. Show at least one to bring the numbers back.",
     showAllValues: isZh ? "显示全部值" : "Show all values",
-    recordCount: (filtered: number, total: number) =>
-      isZh
+    recordCount: (filtered: number, total: number) => {
+      const fmt = getNumberFormatter(isZh ? "zh-CN" : "en-US");
+      return isZh
         ? filtered === total
-          ? `${total.toLocaleString("zh-CN")} 条记录`
-          : `已筛选 ${filtered.toLocaleString("zh-CN")} / ${total.toLocaleString("zh-CN")} 条记录`
+          ? `${fmt.format(total)} 条记录`
+          : `已筛选 ${fmt.format(filtered)} / ${fmt.format(total)} 条记录`
         : filtered === total
-          ? `${total.toLocaleString("en-US")} records`
-          : `${filtered.toLocaleString("en-US")} of ${total.toLocaleString("en-US")} records`,
+          ? `${fmt.format(total)} records`
+          : `${fmt.format(filtered)} of ${fmt.format(total)} records`;
+    },
     low: isZh ? "低" : "Low",
     high: isZh ? "高" : "High",
     swapped: isZh ? "已互换行列" : "Rows and columns swapped",

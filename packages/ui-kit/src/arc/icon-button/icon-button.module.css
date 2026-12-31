@@ -161,3 +161,11 @@
     animation-iteration-count: 1;
   }
 }
+
+:global(:root[data-reduce-motion="true"]) :is(.button, .iconSlot) {
+  transition: none;
+}
+
+:global(:root[data-reduce-motion="true"]) .spinner {
+  animation: none;
+}

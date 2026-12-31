@@ -3,6 +3,7 @@
 import { useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type KeyboardEvent, type PointerEvent, type Ref } from "react";
 import { AnimatePresence, animate, motion, useInView, useMotionValue, useReducedMotion, useSpring } from "motion/react";
 import { motionTokens } from "../lib/motion-tokens";
+import { getNumberFormatter } from "../lib/intl";
 import styles from "./treemap.module.css";
 
 export interface TreemapNode {
@@ -23,6 +24,14 @@ export interface TreemapProps {
   /** What the whole is, such as "Revenue". Names the chart for assistive technology. */
   label: string;
   formatValue?: (value: number) => string;
+  /** Optional BCP 47 locale tag for default numeric and percentage formatting (defaults to "en-US"). */
+  locale?: string;
+  /** Optional localized text overrides for screen-reader table headers. */
+  labels?: {
+    pathColumn?: string;
+    valueColumn?: string;
+    shareColumn?: string;
+  };
   /** Names the shading measure in the tooltip and scale, such as "Growth". Tiles take the hue of their top level branch and grow deeper with the measure. Leave it out to draw every tile at one depth. */
   colorLabel?: string;
   formatColor?: (value: number) => string;
@@ -53,8 +62,6 @@ const follow = { stiffness: glide.stiffness, damping: glide.damping, restDelta: 
 /** Top level branches take the four series hues in order; a fifth and beyond stay neutral rather than reuse a hue. */
 const hueOf = (index: number) => index < 0 ? "var(--series-1)" : index < 4 ? `var(--series-${index + 1})` : "var(--foreground)";
 const GAP = 2, PAD = 3, HEADER = 22, TIP = 14, STEPS = 5;
-const grouped = new Intl.NumberFormat("en-US", { maximumFractionDigits: 1 });
-const percent = new Intl.NumberFormat("en-US", { style: "percent", maximumFractionDigits: 1 });
 const clamp = (value: number, low: number, high: number) => Math.min(high, Math.max(low, value));
 const mix = (a: number, b: number, t: number) => a + (b - a) * t;
 const inset = (r: Rect, top: number, side: number): Rect => ({ x: r.x + side, y: r.y + top, w: Math.max(0, r.w - side * 2), h: Math.max(0, r.h - top - side) });
@@ -116,7 +123,11 @@ function useReducedMotionSafe() {
   return !!useReducedMotion() && hydrated;
 }
 
-export function Treemap({ data, label, formatValue = value => grouped.format(value), colorLabel, formatColor = value => grouped.format(value), colorDomain, focus, defaultFocus, onFocusChange, height = 420, emptyLabel = "No data yet", ref, className }: TreemapProps) {
+export function Treemap({ data, label, locale, labels, formatValue, colorLabel, formatColor, colorDomain, focus, defaultFocus, onFocusChange, height = 420, emptyLabel = "No data yet", ref, className }: TreemapProps) {
+  const grouped = useMemo(() => getNumberFormatter(locale, { maximumFractionDigits: 1 }), [locale]);
+  const percent = useMemo(() => getNumberFormatter(locale, { style: "percent", maximumFractionDigits: 1 }), [locale]);
+  const resolvedFormatValue = formatValue ?? ((value: number) => grouped.format(value));
+  const resolvedFormatColor = formatColor ?? ((value: number) => grouped.format(value));
   const reduced = useReducedMotionSafe();
   const figure = useRef<HTMLElement>(null);
   const stage = useRef<HTMLDivElement>(null);
@@ -278,7 +289,7 @@ export function Treemap({ data, label, formatValue = value => grouped.format(val
   const trail: Flat[] = [];
   for (let at: Flat | undefined = center; at; at = at.parent ? flat.get(at.parent) : undefined) trail.unshift(at);
   const empty = !root.value;
-  const describe = (node: Flat) => `${node.path.join(", ")}, ${formatValue(node.value)}, ${percent.format(share(node, parentOf(node)))} of ${parentOf(node).label}${colored && node.color !== null ? `, ${colorLabel} ${formatColor(node.color)}` : ""}`;
+  const describe = (node: Flat) => `${node.path.join(", ")}, ${resolvedFormatValue(node.value)}, ${percent.format(share(node, parentOf(node)))} of ${parentOf(node).label}${colored && node.color !== null ? `, ${colorLabel} ${resolvedFormatColor(node.color)}` : ""}`;
   const focusTop = topOf(activeNode);
 
   return <figure ref={figure} className={[styles.figure, className].filter(Boolean).join(" ")} aria-label={label}>
@@ -294,7 +305,7 @@ export function Treemap({ data, label, formatValue = value => grouped.format(val
         </ol>
       </nav>
       <p className={styles.total}><AnimatePresence mode="popLayout" initial={false}>
-        <motion.span key={formatValue(center.value)} className={styles.totalValue} initial={{ opacity: 0, y: reduced ? 0 : 4 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: reduced ? 0 : -4 }} transition={{ duration: duration.standard, ease: [...ease.enter] }}>{formatValue(center.value)}</motion.span>
+        <motion.span key={resolvedFormatValue(center.value)} className={styles.totalValue} initial={{ opacity: 0, y: reduced ? 0 : 4 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: reduced ? 0 : -4 }} transition={{ duration: duration.standard, ease: [...ease.enter] }}>{resolvedFormatValue(center.value)}</motion.span>
       </AnimatePresence></p>
     </div>
     <div ref={stage} className={styles.stage} style={{ height }} data-active={activeNode ? true : undefined} role="group" tabIndex={empty ? -1 : 0} aria-roledescription="treemap"
@@ -305,29 +316,29 @@ export function Treemap({ data, label, formatValue = value => grouped.format(val
         style={{ "--hue": hueOf(branchOf.get(node.id) ?? -1), "--fill": `color-mix(in oklab, ${hueOf(branchOf.get(node.id) ?? -1)} ${shade(node.color)}%, var(--surface))`, zIndex: node.depth } as CSSProperties}
         onPointerMove={event => { event.stopPropagation(); onPointerMove(event, node.id); }} onClick={event => { event.stopPropagation(); onTileClick(node); }}>
         <span className={styles.tileLabel}>{node.label}</span>
-        <span className={styles.tileValue}>{formatValue(node.value)}</span>
+        <span className={styles.tileValue}>{resolvedFormatValue(node.value)}</span>
       </div>; })}
       {empty && <p className={styles.message}>{emptyLabel}</p>}
       <motion.div ref={tip} className={styles.tooltip} style={{ x: reduced ? tipX : tipSpringX, y: reduced ? tipY : tipSpringY }} aria-hidden="true">
         {activeNode && <>
           <p className={styles.tipTitle}>{activeNode.path.slice(0, -1).join(" / ") || root.label}</p>
-          <p className={styles.tipValue}><span className={styles.tipName}>{activeNode.label}</span><span className={styles.tipAmount}>{formatValue(activeNode.value)}</span></p>
+          <p className={styles.tipValue}><span className={styles.tipName}>{activeNode.label}</span><span className={styles.tipAmount}>{resolvedFormatValue(activeNode.value)}</span></p>
           <p className={styles.tipNote}>{percent.format(share(activeNode, parentOf(activeNode)))} of {parentOf(activeNode).label}</p>
-          {colored && activeNode.color !== null && <p className={styles.tipNote}>{colorLabel} {formatColor(activeNode.color)}</p>}
+          {colored && activeNode.color !== null && <p className={styles.tipNote}>{colorLabel} {resolvedFormatColor(activeNode.color)}</p>}
         </>}
       </motion.div>
     </div>
     {colored && <div className={styles.scale} aria-hidden="true">
       <span className={styles.scaleLabel}>{colorLabel}</span>
-      <span className={styles.scaleEnd}>{formatColor(lo)}</span>
+      <span className={styles.scaleEnd}>{resolvedFormatColor(lo)}</span>
       <span className={styles.steps}>{Array.from({ length: STEPS }, (_, i) => <span key={i} className={styles.step} style={{ "--fill": `color-mix(in oklab, ${center.depth === 0 ? "var(--foreground)" : hueOf(branchOf.get(center.id) ?? -1)} ${Math.round(14 + (i / (STEPS - 1)) * 44)}%, var(--surface))` } as CSSProperties} />)}</span>
-      <span className={styles.scaleEnd}>{formatColor(hi)}</span>
+      <span className={styles.scaleEnd}>{resolvedFormatColor(hi)}</span>
     </div>}
-    <p className={styles.srOnly} aria-live="polite" aria-atomic="true">{activeNode ? describe(activeNode) : `${center.label}, ${formatValue(center.value)}`}</p>
+    <p className={styles.srOnly} aria-live="polite" aria-atomic="true">{activeNode ? describe(activeNode) : `${center.label}, ${resolvedFormatValue(center.value)}`}</p>
     {!empty && <div className={styles.srOnly}><table>
       <caption>{label}</caption>
-      <thead><tr><th scope="col">Path</th><th scope="col">Value</th><th scope="col">Share of parent</th>{colored && <th scope="col">{colorLabel}</th>}</tr></thead>
-      <tbody>{nodes.map(node => <tr key={node.id}><th scope="row">{node.path.join(" / ")}</th><td>{formatValue(node.value)}</td><td>{percent.format(share(node, parentOf(node)))}</td>{colored && <td>{node.color === null ? "" : formatColor(node.color)}</td>}</tr>)}</tbody>
+      <thead><tr><th scope="col">{labels?.pathColumn ?? "Path"}</th><th scope="col">{labels?.valueColumn ?? "Value"}</th><th scope="col">{labels?.shareColumn ?? "Share of parent"}</th>{colored && <th scope="col">{colorLabel}</th>}</tr></thead>
+      <tbody>{nodes.map(node => <tr key={node.id}><th scope="row">{node.path.join(" / ")}</th><td>{resolvedFormatValue(node.value)}</td><td>{percent.format(share(node, parentOf(node)))}</td>{colored && <td>{node.color === null ? "" : resolvedFormatColor(node.color)}</td>}</tr>)}</tbody>
     </table></div>}
   </figure>;
 }

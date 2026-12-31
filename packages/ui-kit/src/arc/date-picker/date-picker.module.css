@@ -360,7 +360,7 @@
 @media (max-width: 639px), (pointer: coarse) {
   .trigger {
     min-height: 44px;
-    font-size: 16px;
+    font-size: var(--text-field);
   }
 
   .trigger[data-filled="true"] {
@@ -408,4 +408,14 @@
   .timeLists {
     height: 140px;
   }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .trigger {
+    transition: none;
+  }
+}
+
+:global(:root[data-reduce-motion="true"]) .trigger {
+  transition: none;
 }

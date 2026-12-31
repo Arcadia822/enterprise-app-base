@@ -36,7 +36,7 @@
 .itemDesc { font-size: var(--text-xs); color: var(--text-muted); line-height: 1.35; }
 .item[data-highlighted] { background: var(--surface-muted); }
 .item[data-disabled] { opacity: .45; }
-.indicator { position: absolute; right: 10px; display: inline-flex; align-items: center; color: var(--foreground); animation: indicator-in var(--duration-standard) var(--ease-enter) 40ms both; }
+.indicator { position: absolute; right: 10px; display: inline-flex; align-items: center; color: var(--foreground); animation: indicator-in var(--duration-standard) var(--ease-enter) var(--duration-instant) both; }
 .scrollButton { display: grid; height: 28px; place-items: center; color: var(--text-muted); }
 @media (max-width: 639px), (pointer: coarse) {
   .trigger { min-height: 44px; font-size: 16px; }
@@ -48,5 +48,7 @@
 @keyframes indicator-in { from { opacity: 0; transform: scale(.7); filter: blur(2px); } }
 @media (prefers-reduced-transparency: reduce) { .content { background: var(--surface-raised); backdrop-filter: none; -webkit-backdrop-filter: none; } }
 @media (prefers-reduced-motion: reduce) { .trigger, .chevron, .item { transition: none; } .content { animation: select-fade var(--duration-instant) var(--ease-standard) both; } .content[data-state="closed"] { animation: select-fade-out var(--duration-instant) var(--ease-standard) both; } .indicator { animation: none; } }
+:global(:root[data-reduce-motion="true"]) :is(.trigger, .chevron, .item) { transition: none; }
+:global(:root[data-reduce-motion="true"]) :is(.content, .content[data-state="closed"], .indicator) { animation: none; }
 @keyframes select-fade { from { opacity: 0; } }
 @keyframes select-fade-out { to { opacity: 0; } }

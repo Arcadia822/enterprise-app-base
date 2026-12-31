@@ -271,3 +271,6 @@ ul.list { list-style: disc; }
   .field, .action, .send, .thoughtChevron, .chipChevron, .hoverable { transition: none; }
   .action:active:not(:disabled), .send:active:not(:disabled) { transform: none; }
 }
+:global(:root[data-reduce-motion="true"]) :is(.chunk, .fadeIn, .menu[data-state="open"], .menu[data-state="closed"], .spin) { animation: none; }
+:global(:root[data-reduce-motion="true"]) :is(.field, .action, .send, .thoughtChevron, .chipChevron, .hoverable) { transition: none; }
+:global(:root[data-reduce-motion="true"]) :is(.action:active:not(:disabled), .send:active:not(:disabled)) { transform: none; }

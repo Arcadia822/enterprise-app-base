@@ -16,3 +16,8 @@
 .top small[data-trend] { border-color: transparent; transition: color var(--duration-fast) var(--ease-standard), background-color var(--duration-fast) var(--ease-standard); }
 .top small[data-trend="up"] { background: color-mix(in oklab, var(--success) 11%, transparent); color: var(--success); }
 .top small[data-trend="down"] { background: color-mix(in oklab, var(--danger) 11%, transparent); color: var(--danger); }
+
+@media (prefers-reduced-motion: reduce) {
+  .top small[data-trend] { transition: none; }
+}
+:global(:root[data-reduce-motion="true"]) .top small[data-trend] { transition: none; }

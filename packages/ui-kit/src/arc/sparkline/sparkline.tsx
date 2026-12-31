@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent } from "react";
 import { AnimatePresence, animate, motion, useInView, useMotionValue, useMotionValueEvent, useReducedMotion, useTransform, type Variants } from "motion/react";
 import { motionTokens } from "../lib/motion-tokens";
+import { getNumberFormatter } from "../lib/intl";
 import styles from "./sparkline.module.css";
 
 export interface SparklineProps {
@@ -17,6 +18,8 @@ export interface SparklineProps {
   labels?: string[];
   /** Formats a scrubbed point for the headline. Defaults to a grouped number. */
   formatValue?: (value: number, index: number) => string;
+  /** Optional BCP 47 locale tag for default numeric formatting (defaults to "en-US"). */
+  locale?: string;
   /** A quiet neutral fill under the line. */
   area?: boolean;
   /** Pointer and keyboard scrubbing through the points. */
@@ -27,7 +30,6 @@ export interface SparklineProps {
 const rise: Variants = { hidden: (direction: number) => ({ opacity: 0, y: `${.3 * direction}em`, filter: `blur(${motionTokens.blur.soft}px)` }), shown: { opacity: 1, y: 0, filter: "blur(0px)", transition: { duration: motionTokens.duration.standard, ease: [...motionTokens.ease.enter] } }, gone: (direction: number) => ({ opacity: 0, y: `${-.3 * direction}em`, filter: `blur(${motionTokens.blur.subtle}px)`, transition: { duration: motionTokens.duration.fast, ease: [...motionTokens.ease.standard] } }) };
 const fade: Variants = { hidden: { opacity: 0, y: 0, filter: "blur(0px)" }, shown: { opacity: 1, y: 0, filter: "blur(0px)", transition: { duration: motionTokens.duration.instant } }, gone: { opacity: 0, y: 0, filter: "blur(0px)", transition: { duration: motionTokens.duration.instant } } };
 const amountIn = (text: string) => Number(text.replace(/,/g, "").replace(/−/g, "-").match(/-?\d+(?:\.\d+)?/)?.[0] ?? NaN);
-const grouped = new Intl.NumberFormat("en-US");
 /** The first draw: one smooth stroke, slow at both ends like a pen. */
 const draw = { duration: motionTokens.duration.considered * 1.75, ease: [...motionTokens.ease.inOut] } as const;
 const quick = { duration: motionTokens.duration.fast, ease: [...motionTokens.ease.standard] } as const;
@@ -135,7 +137,8 @@ function tipAt(points: Point[], progress: number) {
   return points[points.length - 1]![0];
 }
 
-export function Sparkline({ data, label, value, change, tone = "accent", width = 160, height = 52, labels, formatValue, area = true, interactive = true }: SparklineProps) {
+export function Sparkline({ data, label, value, change, tone = "accent", width = 160, height = 52, labels, locale, formatValue, area = true, interactive = true }: SparklineProps) {
+  const grouped = useMemo(() => getNumberFormatter(locale), [locale]);
   const safeData = data.length > 1 ? data : [data[0] ?? 0, data[0] ?? 0];
   const last = safeData.length - 1;
   const key = safeData.join(",");

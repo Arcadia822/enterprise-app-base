@@ -84,7 +84,7 @@
  * hover and elevates strictly in order: rest (0,1,0) < hover-peek (0,2,0) < active/thumb-hover (0,3,0) < dragging (0,3,0). */
 .thumb {
   position: absolute;
-  z-index: 10;
+  z-index: var(--z-thumb, 10);
   border-radius: var(--radius-pill);
   background: color-mix(in oklab, var(--foreground) 24%, transparent);
   opacity: 0;

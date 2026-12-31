@@ -1,9 +1,5 @@
 .palette {
-  --palette-shadow:
-    0 0 0 1px oklch(0% 0 0 / 0.02),
-    0 2px 8px -2px oklch(0% 0 0 / 0.04),
-    0 10px 26px -6px oklch(0% 0 0 / 0.065),
-    0 22px 48px -12px oklch(0% 0 0 / 0.05);
+  --palette-shadow: var(--shadow-palette, var(--shadow-floating));
   width: 100%;
   overflow: hidden;
   border: 1px solid var(--border);
@@ -14,12 +10,7 @@
 }
 
 :global(:root[data-theme="dark"]) .palette {
-  --palette-shadow:
-    0 0 0 1px oklch(0% 0 0 / 0.2),
-    inset 0 1px 0 oklch(100% 0 0 / 0.05),
-    0 6px 16px -4px oklch(0% 0 0 / 0.22),
-    0 16px 38px -10px oklch(0% 0 0 / 0.26),
-    0 28px 64px -16px oklch(0% 0 0 / 0.18);
+  --palette-shadow: var(--shadow-palette, var(--shadow-floating));
   border-color: color-mix(in oklab, var(--border-strong) 50%, var(--border));
 }
 
@@ -106,4 +97,7 @@
 
 @media (prefers-reduced-motion: reduce) {
   .searchRow, .itemIcon, .clearButton, .closeButton { transition: none; }
+}
+:global(:root[data-reduce-motion="true"]) :is(.searchRow, .itemIcon, .clearButton, .closeButton) {
+  transition: none;
 }
