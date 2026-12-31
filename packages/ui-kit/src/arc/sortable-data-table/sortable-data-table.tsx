@@ -5,6 +5,7 @@ import type { KeyboardEvent, MouseEvent as ReactMouseEvent, ReactNode, RefObject
 import { ArrowUp } from "lucide-react";
 import { AnimatePresence, animate, motion, useMotionValue, useReducedMotion, type Transition, type Variants } from "motion/react";
 import { motionTokens } from "../lib/motion-tokens";
+import { getCollator } from "../lib/intl";
 import { EntityRefCell } from "../entity-ref-cell/entity-ref-cell";
 import { EntityRelationValue } from "../entity-relation/entity-relation-value";
 import { ScrollThumb } from "../scroll-area/scroll-thumb";
@@ -75,6 +76,14 @@ export type SortableDataTableProps<T extends Record<string, unknown>> = {
   tableTestId?: string;
   /** Optional `data-testid` generator applied to each rendered body `<tr>`. */
   getRowTestId?: (row: T, index: number) => string;
+  /** Optional BCP 47 locale tag used for string collation and sorting (defaults to "en"). */
+  locale?: string;
+  /** Optional localized text overrides for built-in table chrome and actions. */
+  labels?: {
+    clearSelection?: string;
+    selectAll?: string;
+    selectRow?: (key: string) => string;
+  };
 };
 
 export interface ColumnWidthSpec {
@@ -232,7 +241,6 @@ function readContainerWidth(scroller: HTMLElement): number {
   return rectWidth;
 }
 
-const collator = new Intl.Collator("en", { numeric: true, sensitivity: "base" });
 const isEmpty = (value: unknown) => value == null || value === "";
 const comparable = (value: unknown) => value instanceof Date ? value.getTime() : value;
 
@@ -241,8 +249,10 @@ export function sortTableRows<T extends Record<string, unknown>>(
   rows: readonly T[],
   columns: readonly DataColumn<T>[],
   sort: SortState | null,
+  locale?: string,
 ): T[] {
   if (!sort) return [...rows];
+  const collator = getCollator(locale, { numeric: true, sensitivity: "base" });
   const column = columns.find((col) => col.key === sort.key);
   if (!column || column.sortable === false) return [...rows];
   return rows
@@ -348,7 +358,7 @@ function SelectBox({ checked, mixed = false, label, nav, reduced, onToggle, inpu
   </label>;
 }
 
-export function SortableDataTable<T extends Record<string, unknown>>({ rows, columns, rowKey, caption = "Data table", emptyMessage = "No rows to show", sort: sortProp, defaultSort, externalSort = false, onSortChange, selectable = false, selectedKeys, defaultSelectedKeys, onSelectionChange, itemName = { one: "row", other: "rows" }, onRowClick, onBeforeEntityNavigate, privacyMask = false, tableTestId, getRowTestId }: SortableDataTableProps<T>) {
+export function SortableDataTable<T extends Record<string, unknown>>({ rows, columns, rowKey, caption = "Data table", emptyMessage = "No rows to show", sort: sortProp, defaultSort, externalSort = false, onSortChange, selectable = false, selectedKeys, defaultSelectedKeys, onSelectionChange, itemName = { one: "row", other: "rows" }, onRowClick, onBeforeEntityNavigate, privacyMask = false, tableTestId, getRowTestId, locale, labels }: SortableDataTableProps<T>) {
   const reduced = useReducedMotion() ?? false;
   const tableRef = useRef<HTMLTableElement>(null);
   const scrollerRef = useRef<HTMLDivElement>(null);
@@ -361,8 +371,8 @@ export function SortableDataTable<T extends Record<string, unknown>>({ rows, col
   const selection = useMemo(() => new Set(selectedKeys ?? internalSelection), [internalSelection, selectedKeys]);
 
   const sortedRows = useMemo(
-    () => (externalSort ? rows : sortTableRows(rows, columns, sort)),
-    [columns, externalSort, rows, sort],
+    () => (externalSort ? rows : sortTableRows(rows, columns, sort, locale)),
+    [columns, externalSort, locale, rows, sort],
   );
 
   const numeric = useMemo(() => new Set(columns.filter(column => column.numeric ?? (rows.some(row => typeof row[column.key] === "number") && rows.every(row => typeof row[column.key] === "number" || isEmpty(row[column.key])))).map(column => column.key)), [columns, rows]);
@@ -728,7 +738,7 @@ export function SortableDataTable<T extends Record<string, unknown>>({ rows, col
         <Swap className={styles.number} value={String(shownCount)} direction={countDirection} reduced={reduced} />
         <Swap value={noun} direction={selectedCount ? 1 : -1} reduced={reduced} />
       </span>
-      <AnimatePresence initial={false}>{selectedCount ? <motion.button key="clear" type="button" className={styles.clear} data-clear="" onClick={clearSelection} initial={reduced ? { opacity: 0 } : { opacity: 0, scale: .96, filter: blur(motionTokens.blur.soft) }} animate={{ opacity: 1, scale: 1, filter: blur(0) }} exit={reduced ? { opacity: 0, transition: instant } : { opacity: 0, scale: .98, filter: blur(motionTokens.blur.subtle), transition: leave }} transition={reduced ? instant : enter} whileTap={reduced ? undefined : { scale: .97, transition: { duration: motionTokens.duration.instant } }}>Clear selection</motion.button> : null}</AnimatePresence>
+      <AnimatePresence initial={false}>{selectedCount ? <motion.button key="clear" type="button" className={styles.clear} data-clear="" onClick={clearSelection} initial={reduced ? { opacity: 0 } : { opacity: 0, scale: .96, filter: blur(motionTokens.blur.soft) }} animate={{ opacity: 1, scale: 1, filter: blur(0) }} exit={reduced ? { opacity: 0, transition: instant } : { opacity: 0, scale: .98, filter: blur(motionTokens.blur.subtle), transition: leave }} transition={reduced ? instant : enter} whileTap={reduced ? undefined : { scale: .97, transition: { duration: motionTokens.duration.instant } }}>{labels?.clearSelection ?? "Clear selection"}</motion.button> : null}</AnimatePresence>
     </div> : null}
     <p className={styles.srOnly} role="status">{announcement}</p>
   </div>;

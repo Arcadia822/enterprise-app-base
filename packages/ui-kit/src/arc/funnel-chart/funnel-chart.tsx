@@ -30,6 +30,7 @@ import {
   type ChartLegendItem,
   type ChartLegendOrientation,
 } from "../chart-legend/index.ts";
+import { getNumberFormatter } from "../lib/intl";
 import styles from "./funnel-chart.module.css";
 
 export type FunnelLocale = "zh" | "zh-CN" | "en";
@@ -143,10 +144,10 @@ const GAP = 2;
 const STEP = 3;
 const clamp = (value: number, low: number, high: number) => Math.min(high, Math.max(low, value));
 const smooth = (t: number) => t * t * t * (t * (t * 6 - 15) + 10);
-const compactEn = new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 1 });
-const compactZh = new Intl.NumberFormat("zh-CN", { notation: "compact", maximumFractionDigits: 1 });
-const fullEn = new Intl.NumberFormat("en-US");
-const fullZh = new Intl.NumberFormat("zh-CN");
+const compactEn = getNumberFormatter("en-US", { notation: "compact", maximumFractionDigits: 1 });
+const compactZh = getNumberFormatter("zh-CN", { notation: "compact", maximumFractionDigits: 1 });
+const fullEn = getNumberFormatter("en-US");
+const fullZh = getNumberFormatter("zh-CN");
 
 const FUNNEL_SERIES_COLORS = [
   "var(--series-1)",

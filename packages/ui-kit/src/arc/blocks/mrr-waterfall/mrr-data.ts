@@ -1,5 +1,6 @@
 /** Seeded MRR movement for a B2B subscription workspace in Q3 2025. Every month balances: start + movements = end. */
 
+import { getNumberFormatter } from "../../lib/intl";
 export type PeriodId = "jul" | "aug" | "sep" | "q3";
 export type MoveId = "new" | "expansion" | "reactivation" | "contraction" | "churn";
 export type ColumnId = "start" | MoveId | "end";
@@ -35,7 +36,7 @@ const PLANS = ["Enterprise", "Scale", "Growth", "Starter"];
 const LIMIT = 5;
 
 const sum = (values: number[]) => values.reduce((total, value) => total + value, 0);
-const count = new Intl.NumberFormat("en-US");
+const count = getNumberFormatter("en-US");
 
 /** Starter is whatever the three larger plans leave, so every snapshot adds up exactly. */
 function snap(total: number, accounts: number, plans: [number, number][]): Snapshot {

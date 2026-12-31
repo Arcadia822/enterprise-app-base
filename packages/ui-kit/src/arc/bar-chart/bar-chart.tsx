@@ -3,6 +3,7 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent, type MouseEvent, type PointerEvent } from "react";
 import { AnimatePresence, animate, cancelFrame, frame, motion, useInView, useMotionValue, usePresence, useReducedMotion, useTransform, type MotionValue, type Variants } from "motion/react";
 import { motionTokens } from "../lib/motion-tokens";
+import { getNumberFormatter } from "../lib/intl";
 import styles from "./bar-chart.module.css";
 
 export interface BarChartDatum {
@@ -35,6 +36,10 @@ export interface BarChartProps {
   /** Plot height in pixels. */
   height?: number;
   formatValue?: (value: number) => string;
+  /** Optional BCP 47 locale tag for default numeric formatting (defaults to "en-US"). */
+  locale?: string;
+  /** Optional short label prefix for the average reference tick (defaults to "Avg"). */
+  averageTickLabel?: string;
   /** Called when the user clicks a bar or presses Enter/Space while exploring. */
   onBarClick?: (datum: BarChartDatum) => void;
 }
@@ -59,7 +64,6 @@ function soon(start: () => { stop: () => void }) {
 
 /** Room above the top gridline, the share of each slot a bar fills, its widest size, and the radius of its data end. */
 const TOP = 12, FILL = .58, MAX_BAR = 28, RADIUS = 4;
-const grouped = new Intl.NumberFormat("en-US", { maximumFractionDigits: 0 });
 const clamp = (value: number, low: number, high: number) => Math.min(high, Math.max(low, value));
 
 /** Clean gridlines: the smallest step of 1, 2, 3, or 5 that covers the data in four rows or fewer, so shared steps survive a range change. */
@@ -228,7 +232,9 @@ function useReducedMotionSafe() {
   return !!useReducedMotion() && hydrated;
 }
 
-export function BarChart({ data, label, period, unit = "", averageLabel = "Daily average", valueLabel = "Total", categoryLabel = "Day", showAverage = true, height = 176, formatValue = value => grouped.format(value), onBarClick }: BarChartProps) {
+export function BarChart({ data, label, period, unit = "", averageLabel = "Daily average", valueLabel = "Total", categoryLabel = "Day", showAverage = true, height = 176, locale, averageTickLabel = "Avg", formatValue, onBarClick }: BarChartProps) {
+  const defaultFmt = useMemo(() => getNumberFormatter(locale, { maximumFractionDigits: 0 }), [locale]);
+  const fmt = formatValue ?? ((value: number) => defaultFmt.format(value));
   const reduced = useReducedMotionSafe();
   const figure = useRef<HTMLElement>(null);
   const plot = useRef<HTMLDivElement>(null);
@@ -318,7 +324,7 @@ export function BarChart({ data, label, period, unit = "", averageLabel = "Daily
 
   const cursorX = useTransform(() => Math.round(centerOf(frame, cursor.get())) + .5);
   const meanY = useTransform(() => Math.round(height - (mean.get() / scale.get()) * (height - TOP)) + .5);
-  const meanText = useTransform(() => `Avg ${formatValue(Math.round(mean.get()))}`);
+  const meanText = useTransform(() => `${averageTickLabel} ${fmt(Math.round(mean.get()))}`);
 
   const downX = useRef<number | null>(null);
   const pointAt = (clientX: number) => {
@@ -358,10 +364,10 @@ export function BarChart({ data, label, period, unit = "", averageLabel = "Daily
 
   const scrubbed = scrubbing ? data[index] : null;
   const reading = scrubbed ?? data[last];
-  const valueText = reading ? `${reading.label}: ${formatValue(reading.value)}${suffix}` : "No data";
+  const valueText = reading ? `${reading.label}: ${fmt(reading.value)}${suffix}` : "No data";
   const highest = data.reduce<BarChartDatum | null>((best, item) => !best || item.value > best.value ? item : best, null);
   const lowest = data.reduce<BarChartDatum | null>((best, item) => !best || item.value < best.value ? item : best, null);
-  const summary = `${label}, ${period}. ${averageLabel} ${formatValue(Math.round(average))}${suffix}.${highest ? ` Highest ${highest.label}, ${formatValue(highest.value)}${suffix}.` : ""}${lowest && lowest !== highest ? ` Lowest ${lowest.label}, ${formatValue(lowest.value)}${suffix}.` : ""}`;
+  const summary = `${label}, ${period}. ${averageLabel} ${fmt(Math.round(average))}${suffix}.${highest ? ` Highest ${highest.label}, ${fmt(highest.value)}${suffix}.` : ""}${lowest && lowest !== highest ? ` Lowest ${lowest.label}, ${fmt(lowest.value)}${suffix}.` : ""}`;
   const shown = inView || reduced;
   const avoid = showAverage ? meanY : null;
 
@@ -369,7 +375,7 @@ export function BarChart({ data, label, period, unit = "", averageLabel = "Daily
     <figcaption id={titleId} className={styles.srOnly}>{label}, {period}</figcaption>
     <div className={styles.header} aria-hidden="true">
       <span className={styles.kind}><Swap text={scrubbing ? valueLabel : averageLabel} direction={1} reduced={reduced} /></span>
-      <span className={styles.value}><Roll text={formatValue(scrubbing ? data[index]!.value : Math.round(average))} direction={trend.valueWay} reduced={reduced} />{unit && <span className={styles.unit}>{unit}</span>}</span>
+      <span className={styles.value}><Roll text={fmt(scrubbing ? data[index]!.value : Math.round(average))} direction={trend.valueWay} reduced={reduced} />{unit && <span className={styles.unit}>{unit}</span>}</span>
       <span className={styles.when}><Swap text={scrubbed ? scrubbed.label : period} direction={scrubbing ? trend.indexWay : 1} reduced={reduced} /></span>
     </div>
     <div className={styles.chart} data-scrubbing={scrubbing || undefined}>
@@ -385,7 +391,7 @@ export function BarChart({ data, label, period, unit = "", averageLabel = "Daily
         </svg>
       </div>
       <div className={styles.gutter} aria-hidden="true">
-        <AnimatePresence initial={false}>{ticks.map(value => <TickLabel key={value} value={value} scale={scale} height={height} avoid={avoid} format={formatValue} />)}</AnimatePresence>
+        <AnimatePresence initial={false}>{ticks.map(value => <TickLabel key={value} value={value} scale={scale} height={height} avoid={avoid} format={fmt} />)}</AnimatePresence>
         {showAverage && <motion.span className={styles.meanLabel} style={{ y: meanY }} initial={false} animate={{ opacity: shown ? 1 : 0 }} transition={reduced ? { duration: 0 } : { duration: duration.standard, delay: .12 }}><motion.span className={styles.tickText}>{meanText}</motion.span></motion.span>}
       </div>
       <div className={styles.axis} aria-hidden="true">
@@ -402,9 +408,9 @@ export function BarChart({ data, label, period, unit = "", averageLabel = "Daily
     <div className={styles.srOnly}><table>
       <caption>{label}, {period}</caption>
       <thead><tr><th scope="col">{categoryLabel}</th><th scope="col">{label}</th></tr></thead>
-      <tbody>{data.map(item => <tr key={item.key}><th scope="row">{item.label}</th><td>{formatValue(item.value)}{suffix}</td></tr>)}</tbody>
+      <tbody>{data.map(item => <tr key={item.key}><th scope="row">{item.label}</th><td>{fmt(item.value)}{suffix}</td></tr>)}</tbody>
     </table></div>
-    <p className={styles.srOnly} aria-live="polite" aria-atomic="true">{known.changes ? `${period}. ${averageLabel} ${formatValue(Math.round(average))}${suffix}.` : ""}</p>
+    <p className={styles.srOnly} aria-live="polite" aria-atomic="true">{known.changes ? `${period}. ${averageLabel} ${fmt(Math.round(average))}${suffix}.` : ""}</p>
   </figure>;
 }
 

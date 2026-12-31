@@ -655,7 +655,7 @@ describe('CBI-87: @local-bi/ui-kit Ghost Button open-track & pure Fade motion co
     );
     assert.match(
       tabsCss,
-      /\.content\[data-fade="true"\]\s*\{[^}]*animation:\s*tabPanelFadeIn\s+1[5-8]0ms\s+var\(--ease-standard\)/,
+      /\.content\[data-fade="true"\]\s*\{[^}]*animation:\s*tabPanelFadeIn\s+(?:1[5-8]0ms|var\(--duration-(?:fast|standard)\))\s+var\(--ease-standard\)/,
       'tabs.module.css must apply 150ms-180ms ease-out pure fade animation to switched TabsContent',
     );
     assert.match(

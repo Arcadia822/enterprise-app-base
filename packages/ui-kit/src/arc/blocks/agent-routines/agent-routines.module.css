@@ -156,7 +156,7 @@
 .reportList li { padding-left: 2px; }
 .reportList li::marker { color: var(--text-muted); }
 .reportToken { color: var(--foreground); }
-.chunk { animation: chunk-in 160ms var(--ease-standard) both; }
+.chunk { animation: chunk-in var(--duration-standard) var(--ease-standard) both; }
 @keyframes chunk-in { from { opacity: 0; } }
 .postedTo { display: flex; align-items: center; gap: 6px; margin: 2px 0 0; color: var(--text-muted); font-size: var(--text-xs); }
 

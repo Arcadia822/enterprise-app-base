@@ -6,6 +6,7 @@ import { AnimatePresence, LayoutGroup, MotionConfig, animate, motion, useMotionV
 import type { MotionValue } from "motion/react";
 import { Check } from "lucide-react";
 import { motionTokens } from "../lib/motion-tokens";
+import { getNumberFormatter } from "../lib/intl";
 import { obfuscateNumber } from "../../lib/privacy-obfuscation";
 import styles from "./activity-rings.module.css";
 
@@ -48,6 +49,8 @@ export interface ActivityRingsProps {
   isSensitiveMetric?: (metric: ActivityMetric) => boolean;
   /** Custom numeric value formatter for metric readouts (defaults to en-US integer formatting). */
   formatValue?: (value: number, metric: ActivityMetric) => string;
+  /** Optional BCP 47 locale tag for default numeric formatting (defaults to "en-US"). */
+  locale?: string;
   /** Center label shown when displaying overall progress across all rings. */
   overallLabel?: string;
   className?: string;
@@ -134,11 +137,14 @@ interface LegendRowProps {
   masked?: boolean;
   isSensitiveMetric?: (metric: ActivityMetric) => boolean;
   formatValue?: (value: number, metric: ActivityMetric) => string;
+  /** Optional BCP 47 locale tag for default numeric formatting (defaults to "en-US"). */
+  locale?: string;
   onToggle: () => void;
   onHover: (on: boolean) => void;
 }
 
-function LegendRow({ metric, color, index, values, target, pressed, dimmed, masked, isSensitiveMetric, formatValue, onToggle, onHover }: LegendRowProps) {
+function LegendRow({ metric, color, index, values, target, pressed, dimmed, masked, isSensitiveMetric, formatValue, locale, onToggle, onHover }: LegendRowProps) {
+  const number = getNumberFormatter(locale);
   const value = useTransform(values, v => v[index] ?? 0);
   const met = target >= metric.goal;
   const hideAmount = Boolean(masked && isSensitiveActivityMetric(metric, isSensitiveMetric));
@@ -175,7 +181,8 @@ function MiniRings({ metrics, day }: { metrics: ActivityMetric[]; day: ActivityR
   </svg>;
 }
 
-export function ActivityRings({ metrics, days, day, defaultDay, onDayChange, focused, defaultFocused = null, onFocusedChange, onRingClose, label = "Activity", masked = false, isSensitiveMetric, formatValue, overallLabel, className }: ActivityRingsProps) {
+export function ActivityRings({ metrics, days, day, defaultDay, onDayChange, focused, defaultFocused = null, onFocusedChange, onRingClose, label = "Activity", masked = false, isSensitiveMetric, locale, formatValue, overallLabel, className }: ActivityRingsProps) {
+  const number = getNumberFormatter(locale);
   const reduced = useReducedMotion() ?? false;
   const uid = useId().replace(/[^a-zA-Z0-9_-]/g, "");
   const [ownDay, setOwnDay] = useState(defaultDay ?? days[days.length - 1]?.id);
@@ -257,7 +264,7 @@ export function ActivityRings({ metrics, days, day, defaultDay, onDayChange, foc
         </div>
         <div className={styles.legend}>
           {metrics.map((metric, i) => <LegendRow key={metric.id} metric={metric} color={colorOf(metric, i)} index={i} values={values} target={targets[i]}
-            pressed={pinned === metric.id} dimmed={!!spotlight && spotlight !== metric.id} masked={masked} isSensitiveMetric={isSensitiveMetric} formatValue={formatValue} onToggle={() => toggleFocus(metric.id)} onHover={on => setHovered(on ? metric.id : null)} />)}
+            pressed={pinned === metric.id} dimmed={!!spotlight && spotlight !== metric.id} masked={masked} isSensitiveMetric={isSensitiveMetric} formatValue={formatValue} locale={locale} onToggle={() => toggleFocus(metric.id)} onHover={on => setHovered(on ? metric.id : null)} />)}
         </div>
       </div>
 

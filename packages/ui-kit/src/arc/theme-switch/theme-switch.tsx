@@ -15,6 +15,7 @@ export interface ThemeSwitchProps {
   variant?: ThemeSwitchVariant;
   onThemeChange: (next: Theme, variant: ThemeSwitchVariant, trigger: HTMLElement) => void;
   label?: string;
+  textLabel?: string;
   iconOnly?: boolean;
 }
 
@@ -56,7 +57,7 @@ function ThemeIcon({ theme, reduced, settled }: { theme: Theme; reduced: boolean
   );
 }
 
-export function ThemeSwitch({ theme, variant = "reveal", onThemeChange, label, iconOnly = false }: ThemeSwitchProps) {
+export function ThemeSwitch({ theme, variant = "reveal", onThemeChange, label, textLabel = "Switch theme", iconOnly = false }: ThemeSwitchProps) {
   const reduced = useReducedMotion() ?? false;
   const settled = useSettled();
   const next = theme === "light" ? "dark" : "light";
@@ -74,7 +75,7 @@ export function ThemeSwitch({ theme, variant = "reveal", onThemeChange, label, i
       onClick={event => onThemeChange(next, variant, event.currentTarget)}
     >
       <span className={styles.iconWrap}><ThemeIcon theme={theme} reduced={reduced} settled={settled} /></span>
-      {!iconOnly && <span className={styles.label}>Switch theme</span>}
+      {!iconOnly && <span className={styles.label}>{textLabel}</span>}
     </Button>
   );
 }

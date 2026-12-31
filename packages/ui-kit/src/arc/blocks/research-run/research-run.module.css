@@ -93,7 +93,7 @@
 .ringTrack, .ring { fill: none; stroke-width: 1; }
 .ringTrack { fill: transparent; stroke: var(--border); transition: fill var(--duration-fast) var(--ease-standard), stroke var(--duration-fast) var(--ease-standard); }
 /* motion: the ring follows a live progress value; a short linear step smooths between updates. */
-.ring { stroke: var(--accent); stroke-width: 1.5; stroke-dasharray: 1; stroke-linecap: round; transition: stroke-dashoffset .14s linear, opacity var(--duration-standard) var(--ease-standard); }
+.ring { stroke: var(--accent); stroke-width: 1.5; stroke-dasharray: 1; stroke-linecap: round; transition: stroke-dashoffset var(--duration-fast) linear, opacity var(--duration-standard) var(--ease-standard); }
 .source:not([data-reading]) .ring { opacity: 0; }
 .source[data-reading] .sourceN { color: var(--text-muted); }
 .source[data-lit] .sourceN { color: var(--background); }
@@ -188,3 +188,7 @@
   .chevron, .rerun svg, .followGo, .ring { transition: none; }
   .source[data-flash] { background: var(--accent-subtle); }
 }
+:global(:root[data-reduce-motion="true"]) :is(.shimmer, .spin, .source[data-flash]) { animation: none; }
+:global(:root[data-reduce-motion="true"]) .shimmer { background: none; color: var(--text-muted); }
+:global(:root[data-reduce-motion="true"]) :is(.chevron, .rerun svg, .followGo, .ring) { transition: none; }
+:global(:root[data-reduce-motion="true"]) .source[data-flash] { background: var(--accent-subtle); }

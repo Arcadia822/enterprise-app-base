@@ -31,13 +31,13 @@
   box-shadow: 0 0 0 var(--kbd-under);
   background: color-mix(in oklab, var(--foreground) 4%, var(--kbd-face));
   color: var(--foreground);
-  transition-duration: 50ms; /* motion: a key bottoms out faster than any interface token, like a real switch */
+  transition-duration: var(--duration-instant); /* fast bottom-out clamped by reduced-motion tokens */
   transition-timing-function: var(--ease-standard);
 }
 :global(:root[data-theme="dark"]) .key {
   --kbd-face: var(--surface-raised);
   --kbd-edge: color-mix(in oklab, var(--foreground) 14%, var(--surface-raised));
-  --kbd-under: oklch(0% 0 0 / .5);
+  --kbd-under: color-mix(in oklab, var(--scrim) 85%, transparent);
 }
 .glyph { display: inline-flex; align-items: center; }
 .hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
@@ -45,3 +45,4 @@
 @media (prefers-reduced-motion: reduce) {
   .key, .key[data-pressed] { transform: none; transition: background-color var(--duration-instant) var(--ease-standard), color var(--duration-instant) var(--ease-standard), box-shadow var(--duration-instant) var(--ease-standard); }
 }
+:global(:root[data-reduce-motion="true"]) :is(.key, .key[data-pressed]) { transform: none; transition: none; }

@@ -3,6 +3,7 @@
  * The order log is generated from a fixed seed, so the server and the client render the same numbers.
  */
 import { obfuscateMoney } from "../../../lib/privacy-obfuscation";
+import { getNumberFormatter } from "../../lib/intl";
 
 export type Agg = "sum" | "average" | "count" | "distinct" | "percent";
 export type FieldKind = "dimension" | "measure";
@@ -354,11 +355,11 @@ export function computePivot(records: readonly PivotRecord[], fields: readonly P
 
 /* Formatting */
 
-const whole = new Intl.NumberFormat("en-US", { maximumFractionDigits: 0 });
-const one = new Intl.NumberFormat("en-US", { minimumFractionDigits: 1, maximumFractionDigits: 1 });
-
 export function formatCell(value: number, spec: ValueSpec, locale: PivotLocale = "en", masked = false): string {
   if (!Number.isFinite(value)) return "";
+  const intlLocale = locale === "zh" ? "zh-CN" : "en-US";
+  const whole = getNumberFormatter(intlLocale, { maximumFractionDigits: 0 });
+  const one = getNumberFormatter(intlLocale, { minimumFractionDigits: 1, maximumFractionDigits: 1 });
   if (spec.agg === "count" || spec.agg === "distinct") return whole.format(value);
   if (spec.agg === "percent") return `${one.format(value)}%`;
   switch (spec.field.format) {

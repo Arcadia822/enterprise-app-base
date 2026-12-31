@@ -58,6 +58,11 @@
   --shadow-resting: 0 1px 2px oklch(0% 0 0 / .035);
   --shadow-raised: 0 6px 18px oklch(0% 0 0 / .065), 0 1px 3px oklch(0% 0 0 / .035);
   --shadow-floating: 0 20px 48px oklch(0% 0 0 / .105), 0 3px 10px oklch(0% 0 0 / .045);
+  --shadow-palette:
+    0 0 0 1px oklch(0% 0 0 / 0.02),
+    0 2px 8px -2px oklch(0% 0 0 / 0.04),
+    0 10px 26px -6px oklch(0% 0 0 / 0.065),
+    0 22px 48px -12px oklch(0% 0 0 / 0.05);
   /* Unified dashboard panel hover & active-scroll emphasis tokens (zero layout shift). */
   --panel-hover-border: color-mix(in oklab, var(--accent) 30%, var(--border-strong));
   --panel-hover-ring: color-mix(in oklab, var(--accent) 11%, transparent);
@@ -71,11 +76,16 @@
     box-shadow var(--duration-fast) var(--ease-standard),
     background-color var(--duration-fast) var(--ease-standard);
   --scrim: oklch(10% 0 0 / 46%);
+  --z-thumb: 10;
   --z-sticky: 15;
+  --z-surface: 20;
+  --z-menu: 30;
   --z-drawer: 35;
   --z-modal: 50;
   --z-popover: 60;
   --z-toast: 70;
+  --z-tooltip: 80;
+  --z-drag-overlay: 90;
   --shell-pad-x: 20px;
   /* Unified DataViewLayoutBlock semantic layout tokens.
    * Horizontal padding resolves via var(--data-view-pad-x, var(--shell-pad-x, 20px))
@@ -187,6 +197,12 @@
   --shadow-resting: 0 1px 3px oklch(0% 0 0 / .32);
   --shadow-raised: 0 8px 24px -4px oklch(0% 0 0 / .42), 0 2px 6px oklch(0% 0 0 / .24);
   --shadow-floating: 0 18px 48px -6px oklch(0% 0 0 / .58), 0 4px 14px oklch(0% 0 0 / .36);
+  --shadow-palette:
+    0 0 0 1px oklch(0% 0 0 / 0.2),
+    inset 0 1px 0 oklch(100% 0 0 / 0.05),
+    0 6px 16px -4px oklch(0% 0 0 / 0.22),
+    0 16px 38px -10px oklch(0% 0 0 / 0.26),
+    0 28px 64px -16px oklch(0% 0 0 / 0.18);
   --panel-hover-border: color-mix(in oklab, var(--accent) 36%, var(--border-strong));
   --panel-hover-ring: color-mix(in oklab, var(--accent) 16%, transparent);
   --panel-hover-elevation: var(--shadow-raised);

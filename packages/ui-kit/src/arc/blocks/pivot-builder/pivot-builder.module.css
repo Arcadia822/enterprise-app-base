@@ -123,7 +123,7 @@
 .chipChevron { flex: none; color: var(--text-muted); }
 
 .ghost {
-  position: fixed; top: 0; left: 0; z-index: 1000; display: inline-flex; min-height: 34px; align-items: center; padding: 0 8px 0 6px;
+  position: fixed; top: 0; left: 0; z-index: var(--z-drag-overlay, 90); display: inline-flex; min-height: 34px; align-items: center; padding: 0 8px 0 6px;
   border: 1px solid var(--border-strong); border-radius: calc(var(--radius-control) - 6px); background: var(--surface-raised); box-shadow: var(--shadow-floating);
   color: var(--foreground); font-family: var(--font-body); font-size: var(--text-sm); letter-spacing: var(--tracking-body); line-height: var(--leading-body);
   pointer-events: none; cursor: grabbing; will-change: transform;
@@ -204,7 +204,7 @@
 /* Menus */
 .menu {
   --menu-y: -5px;
-  position: relative; z-index: 60; display: flex; flex-direction: column; min-width: 13rem; max-height: min(420px, var(--radix-dropdown-menu-content-available-height)); overflow: hidden; padding: 0;
+  position: relative; z-index: var(--z-popover, 60); display: flex; flex-direction: column; min-width: 13rem; max-height: min(420px, var(--radix-dropdown-menu-content-available-height)); overflow: hidden; padding: 0;
   border: 1px solid var(--border); border-radius: calc(var(--radius-panel) - 2px); background: var(--surface-raised); box-shadow: var(--shadow-floating);
   color: var(--foreground); font-family: var(--font-body); font-size: var(--text-sm); letter-spacing: var(--tracking-body);
   transform-origin: var(--radix-dropdown-menu-content-transform-origin); transition: opacity var(--duration-fast) var(--ease-enter), transform var(--duration-spring) var(--ease-spring);

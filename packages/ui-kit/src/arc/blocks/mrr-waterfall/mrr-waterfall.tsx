@@ -6,6 +6,7 @@ import { ArrowDownRight, ArrowUpRight } from "lucide-react";
 import { AnimatedCounter } from "../../animated-counter/animated-counter";
 import SegmentedControl from "../../segmented-control/segmented-control";
 import { motionTokens } from "../../lib/motion-tokens";
+import { getNumberFormatter } from "../../lib/intl";
 import { obfuscateMoney, obfuscateNumber } from "../../../lib/privacy-obfuscation";
 import { PERIODS, PERIOD_OPTIONS, domainOf, type Column, type ColumnId, type Entry, type Period, type PeriodId, type Tone, type Unit } from "./mrr-data";
 import styles from "./mrr-waterfall.module.css";
@@ -111,7 +112,7 @@ const START: PeriodId = "q3";
 const META: Record<ColumnId, string> = { start: "paying accounts on", new: "new accounts", expansion: "accounts expanded", reactivation: "accounts came back", contraction: "accounts downgraded", churn: "accounts cancelled", end: "paying accounts on" };
 const EMPTY = "M0 0";
 
-const whole = new Intl.NumberFormat("en-US");
+const whole = getNumberFormatter("en-US");
 const cx = (...names: (string | false | undefined)[]) => names.filter(Boolean).join(" ");
 const clamp = (value: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, value));
 const signOf = (tone: Tone, amount?: number) => {
@@ -123,8 +124,8 @@ const signOf = (tone: Tone, amount?: number) => {
 const heightFor = (width: number) => Math.round(clamp(width * .44, 232, 300));
 const metaOf = (column: Column, period: Period) => column.id === "start" ? `${META.start} ${period.from}` : column.id === "end" ? `${META.end} ${period.to}` : META[column.id];
 
-function formatCurrencyWhole(value: number, currency: string) {
-  return `${value < 0 ? "−" : ""}${currency}${whole.format(Math.round(Math.abs(value)))}`;
+function formatCurrencyWhole(value: number, currency: string, locale?: string) {
+  return `${value < 0 ? "−" : ""}${currency}${getNumberFormatter(locale ?? (currency === "¥" ? "zh-CN" : "en-US")).format(Math.round(Math.abs(value)))}`;
 }
 
 function defaultCompactMoney(value: number, currency: string, compact: boolean) {

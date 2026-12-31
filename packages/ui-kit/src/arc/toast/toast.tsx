@@ -4,7 +4,7 @@ import { AnimatePresence, animate, motion, useIsPresent, useMotionValue, useRedu
 import { X } from "lucide-react";
 import { motionTokens } from "../lib/motion-tokens";
 import styles from "./toast.module.css";
-export interface ToastProps { title: string; description?: string; open?: boolean; onOpenChange?: (open: boolean) => void; duration?: number; }
+export interface ToastProps { title: string; description?: string; open?: boolean; onOpenChange?: (open: boolean) => void; duration?: number; dismissLabel?: string; }
 
 const subscribeHydration = () => () => {};
 const exitFast: Transition = { duration: motionTokens.duration.fast, ease: [...motionTokens.ease.standard] };
@@ -55,7 +55,7 @@ function HeightFrame({ reduce, morphKey, children }: { reduce: boolean | null; m
   </motion.div>;
 }
 
-export default function Toast({ title, description, open = true, onOpenChange, duration = 4500 }: ToastProps) {
+export default function Toast({ title, description, open = true, onOpenChange, duration = 4500, dismissLabel = "Dismiss notification" }: ToastProps) {
   const reduce = useReducedMotion();
   // Toasts that mount after hydration rise in from their edge; server-rendered ones start settled.
   const hydrated = useSyncExternalStore(subscribeHydration, () => true, () => false);
@@ -144,7 +144,7 @@ export default function Toast({ title, description, open = true, onOpenChange, d
         <button
           className={styles.close}
           type="button"
-          aria-label="Dismiss notification"
+          aria-label={dismissLabel}
           onClick={() => dismiss(0)}
         >
           <X width={16} height={16} strokeWidth={2} aria-hidden="true" />

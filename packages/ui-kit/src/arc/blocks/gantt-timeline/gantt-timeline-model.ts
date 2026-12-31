@@ -1,5 +1,6 @@
 import type { PersonId } from "../../lib/media";
 import { person } from "../../lib/media";
+import { getDateTimeFormatter } from "../../lib/intl";
 import type { GanttGroup, GanttTask, GanttTeam, GanttTone } from "./gantt-timeline-data";
 
 export type GanttZoom = "day" | "week" | "month";
@@ -9,10 +10,18 @@ export type GanttStatus = "done" | "on-track" | "behind" | "conflict" | "upcomin
 export const DAY = 86_400_000;
 export const parse = (iso: string) => { const [y, m, d] = iso.split("-").map(Number); return Date.UTC(y, m - 1, d); };
 export const toIso = (time: number) => new Date(time).toISOString().slice(0, 10);
-export const short = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
-export const weekdayShort = new Intl.DateTimeFormat("en-US", { weekday: "short", month: "short", day: "numeric", timeZone: "UTC" });
-export const monthName = new Intl.DateTimeFormat("en-US", { month: "long", timeZone: "UTC" });
-export const monthShort = new Intl.DateTimeFormat("en-US", { month: "short", timeZone: "UTC" });
+export const short = getDateTimeFormatter("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
+export const weekdayShort = getDateTimeFormatter("en-US", { weekday: "short", month: "short", day: "numeric", timeZone: "UTC" });
+export const monthName = getDateTimeFormatter("en-US", { month: "long", timeZone: "UTC" });
+export const monthShort = getDateTimeFormatter("en-US", { month: "short", timeZone: "UTC" });
+export function createGanttFormatters(locale?: string) {
+  return {
+    short: getDateTimeFormatter(locale, { month: "short", day: "numeric", timeZone: "UTC" }),
+    weekdayShort: getDateTimeFormatter(locale, { weekday: "short", month: "short", day: "numeric", timeZone: "UTC" }),
+    monthName: getDateTimeFormatter(locale, { month: "long", timeZone: "UTC" }),
+    monthShort: getDateTimeFormatter(locale, { month: "short", timeZone: "UTC" }),
+  };
+}
 export const clamp = (value: number, min: number, max: number) => Math.min(max, Math.max(min, value));
 export const cx = (...names: (string | false | null | undefined)[]) => names.filter(Boolean).join(" ");
 

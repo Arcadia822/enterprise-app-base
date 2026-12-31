@@ -97,7 +97,7 @@
   width: 2px;
   height: calc((100cqw + 100cqh) * 2);
   background: var(--surface-raised);
-  box-shadow: 0 0 0 0.5px oklch(0% 0 0 / 0.14);
+  box-shadow: 0 0 0 0.5px color-mix(in oklab, var(--foreground) 14%, transparent);
 }
 
 /* The line sits on photography, not on the theme, so it stays light in dark mode too. */
@@ -165,4 +165,7 @@
   .handle {
     transition: none;
   }
+}
+:global(:root[data-reduce-motion="true"]) .handle {
+  transition: none;
 }

@@ -4,6 +4,7 @@ import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, 
 import { animate, frame, cancelFrame, motion, motionValue, useInView, type MotionValue, type Transition } from "motion/react";
 import { motionTokens, useEffectiveReducedMotion } from "../../motion.ts";
 import { ChartLegend, normalizeLegendKeyList, type ChartLegendItem, type ChartLegendOrientation } from "../chart-legend/index.ts";
+import { getNumberFormatter } from "../lib/intl";
 import styles from "./donut-chart.module.css";
 
 export interface DonutChartDatum {
@@ -23,6 +24,14 @@ export interface DonutChartProps {
   /** Unit after values, such as "visits". */
   unit?: string;
   formatValue?: (value: number) => string;
+  /** Optional BCP 47 locale tag for default numeric and percentage formatting (defaults to "en-US"). */
+  locale?: string;
+  /** Optional localized text overrides for screen-reader table headers. */
+  labels?: {
+    segmentColumn?: string;
+    valueColumn?: string;
+    shareColumn?: string;
+  };
   /** Center label at rest, above the total. */
   totalLabel?: string;
   /** Diameter in pixels. The chart scales down to fit narrower containers. */
@@ -76,9 +85,6 @@ const seriesColor = (index: number) => index < 4 ? `var(--series-${index + 1})` 
 const OTHER_COLOR = "color-mix(in oklab, var(--foreground) 26%, var(--surface))";
 /** Room left outside the ring for the lift; the gap between segments and their corner radius, in pixels. */
 const LIFT = 4, GROW = 2, MARGIN = 7, GAP = 3, CORNER = 4;
-const grouped = new Intl.NumberFormat("en-US", { maximumFractionDigits: 1 });
-const percent = new Intl.NumberFormat("en-US", { style: "percent", maximumFractionDigits: 0 });
-const shareText = (share: number) => share > 0 && share < .01 ? "<1%" : percent.format(share);
 
 /** Small parts join one "Other" segment, but only when at least two would; grouping a single part hides it for nothing. */
 function sliceData(data: DonutChartDatum[], groupBelow: number, maxSegments: number, otherLabel: string): Slice[] {
@@ -173,7 +179,11 @@ const drum = (place: number, reduced: boolean): { animate: { opacity: number; y:
   transition: reduced ? { duration: 0 } : place === 0 ? { duration: duration.standard, ease: [...ease.enter] } : { duration: duration.fast, ease: [...ease.standard] },
 });
 
-export function DonutChart({ data, label, unit = "", formatValue = value => grouped.format(value), totalLabel = "Total", size = 208, thickness = 24, groupBelow = .04, maxSegments = 6, otherLabel = "Other", activeKey, defaultActiveKey = null, onActiveChange, onSliceClick, hiddenKeys, defaultHiddenKeys, onHiddenKeysChange, legendAction = "toggle", legend = true, legendOrientation = "auto", legendTrailing, emptyLabel = "No data yet", ref, className }: DonutChartProps) {
+export function DonutChart({ data, label, unit = "", locale, labels, formatValue, totalLabel = "Total", size = 208, thickness = 24, groupBelow = .04, maxSegments = 6, otherLabel = "Other", activeKey, defaultActiveKey = null, onActiveChange, onSliceClick, hiddenKeys, defaultHiddenKeys, onHiddenKeysChange, legendAction = "toggle", legend = true, legendOrientation = "auto", legendTrailing, emptyLabel = "No data yet", ref, className }: DonutChartProps) {
+  const grouped = useMemo(() => getNumberFormatter(locale, { maximumFractionDigits: 1 }), [locale]);
+  const percent = useMemo(() => getNumberFormatter(locale, { style: "percent", maximumFractionDigits: 0 }), [locale]);
+  const shareText = (share: number) => share > 0 && share < .01 ? "<1%" : percent.format(share);
+  const resolvedFormatValue = formatValue ?? ((value: number) => grouped.format(value));
   const reduced = useEffectiveReducedMotion();
   const figure = useRef<HTMLElement>(null);
   useImperativeHandle(ref, () => figure.current as HTMLElement);
@@ -249,8 +259,8 @@ export function DonutChart({ data, label, unit = "", formatValue = value => grou
     if (nextExcluded) nextHidden.add(key);
     else nextHidden.delete(key);
     const nextTotal = slices.reduce((sum, slice) => sum + (nextHidden.has(slice.key) ? 0 : slice.value), 0);
-    setAnnouncement(`${item.label} ${nextExcluded ? "hidden" : "shown"}. ${totalLabel} ${formatValue(nextTotal)}${suffix}.`);
-  }, [formatValue, hidden, slices, suffix, totalLabel]);
+    setAnnouncement(`${item.label} ${nextExcluded ? "hidden" : "shown"}. ${totalLabel} ${resolvedFormatValue(nextTotal)}${suffix}.`);
+  }, [resolvedFormatValue, hidden, slices, suffix, totalLabel]);
 
   // Geometry in the chart's own units; the SVG scales with its container.
   const c = size / 2, outer = c - MARGIN, inner = Math.max(8, outer - thickness);
@@ -372,7 +382,7 @@ export function DonutChart({ data, label, unit = "", formatValue = value => grou
     }
   };
 
-  const format = (value: number) => `${formatValue(value)}${suffix}`;
+  const format = (value: number) => `${resolvedFormatValue(value)}${suffix}`;
   const describe = (item: Slice) => `${item.label}, ${format(item.value)}, ${shareText(item.value / (total || 1))}${item.members ? `. Includes ${item.members.map(member => member.label).join(", ")}` : ""}`;
 
   // Arrow keys walk the segments on the ring itself when there is no legend.
@@ -421,7 +431,7 @@ export function DonutChart({ data, label, unit = "", formatValue = value => grou
       description: resolvedLegendOrientation === "column" ? members(item) : undefined,
       color: colorFor(item),
       swatchVariant: "dot",
-      value: resolvedLegendOrientation === "column" ? <Count value={item.value} format={formatValue} reduced={reduced} /> : undefined,
+      value: resolvedLegendOrientation === "column" ? <Count value={item.value} format={resolvedFormatValue} reduced={reduced} /> : undefined,
       share: <Count value={off || !total ? 0 : item.value / total} format={shareText} reduced={reduced} />,
       ariaLabel: off ? `${item.label}, hidden` : describe(item),
     };
@@ -438,7 +448,7 @@ export function DonutChart({ data, label, unit = "", formatValue = value => grou
         <div className={styles.center} aria-hidden="true">
           {readouts.map((item, index) => <motion.span key={item.key} className={styles.readout} initial={false} {...drum(index - activeIndex, reduced)}>
             <span className={styles.centerLabel}>{item.label}</span>
-            <span className={styles.centerValue}>{item.value || item.meta ? <Count value={item.value} format={formatValue} reduced={reduced} /> : " "}</span>
+            <span className={styles.centerValue}>{item.value || item.meta ? <Count value={item.value} format={resolvedFormatValue} reduced={reduced} /> : " "}</span>
             <span className={styles.centerMeta}>{item.meta ? <><Count value={total && !hidden.has(item.key) ? item.value / total : 0} format={shareText} reduced={reduced} /> of {totalLabel.toLowerCase()}</> : unit || " "}</span>
           </motion.span>)}
         </div>
@@ -472,7 +482,7 @@ export function DonutChart({ data, label, unit = "", formatValue = value => grou
     <p className={styles.srOnly} aria-live="polite">{announcement}</p>
     {total > 0 && <div className={styles.srOnly}><table>
       <caption>{label}</caption>
-      <thead><tr><th scope="col">Segment</th><th scope="col">Value</th><th scope="col">Share</th></tr></thead>
+      <thead><tr><th scope="col">{labels?.segmentColumn ?? "Segment"}</th><th scope="col">{labels?.valueColumn ?? "Value"}</th><th scope="col">{labels?.shareColumn ?? "Share"}</th></tr></thead>
       <tbody>{visible.flatMap(item => item.members ? item.members.map(member => ({ key: member.key, label: `${member.label} (${otherLabel})`, value: member.value })) : [item]).map(item => <tr key={item.key}><th scope="row">{item.label}</th><td>{format(item.value)}</td><td>{shareText(item.value / total)}</td></tr>)}</tbody>
     </table></div>}
   </figure>;

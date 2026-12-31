@@ -36,6 +36,8 @@ export interface HorizontalBarChartProps {
   valueLabel?: string;
   showAverage?: boolean;
   formatValue?: (value: number) => string;
+  /** Optional BCP 47 locale tag for default numeric formatting (defaults to "en-US"). */
+  locale?: string;
   onBarClick?: (datum: HorizontalBarDatum) => void;
   emptyLabel?: string;
   labelWidth?: number;
@@ -59,7 +61,17 @@ export interface HorizontalBarChartProps {
   className?: string;
 }
 
-const grouped = new Intl.NumberFormat("en-US", { maximumFractionDigits: 1 });
+const numberFormatCache = new Map<string, Intl.NumberFormat>();
+function getGroupedFormatter(locale?: string): Intl.NumberFormat {
+  const key = locale?.trim() || "en-US";
+  let cached = numberFormatCache.get(key);
+  if (!cached) {
+    cached = new Intl.NumberFormat(key, { maximumFractionDigits: 1 });
+    numberFormatCache.set(key, cached);
+  }
+  return cached;
+}
+
 const defaultFormatTruncatedLabel = (shown: number, total: number): string =>
   `Top ${shown} / ${total}`;
 
@@ -71,7 +83,8 @@ export function HorizontalBarChart({
   categoryLabel = "Category",
   valueLabel = "Value",
   showAverage = true,
-  formatValue = (v) => grouped.format(v),
+  locale,
+  formatValue,
   onBarClick,
   emptyLabel = "No data",
   labelWidth,
@@ -80,6 +93,8 @@ export function HorizontalBarChart({
   formatTruncatedLabel = defaultFormatTruncatedLabel,
   className,
 }: HorizontalBarChartProps) {
+  const defaultFmt = useMemo(() => getGroupedFormatter(locale), [locale]);
+  const resolvedFormatValue = formatValue ?? ((v: number) => defaultFmt.format(v));
   const titleId = useId();
   const listRef = useRef<HTMLUListElement>(null);
   const [activeKey, setActiveKey] = useState<string | null>(null);
@@ -178,7 +193,7 @@ export function HorizontalBarChart({
     >
       {visibleData.map((item, idx) => {
         const clickable = Boolean(onBarClick) && item.interactive !== false;
-        const primaryText = item.formattedValue ?? formatValue(item.value);
+        const primaryText = item.formattedValue ?? resolvedFormatValue(item.value);
         const isActive = activeKey === item.key;
 
         let barLeftPct = 0;
@@ -305,7 +320,7 @@ export function HorizontalBarChart({
             <span className={styles.avgSummary}>
               <span className={styles.avgRuleKey} aria-hidden="true" />
               <span>{averageLabel}</span>
-              <span className={styles.avgValue}>{formatValue(stats.average)}</span>
+              <span className={styles.avgValue}>{resolvedFormatValue(stats.average)}</span>
             </span>
           ) : (
             <span />
@@ -346,7 +361,7 @@ export function HorizontalBarChart({
                 <tr key={item.key}>
                   <th scope="row">{item.label}</th>
                   <td>
-                    {item.formattedValue ?? formatValue(item.value)}
+                    {item.formattedValue ?? resolvedFormatValue(item.value)}
                     {item.meta ? ` (${item.meta})` : ""}
                   </td>
                 </tr>

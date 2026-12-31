@@ -1,3 +1,4 @@
+import { getNumberFormatter } from "../../lib/intl";
 export type RegionId = string;
 
 export type RegionItem = {
@@ -351,7 +352,7 @@ export function formatMoney(value: number, config?: GlobeCurrencyConfig): string
   return getCurrencyFormatter(currency, numberLocale).format(Math.round(value));
 }
 
-export const formatInt = (value: number) => integer.format(Math.round(value));
+export const formatInt = (value: number, numberLocale?: string) => getNumberFormatter(numberLocale, { maximumFractionDigits: 0 }).format(Math.round(value));
 
 export function formatCompact(
   value: number,

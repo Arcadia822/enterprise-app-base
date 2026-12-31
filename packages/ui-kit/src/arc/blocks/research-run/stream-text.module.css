@@ -52,3 +52,5 @@ ol.list { list-style-type: decimal; }
   .enter, .itemEnter::marker, .shimmer, .waiting > span { animation: none; }
   .shimmer { background: none; color: var(--text-muted); }
 }
+:global(:root[data-reduce-motion="true"]) :is(.enter, .itemEnter::marker, .shimmer, .waiting > span) { animation: none; }
+:global(:root[data-reduce-motion="true"]) .shimmer { background: none; color: var(--text-muted); }

@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type KeyboardEvent, type PointerEvent, type Ref } from "react";
 import { AnimatePresence, animate, motion, useInView, useMotionValue, useReducedMotion, useSpring, type Variants } from "motion/react";
 import { motionTokens } from "../lib/motion-tokens";
+import { getNumberFormatter } from "../lib/intl";
 import styles from "./sunburst.module.css";
 
 export interface SunburstNode {
@@ -21,6 +22,12 @@ export interface SunburstProps {
   /** What the whole is, such as "Cloud spend". Names the chart for assistive technology. */
   label: string;
   formatValue?: (value: number) => string;
+  /** Optional localized text overrides for screen-reader table headers. */
+  labels?: {
+    pathColumn?: string;
+    valueColumn?: string;
+    shareColumn?: string;
+  };
   /** Rings shown around the centre at once. */
   depth?: number;
   /** Largest diameter in pixels. The chart scales down to fit narrower containers. */
@@ -51,8 +58,6 @@ const follow = { stiffness: glide.stiffness, damping: glide.damping, restDelta: 
 const hueOf = (node: Flat) => node.branch < 4 ? `var(--series-${node.branch + 1})` : "color-mix(in oklab, var(--foreground) 34%, var(--surface))";
 const shadeOf = (node: Flat) => `color-mix(in oklab, ${hueOf(node)} ${Math.round(100 * Math.pow(.7, Math.max(0, node.depth - 1)))}%, var(--surface))`;
 const GAP = 2, TIP = 14;
-const grouped = new Intl.NumberFormat("en-US", { maximumFractionDigits: 1 });
-const percent = new Intl.NumberFormat("en-US", { style: "percent", maximumFractionDigits: 1 });
 const clamp = (value: number, low: number, high: number) => Math.min(high, Math.max(low, value));
 const TAU = Math.PI * 2;
 
@@ -136,8 +141,11 @@ function useReducedMotionSafe() {
   return !!useReducedMotion() && hydrated;
 }
 
-export function Sunburst({ data, label, formatValue = value => grouped.format(value), depth = 3, size = 340, focus, defaultFocus, onFocusChange, legend = true, emptyLabel = "No data yet", locale = "zh", ref, className }: SunburstProps) {
-  const isZh = locale === "zh";
+export function Sunburst({ data, label, formatValue, labels, depth = 3, size = 340, focus, defaultFocus, onFocusChange, legend = true, emptyLabel = "No data yet", locale = "zh", ref, className }: SunburstProps) {
+  const isZh = locale === "zh" || locale.toLowerCase().startsWith("zh");
+  const grouped = useMemo(() => getNumberFormatter(locale, { maximumFractionDigits: 1 }), [locale]);
+  const percent = useMemo(() => getNumberFormatter(locale, { style: "percent", maximumFractionDigits: 1 }), [locale]);
+  const resolvedFormatValue = formatValue ?? ((value: number) => grouped.format(value));
   const reduced = useReducedMotionSafe();
   const figure = useRef<HTMLElement>(null);
   const ring = useRef<HTMLDivElement>(null);
@@ -294,7 +302,7 @@ export function Sunburst({ data, label, formatValue = value => grouped.format(va
   const reading = shownActive ?? center;
   const parentOf = (node: Flat) => node.parent ? flat.get(node.parent)! : node;
   const share = (node: Flat, of: Flat) => of.value ? node.value / of.value : 0;
-  const describe = (node: Flat) => `${node.path.join(", ")}, ${formatValue(node.value)}, ${percent.format(share(node, parentOf(node)))} of ${parentOf(node).label}`;
+  const describe = (node: Flat) => `${node.path.join(", ")}, ${resolvedFormatValue(node.value)}, ${percent.format(share(node, parentOf(node)))} of ${parentOf(node).label}`;
 
   return <figure ref={figure} className={[styles.figure, className].filter(Boolean).join(" ")} aria-label={label} data-legend={legend || undefined}>
     <nav className={styles.crumbs} aria-label={`${label} path`}>
@@ -320,13 +328,13 @@ export function Sunburst({ data, label, formatValue = value => grouped.format(va
         </svg>
         <button type="button" className={styles.center} style={{ width: `${(hole * 2 - 8) / size * 100}%` }} disabled={!center.parent} onClick={() => center.parent && zoomTo(center.parent)} aria-label={center.parent ? `Back to ${flat.get(center.parent)!.label}` : center.label} tabIndex={-1}>
           <span className={styles.centerLabel}><Swap text={empty ? emptyLabel : reading.label} reduced={reduced} /></span>
-          {!empty && <span className={styles.centerValue}><Roll text={formatValue(reading.value)} reduced={reduced} /></span>}
+          {!empty && <span className={styles.centerValue}><Roll text={resolvedFormatValue(reading.value)} reduced={reduced} /></span>}
           {!empty && <span className={styles.centerMeta}><Swap text={shownActive ? `${percent.format(share(shownActive, center))} · ${center.parent ? center.label : (isZh ? "总计" : "total")}` : center.parent ? (isZh ? `占总计 ${percent.format(share(center, root))}` : `${percent.format(share(center, root))} of total`) : (isZh ? `${children.length} 个分项` : `${children.length} ${children.length === 1 ? "group" : "groups"}`)} reduced={reduced} /></span>}
         </button>
         <motion.div ref={tip} className={styles.tooltip} style={{ x: reduced ? tipX : tipSpringX, y: reduced ? tipY : tipSpringY }} aria-hidden="true">
           {shownActive && <>
             <p className={styles.tipTitle}>{shownActive.path.slice(0, -1).join(" / ") || root.label}</p>
-            <p className={styles.tipValue}><span className={styles.tipName}>{shownActive.label}</span><span className={styles.tipAmount}>{formatValue(shownActive.value)}</span></p>
+            <p className={styles.tipValue}><span className={styles.tipName}>{shownActive.label}</span><span className={styles.tipAmount}>{resolvedFormatValue(shownActive.value)}</span></p>
             <p className={styles.tipNote}>{parentOf(shownActive).id === root.id ? (isZh ? `占总计 ${percent.format(share(shownActive, root))}` : `${percent.format(share(shownActive, root))} of total`) : (isZh ? `占${parentOf(shownActive).label} ${percent.format(share(shownActive, parentOf(shownActive)))} · 占总计 ${percent.format(share(shownActive, root))}` : `${percent.format(share(shownActive, parentOf(shownActive)))} of ${parentOf(shownActive).label}, ${percent.format(share(shownActive, root))} of total`)}</p>
           </>}
         </motion.div>
@@ -339,18 +347,18 @@ export function Sunburst({ data, label, formatValue = value => grouped.format(va
               onFocus={event => { if (event.currentTarget.matches(":focus-visible")) { setPointer(null); setActive(node.id); } }} onBlur={() => setActive(null)} style={{ "--fill": shadeOf(node), "--hue": hueOf(node) } as CSSProperties}>
               <span className={styles.dot} aria-hidden="true" />
               <span className={styles.rowLabel}>{node.label}</span>
-              <span className={styles.rowValue} aria-hidden="true"><Roll text={formatValue(node.value)} reduced={reduced} /></span>
+              <span className={styles.rowValue} aria-hidden="true"><Roll text={resolvedFormatValue(node.value)} reduced={reduced} /></span>
               <span className={styles.rowShare} aria-hidden="true">{percent.format(share(node, center))}</span>
             </button>
           </motion.li>)}
         </AnimatePresence>
       </ul></motion.div>}
     </div>
-    <p className={styles.srOnly} aria-live="polite" aria-atomic="true">{shownActive ? describe(shownActive) : `${center.label}, ${formatValue(center.value)}`}</p>
+    <p className={styles.srOnly} aria-live="polite" aria-atomic="true">{shownActive ? describe(shownActive) : `${center.label}, ${resolvedFormatValue(center.value)}`}</p>
     {!empty && <div className={styles.srOnly}><table>
       <caption>{label}</caption>
-      <thead><tr><th scope="col">Path</th><th scope="col">Value</th><th scope="col">Share of parent</th></tr></thead>
-      <tbody>{drawn.map(node => <tr key={node.id}><th scope="row">{node.path.join(" / ")}</th><td>{formatValue(node.value)}</td><td>{percent.format(share(node, parentOf(node)))}</td></tr>)}</tbody>
+      <thead><tr><th scope="col">{labels?.pathColumn ?? "Path"}</th><th scope="col">{labels?.valueColumn ?? "Value"}</th><th scope="col">{labels?.shareColumn ?? "Share of parent"}</th></tr></thead>
+      <tbody>{drawn.map(node => <tr key={node.id}><th scope="row">{node.path.join(" / ")}</th><td>{resolvedFormatValue(node.value)}</td><td>{percent.format(share(node, parentOf(node)))}</td></tr>)}</tbody>
     </table></div>}
   </figure>;
 }

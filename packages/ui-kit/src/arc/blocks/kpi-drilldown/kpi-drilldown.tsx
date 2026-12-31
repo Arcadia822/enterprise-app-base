@@ -6,6 +6,7 @@ import { AnimatePresence, animate, motion, useMotionValue, useReducedMotionConfi
 import { ArrowDownRight, ArrowRight, ArrowUpRight, GitCompareArrows, X } from "lucide-react";
 import { AnimatedCounter } from "../../animated-counter/animated-counter";
 import { motionTokens } from "../../lib/motion-tokens";
+import { getDateTimeFormatter, getNumberFormatter } from "../../lib/intl";
 import { breakdownDimensions, kpis as sampleKpis, seriesEnd } from "./kpi-drilldown-data";
 import type { BreakdownRow, Kpi, KpiFormat } from "./kpi-drilldown-data";
 import styles from "./kpi-drilldown.module.css";
@@ -30,6 +31,8 @@ export interface KpiDrilldownProps {
   /** Called when a breakdown dimension row is clicked or activated via keyboard. */
   onDimensionRowClick?: (kpiId: string, rowLabel: string) => void;
   title?: string;
+  /** Optional BCP 47 locale tag for number and date formatting (defaults to "en-US"). */
+  locale?: string;
   className?: string;
 }
 
@@ -55,10 +58,10 @@ function resample(values: number[], count: number) {
     return values[low] + (values[high] - values[low]) * (t - low);
   });
 }
-function format(value: number, spec: KpiFormat) {
+function format(value: number, spec: KpiFormat, locale?: string) {
   const decimals = spec.decimals ?? 0;
   const scaled = value / (spec.divisor ?? 1);
-  return `${spec.prefix ?? ""}${scaled.toLocaleString("en-US", { minimumFractionDigits: decimals, maximumFractionDigits: decimals })}${spec.suffix ?? ""}`;
+  return `${spec.prefix ?? ""}${getNumberFormatter(locale, { minimumFractionDigits: decimals, maximumFractionDigits: decimals }).format(scaled)}${spec.suffix ?? ""}`;
 }
 function change(kpi: Kpi, now: number, before: number) {
   const raw = kpi.kind === "rate" ? now - before : (now - before) / before * 100;
@@ -69,9 +72,12 @@ function change(kpi: Kpi, now: number, before: number) {
   const unit = kpi.kind === "rate" ? "\u00a0pts" : "%";
   return { raw, good, flat, sign, amount, unit, text: `${sign}${amount.toFixed(1)}${unit}` };
 }
-function dayLabel(end: string, back: number) {
+function dayLabel(end: string, back: number, locale?: string) {
   const date = new Date(`${end}T12:00:00Z`);
   date.setUTCDate(date.getUTCDate() - back);
+  if (locale) {
+    return getDateTimeFormatter(locale, { month: "short", day: "numeric", timeZone: "UTC" }).format(date);
+  }
   return `${MONTHS[date.getUTCMonth()]} ${date.getUTCDate()}`;
 }
 function relativeRect(node: Element, frame: Element): Rect {

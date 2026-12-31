@@ -676,29 +676,44 @@ describe('CommandPalette (ui-kit): diffuse shadow, search-first empty state, cap
 
   test('4. Lighter --palette-shadow in Light & Dark themes and flush DialogContent corner-shadow non-clipping contract', () => {
     const paletteCss = fs.readFileSync(PALETTE_CSS_PATH, 'utf-8');
+    const foundationCss = fs.readFileSync(
+      path.resolve(path.dirname(PALETTE_CSS_PATH), '../foundation.css'),
+      'utf-8',
+    );
     const dialogCss = fs.readFileSync(DIALOG_CSS_PATH, 'utf-8');
     const dialogTsx = fs.readFileSync(DIALOG_TSX_PATH, 'utf-8');
 
-    const lightBlock = paletteCss.match(/\.palette\s*\{([\s\S]*?)\}/)?.[1] ?? '';
-    const darkBlock =
-      paletteCss.match(/:global\(:root\[data-theme="dark"\]\)\s*\.palette\s*\{([\s\S]*?)\}/)?.[1] ??
-      '';
+    assert.ok(
+      paletteCss.includes('var(--shadow-palette'),
+      'CommandPalette must reference semantic --shadow-palette token from foundation.css',
+    );
+    assert.doesNotMatch(
+      paletteCss,
+      /oklch\(/i,
+      'CommandPalette module CSS must not contain hardcoded raw oklch() shadow literals',
+    );
+
+    const lightRoot = foundationCss.match(/:root\s*\{([\s\S]*?)\n\}/)?.[1] ?? '';
+    const darkRoot =
+      foundationCss.match(/:root\[data-theme="dark"\]\s*\{([\s\S]*?)\n\}/)?.[1] ?? '';
+    const lightShadow = lightRoot.match(/--shadow-palette:([\s\S]*?);/)?.[1] ?? '';
+    const darkShadow = darkRoot.match(/--shadow-palette:([\s\S]*?);/)?.[1] ?? '';
 
     const extractDarkAlphas = (block: string) =>
       [...block.matchAll(/oklch\(0%\s+0\s+0\s*\/\s*([0-9.]+)\)/g)].map((m) => Number(m[1]));
 
-    const lightAlphas = extractDarkAlphas(lightBlock);
-    const darkAlphas = extractDarkAlphas(darkBlock);
+    const lightAlphas = extractDarkAlphas(lightShadow);
+    const darkAlphas = extractDarkAlphas(darkShadow);
 
-    assert.ok(lightAlphas.length >= 3, 'Light --palette-shadow must remain multi-layered');
+    assert.ok(lightAlphas.length >= 3, 'Light --shadow-palette must remain multi-layered');
     assert.ok(
       Math.max(...lightAlphas) <= 0.08,
-      `Light --palette-shadow should stay soft/airy (max alpha <= 0.08, got ${Math.max(...lightAlphas)})`,
+      `Light --shadow-palette should stay soft/airy (max alpha <= 0.08, got ${Math.max(...lightAlphas)})`,
     );
-    assert.ok(darkAlphas.length >= 3, 'Dark --palette-shadow must remain multi-layered');
+    assert.ok(darkAlphas.length >= 3, 'Dark --shadow-palette must remain multi-layered');
     assert.ok(
       Math.max(...darkAlphas) <= 0.3,
-      `Dark --palette-shadow should stay refined/lighter (max alpha <= 0.30, got ${Math.max(...darkAlphas)})`,
+      `Dark --shadow-palette should stay refined/lighter (max alpha <= 0.30, got ${Math.max(...darkAlphas)})`,
     );
 
     const flushBodyRule =
