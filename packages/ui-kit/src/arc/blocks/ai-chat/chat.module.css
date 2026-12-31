@@ -28,6 +28,7 @@
 .chunk { animation: chunkIn var(--duration-fast) var(--ease-standard) both; }
 @keyframes chunkIn { from { opacity: 0; } }
 .clip { overflow: clip; overflow-clip-margin: 4px; }
+/* design-token-lint-ignore: Continuous loading spinner rotation loop */
 .spin { animation: spin 900ms linear infinite; } /* motion: continuous spinner loop */
 @keyframes spin { to { transform: rotate(360deg); } }
 
@@ -267,6 +268,7 @@ ul.list { list-style: disc; }
 
 @media (prefers-reduced-motion: reduce) {
   .chunk, .fadeIn, .menu[data-state="open"], .menu[data-state="closed"] { animation: none; }
+  /* design-token-lint-ignore: Slowed continuous spinner loop for reduced motion preference */
   .spin { animation-duration: 2.4s; }
   .field, .action, .send, .thoughtChevron, .chipChevron, .hoverable { transition: none; }
   .action:active:not(:disabled), .send:active:not(:disabled) { transform: none; }

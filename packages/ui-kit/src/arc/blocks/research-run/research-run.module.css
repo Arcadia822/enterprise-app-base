@@ -5,6 +5,7 @@
 .clip { overflow: hidden; }
 .tabular { font-variant-numeric: tabular-nums; }
 .dotSep { display: inline-block; width: 3px; height: 3px; margin: 0 7px; border-radius: 50%; background: currentColor; opacity: .45; vertical-align: .22em; }
+/* design-token-lint-ignore: Continuous spinner rotation loop for active research turn */
 .spin { animation: spin .9s linear infinite; } /* motion: spinner and shimmer below are continuous loops. */
 .idleSpin { opacity: .35; }
 @keyframes spin { to { transform: rotate(1turn); } }
@@ -76,6 +77,7 @@
 .sourceList { display: grid; grid-template-columns: minmax(0, 1fr); margin: 0; padding: 0; list-style: none; }
 .source { position: relative; border-radius: calc(var(--radius-control) - 2px); transition: background-color var(--duration-fast) var(--ease-standard); }
 .source[data-lit] { background: var(--surface-muted); }
+/* design-token-lint-ignore: Notice flash linger duration for citation source highlight */
 .source[data-flash] { animation: flash 1.4s var(--ease-standard); } /* motion: a notice flash that lingers so the source can be found. */
 @keyframes flash { 0%, 30% { background: var(--accent-subtle); } }
 .sourceButton { display: grid; grid-template-columns: 16px minmax(0, 1fr) auto; align-items: start; gap: 10px; width: 100%; padding: 8px 10px 9px; border: 0; border-radius: calc(var(--radius-control) - 2px); background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; -webkit-tap-highlight-color: transparent; }

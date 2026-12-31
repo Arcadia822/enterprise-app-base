@@ -115,6 +115,7 @@ function resolveAnchorUtcMs(
   if (!Number.isFinite(parsed)) return DEFAULT_ANCHOR_UTC;
   const resolvedTz = resolveEffectiveTimezone(timeZone);
   try {
+    // ui-i18n-lint-ignore: en-CA locale is used solely to extract numeric YYYY/MM/DD parts in the target timezone, not user-facing text
     const parts = new Intl.DateTimeFormat('en-CA', {
       timeZone: resolvedTz,
       year: 'numeric',

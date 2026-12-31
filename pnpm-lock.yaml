@@ -301,12 +301,12 @@ importers:
 
   apps/api:
     dependencies:
-      '@local-bi/analytics-core':
-        specifier: workspace:*
-        version: link:../../packages/analytics-core
       '@local-bi/contracts':
         specifier: workspace:*
         version: link:../../packages/contracts
+      '@local-bi/data-core':
+        specifier: workspace:*
+        version: link:../../packages/data-core
       '@local-bi/domain-template':
         specifier: workspace:*
         version: link:../../domains/_template
@@ -387,9 +387,6 @@ importers:
       '@fontsource-variable/inter':
         specifier: 'catalog:'
         version: 5.3.2
-      '@local-bi/analytics-core':
-        specifier: workspace:*
-        version: link:../../packages/analytics-core
       '@local-bi/app-shell':
         specifier: workspace:*
         version: link:../../packages/app-shell
@@ -399,6 +396,9 @@ importers:
       '@local-bi/contracts':
         specifier: workspace:*
         version: link:../../packages/contracts
+      '@local-bi/data-core':
+        specifier: workspace:*
+        version: link:../../packages/data-core
       '@local-bi/domain-template':
         specifier: workspace:*
         version: link:../../domains/_template
@@ -473,13 +473,16 @@ importers:
 
   packages/analytics-core:
     dependencies:
-      '@duckdb/duckdb-wasm':
-        specifier: 'catalog:'
-        version: 1.28.0
       '@local-bi/contracts':
         specifier: workspace:*
         version: link:../contracts
+      '@local-bi/data-core':
+        specifier: workspace:*
+        version: link:../data-core
     devDependencies:
+      '@duckdb/duckdb-wasm':
+        specifier: 'catalog:'
+        version: 1.28.0
       '@types/node':
         specifier: 'catalog:'
         version: 22.20.8
@@ -520,12 +523,12 @@ importers:
 
   packages/bi-shell:
     dependencies:
-      '@local-bi/analytics-core':
-        specifier: workspace:*
-        version: link:../analytics-core
       '@local-bi/contracts':
         specifier: workspace:*
         version: link:../contracts
+      '@local-bi/data-core':
+        specifier: workspace:*
+        version: link:../data-core
       '@local-bi/i18n':
         specifier: workspace:*
         version: link:../i18n
@@ -575,6 +578,22 @@ importers:
       zod:
         specifier: 'catalog:'
         version: 3.25.76
+    devDependencies:
+      '@types/node':
+        specifier: 'catalog:'
+        version: 22.20.8
+      typescript:
+        specifier: 'catalog:'
+        version: 5.9.3
+
+  packages/data-core:
+    dependencies:
+      '@duckdb/duckdb-wasm':
+        specifier: 'catalog:'
+        version: 1.28.0
+      '@local-bi/contracts':
+        specifier: workspace:*
+        version: link:../contracts
     devDependencies:
       '@types/node':
         specifier: 'catalog:'

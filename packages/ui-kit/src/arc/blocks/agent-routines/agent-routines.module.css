@@ -96,12 +96,18 @@
 .sourcePill { display: inline-flex; align-items: center; gap: 4px; color: var(--text-secondary); font-size: var(--text-xs); }
 .markHit { display: grid; flex: none; place-items: center; }
 .mark { display: block; flex: none; color: var(--text-secondary); }
+/* design-token-lint-ignore: Official third-party brand logo color for Linear mark */
 .mark[data-brand="linear"] { color: #5e6ad2; }
+/* design-token-lint-ignore: Official third-party brand logo color for Sentry mark */
 .mark[data-brand="sentry"] { color: #362d59; }
+/* design-token-lint-ignore: Official third-party brand logo color for Google Calendar mark */
 .mark[data-brand="google-calendar"] { color: #4285f4; }
+/* design-token-lint-ignore: Official third-party brand logo color for Anthropic mark */
 .mark[data-brand="anthropic"] { color: #d97757; }
 .mark[data-brand="github"], .mark[data-brand="notion"], .mark[data-brand="openai"] { color: var(--foreground); }
+/* design-token-lint-ignore: Official third-party brand logo color for Sentry mark in dark theme */
 :global(:root[data-theme="dark"]) .mark[data-brand="sentry"] { color: #a597e6; }
+/* design-token-lint-ignore: Official third-party brand logo color for Linear mark in dark theme */
 :global(:root[data-theme="dark"]) .mark[data-brand="linear"] { color: #8b94f0; }
 .more { flex: none; color: var(--text-muted); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
 .metaArrow { flex: none; color: var(--text-muted); }

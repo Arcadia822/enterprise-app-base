@@ -35,6 +35,7 @@ ol.list { list-style-type: decimal; }
 
 /* A zero width anchor, so the dot never wraps alone or shifts text when it leaves. motion: the breathe and the shimmer above are continuous loops. */
 .waiting { position: relative; display: inline-block; width: 0; height: 1em; vertical-align: baseline; }
+/* design-token-lint-ignore: Continuous streaming cursor breathing loop */
 .waiting > span { position: absolute; bottom: .18em; left: .36em; width: .4em; height: .4em; border-radius: 50%; background: var(--text-muted); animation: breathe 1.3s ease-in-out infinite; }
 @keyframes breathe { 50% { opacity: .3; } }
 

@@ -33,6 +33,7 @@
 .root[data-shape="moon"] .moon { opacity: 1; transform: none; }
 
 .halo { position: absolute; inset: 0; border-radius: var(--radius-pill); background: var(--sd-color, var(--sd-tone)); opacity: 0; pointer-events: none; }
+/* design-token-lint-ignore: Ambient live status dot breathing halo loop */
 .root[data-live] .halo { animation: sd-breathe 2800ms var(--ease-enter) infinite; } /* ambient live pulse loop */
 @keyframes sd-breathe {
   0% { opacity: .42; transform: scale(1); }

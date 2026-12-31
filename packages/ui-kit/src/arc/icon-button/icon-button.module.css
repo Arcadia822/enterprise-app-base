@@ -133,6 +133,7 @@
   border: 1.5px solid currentColor;
   border-right-color: transparent;
   border-radius: 50%;
+  /* design-token-lint-ignore: Continuous icon-button loading spinner rotation loop */
   animation: icon-button-spin 0.7s linear infinite;
 }
 
@@ -157,6 +158,7 @@
   }
 
   .spinner {
+    /* design-token-lint-ignore: Reduced-motion collapse duration so animationend still fires */
     animation-duration: 0.01ms;
     animation-iteration-count: 1;
   }

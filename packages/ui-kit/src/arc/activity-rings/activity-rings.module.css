@@ -52,5 +52,6 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
+  /* design-token-lint-ignore: Reduced-motion collapse duration to disable transitions safely */
   .ring, .legendRow, .marker, .miniArc { transition-duration: 1ms; }
 }

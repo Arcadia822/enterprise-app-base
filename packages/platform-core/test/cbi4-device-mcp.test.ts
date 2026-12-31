@@ -372,6 +372,7 @@ describe('@local-bi/platform-core CBI-4 Device Grant & Local MCP', () => {
   test('resolveAuthConfigFromEnv parses MCP_* settings and rejects empty client IDs, bad URLs, and oversized row caps', () => {
     const defaults = resolveAuthConfigFromEnv({ AUTH_SESSION_SECRET: TEST_SECRET });
     assert.deepEqual(defaults.mcp.allowedClientIds, [
+      'app-mcp-cli',
       'bi-mcp-cli',
       'claude-desktop-mcp',
       'local-mcp-agent',

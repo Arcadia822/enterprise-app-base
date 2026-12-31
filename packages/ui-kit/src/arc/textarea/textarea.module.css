@@ -113,6 +113,7 @@
 
 @media (prefers-reduced-motion: reduce) {
   .textarea {
+    /* design-token-lint-ignore: Reduced-motion collapse duration to disable transitions safely */
     transition-duration: 0.01ms;
   }
 }

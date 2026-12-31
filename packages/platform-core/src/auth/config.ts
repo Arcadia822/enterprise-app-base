@@ -134,6 +134,7 @@ const DEFAULT_ORG_SYNC_CB_MIN_BASELINE = 10;
 const DEFAULT_ORG_SYNC_RECONCILE_INTERVAL_MS = 15 * 60 * 1000;
 const DEFAULT_FEISHU_EVENT_MAX_TIMESTAMP_SKEW_SEC = 300;
 const DEFAULT_MCP_ALLOWED_CLIENT_IDS: readonly string[] = [
+  'app-mcp-cli',
   'bi-mcp-cli',
   'claude-desktop-mcp',
   'local-mcp-agent',
