@@ -432,7 +432,15 @@ async function runChromiumGeometryCheck(
 ): Promise<Record<string, ScenarioGeometry>> {
   const binary = findChromiumBinary();
   const proc = getBunRuntime().spawn(
-    [binary, '--headless', '--remote-debugging-port=0', '--no-sandbox', '--disable-gpu', 'about:blank'],
+    [
+      binary,
+      '--headless',
+      '--remote-debugging-port=0',
+      '--no-sandbox',
+      '--disable-gpu',
+      '--disable-dev-shm-usage',
+      'about:blank',
+    ],
     { stderr: 'pipe', stdout: 'pipe' },
   );
 
@@ -458,11 +466,20 @@ async function runChromiumGeometryCheck(
     }
 
     const port = new URL(wsUrl).port;
-    const targets = (await (await fetch(`http://127.0.0.1:${port}/json`)).json()) as Array<{
-      id: string;
-      type: string;
-      webSocketDebuggerUrl: string;
-    }>;
+    let targets: Array<{ id: string; type: string; webSocketDebuggerUrl: string }> = [];
+    let lastTargetsErr: unknown = null;
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      try {
+        targets = (await (await fetch(`http://127.0.0.1:${port}/json`)).json()) as typeof targets;
+        if (targets.length > 0) break;
+      } catch (err) {
+        lastTargetsErr = err;
+      }
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    if (targets.length === 0 && lastTargetsErr) {
+      throw lastTargetsErr;
+    }
     const pageTarget = targets.find((t) => t.type === 'page') ?? targets[0];
     assert.ok(pageTarget, 'Expected an active Chromium page target');
 
@@ -813,7 +830,10 @@ describe('HorizontalBarChart subgrid alignment & compact label width (CBI-84)', 
     }
   });
 
-  test('4. Headless Chromium sub-pixel geometry: aligned label/track/avgLine/zeroLine across uneven values, truncation, leading slots, custom labelWidth, themes, and narrow breakpoint', async () => {
+  test(
+    '4. Headless Chromium sub-pixel geometry: aligned label/track/avgLine/zeroLine across uneven values, truncation, leading slots, custom labelWidth, themes, and narrow breakpoint',
+    { timeout: 30_000 },
+    async () => {
     const foundationCss = fs.readFileSync(FOUNDATION_CSS_PATH, 'utf8');
     const reactPath = fileURLToPath(import.meta.resolve('react'));
     const reactDomClientPath = fileURLToPath(import.meta.resolve('react-dom/client'));

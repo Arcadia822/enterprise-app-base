@@ -1,6 +1,8 @@
 node_modules
 dist
 .turbo
+.pnpm-store/
+.uv-cache/
 .env
 .env.*
 !.env.example
