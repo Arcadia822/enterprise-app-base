@@ -36,12 +36,15 @@ export interface FeishuNotificationProviderOptions extends NotificationRuntimeHo
 }
 
 export function isTrustedFeishuNotificationWebhookUrl(url: URL): boolean {
-  const isDefaultHttpsPort = url.port === '' || url.port === '443';
   return (
     url.protocol === 'https:' &&
-    isDefaultHttpsPort &&
+    url.port === '' &&
+    url.username === '' &&
+    url.password === '' &&
+    url.search === '' &&
+    url.hash === '' &&
     TRUSTED_FEISHU_WEBHOOK_HOSTS.has(url.hostname.toLowerCase()) &&
-    url.pathname.startsWith('/open-apis/bot/v2/hook/')
+    /^\/open-apis\/bot\/v2\/hook\/[A-Za-z0-9_-]+$/.test(url.pathname)
   );
 }
 

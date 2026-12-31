@@ -47,11 +47,23 @@ export function normalizeServerOrigin(rawUrl: string): string {
 export function resolveDefaultAuthFilePath(
   env: Record<string, string | undefined> = process.env,
 ): string {
-  const fromEnv = env.BI_MCP_AUTH_FILE?.trim();
+  const fromEnv =
+    env.APP_MCP_CREDENTIALS_PATH?.trim() ||
+    env.APP_MCP_AUTH_FILE?.trim() ||
+    env.BI_MCP_AUTH_FILE?.trim();
   if (fromEnv) {
     return resolve(fromEnv);
   }
+  return join(homedir(), '.config', 'app-mcp-bridge', 'credentials.json');
+}
+
+export function resolveLegacyDefaultAuthFilePath(): string {
   return join(homedir(), '.config', 'local-bi-mcp', 'credentials.json');
+}
+
+export interface CredentialsFileStoreOptions {
+  /** Optional read-only fallback paths checked when an origin is absent from the primary file. */
+  readonly fallbackFilePaths?: readonly string[];
 }
 
 function isValidStoredEntry(value: unknown): value is StoredOriginCredentials {
@@ -89,10 +101,21 @@ async function assertNotSymlinkIfExists(targetPath: string): Promise<void> {
 
 export class CredentialsFileStore {
   readonly filePath: string;
+  private readonly fallbackFilePaths: readonly string[];
   private writeQueue: Promise<void> = Promise.resolve();
 
-  constructor(filePath: string) {
+  constructor(filePath: string, options: CredentialsFileStoreOptions = {}) {
     this.filePath = resolve(filePath);
+    const seen = new Set<string>([this.filePath]);
+    const fallbacks: string[] = [];
+    for (const candidate of options.fallbackFilePaths ?? []) {
+      const resolved = resolve(candidate);
+      if (!seen.has(resolved)) {
+        seen.add(resolved);
+        fallbacks.push(resolved);
+      }
+    }
+    this.fallbackFilePaths = fallbacks;
   }
 
   private async enqueueWrite<T>(task: () => Promise<T>): Promise<T> {
@@ -109,11 +132,13 @@ export class CredentialsFileStore {
     }
   }
 
-  async loadAll(): Promise<Record<string, StoredOriginCredentials>> {
-    await assertNotSymlinkIfExists(this.filePath);
+  private async readOriginsFromFile(
+    targetPath: string,
+  ): Promise<Record<string, StoredOriginCredentials>> {
+    await assertNotSymlinkIfExists(targetPath);
     let raw: string;
     try {
-      raw = await readFile(this.filePath, 'utf8');
+      raw = await readFile(targetPath, 'utf8');
     } catch (err) {
       if (err && typeof err === 'object' && 'code' in err && err.code === 'ENOENT') {
         return {};
@@ -149,16 +174,38 @@ export class CredentialsFileStore {
     return out;
   }
 
+  async loadAll(): Promise<Record<string, StoredOriginCredentials>> {
+    const primary = await this.readOriginsFromFile(this.filePath);
+    if (this.fallbackFilePaths.length === 0) {
+      return primary;
+    }
+    const merged: Record<string, StoredOriginCredentials> = {};
+    for (let i = this.fallbackFilePaths.length - 1; i >= 0; i -= 1) {
+      const legacy = await this.readOriginsFromFile(this.fallbackFilePaths[i]!);
+      Object.assign(merged, legacy);
+    }
+    return Object.assign(merged, primary);
+  }
+
   async load(rawOrigin: string): Promise<StoredOriginCredentials | null> {
     const origin = normalizeServerOrigin(rawOrigin);
-    const all = await this.loadAll();
-    return all[origin] ?? null;
+    const primary = await this.readOriginsFromFile(this.filePath);
+    if (Object.hasOwn(primary, origin)) {
+      return primary[origin]!;
+    }
+    for (const fallbackPath of this.fallbackFilePaths) {
+      const legacy = await this.readOriginsFromFile(fallbackPath);
+      if (Object.hasOwn(legacy, origin)) {
+        return legacy[origin]!;
+      }
+    }
+    return null;
   }
 
   async save(rawOrigin: string, credentials: StoredOriginCredentials): Promise<void> {
     const origin = normalizeServerOrigin(rawOrigin);
     await this.enqueueWrite(async () => {
-      const existing = await this.loadAll();
+      const existing = await this.readOriginsFromFile(this.filePath);
       const next: CredentialsFileDocument = {
         version: 1,
         origins: {
@@ -184,7 +231,7 @@ export class CredentialsFileStore {
   async remove(rawOrigin: string): Promise<boolean> {
     const origin = normalizeServerOrigin(rawOrigin);
     return this.enqueueWrite(async () => {
-      const existing = await this.loadAll();
+      const existing = await this.readOriginsFromFile(this.filePath);
       if (!Object.hasOwn(existing, origin)) {
         return false;
       }

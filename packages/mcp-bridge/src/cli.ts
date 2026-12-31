@@ -3,6 +3,7 @@ import {
   CredentialsFileStore,
   normalizeServerOrigin,
   resolveDefaultAuthFilePath,
+  resolveLegacyDefaultAuthFilePath,
 } from './credentials.ts';
 import {
   DEFAULT_BRIDGE_CLIENT_ID,
@@ -44,7 +45,8 @@ const VALID_COMMANDS = new Set<string>(['serve', 'login', 'status', 'logout']);
 
 export function formatCliHelp(): string {
   return [
-    'Usage: bi-mcp-bridge [serve|login|status|logout] --url <origin> [options]',
+    'Usage: app-mcp-bridge [serve|login|status|logout] --url <origin> [options]',
+    '       (legacy alias: bi-mcp-bridge)',
     '',
     'Commands:',
     '  serve   (default) Run stdio MCP JSON-RPC 2.0 bridge forwarding to POST <origin>/mcp',
@@ -53,11 +55,11 @@ export function formatCliHelp(): string {
     '  logout  Revoke remote MCP session and remove local credentials for this origin',
     '',
     'Options:',
-    '  --url <origin>         Target BI server origin (env: BI_MCP_URL)',
-    '  --client-name <name>   OAuth client_id (env: BI_MCP_CLIENT_NAME, default: bi-mcp-cli)',
-    '  --scope <scope>        MCP OAuth scope (env: BI_MCP_SCOPE, default: "mcp:read offline_access")',
-    '  --allow-write          Opt-in to request "mcp:write" scope alongside read scope (env: BI_MCP_ALLOW_WRITE=true)',
-    '  --auth-file <path>     Credentials file path (env: BI_MCP_AUTH_FILE)',
+    '  --url <origin>         Target MCP server origin (env: APP_MCP_ORIGIN, fallback: BI_MCP_URL)',
+    '  --client-name <name>   OAuth client_id (env: APP_MCP_CLIENT_ID, fallback: BI_MCP_CLIENT_NAME, default: app-mcp-cli)',
+    '  --scope <scope>        MCP OAuth scope (env: APP_MCP_SCOPE, fallback: BI_MCP_SCOPE, default: "mcp:read offline_access")',
+    '  --allow-write          Opt-in to request "mcp:write" scope alongside read scope (env: APP_MCP_ALLOW_WRITE=true, fallback: BI_MCP_ALLOW_WRITE)',
+    '  --auth-file <path>     Credentials file path (env: APP_MCP_CREDENTIALS_PATH, fallback: BI_MCP_AUTH_FILE)',
     '  --auto-login           In serve mode, initiate Device Flow automatically when unauthenticated',
     '  --no-open              Do not attempt to open system browser during login',
     '  --json                 Emit machine-readable JSON for status/logout',
@@ -76,7 +78,11 @@ export function parseBridgeCliArgs(
   if (first === '-h' || first === '--help' || first === 'help') {
     return {
       command: 'help',
-      clientName: env.BI_MCP_CLIENT_NAME?.trim() || DEFAULT_BRIDGE_CLIENT_ID,
+      clientName:
+        env.APP_MCP_CLIENT_ID?.trim() ||
+        env.APP_MCP_CLIENT_NAME?.trim() ||
+        env.BI_MCP_CLIENT_NAME?.trim() ||
+        DEFAULT_BRIDGE_CLIENT_ID,
       scope: DEFAULT_BRIDGE_SCOPE,
       allowWrite: false,
       authFile: resolveDefaultAuthFilePath(env),
@@ -93,10 +99,15 @@ export function parseBridgeCliArgs(
     index = 1;
   }
 
-  let url = env.BI_MCP_URL?.trim() || undefined;
-  let clientName = env.BI_MCP_CLIENT_NAME?.trim() || DEFAULT_BRIDGE_CLIENT_ID;
-  let scope: string = env.BI_MCP_SCOPE?.trim() || DEFAULT_BRIDGE_SCOPE;
-  const rawAllowWriteEnv = env.BI_MCP_ALLOW_WRITE?.trim().toLowerCase();
+  let url =
+    env.APP_MCP_ORIGIN?.trim() || env.APP_MCP_URL?.trim() || env.BI_MCP_URL?.trim() || undefined;
+  let clientName =
+    env.APP_MCP_CLIENT_ID?.trim() ||
+    env.APP_MCP_CLIENT_NAME?.trim() ||
+    env.BI_MCP_CLIENT_NAME?.trim() ||
+    DEFAULT_BRIDGE_CLIENT_ID;
+  let scope: string = env.APP_MCP_SCOPE?.trim() || env.BI_MCP_SCOPE?.trim() || DEFAULT_BRIDGE_SCOPE;
+  const rawAllowWriteEnv = (env.APP_MCP_ALLOW_WRITE ?? env.BI_MCP_ALLOW_WRITE)?.trim().toLowerCase();
   let allowWrite = rawAllowWriteEnv === '1' || rawAllowWriteEnv === 'true';
   let authFile = resolveDefaultAuthFilePath(env);
   let autoLogin = false;
@@ -182,7 +193,7 @@ export async function runCli(argv: readonly string[], io?: RunCliIo): Promise<nu
     parsed = parseBridgeCliArgs(argv, env);
   } catch (err) {
     writeStderr(`Error: ${err instanceof Error ? err.message : String(err)}`);
-    writeStderr('Run "bi-mcp-bridge --help" for usage.');
+    writeStderr('Run "app-mcp-bridge --help" for usage.');
     return 2;
   }
 
@@ -192,7 +203,9 @@ export async function runCli(argv: readonly string[], io?: RunCliIo): Promise<nu
   }
 
   if (!parsed.url) {
-    writeStderr('Error: Missing required --url <origin> (or BI_MCP_URL environment variable).');
+    writeStderr(
+      'Error: Missing required --url <origin> (or APP_MCP_ORIGIN / BI_MCP_URL environment variable).',
+    );
     return 2;
   }
 
@@ -204,7 +217,17 @@ export async function runCli(argv: readonly string[], io?: RunCliIo): Promise<nu
     return 2;
   }
 
-  const store = new CredentialsFileStore(parsed.authFile);
+  const hasExplicitAuthFile =
+    argv.some((arg) => arg === '--auth-file' || arg.startsWith('--auth-file=')) ||
+    Boolean(
+      env.APP_MCP_CREDENTIALS_PATH?.trim() ||
+        env.APP_MCP_AUTH_FILE?.trim() ||
+        env.BI_MCP_AUTH_FILE?.trim(),
+    );
+  const store = new CredentialsFileStore(
+    parsed.authFile,
+    hasExplicitAuthFile ? undefined : { fallbackFilePaths: [resolveLegacyDefaultAuthFilePath()] },
+  );
   const tokenManager = new TokenManager({
     origin,
     store,

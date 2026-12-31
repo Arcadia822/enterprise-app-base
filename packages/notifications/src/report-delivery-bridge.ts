@@ -18,13 +18,19 @@ import {
   sanitizeNotificationUrl,
 } from './redaction.ts';
 import {
+  assertResolvedHostSafe,
   hasControlChars,
   normalizeNotificationTimeoutMs,
   sanitizeNotificationHeaders,
   stripControlCharsForLog,
   validateNotificationUrl,
 } from './ssrf.ts';
-import type { NotificationChannel, NotificationMessage, NotificationProvider } from './types.ts';
+import type {
+  NotificationChannel,
+  NotificationMessage,
+  NotificationProvider,
+  ResolveHostnameFn,
+} from './types.ts';
 
 const RESERVED_WEBHOOK_BRIDGE_HEADERS = new Set([
   'content-type',
@@ -32,6 +38,11 @@ const RESERVED_WEBHOOK_BRIDGE_HEADERS = new Set([
   'x-notification-timestamp',
   'x-notification-idempotency-key',
 ]);
+
+const STRICT_BARE_EMAIL_RE =
+  /^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/;
+const MAX_STRICT_EMAIL_LENGTH = 254;
+const MAX_STRICT_EMAIL_RECIPIENTS = 50;
 
 function escapeHtml(raw: string): string {
   return raw
@@ -159,11 +170,37 @@ export interface NotificationReportDeliveryAdapterOptions {
   readonly allowPrivateNetworkUrls?: boolean;
   readonly requireHttps?: boolean;
   readonly allowCustomWebhookHosts?: boolean;
+  /** When true, rejects caller-supplied target.url overrides differing from defaultUrl. */
+  readonly hasProviderDefaultSecret?: boolean;
+  /** When true, rejects any per-target custom headers on the generic bridge. */
+  readonly rejectCustomHeaders?: boolean;
+  /** When true, restricts email recipients strictly to bare addr-spec (no display names/quotes). */
+  readonly strictBareEmailOnly?: boolean;
+  /** When true, always reports PII-free `email:N recipient(s)` as endpointSanitized. */
+  readonly maskEmailEndpoint?: boolean;
+  readonly resolveHostname?: ResolveHostnameFn;
+  readonly extraSecretsToRedact?: readonly string[];
+  readonly nowMs?: () => number;
   readonly formatPayload?: (
     payload: ReportDeliveryPayload,
     target: ReportDeliveryTarget,
     ctx: ReportDeliveryContext,
   ) => Pick<NotificationMessage, 'subject' | 'text' | 'html' | 'metadata'>;
+}
+
+export interface HardenedNotificationReportDeliveryAdapterOptions {
+  readonly id?: string;
+  readonly displayName?: string;
+  readonly channel?: NotificationChannel;
+  readonly defaultRecipients?: readonly string[];
+  readonly defaultUrl?: string;
+  readonly allowPrivateNetworkUrls?: boolean;
+  readonly requireHttps?: boolean;
+  readonly allowCustomWebhookHosts?: boolean;
+  readonly hasProviderDefaultSecret?: boolean;
+  readonly resolveHostname?: ResolveHostnameFn;
+  readonly extraSecretsToRedact?: readonly string[];
+  readonly nowMs?: () => number;
 }
 
 export function createNotificationReportDeliveryAdapter(
@@ -238,12 +275,61 @@ export function createNotificationReportDeliveryAdapter(
   ): ReportDeliveryValidationResult => {
     const allowPrivate = ctx?.allowPrivateNetworkUrls ?? options.allowPrivateNetworkUrls ?? false;
 
+    if (options.rejectCustomHeaders && target.headers && Object.keys(target.headers).length > 0) {
+      return {
+        valid: false,
+        reason:
+          'Per-target custom headers are not supported by generic NotificationProvider bridge; configure provider defaults or use a dedicated ReportDeliveryAdapter',
+      };
+    }
+
     if (channel === 'email') {
       if (target.url?.trim()) {
         return {
           valid: false,
           reason: 'Email report delivery target does not accept a URL; provide recipient email(s)',
         };
+      }
+      if (options.strictBareEmailOnly) {
+        const rawEmail =
+          target.recipient !== undefined
+            ? target.recipient
+            : options.defaultRecipients && options.defaultRecipients.length > 0
+              ? options.defaultRecipients.join(',')
+              : (readEnv(ctx?.env, 'REPORT_EMAIL_TO') ??
+                readEnv(ctx?.env, 'NOTIFICATION_DEFAULT_TO') ??
+                '');
+        if (hasControlChars(rawEmail)) {
+          return {
+            valid: false,
+            reason: `Email delivery channel "${adapterId}" recipient contains invalid control characters`,
+          };
+        }
+        const bareRecipients = rawEmail
+          .split(/[;,]/)
+          .map((part) => part.trim())
+          .filter((part) => part.length > 0);
+        if (bareRecipients.length === 0) {
+          return {
+            valid: false,
+            reason: `Email delivery channel "${adapterId}" requires at least one recipient`,
+          };
+        }
+        if (bareRecipients.length > MAX_STRICT_EMAIL_RECIPIENTS) {
+          return {
+            valid: false,
+            reason: `Email delivery channel "${adapterId}" supports at most ${MAX_STRICT_EMAIL_RECIPIENTS} recipients`,
+          };
+        }
+        for (const addr of bareRecipients) {
+          if (addr.length > MAX_STRICT_EMAIL_LENGTH || !STRICT_BARE_EMAIL_RE.test(addr)) {
+            return {
+              valid: false,
+              reason: `Invalid email recipient for delivery channel "${adapterId}"`,
+            };
+          }
+        }
+        return { valid: true };
       }
       const recipients = resolveEmailTargets(target, ctx?.env);
       const check = validateEmailRecipients(recipients, 'to', { required: true });
@@ -274,6 +360,17 @@ export function createNotificationReportDeliveryAdapter(
         return {
           valid: false,
           reason: `Notification channel "${adapterId}" requires a target URL`,
+        };
+      }
+      if (
+        options.hasProviderDefaultSecret === true &&
+        target.url?.trim() &&
+        (!options.defaultUrl || target.url.trim() !== options.defaultUrl.trim())
+      ) {
+        return {
+          valid: false,
+          reason:
+            'Caller-supplied target URL override is not permitted when bridged provider carries a global signing secret',
         };
       }
       const requireHttps = options.requireHttps ?? !allowPrivate;
@@ -328,9 +425,19 @@ export function createNotificationReportDeliveryAdapter(
       target: ReportDeliveryTarget,
       ctx: ReportDeliveryContext,
     ): Promise<ReportDeliveryResult> {
-      const nowFn = ctx.nowMs ?? (() => Date.now());
+      const nowFn = ctx.nowMs ?? options.nowMs ?? (() => Date.now());
       const deliveredAt = new Date(nowFn()).toISOString();
-      const secretsToRedact = extractNotificationSecrets(target.url, target.secret, target.headers);
+      const allowPrivate = ctx.allowPrivateNetworkUrls ?? options.allowPrivateNetworkUrls ?? false;
+      const preResolvedUrl =
+        channel === 'webhook' || channel === 'feishu' ? resolveUrlTarget(target, ctx.env) : {};
+      const secretsToRedact = Array.from(
+        new Set([
+          ...(options.extraSecretsToRedact ?? []),
+          ...extractNotificationSecrets(target.url, target.secret, target.headers),
+          ...(preResolvedUrl.url ? extractNotificationSecrets(preResolvedUrl.url) : []),
+          ...(options.defaultUrl ? extractNotificationSecrets(options.defaultUrl) : []),
+        ]),
+      );
 
       const validation = validateTarget(target, {
         ...(ctx.env !== undefined ? { env: ctx.env } : {}),
@@ -343,7 +450,11 @@ export function createNotificationReportDeliveryAdapter(
           channel: adapterId,
           status: 'failed',
           deliveredAt,
-          endpointSanitized: target.url ? sanitizeNotificationUrl(target.url) : null,
+          endpointSanitized: preResolvedUrl.url
+            ? sanitizeNotificationUrl(preResolvedUrl.url)
+            : target.url
+              ? sanitizeNotificationUrl(target.url)
+              : null,
           error: redactNotificationSecrets(
             validation.reason ?? `Invalid delivery target for channel "${adapterId}"`,
             secretsToRedact,
@@ -354,14 +465,56 @@ export function createNotificationReportDeliveryAdapter(
       let to: readonly string[];
       let endpointSanitized: string | null = null;
       if (channel === 'email') {
-        to = resolveEmailTargets(target, ctx.env);
+        to = options.strictBareEmailOnly
+          ? (target.recipient !== undefined
+              ? target.recipient
+              : options.defaultRecipients && options.defaultRecipients.length > 0
+                ? options.defaultRecipients.join(',')
+                : (readEnv(ctx.env, 'REPORT_EMAIL_TO') ??
+                  readEnv(ctx.env, 'NOTIFICATION_DEFAULT_TO') ??
+                  '')
+            )
+              .split(/[;,]/)
+              .map((part) => part.trim())
+              .filter((part) => part.length > 0)
+          : resolveEmailTargets(target, ctx.env);
         // Never expose raw recipient PII in endpointSanitized.
         endpointSanitized = `email:${to.length} recipient${to.length === 1 ? '' : 's'}`;
       } else if (channel === 'webhook' || channel === 'feishu') {
-        const resolved = resolveUrlTarget(target, ctx.env);
-        // Only pass explicit target.url in message.to so defaultUrl+defaultSecret stays isolated.
-        to = target.url?.trim() ? [target.url.trim()] : [];
-        endpointSanitized = resolved.url ? sanitizeNotificationUrl(resolved.url) : null;
+        const effectiveUrl = preResolvedUrl.url;
+        if (!effectiveUrl) {
+          return {
+            channel: adapterId,
+            status: 'failed',
+            deliveredAt,
+            endpointSanitized: null,
+            error: `Notification channel "${adapterId}" requires a target URL`,
+          };
+        }
+        endpointSanitized = sanitizeNotificationUrl(effectiveUrl);
+        if (options.resolveHostname !== undefined || options.maskEmailEndpoint) {
+          const parsedTargetUrl = new URL(effectiveUrl);
+          const dnsCheck = await assertResolvedHostSafe(parsedTargetUrl.hostname, {
+            allowPrivateNetworkUrls: allowPrivate,
+            ...(options.resolveHostname ? { resolveHostname: options.resolveHostname } : {}),
+          });
+          if (!dnsCheck.ok) {
+            return {
+              channel: adapterId,
+              status: 'failed',
+              deliveredAt,
+              endpointSanitized,
+              error: redactNotificationSecrets(dnsCheck.reason, secretsToRedact),
+            };
+          }
+        }
+        // Only pass explicit target.url in message.to unless hardened bridge matched defaultUrl 1:1.
+        to =
+          options.maskEmailEndpoint === true
+            ? [effectiveUrl]
+            : target.url?.trim()
+              ? [target.url.trim()]
+              : [];
       } else {
         to = target.recipient?.trim() ? [target.recipient.trim()] : [adapterId];
         endpointSanitized = adapterId;
@@ -421,7 +574,10 @@ export function createNotificationReportDeliveryAdapter(
         }
 
         const result = await provider.send(message, controller.signal);
-        const finalEndpoint = result.endpointSanitized ?? endpointSanitized;
+        const finalEndpoint =
+          options.maskEmailEndpoint === true && channel === 'email'
+            ? endpointSanitized
+            : (result.endpointSanitized ?? endpointSanitized);
         if (!result.ok) {
           return {
             channel: adapterId,
@@ -474,4 +630,39 @@ export function createNotificationReportDeliveryAdapter(
       }
     },
   };
+}
+
+/**
+ * Hardened bridge for runtime report delivery: enforces strict bare email validation,
+ * PII-free `email:N recipient(s)` endpoints, rejects per-target custom headers, blocks
+ * caller URL overrides when a provider holds a global signing secret, performs pre-connect
+ * DNS SSRF checks, strips control characters from subjects, and redacts all secrets.
+ */
+export function createHardenedNotificationReportDeliveryAdapter(
+  provider: NotificationProvider,
+  options: HardenedNotificationReportDeliveryAdapterOptions = {},
+): ReportDeliveryAdapter {
+  return createNotificationReportDeliveryAdapter({
+    ...options,
+    provider,
+    rejectCustomHeaders: true,
+    strictBareEmailOnly: true,
+    maskEmailEndpoint: true,
+    formatPayload: (payload) => ({
+      subject:
+        stripControlCharsForLog(payload.analysis?.title?.trim() || payload.routine.name)
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 200) || 'Scheduled Report',
+      text: payload.analysis?.markdown || payload.summary,
+      metadata: {
+        domainId: payload.routine.domainId,
+        routineId: payload.routine.id,
+        runId: payload.runId,
+        dataVersion: payload.dataVersion,
+        status: payload.status,
+        trigger: payload.trigger,
+      },
+    }),
+  });
 }

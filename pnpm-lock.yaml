@@ -659,6 +659,9 @@ importers:
       '@local-bi/logs':
         specifier: workspace:*
         version: link:../logs
+      '@local-bi/notifications':
+        specifier: workspace:*
+        version: link:../notifications
       drizzle-orm:
         specifier: 'catalog:'
         version: 0.45.4(@types/pg@8.23.1)(pg@8.23.1)

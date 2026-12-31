@@ -135,6 +135,7 @@ describe('CBI-115 mcp-bridge: opt-in mcp:write scope & readOnlyHint annotations'
     const authConfig = resolveAuthConfigFromEnv({
       AUTH_PROVIDER: 'mock',
       AUTH_SESSION_SECRET: 'cbi115-bridge-secret-must-be-at-least-32-bytes-long',
+      MCP_ALLOWED_CLIENT_IDS: 'app-mcp-cli,bi-mcp-cli,claude-desktop-mcp,local-mcp-agent',
       MCP_DEVICE_POLL_INTERVAL_SECONDS: '1',
     });
 
