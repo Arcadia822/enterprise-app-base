@@ -1208,7 +1208,7 @@ class TestCbictlAndOpsDeliverables(unittest.TestCase):
             self.assertEqual(receipt["previous_slot"], "blue")
             self.assertEqual(receipt["outcome"], "succeeded")
             # Addendum #2: deployment-receipt-v1.json MUST contain db_schema_version & pre_migration_backup_id!
-            self.assertTrue(receipt["db_schema_version"].startswith("0012_"))
+            self.assertTrue(receipt["db_schema_version"].startswith("0013_"))
             self.assertTrue(receipt["pre_migration_backup_id"].startswith("pg-preview-"))
             self.assertNotIn("adminpass999", Path(receipt["receipt_path"]).read_text(encoding="utf-8"))
 
@@ -1860,7 +1860,7 @@ class TestCbictlAndOpsDeliverables(unittest.TestCase):
             mig_obj = json.loads(mig_live.stdout)
             backup_id = mig_obj["pre_migration_backup_id"]
             self.assertTrue(backup_id.startswith("pg-preview-"))
-            self.assertTrue(mig_obj["db_schema_version"].startswith("0012_"))
+            self.assertTrue(mig_obj["db_schema_version"].startswith("0013_"))
             self.assertTrue(mig_obj["checksum_verified"])
             self.assertNotIn("adminpass999", mig_live.stdout)
 
@@ -2178,7 +2178,8 @@ class TestCbictlAndOpsDeliverables(unittest.TestCase):
             )
             self.assertIn("domain:0001_domain_triples", st_before["pending_migrations"])
             self.assertIn("domain:0002_domain_triples_grants", st_before["pending_migrations"])
-            self.assertEqual(st_before["target_domain_schema_version"], "domain:0002_domain_triples_grants")
+            self.assertIn("domain:0003_domain_event_outbox", st_before["pending_migrations"])
+            self.assertEqual(st_before["target_domain_schema_version"], "domain:0003_domain_event_outbox")
 
             mig_res = self._run_cli(
                 ["--env", "preview", "db", "migrate", "--yes", "--reason", "apply control+domain migrations", "--json"],
@@ -2189,13 +2190,14 @@ class TestCbictlAndOpsDeliverables(unittest.TestCase):
             mig_obj = json.loads(mig_res.stdout)
             self.assertIn("domain:0001_domain_triples", mig_obj["applied_migrations"])
             self.assertIn("domain:0002_domain_triples_grants", mig_obj["applied_migrations"])
-            self.assertEqual(mig_obj["domain_schema_version"], "domain:0002_domain_triples_grants")
+            self.assertIn("domain:0003_domain_event_outbox", mig_obj["applied_migrations"])
+            self.assertEqual(mig_obj["domain_schema_version"], "domain:0003_domain_event_outbox")
 
             st_after = json.loads(
                 self._run_cli(["--env", "preview", "db", "status", "--json"], home=home, extra_env=pg_env).stdout
             )
             self.assertEqual(st_after["pending_count"], 0)
-            self.assertEqual(st_after["current_domain_schema_version"], "domain:0002_domain_triples_grants")
+            self.assertEqual(st_after["current_domain_schema_version"], "domain:0003_domain_event_outbox")
 
             # 4) CARBON-S2-023: check-no-prod-leakage.py scans deploy/ including Dockerfile.*
             leak_repo = td / "leak-repo"
