@@ -6,15 +6,21 @@ import { createWorkerPoolDataExecutor } from '@local-bi/data-core/server';
 import { createLogger, resolveLogLevel, type Logger } from '@local-bi/logs';
 import {
   createControlPlaneStoreFromConfig,
+  createLockManager,
+  createPgPoolExecutor,
   createPlatformRequestHandler,
+  redactPostgresUrl,
   resolveAiEnabledFromEnv,
   resolveAuthConfigFromEnv,
   resolveDcdnConfigFromEnv,
+  resolveDeploymentTopology,
   resolveRuntimeEnv,
   type ControlPlaneStore,
   type ControlPlaneStoreHandle,
   type CreateControlPlaneStoreOptions,
   type OAuthTransactionStore,
+  type PgPoolLike,
+  type PlatformDomainDbOptions,
   type PlatformRequestHandler,
 } from '@local-bi/platform-core';
 import {
@@ -147,6 +153,22 @@ function resolveDefaultDuckDbDistDir(): string | undefined {
   return undefined;
 }
 
+function parseRequireDuckDbFlag(env: Readonly<Record<string, string | undefined>>): boolean {
+  const raw = env.REQUIRE_DUCKDB?.trim().toLowerCase();
+  return raw === 'true' || raw === '1';
+}
+
+function assertVercelDuckDbAssets(
+  env: Readonly<Record<string, string | undefined>>,
+  duckdbDistDir: string | undefined,
+): void {
+  if (env.VERCEL === '1' && !duckdbDistDir) {
+    throw new Error(
+      'Bundled DuckDB WASM Node assets (api/_duckdb/duckdb-node-blocking.cjs) were not found in the Vercel deployment package',
+    );
+  }
+}
+
 export function createVercelHandler(
   overrides?: CreateVercelHandlerOverrides,
 ): PlatformRequestHandler {
@@ -173,11 +195,10 @@ export function createVercelHandler(
         ? resolve(overrides.duckdbDistDir)
         : undefined
       : resolveDefaultDuckDbDistDir();
+  const requireDuckDb = parseRequireDuckDbFlag(env);
 
-  if (env.VERCEL === '1' && !duckdbDistDir) {
-    throw new Error(
-      'Bundled DuckDB WASM Node assets (api/_duckdb/duckdb-node-blocking.cjs) were not found in the Vercel deployment package',
-    );
+  if (requireDuckDb) {
+    assertVercelDuckDbAssets(env, duckdbDistDir);
   }
 
   assertSupportedApiDomain(domainId, domainsRoot, env);
@@ -185,6 +206,7 @@ export function createVercelHandler(
   const authConfig = resolveAuthConfigFromEnv(env);
   const dcdnConfig = resolveDcdnConfigFromEnv(env);
   const envAiEnabled = resolveAiEnabledFromEnv(env);
+  const deploymentTopology = resolveDeploymentTopology(env);
   const handlerLogger =
     overrides?.logger ??
     createLogger({
@@ -193,10 +215,9 @@ export function createVercelHandler(
       domainId,
       level: resolveLogLevel(env.LOG_LEVEL),
     });
-  const slicePruner = createWorkerPoolDataExecutor({
-    ...(duckdbDistDir ? { distDir: duckdbDistDir } : {}),
-    poolSize: 1,
-  });
+
+  let slicePruner: ReturnType<typeof createWorkerPoolDataExecutor> | null = null;
+  let sharedDomainPool: PgPoolLike | null = null;
 
   let controlPlaneHandle: ControlPlaneStoreHandle | null = null;
   let controlPlaneOption: { readonly store?: ControlPlaneStore; readonly statePath?: string | null };
@@ -224,15 +245,66 @@ export function createVercelHandler(
     controlPlaneOption = { statePath: null };
   }
 
+  const lockManager = createLockManager({
+    driver:
+      controlPlaneHandle?.driver === 'postgres' && controlPlaneHandle.pool ? 'postgres' : 'memory',
+    deploymentTopology,
+    env,
+    ...(controlPlaneHandle?.driver === 'postgres' && controlPlaneHandle.pool
+      ? { pgPool: controlPlaneHandle.pool }
+      : {}),
+  });
+
+  const allowSharedDomainPgUrl =
+    env.ALLOW_SHARED_DOMAIN_PG_URL?.trim().toLowerCase() === 'true';
+  let domainDbOption: PlatformDomainDbOptions | undefined;
+  if (authConfig.domainDatabaseUrl) {
+    domainDbOption = { pgUrl: authConfig.domainDatabaseUrl };
+  } else if (authConfig.controlPlane.driver === 'postgres' && allowSharedDomainPgUrl) {
+    if (controlPlaneHandle?.pool) {
+      handlerLogger.warn('vercel_domain_db_shared_control_plane_pg_enabled', {
+        domainId,
+        reason: 'ALLOW_SHARED_DOMAIN_PG_URL=true',
+        controlPlanePgUrl: controlPlaneHandle.redactedPgUrl ?? 'postgres',
+      });
+      domainDbOption = { executor: controlPlaneHandle.pool };
+    } else if (authConfig.controlPlane.pgUrl) {
+      sharedDomainPool = createPgPoolExecutor({
+        connectionString: authConfig.controlPlane.pgUrl,
+        max: 5,
+        applicationName: `local-bi-vercel-domain-shared:${domainId}`,
+        ...(overrides?.pgPoolFactory ? { poolFactory: overrides.pgPoolFactory } : {}),
+      });
+      handlerLogger.warn('vercel_domain_db_shared_control_plane_pg_enabled', {
+        domainId,
+        reason: 'ALLOW_SHARED_DOMAIN_PG_URL=true',
+        controlPlanePgUrl: redactPostgresUrl(authConfig.controlPlane.pgUrl),
+      });
+      domainDbOption = { executor: sharedDomainPool };
+    }
+  }
+
   const buildPlatformHandler = (
     domainExtension: Awaited<ReturnType<typeof resolveApiDomainExtensionAsync>>,
-  ): PlatformRequestHandler =>
-    createPlatformRequestHandler({
+  ): PlatformRequestHandler => {
+    const needsDuckDb = requireDuckDb || (domainExtension.slices?.length ?? 0) > 0;
+    if (needsDuckDb) {
+      assertVercelDuckDbAssets(env, duckdbDistDir);
+      if (!slicePruner) {
+        slicePruner = createWorkerPoolDataExecutor({
+          ...(duckdbDistDir ? { distDir: duckdbDistDir } : {}),
+          poolSize: 1,
+        });
+      }
+    }
+
+    return createPlatformRequestHandler({
       domainExtension,
       lakeRoot,
+      env,
       logger: handlerLogger.child({ service: 'platform-core' }),
       ...(envAiEnabled !== undefined ? { aiEnabled: envAiEnabled } : {}),
-      slicePruner,
+      ...(needsDuckDb && slicePruner ? { slicePruner } : {}),
       auth: {
         config: authConfig,
         ...(overrides?.oauthTransactionStore
@@ -241,6 +313,13 @@ export function createVercelHandler(
       },
       cerbos: { config: authConfig.cerbos },
       controlPlane: controlPlaneOption,
+      lockManager,
+      events: {
+        ...(controlPlaneHandle?.driver === 'postgres' && controlPlaneHandle.pool
+          ? { pgExecutor: controlPlaneHandle.pool }
+          : {}),
+        autoStartRelay: false,
+      },
       dcdn: {
         enabled: dcdnConfig.enabled,
         edgeSlicePathStyle: dcdnConfig.edgeSlicePathStyle,
@@ -252,14 +331,9 @@ export function createVercelHandler(
         aiEnv: env,
         deliveryEnv: env,
       },
-      ...(authConfig.domainDatabaseUrl
-        ? {
-            domainDb: {
-              pgUrl: authConfig.domainDatabaseUrl,
-            },
-          }
-        : {}),
+      ...(domainDbOption ? { domainDb: domainDbOption } : {}),
     });
+  };
 
   const preloaded = !domainsRoot ? getRegisteredApiDomainExtension(domainId) : null;
   let resolvedHandler: PlatformRequestHandler | null = preloaded
@@ -341,8 +415,9 @@ export function createVercelHandler(
   };
 
   vercelHandler.close = async (): Promise<void> => {
-    await slicePruner.dispose();
+    await slicePruner?.dispose();
     await resolvedHandler?.close?.();
+    await sharedDomainPool?.close?.();
     await controlPlaneHandle?.close?.();
   };
 

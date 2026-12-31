@@ -3,6 +3,7 @@ export * from './auth/index.ts';
 export * from './cerbos/index.ts';
 export * from './config/index.ts';
 export * from './control-plane/index.ts';
+export * from './data/domain-entity-kit.ts';
 export * from './data/triple-migrations.ts';
 export * from './data/triple-store.ts';
 export * from './dcdn/index.ts';

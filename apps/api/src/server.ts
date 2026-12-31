@@ -3,12 +3,15 @@ import { createWorkerPoolDataExecutor } from '@local-bi/data-core/server';
 import { createLogger, resolveLogLevel } from '@local-bi/logs';
 import {
   createControlPlaneStoreFromConfig,
+  createLockManager,
   createPlatformServer,
   resolveAiEnabledFromEnv,
   resolveAuthConfigFromEnv,
   resolveDcdnConfigFromEnv,
+  resolveDeploymentTopology,
   resolvePlatformAiEnabled,
   resolveRuntimeEnv,
+  type PlatformDomainDbOptions,
 } from '@local-bi/platform-core';
 import { resolveActiveApiDomainId, resolveApiDomainExtensionAsync } from './domain-registry.ts';
 
@@ -77,9 +80,12 @@ if (args.includes('--help') || args.includes('-h')) {
         'CONTROL_PLANE_PG_URL',
         'DATABASE_URL',
         'APP_DOMAIN_DATABASE_URL',
+        'ALLOW_SHARED_DOMAIN_PG_URL',
         'CONTROL_PLANE_AUTO_MIGRATE',
         'CONTROL_PLANE_MIGRATIONS_DIR',
         'CONTROL_PLANE_STATE_PATH',
+        'DEPLOYMENT_TOPOLOGY',
+        'REQUIRE_DUCKDB',
         'CERBOS_MODE',
         'CERBOS_HTTP_URL',
         'CERBOS_ENDPOINT',
@@ -181,19 +187,59 @@ const resolvedAiEnabled = resolvePlatformAiEnabled({
   ...(envAiEnabled !== undefined ? { aiEnabled: envAiEnabled } : {}),
 });
 
-const serverDataExecutor = createWorkerPoolDataExecutor();
+const deploymentTopology = resolveDeploymentTopology(process.env);
+const lockManager = createLockManager({
+  driver: controlPlaneHandle.driver === 'postgres' && controlPlaneHandle.pool ? 'postgres' : 'memory',
+  deploymentTopology,
+  env: process.env,
+  ...(controlPlaneHandle.driver === 'postgres' && controlPlaneHandle.pool
+    ? { pgPool: controlPlaneHandle.pool }
+    : {}),
+});
+
+const allowSharedDomainPgUrl =
+  process.env.ALLOW_SHARED_DOMAIN_PG_URL?.trim().toLowerCase() === 'true';
+let domainDbOption: PlatformDomainDbOptions | undefined;
+if (authConfig.domainDatabaseUrl) {
+  domainDbOption = { pgUrl: authConfig.domainDatabaseUrl };
+} else if (
+  controlPlaneHandle.driver === 'postgres' &&
+  allowSharedDomainPgUrl &&
+  controlPlaneHandle.pool
+) {
+  apiLogger.warn('domain_db_shared_control_plane_pg_enabled', {
+    domainId,
+    reason: 'ALLOW_SHARED_DOMAIN_PG_URL=true',
+    controlPlanePgUrl: controlPlaneHandle.redactedPgUrl ?? 'postgres',
+  });
+  domainDbOption = { executor: controlPlaneHandle.pool };
+}
+
+const requireDuckDb =
+  process.env.REQUIRE_DUCKDB?.trim().toLowerCase() === 'true' ||
+  process.env.REQUIRE_DUCKDB?.trim() === '1';
+const needsDuckDb = requireDuckDb || (domainExtension.slices?.length ?? 0) > 0;
+const serverDataExecutor = needsDuckDb ? createWorkerPoolDataExecutor() : null;
 
 const server = createPlatformServer({
   domainExtension,
   lakeRoot,
+  env: process.env,
   logger: apiLogger.child({ service: 'platform-core' }),
   ...(envAiEnabled !== undefined ? { aiEnabled: envAiEnabled } : {}),
-  slicePruner: serverDataExecutor,
+  ...(serverDataExecutor ? { slicePruner: serverDataExecutor } : {}),
   auth: {
     config: authConfig,
   },
   controlPlane: {
     store: controlPlaneHandle.store,
+  },
+  lockManager,
+  events: {
+    ...(controlPlaneHandle.driver === 'postgres' && controlPlaneHandle.pool
+      ? { pgExecutor: controlPlaneHandle.pool }
+      : {}),
+    autoStartRelay: true,
   },
   orgSync: {
     autoReconcile: authConfig.orgSync.autoReconcile ?? authConfig.providerId === 'feishu',
@@ -225,17 +271,11 @@ const server = createPlatformServer({
     aiEnv: process.env,
     deliveryEnv: process.env,
   },
-  ...(authConfig.domainDatabaseUrl
-    ? {
-        domainDb: {
-          pgUrl: authConfig.domainDatabaseUrl,
-        },
-      }
-    : {}),
+  ...(domainDbOption ? { domainDb: domainDbOption } : {}),
 });
 
 server.once('close', () => {
-  void serverDataExecutor.dispose();
+  void serverDataExecutor?.dispose();
   void controlPlaneHandle.close();
 });
 
@@ -251,6 +291,11 @@ server.listen(port, '127.0.0.1', () => {
     providerId: authConfig.providerId,
     cookieSecure: authConfig.cookieSecure,
     allowedOriginsCount: authConfig.allowedOrigins.length,
+    deploymentTopology,
+    duckdbEnabled: needsDuckDb,
+    eventsBackend:
+      controlPlaneHandle.driver === 'postgres' && controlPlaneHandle.pool ? 'postgres' : 'memory',
+    domainDbConfigured: Boolean(domainDbOption),
     controlPlaneDriver: controlPlaneHandle.driver,
     controlPlanePersisted: true,
     ...(controlPlaneHandle.driver === 'postgres'
