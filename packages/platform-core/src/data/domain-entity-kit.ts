@@ -15,6 +15,7 @@ import type {
   V3RlsSchemaColumnMap,
 } from '@local-bi/contracts';
 import { z } from 'zod';
+export { z };
 import { emitDomainEvent, type EventOutboxStore } from '../events/outbox.ts';
 import {
   compileV3RlsSql,

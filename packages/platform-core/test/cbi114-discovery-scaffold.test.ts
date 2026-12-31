@@ -27,13 +27,14 @@ function runBunScript(scriptPath: string, args: readonly string[]) {
 }
 
 describe('CBI-114 Minimal Non-BI Domain SPI, Auto-Discovery & Self-Registering Scaffold', () => {
-  test('minimal non-BI domain (0 slices, 0 bitable_schema, 0 batch gates) passes verify:spi and boots platform server', async () => {
+  test('default oltp-starter domain (0 slices, 0 etl, <1000 LOC) and --minimal alias pass verify:spi and boot platform server', async () => {
     const tmpRoot = mkdtempSync(join(tmpdir(), 'cbi114-minimal-nonbi-'));
     try {
       const domainsDir = join(tmpRoot, 'domains');
       const domainDir = join(domainsDir, 'crm-oltp');
       symlinkSync(join(REPO_ROOT, 'domains', '_template', 'node_modules'), join(tmpRoot, 'node_modules'), 'dir');
 
+      // Default mode (no --minimal flag needed) generates oltp-starter
       const scaffoldProc = runBunScript(SCAFFOLD_CLI, [
         '--domain-id',
         'crm-oltp',
@@ -43,24 +44,28 @@ describe('CBI-114 Minimal Non-BI Domain SPI, Auto-Discovery & Self-Registering S
         'CRM Workspace',
         '--target-dir',
         domainDir,
-        '--minimal',
         '--json',
       ]);
       assert.equal(
         scaffoldProc.status,
         0,
-        `Minimal scaffold failed: ${scaffoldProc.stderr || scaffoldProc.stdout}`,
+        `Default oltp-starter scaffold failed: ${scaffoldProc.stderr || scaffoldProc.stdout}`,
       );
       const scaffoldReceipt = JSON.parse(scaffoldProc.stdout.trim()) as {
         readonly ok: boolean;
         readonly minimal: boolean;
+        readonly mode: string;
+        readonly totalLines: number;
         readonly domainId: string;
         readonly registration: { readonly manualEditsRequired: number };
       };
       assert.equal(scaffoldReceipt.ok, true);
       assert.equal(scaffoldReceipt.minimal, true);
+      assert.equal(scaffoldReceipt.mode, 'oltp-starter');
+      assert.ok(scaffoldReceipt.totalLines > 0 && scaffoldReceipt.totalLines < 1000);
       assert.equal(scaffoldReceipt.domainId, 'crm-oltp');
       assert.equal(scaffoldReceipt.registration.manualEditsRequired, 0);
+      assert.equal(existsSync(join(domainDir, 'etl')), false);
       assert.equal(existsSync(join(domainDir, 'tsconfig.json')), true);
       const minimalTsconfig = JSON.parse(readFileSync(join(domainDir, 'tsconfig.json'), 'utf-8')) as {
         readonly extends: string;
@@ -69,7 +74,36 @@ describe('CBI-114 Minimal Non-BI Domain SPI, Auto-Discovery & Self-Registering S
       assert.equal(minimalTsconfig.extends, '../../tsconfig.base.json');
       assert.deepEqual(minimalTsconfig.include, ['src', 'api', 'web']);
 
-      // 1. Passes full 3-tier SPI verifier with etl/pack.py having zero bitable_schema & zero slices
+      // --minimal remains a backward-compatible alias for oltp-starter
+      const aliasDryRun = runBunScript(SCAFFOLD_CLI, [
+        '--domain-id',
+        'crm-alias',
+        '--target-dir',
+        join(domainsDir, 'crm-alias'),
+        '--minimal',
+        '--dry-run',
+        '--json',
+      ]);
+      assert.equal(aliasDryRun.status, 0, aliasDryRun.stderr || aliasDryRun.stdout);
+      const aliasReceipt = JSON.parse(aliasDryRun.stdout.trim()) as {
+        readonly minimal: boolean;
+        readonly mode: string;
+      };
+      assert.equal(aliasReceipt.minimal, true);
+      assert.equal(aliasReceipt.mode, 'oltp-starter');
+
+      // Combining --minimal and --with-analytics fails closed
+      const conflictProc = runBunScript(SCAFFOLD_CLI, [
+        '--domain-id',
+        'crm-conflict',
+        '--minimal',
+        '--with-analytics',
+        '--dry-run',
+        '--json',
+      ]);
+      assert.notEqual(conflictProc.status, 0);
+
+      // 1. Passes full SPI verifier with zero etl/ directory cleanly skipped
       const spiProc = runBunScript(VERIFY_SPI_CLI, ['--domain-dir', domainDir, '--json']);
       assert.equal(spiProc.status, 0, `SPI verify failed: ${spiProc.stdout || spiProc.stderr}`);
       const spiReport = JSON.parse(spiProc.stdout.trim()) as {
@@ -89,6 +123,7 @@ describe('CBI-114 Minimal Non-BI Domain SPI, Auto-Discovery & Self-Registering S
       assert.equal(spiReport.domains[0]?.tiers.web.ok, true);
       assert.equal(spiReport.domains[0]?.tiers.api.ok, true);
       assert.equal(spiReport.domains[0]?.tiers.etl.ok, true);
+      assert.equal(spiReport.domains[0]?.tiers.etl.skipped, true);
 
       // 2. Auto-discovered by Web Vite config and API domain registry with zero manual edits
       const { discoverWebDomains, resolveActiveWebDomain } = await import(
@@ -123,24 +158,6 @@ describe('CBI-114 Minimal Non-BI Domain SPI, Auto-Discovery & Self-Registering S
       } finally {
         await new Promise<void>((res) => server.close(() => res()));
       }
-
-      // 4. Even when etl/pack.py is completely absent for a zero-slice non-BI app, verify:spi still passes
-      rmSync(join(domainDir, 'etl'), { recursive: true, force: true });
-      const noEtlSpiProc = runBunScript(VERIFY_SPI_CLI, ['--domain-dir', domainDir, '--json']);
-      assert.equal(
-        noEtlSpiProc.status,
-        0,
-        `SPI verify without etl/pack.py failed: ${noEtlSpiProc.stdout || noEtlSpiProc.stderr}`,
-      );
-      const noEtlReport = JSON.parse(noEtlSpiProc.stdout.trim()) as {
-        readonly ok: boolean;
-        readonly domains: ReadonlyArray<{
-          readonly tiers: { readonly etl: { readonly ok: boolean; readonly skipped?: boolean } };
-        }>;
-      };
-      assert.equal(noEtlReport.ok, true);
-      assert.equal(noEtlReport.domains[0]?.tiers.etl.ok, true);
-      assert.equal(noEtlReport.domains[0]?.tiers.etl.skipped, true);
     } finally {
       rmSync(tmpRoot, { recursive: true, force: true });
     }

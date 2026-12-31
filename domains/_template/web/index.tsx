@@ -1,4 +1,10 @@
-import type { CoreAppDomainPlugin, DomainNavIcon, Locale } from '@local-bi/contracts';
+import type {
+  BiShellRuntimeContext,
+  CoreAppDomainPlugin,
+  DomainNavIcon,
+  Locale,
+} from '@local-bi/contracts';
+import { usePlatformInbox } from '@local-bi/app-shell/data';
 import { defineNamespace } from '@local-bi/i18n';
 import { TEMPLATE_SEARCH_ALIASES } from './analytics/template-schemas.ts';
 import {
@@ -65,34 +71,6 @@ function RecordsNavIcon({
   );
 }
 
-function PermissionsNavIcon({
-  size = 16,
-  strokeWidth = 1.75,
-  className,
-}: {
-  size?: number | string;
-  strokeWidth?: number | string;
-  className?: string;
-}) {
-  return (
-    <svg
-      width={size}
-      height={size}
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={strokeWidth}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      className={className}
-      aria-hidden="true"
-    >
-      <path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z" />
-      <path d="m9 12 2 2 4-4" />
-    </svg>
-  );
-}
-
 function AnalyticsNavIcon({
   size = 16,
   strokeWidth = 1.75,
@@ -126,7 +104,6 @@ function AnalyticsNavIcon({
 const NAV_ICONS: Record<string, DomainNavIcon> = {
   overview: OverviewNavIcon,
   records: RecordsNavIcon,
-  permissions: PermissionsNavIcon,
   analytics: AnalyticsNavIcon,
 };
 
@@ -182,8 +159,16 @@ export const templateI18nNamespace = defineNamespace({
   },
 });
 
-const TEMPLATE_NAV_IDS = ['overview', 'records', 'permissions', 'analytics'] as const;
-type TemplateNavId = (typeof TEMPLATE_NAV_IDS)[number];
+const TEMPLATE_NAV_IDS = ['overview', 'records', 'analytics'] as const;
+type TemplatePageTitleId = keyof typeof templateI18nNamespace.zh.nav;
+
+function useTemplateNotifications(runtime: BiShellRuntimeContext) {
+  return usePlatformInbox({
+    enabled: runtime.authPhase === 'authenticated' && typeof window !== 'undefined',
+    apiBaseUrl: runtime.fetchProtected ? undefined : runtime.apiBaseUrl,
+    fetchImpl: runtime.fetchProtected ?? runtime.fetchImpl,
+  });
+}
 
 export const templateWebPlugin: CoreAppDomainPlugin = {
   domainId: 'template-demo',
@@ -254,11 +239,12 @@ export const templateWebPlugin: CoreAppDomainPlugin = {
   ],
   getPageTitle: ({ locale, routeId }) => {
     const nav = templateI18nNamespace[locale].nav;
-    return routeId in nav ? nav[routeId as TemplateNavId] : nav.overview;
+    return routeId in nav ? nav[routeId as TemplatePageTitleId] : nav.overview;
   },
   // Mount cleanly onto @local-bi/app-shell declarative slots (ZERO renderApp bypass).
   shell: {
     supportsMcpWrite: true,
+    useNotifications: useTemplateNotifications,
     routes: [
       {
         id: 'overview',

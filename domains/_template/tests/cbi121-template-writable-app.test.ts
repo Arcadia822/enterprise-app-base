@@ -329,7 +329,8 @@ describe('CBI-121: Upgraded starter domain template (@local-bi/app-shell + Writa
       }),
     );
     assert.match(authOverviewHtml, /template-overview-page/);
-    assert.match(authOverviewHtml, /sidebar-nav-permissions/);
+    assert.match(authOverviewHtml, /sidebar-permissions-nav/);
+    assert.doesNotMatch(authOverviewHtml, /sidebar-nav-permissions/);
     assert.match(authOverviewHtml, /sidebar-nav-records/);
     assert.equal(authOverviewHtml.toLowerCase().includes(LEGACY_DOMAIN_TOKEN), false);
 
@@ -450,6 +451,13 @@ describe('CBI-121: Upgraded starter domain template (@local-bi/app-shell + Writa
         }),
       });
       assert.equal(invalidDateRes.status, 400);
+      assert.equal(((await invalidDateRes.json()) as { code: string }).code, 'INVALID_REQUEST');
+
+      const missingRecRes = await fetch(`${baseUrl}/api/domain/records/NO-SUCH-RECORD`, {
+        headers: { cookie: analystCookie },
+      });
+      assert.equal(missingRecRes.status, 404);
+      assert.equal(((await missingRecRes.json()) as { code: string }).code, 'RECORD_NOT_FOUND');
 
       const createRes = await fetch(`${baseUrl}/api/domain/records`, {
         method: 'POST',

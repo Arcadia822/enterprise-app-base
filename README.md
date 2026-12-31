@@ -42,7 +42,13 @@ Install these prerequisites before starting: **Node.js >= 24**, **`pnpm` 12.16.1
 
 	`pnpm install` links all workspace packages with zero errors, and `.env` sets `BI_ACTIVE_DOMAIN=template-demo`, `VITE_BI_DOMAIN=template-demo`, and `AUTH_PROVIDER=mock`.
 
-2. Start the API server in a terminal and check its health and OpenAPI endpoints.
+2. Start both the API and web workbench together with one command, or run them in separate terminals.
+
+	```bash
+	pnpm run dev:all
+	```
+
+	To start them separately and inspect the API health and OpenAPI endpoints:
 
 	```bash
 	BI_ACTIVE_DOMAIN=template-demo pnpm run dev:api
@@ -52,7 +58,7 @@ Install these prerequisites before starting: **Node.js >= 24**, **`pnpm` 12.16.1
 
 	`/healthz` returns `{"ok":true,"status":"ok","domainId":"template-demo",...}`. In development, `GET /api/openapi.json` returns an OpenAPI 3.1 JSON document merging platform routes and domain `typedRoute` handlers.
 
-3. Start the web workbench in a second terminal.
+3. If you started the API separately, start the web workbench in a second terminal.
 
 	```bash
 	VITE_BI_DOMAIN=template-demo pnpm run dev
@@ -121,3 +127,4 @@ Run targeted checks while iterating:
 - **Reference:** [Configuration reference](docs/reference/configuration.md), [Domain triple-store reference](docs/reference/domain-triple-store.md), [Data model contracts](packages/data-model/src/index.ts), [Control-plane Drizzle schemas](packages/platform-core/src/control-plane/schema/index.ts)
 - **Explanation:** [Platform architecture](docs/explanation/architecture.md)
 - **Architecture RFCs and roadmap:** [ESM workflow engine RFC](docs/architecture/esm-workflow-engine-rfc.md), [Next-phase roadmap](docs/architecture/next-phase-roadmap.md)
+- **Pilot specification:** [IT Asset Desk pilot requirements](docs/specs/pilot-app-requirements.md)
