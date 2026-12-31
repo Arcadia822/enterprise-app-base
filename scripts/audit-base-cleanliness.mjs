@@ -35,6 +35,7 @@ const SKIP_DIRS = new Set([
   '.pytest_cache',
   '.local-lake',
   '.local-minio',
+  '.impeccable',
 ]);
 
 const BINARY_EXTS = new Set([
@@ -156,7 +157,7 @@ export function scanRepositoryCleanliness(rootDir = DEFAULT_ROOT) {
       a.name.localeCompare(b.name),
     );
     for (const entry of entries) {
-      if (entry.isDirectory() && SKIP_DIRS.has(entry.name)) {
+      if ((entry.isDirectory() && SKIP_DIRS.has(entry.name)) || entry.name === '.git') {
         continue;
       }
 

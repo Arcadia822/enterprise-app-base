@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "pnpm --filter @local-bi/web dev",
     "dev:api": "pnpm --filter @local-bi/api start",
+    "dev:all": "node scripts/dev-all.mjs",
     "dev:stack:up": "docker compose up -d",
     "dev:stack:down": "docker compose down",
     "dev:stack:logs": "docker compose logs -f",
@@ -20,7 +21,7 @@
     "build:web": "pnpm --filter @local-bi/web build",
     "build:status-page": "pnpm --filter @local-bi/status-page build",
     "test:ts": "bun test packages/contracts/test packages/data-model/test packages/i18n/test packages/logs/test packages/notifications/test packages/data-core/test packages/analytics-core/test packages/platform-core/test packages/bi-shell/test packages/app-shell/test packages/mcp-bridge/test packages/ui-kit/test apps/api/test apps/status-page/test domains/*/tests scripts/tests",
-    "test:py": "PYTHONPATH=packages/feishu-bitable/src:services/etl-core/src:services/pipeline/src:. python3 -c 'import pathlib, subprocess, sys; dirs = [p for p in [pathlib.Path(\"packages/feishu-bitable/tests\"), pathlib.Path(\"services/etl-core/tests\"), *sorted(pathlib.Path(\"domains\").glob(\"*/tests\")), pathlib.Path(\"services/pipeline/tests\")] if p.is_dir() and any(p.rglob(\"test_*.py\"))]; sys.exit(next((rc for d in dirs if (rc := subprocess.run([sys.executable, \"-m\", \"unittest\", \"discover\", \"-s\", str(d), \"-p\", \"test_*.py\"]).returncode) != 0), 0))'",
+    "test:py": "PYTHONPATH=packages/feishu-bitable/src:services/etl-core/src:services/pipeline/src:. sh -c 'if command -v uv >/dev/null 2>&1; then exec uv run --no-sync python -c \"$1\"; else exec python3 -c \"$1\"; fi' _ 'import pathlib, subprocess, sys; dirs = [p for p in [pathlib.Path(\"packages/feishu-bitable/tests\"), pathlib.Path(\"services/etl-core/tests\"), *sorted(pathlib.Path(\"domains\").glob(\"*/tests\")), pathlib.Path(\"services/pipeline/tests\")] if p.is_dir() and any(p.rglob(\"test_*.py\"))]; sys.exit(next((rc for d in dirs if (rc := subprocess.run([sys.executable, \"-m\", \"unittest\", \"discover\", \"-s\", str(d), \"-p\", \"test_*.py\"]).returncode) != 0), 0))'",
     "verify:spi": "bun scripts/verify-domain-spi.mjs",
     "scaffold:domain": "bun scripts/scaffold-domain.mjs",
     "lint:ox": "turbo run lint:ox",

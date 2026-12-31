@@ -1007,6 +1007,7 @@ describe('BASE-WAVEC-P2-AUTH regression suite (CARBON-S2-008/009/010/014/016/017
       },
       orgSync: { store: orgStore },
       controlPlane: { store: controlPlaneStore },
+      reports: { aiEnv: {} },
     });
     const srv = await startTestServer(handler);
     try {

@@ -51,7 +51,6 @@ domains/*/etl/data
 .factory-state
 .ci-receipts
 .github
-.gitlab-ci.yml
 .impeccable
 .omp
 coverage

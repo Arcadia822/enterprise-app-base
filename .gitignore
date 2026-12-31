@@ -20,3 +20,4 @@ __pycache__/
 domains/*/etl/data/
 .factory/local.yaml
 .factory-state/
+.impeccable/

@@ -24,7 +24,7 @@ from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 CBICTL = REPO_ROOT / "scripts" / "cbictl"
-GITLAB_CI = REPO_ROOT / ".gitlab-ci.yml"
+GITHUB_CI = REPO_ROOT / ".github" / "workflows" / "ci.yml"
 K8S_ROOT = REPO_ROOT / "deploy" / "k8s"
 DOCKER_ROOT = REPO_ROOT / "deploy" / "docker"
 
@@ -3143,44 +3143,39 @@ class TestCbictlAndOpsDeliverables(unittest.TestCase):
                 os.environ.pop("CBICTL_KUBECTL_BIN", None)
             self.assertEqual({item["component"] for item in live}, {"api", "web"})
 
-    def test_18_gitlab_ci_cross_platform_and_no_local_paths(self) -> None:
-        self.assertTrue(GITLAB_CI.is_file(), ".gitlab-ci.yml template must exist")
-        raw = GITLAB_CI.read_text(encoding="utf-8")
+    def test_18_github_ci_cross_platform_and_no_local_paths(self) -> None:
+        self.assertTrue(GITHUB_CI.is_file(), ".github/workflows/ci.yml must exist")
+        raw = GITHUB_CI.read_text(encoding="utf-8")
         docs = _load_yaml_docs(raw)
         self.assertEqual(len(docs), 1)
         ci = docs[0]
-        self.assertNotIn("tags", ci.get("default", {}), "default must not assign privileged deploy tags to MR jobs")
-        self.assertIn("lint-and-test", ci)
-        self.assertEqual(ci["lint-and-test"].get("extends"), ".ci_runner")
-        ci_tags = set(ci.get(".ci_runner", {}).get("tags", []))
-        self.assertNotIn("local-deploy", ci_tags)
-        self.assertNotIn("k8s", ci_tags)
-        deploy_tags = set(ci.get(".deploy_runner", {}).get("tags", []))
-        self.assertIn("local-deploy", deploy_tags)
-        self.assertNotIn("/tmp/", ci["variables"]["CBICTL_HOME"], "CBICTL_HOME must not use shared /tmp/")
-        sys.path.insert(0, str(REPO_ROOT / "scripts" / "cbictl-lib"))
-        from profile import resolve_home
-
-        expanded_ci_home = (
-            str(ci["variables"]["CBICTL_HOME"])
-            .replace("${CI_PROJECT_DIR}", str(REPO_ROOT))
-            .replace("${CI_JOB_ID}", "99999")
-        )
-        resolved_ci_home = resolve_home(Path(expanded_ci_home), repo_root=REPO_ROOT)
-        self.assertNotIn(REPO_ROOT.resolve(), resolved_ci_home.parents)
-        self.assertNotEqual(REPO_ROOT.resolve(), resolved_ci_home)
-        lint_env = ci["lint-and-test"]["variables"]
-        self.assertEqual(lint_env["KUBECONFIG"], "/dev/null")
-        self.assertEqual(lint_env["CONTROL_PLANE_DRIVER"], "memory")
-        self.assertEqual(lint_env["COOKIE_SECURE"], "false")
-        self.assertEqual(lint_env["CERBOS_MODE"], "v3")
-        self.assertEqual(lint_env["REPORT_SCHEDULER_ENABLED"], "false")
-        self.assertEqual(lint_env["NO_PROXY"], "127.0.0.1,localhost")
-        self.assertNotIn("/Users/", raw, ".gitlab-ci.yml must not hardcode macOS /Users/ paths")
-        self.assertNotIn("/home/", raw, ".gitlab-ci.yml must not hardcode Linux /home/ paths")
-        self.assertIn("${CBI_PG_BACKUP_DIR:-${HOME}/.app-base/db-backups}", raw)
-        self.assertIn("./scripts/cbictl", raw)
-        self.assertIn("--build-manifest", raw)
+        self.assertEqual(ci.get("permissions", {}).get("contents"), "read")
+        self.assertIs(ci.get("concurrency", {}).get("cancel-in-progress"), True)
+        jobs = ci.get("jobs", {})
+        self.assertIn("changes", jobs)
+        for job_name in (
+            "ci-ts-quality",
+            "ci-ts-tests",
+            "ci-py-tests",
+            "ci-boundary-gates",
+            "ci-web-builds",
+        ):
+            self.assertIn(job_name, jobs, f"Missing parallel CI job {job_name}")
+            self.assertEqual(jobs[job_name].get("runs-on"), "ubuntu-latest")
+        ci_env = ci["env"]
+        self.assertEqual(ci_env["KUBECONFIG"], "/dev/null")
+        self.assertEqual(ci_env["CONTROL_PLANE_DRIVER"], "memory")
+        self.assertEqual(ci_env["COOKIE_SECURE"], "false")
+        self.assertEqual(ci_env["CERBOS_MODE"], "v3")
+        self.assertEqual(ci_env["REPORT_SCHEDULER_ENABLED"], "false")
+        self.assertEqual(ci_env["NO_PROXY"], "127.0.0.1,localhost")
+        self.assertNotIn("/tmp/", raw, ".github/workflows/ci.yml must not use shared /tmp/")
+        self.assertNotIn("/Users/", raw, ".github/workflows/ci.yml must not hardcode macOS /Users/ paths")
+        self.assertNotIn("/home/", raw, ".github/workflows/ci.yml must not hardcode Linux /home/ paths")
+        self.assertNotIn("local-deploy", raw, ".github/workflows/ci.yml must not use privileged deploy runner tags")
+        self.assertIn(".pnpm-store", raw)
+        self.assertIn(".turbo", raw)
+        self.assertIn(".uv-cache", raw)
 
     def test_19_preview_dcdn_sea_mea_hmt_safe_defaults_and_prod_isolation(self) -> None:
         if not shutil.which("kubectl"):
@@ -3336,14 +3331,12 @@ class TestCbictlAndOpsDeliverables(unittest.TestCase):
                             f"{name} runtime stage must run {heavy_marker!r} before ARG GIT_SHA to preserve cache",
                         )
 
-        # 3) .gitlab-ci.yml build-images enables BuildKit & parallel jobs while preserving runner isolation
-        ci_doc = _load_yaml_docs(GITLAB_CI.read_text(encoding="utf-8"))[0]
-        build_job = ci_doc["build-images"]
-        self.assertEqual(build_job.get("extends"), ".deploy_runner")
-        self.assertEqual(str(build_job["variables"]["DOCKER_BUILDKIT"]), "1")
-        self.assertEqual(str(build_job["variables"]["CBI_BUILD_PARALLELISM"]), "4")
-        build_script = "\n".join(str(step) for step in build_job["script"])
-        self.assertIn("--jobs", build_script)
+        # 3) .github/workflows/ci.yml preserves parallel jobs & least-privilege runner isolation
+        ci_doc = _load_yaml_docs(GITHUB_CI.read_text(encoding="utf-8"))[0]
+        self.assertEqual(ci_doc["permissions"]["contents"], "read")
+        self.assertEqual(ci_doc["env"]["KUBECONFIG"], "/dev/null")
+        self.assertIn("ci-ts-quality", ci_doc["jobs"])
+        self.assertIn("ci-web-builds", ci_doc["jobs"])
 
         # 4) cbictl build --jobs / CBI_BUILD_PARALLELISM validation & dry-run determinism
         with tempfile.TemporaryDirectory() as raw_td:
