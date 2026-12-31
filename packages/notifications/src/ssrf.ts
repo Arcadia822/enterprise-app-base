@@ -893,7 +893,7 @@ export async function requestHttpBounded(input: {
             method: input.method,
             headers: headerCheck.headers,
             ...(input.body !== undefined ? { body: input.body } : {}),
-            redirect: 'error',
+            redirect: 'manual',
             signal: controller.signal,
           });
           if (response.status >= 300 && response.status < 400) {

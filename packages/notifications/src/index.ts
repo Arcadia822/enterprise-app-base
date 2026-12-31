@@ -40,6 +40,7 @@ export {
 } from './redaction.ts';
 export {
   createDefaultNotificationProviderRegistry,
+  NotificationProviderConfigError,
   NotificationProviderRegistry,
   NotificationService,
   resolveNotificationProviderFromEnv,
@@ -50,8 +51,10 @@ export {
   type ResolveNotificationProviderOptions,
 } from './registry.ts';
 export {
+  createHardenedNotificationReportDeliveryAdapter,
   createNotificationReportDeliveryAdapter,
   formatReportDeliveryAsNotification,
+  type HardenedNotificationReportDeliveryAdapterOptions,
   type NotificationReportDeliveryAdapterOptions,
 } from './report-delivery-bridge.ts';
 export {

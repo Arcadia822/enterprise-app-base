@@ -1,7 +1,8 @@
 import { spawn } from 'node:child_process';
 import { normalizeServerOrigin, type StoredOriginCredentials } from './credentials.ts';
 
-export const DEFAULT_BRIDGE_CLIENT_ID = 'bi-mcp-cli' as const;
+export const DEFAULT_BRIDGE_CLIENT_ID = 'app-mcp-cli' as const;
+export const LEGACY_BRIDGE_CLIENT_ID = 'bi-mcp-cli' as const;
 export const DEFAULT_BRIDGE_SCOPE = 'mcp:read offline_access' as const;
 export const DEFAULT_BRIDGE_WRITE_SCOPE = 'mcp:read mcp:write offline_access' as const;
 export const DEVICE_CODE_GRANT_TYPE = 'urn:ietf:params:oauth:grant-type:device_code' as const;

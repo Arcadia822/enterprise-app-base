@@ -4,6 +4,7 @@
   "private": true,
   "type": "module",
   "bin": {
+    "app-mcp-bridge": "./bin/app-mcp-bridge.mjs",
     "bi-mcp-bridge": "./bin/bi-mcp-bridge.mjs"
   },
   "exports": {

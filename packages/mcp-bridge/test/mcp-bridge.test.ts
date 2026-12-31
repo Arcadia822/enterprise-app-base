@@ -27,7 +27,7 @@ import {
 } from '../src/index.ts';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-const BIN_PATH = join(__dirname, '..', 'bin', 'bi-mcp-bridge.mjs');
+const BIN_PATH = join(__dirname, '..', 'bin', 'app-mcp-bridge.mjs');
 const TEST_SECRET = 'cbi74-bridge-test-signing-secret-at-least-32-bytes';
 
 const BRIDGE_TEST_WHITELIST: ColumnWhitelist = {
@@ -141,6 +141,7 @@ async function withLiveBiServer(
   const authConfig = resolveAuthConfigFromEnv({
     AUTH_PROVIDER: 'mock',
     AUTH_SESSION_SECRET: TEST_SECRET,
+    MCP_ALLOWED_CLIENT_IDS: 'app-mcp-cli,bi-mcp-cli,claude-desktop-mcp,local-mcp-agent',
     MCP_JWT_TTL_SECONDS: String(options.jwtTtlSeconds ?? 900),
     MCP_DEVICE_POLL_INTERVAL_SECONDS: String(options.pollIntervalSeconds ?? 1),
   });
@@ -445,14 +446,14 @@ describe('@local-bi/mcp-bridge', () => {
           assert.ok(initReply.result.capabilities.tools);
           const listReply = lines.find((l) => l.id === 2) as { error: { code: number; message: string } };
           assert.equal(listReply.error.code, -32001);
-          assert.ok(listReply.error.message.includes('bi-mcp-bridge login --url'));
+          assert.ok(listReply.error.message.includes('app-mcp-bridge login --url'));
           assert.ok(listReply.error.message.includes('需要登录认证'));
 
           const callReply = lines.find((l) => l.id === 3) as {
             result: { isError: boolean; content: Array<{ text: string }> };
           };
           assert.equal(callReply.result.isError, true);
-          assert.ok(callReply.result.content[0]!.text.includes('bi-mcp-bridge login --url'));
+          assert.ok(callReply.result.content[0]!.text.includes('app-mcp-bridge login --url'));
           assert.ok(callReply.result.content[0]!.text.includes('设备授权'));
         }
 
@@ -518,7 +519,7 @@ describe('@local-bi/mcp-bridge', () => {
           assert.equal(report.remoteMcpAuthenticated, true);
         }
 
-        // 4. Spawn real bin/bi-mcp-bridge.mjs process on BOTH node AND bun for full stdio <-> HTTP /mcp test
+        // 4. Spawn real bin/app-mcp-bridge.mjs process on BOTH node AND bun for full stdio <-> HTTP /mcp test
         for (const runtimeCmd of [process.execPath, 'node']) {
           const proc = spawn(runtimeCmd, [BIN_PATH, 'serve', '--url', baseUrl, '--auth-file', authFile], {
             stdio: ['pipe', 'pipe', 'pipe'],
@@ -752,7 +753,7 @@ describe('@local-bi/mcp-bridge', () => {
         const revokeRes = await fetch(`${baseUrl}/api/auth/device/revoke`, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ token: refreshedCreds.refreshToken, client_id: 'bi-mcp-cli' }),
+          body: JSON.stringify({ token: refreshedCreds.refreshToken, client_id: 'app-mcp-cli' }),
         });
         assert.equal(revokeRes.status, 200);
 

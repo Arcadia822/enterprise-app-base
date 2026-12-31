@@ -50,7 +50,10 @@ export interface SmtpSendMailResult {
 }
 
 export interface SmtpTransport {
-  sendMail(envelope: SmtpMailEnvelope, signal?: AbortSignal): Promise<SmtpSendMailResult>;
+  sendMail(
+    envelope: SmtpMailEnvelope,
+    signal?: AbortSignal,
+  ): Promise<SmtpSendMailResult | void>;
   verify?(signal?: AbortSignal): Promise<boolean | void>;
   close?(): Promise<void> | void;
 }
@@ -66,6 +69,10 @@ export interface SmtpNotificationProviderOptions extends NotificationRuntimeHook
   readonly secure?: boolean;
   readonly user?: string;
   readonly pass?: string;
+  readonly auth?: {
+    readonly user?: string;
+    readonly pass?: string;
+  };
   readonly from?: string;
   readonly transport?: SmtpTransport;
   readonly createTransport?: SmtpTransportFactory;
@@ -103,8 +110,8 @@ function parseSmtpConfig(
     if (!Number.isInteger(port) || port < 1 || port > 65535) {
       return { ok: false, reason: 'SMTP port must be an integer between 1 and 65535' };
     }
-    let user = options.user?.trim();
-    let pass = options.pass?.trim();
+    let user = (options.user ?? options.auth?.user)?.trim();
+    let pass = (options.pass ?? options.auth?.pass)?.trim();
     if (!user && parsed.username) {
       try {
         user = decodeURIComponent(parsed.username);
@@ -147,8 +154,8 @@ function parseSmtpConfig(
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
     return { ok: false, reason: 'SMTP port must be an integer between 1 and 65535' };
   }
-  const user = options.user?.trim();
-  const pass = options.pass?.trim();
+  const user = (options.user ?? options.auth?.user)?.trim();
+  const pass = (options.pass ?? options.auth?.pass)?.trim();
   if ((user && hasControlChars(user)) || (pass && hasControlChars(pass))) {
     return { ok: false, reason: 'SMTP credentials contain invalid control characters' };
   }
@@ -267,7 +274,7 @@ export function createSmtpNotificationProvider(
       const sentAt = new Date(nowFn()).toISOString();
       const parsedConfig = parseSmtpConfig(options);
       const baseSecrets = [
-        ...extractNotificationSecrets(options.url, options.pass, message.headers),
+        ...extractNotificationSecrets(options.url, options.pass ?? options.auth?.pass, message.headers),
         ...(parsedConfig.ok && parsedConfig.config.pass ? [parsedConfig.config.pass] : []),
       ];
 
@@ -501,9 +508,10 @@ export function createSmtpNotificationProvider(
         signal,
         async () => {
           try {
-            const sendRes = await runWithTimeoutAndAbort(timeoutMs, signal, (attemptSignal) =>
-              transport.sendMail(envelope, attemptSignal),
-            );
+            const sendRes =
+              (await runWithTimeoutAndAbort(timeoutMs, signal, (attemptSignal) =>
+                transport.sendMail(envelope, attemptSignal),
+              )) ?? {};
             const rejected = sendRes.rejected ?? [];
             if (rejected.length > 0 && (sendRes.accepted?.length ?? 0) === 0) {
               return {
@@ -557,7 +565,7 @@ export function createSmtpNotificationProvider(
     async verifyConnection(): Promise<NotificationConnectionStatus> {
       const parsedConfig = parseSmtpConfig(options);
       const baseSecrets = [
-        ...extractNotificationSecrets(options.url, options.pass),
+        ...extractNotificationSecrets(options.url, options.pass ?? options.auth?.pass),
         ...(parsedConfig.ok && parsedConfig.config.pass ? [parsedConfig.config.pass] : []),
       ];
       if (!parsedConfig.ok) {

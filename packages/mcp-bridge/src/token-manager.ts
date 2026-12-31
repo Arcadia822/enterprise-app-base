@@ -90,7 +90,7 @@ export class TokenManager {
     }
     if (scopeIncludesWrite(this.scope) && !scopeIncludesWrite(current.scope)) {
       this.log(
-        `Cached credentials for ${this.origin} only grant "${current.scope}" while "mcp:write" was requested; re-authentication required (run \`bi-mcp-bridge login --url ${this.origin} --allow-write\`).`,
+        `Cached credentials for ${this.origin} only grant "${current.scope}" while "mcp:write" was requested; re-authentication required (run \`app-mcp-bridge login --url ${this.origin} --allow-write\`).`,
       );
       return null;
     }

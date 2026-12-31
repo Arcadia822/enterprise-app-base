@@ -21,6 +21,7 @@
     "@hono/zod-openapi": "catalog:",
     "@local-bi/contracts": "workspace:*",
     "@local-bi/logs": "workspace:*",
+    "@local-bi/notifications": "workspace:*",
     "drizzle-orm": "catalog:",
     "drizzle-zod": "catalog:",
     "hono": "catalog:",

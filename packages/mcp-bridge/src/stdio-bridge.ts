@@ -10,7 +10,7 @@ import {
 import type { TokenManager } from './token-manager.ts';
 
 export const BRIDGE_LOCAL_SERVER_INFO = Object.freeze({
-  name: 'local-bi-mcp-bridge',
+  name: 'app-mcp-bridge',
   version: '0.1.0',
 } as const);
 
@@ -34,7 +34,7 @@ export function buildLoginInstructionsMessage(
   discovery?: DiscoveredDeviceAuth,
   options?: { readonly allowWrite?: boolean },
 ): string {
-  const loginCmd = `bi-mcp-bridge login --url ${origin}${options?.allowWrite ? ' --allow-write' : ''}`;
+  const loginCmd = `app-mcp-bridge login --url ${origin}${options?.allowWrite ? ' --allow-write' : ''}`;
   const verifyPath = discovery?.verificationUri || '/device';
   const verifyUrl = verifyPath.startsWith('http')
     ? verifyPath
@@ -199,7 +199,7 @@ export class StdioMcpBridge {
       }
 
       const allowWrite = scopeIncludesWrite(this.tokenManager.scope);
-      const loginCommand = `bi-mcp-bridge login --url ${this.origin}${allowWrite ? ' --allow-write' : ''}`;
+      const loginCommand = `app-mcp-bridge login --url ${this.origin}${allowWrite ? ' --allow-write' : ''}`;
       const instructions = buildLoginInstructionsMessage(this.origin, outcome.discovery, {
         allowWrite,
       });
@@ -238,7 +238,7 @@ export class StdioMcpBridge {
   }
 
   private buildWriteScopeHint(): string {
-    return ` Re-authenticate with \`bi-mcp-bridge login --url ${this.origin} --allow-write\` to grant the opt-in "mcp:write" scope.`;
+    return ` Re-authenticate with \`app-mcp-bridge login --url ${this.origin} --allow-write\` to grant the opt-in "mcp:write" scope.`;
   }
 
   private enrichWriteScopeHintOnResponse(
@@ -391,7 +391,7 @@ export class StdioMcpBridge {
         })
         .catch((err) => {
           const message = err instanceof Error ? err.message : String(err);
-          this.log(`bi-mcp-bridge unhandled message error: ${message}`);
+          this.log(`app-mcp-bridge unhandled message error: ${message}`);
           if (isPlainObject(parsed) && Object.hasOwn(parsed, 'id') && parsed.id !== undefined) {
             this.writeProtocolMessage(
               buildJsonRpcError(parsed.id as string | number | null, -32603, 'Internal bridge error'),

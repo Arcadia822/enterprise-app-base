@@ -34,6 +34,13 @@ import type {
   NotificationSendResult,
 } from './types.ts';
 
+export class NotificationProviderConfigError extends Error {
+  constructor(message: string) {
+    super(redactNotificationSecrets(message));
+    this.name = 'NotificationProviderConfigError';
+  }
+}
+
 export type NotificationProviderFactory<TConfig = NotificationProviderResolveConfig> = (
   config: TConfig,
 ) => NotificationProvider;
@@ -221,7 +228,9 @@ export function createDefaultNotificationProviderRegistry(): NotificationProvide
       ...(readEnv(env, 'NOTIFICATION_FROM_EMAIL')
         ? { from: readEnv(env, 'NOTIFICATION_FROM_EMAIL') }
         : {}),
-      ...(readEnv(env, 'RESEND_BASE_URL') ? { baseUrl: readEnv(env, 'RESEND_BASE_URL') } : {}),
+      ...(readEnv(env, 'RESEND_API_BASE_URL') ?? readEnv(env, 'RESEND_BASE_URL')
+        ? { baseUrl: readEnv(env, 'RESEND_API_BASE_URL') ?? readEnv(env, 'RESEND_BASE_URL') }
+        : {}),
       ...omitUndefined(config.resend),
     });
   });

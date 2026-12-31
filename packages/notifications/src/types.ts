@@ -1,4 +1,10 @@
-export type NotificationChannel = 'email' | 'webhook' | 'feishu' | 'console' | 'noop';
+export type NotificationChannel =
+  | 'email'
+  | 'webhook'
+  | 'feishu'
+  | 'console'
+  | 'noop'
+  | (string & {});
 
 export type NotificationProviderId =
   | 'noop'
