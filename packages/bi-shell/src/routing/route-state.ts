@@ -466,3 +466,155 @@ export function serializeShellRouteDateRangeParams(dateRange: {
   }
   return { datePreset: null, dateFrom: null, dateTo: null };
 }
+
+/**
+ * Domain-agnostic declaration of which shared variants a route actively consumes.
+ * Omitting `variants` or passing an empty array fails closed (no variants declared).
+ */
+export interface RouteVariantSchema<TVariantKey extends string = string> {
+  readonly variants?: readonly TVariantKey[];
+}
+
+/**
+ * Generic readonly map from route identifier to its declared shared variants.
+ */
+export type RouteVariantSchemaMap<
+  TRouteId extends string = string,
+  TVariantKey extends string = string,
+> = Readonly<Partial<Record<TRouteId, RouteVariantSchema<TVariantKey>>>>;
+
+/**
+ * Fail-closed check for whether `route` explicitly declares `variant` in `schemas`.
+ * Returns `false` for unknown routes, inherited prototype keys, missing/malformed
+ * schema entries, or undeclared variants.
+ */
+export function routeDeclaresVariant<
+  TRouteId extends string,
+  TVariantKey extends string,
+>(
+  route: TRouteId,
+  variant: TVariantKey,
+  schemas: RouteVariantSchemaMap<TRouteId, TVariantKey>,
+): boolean {
+  if (
+    typeof route !== 'string' ||
+    route.length === 0 ||
+    typeof variant !== 'string' ||
+    variant.length === 0 ||
+    !schemas ||
+    typeof schemas !== 'object'
+  ) {
+    return false;
+  }
+  if (!Object.hasOwn(schemas, route)) {
+    return false;
+  }
+  const routeSchema = schemas[route];
+  if (!routeSchema || !Array.isArray(routeSchema.variants)) {
+    return false;
+  }
+  return routeSchema.variants.includes(variant);
+}
+
+export interface ResolveEffectiveRouteVariantParams<
+  TRouteId extends string,
+  TVariantKey extends string,
+  TValue,
+> {
+  readonly route: TRouteId;
+  readonly variant: TVariantKey;
+  readonly schemas: RouteVariantSchemaMap<TRouteId, TVariantKey>;
+  readonly rememberedValue: TValue;
+  readonly defaultValue: TValue;
+}
+
+/**
+ * Resolves the effective value of a single shared variant for the active `route`.
+ *
+ * - Returns `rememberedValue` ONLY when `routeDeclaresVariant(route, variant, schemas)` is `true`.
+ * - Otherwise returns `defaultValue` without ever mutating `rememberedValue` so the user's
+ *   background remembered selection stays intact when navigating through routes that do not
+ *   declare `variant`.
+ */
+export function resolveEffectiveRouteVariant<
+  TRouteId extends string,
+  TVariantKey extends string,
+  TValue,
+>(params: ResolveEffectiveRouteVariantParams<TRouteId, TVariantKey, TValue>): TValue {
+  return routeDeclaresVariant(params.route, params.variant, params.schemas)
+    ? params.rememberedValue
+    : params.defaultValue;
+}
+
+export interface ResolveEffectiveRouteVariantsParams<
+  TRouteId extends string,
+  TVariantKey extends string,
+  TValues extends Record<TVariantKey, unknown>,
+> {
+  readonly route: TRouteId;
+  readonly schemas: RouteVariantSchemaMap<TRouteId, TVariantKey>;
+  readonly rememberedValues: Readonly<TValues>;
+  readonly defaultValues: Readonly<TValues>;
+}
+
+/**
+ * Batch-resolves all shared variants for `route`, preserving per-key static typing
+ * (`TValues[K]`) and returning a new object without mutating `rememberedValues` or
+ * `defaultValues`.
+ */
+export function resolveEffectiveRouteVariants<
+  TRouteId extends string,
+  TVariantKey extends string,
+  TValues extends Record<TVariantKey, unknown>,
+>(params: ResolveEffectiveRouteVariantsParams<TRouteId, TVariantKey, TValues>): TValues {
+  const resolved: Record<string, unknown> = {};
+  const hasRememberedObj = Boolean(
+    params.rememberedValues && typeof params.rememberedValues === 'object',
+  );
+  const defaultObj =
+    params.defaultValues && typeof params.defaultValues === 'object'
+      ? params.defaultValues
+      : ({} as Readonly<TValues>);
+
+  for (const key of Object.keys(defaultObj)) {
+    const defaultValue = (defaultObj as Record<string, unknown>)[key];
+    const hasRememberedKey =
+      hasRememberedObj && Object.hasOwn(params.rememberedValues, key);
+    const effectiveValue = hasRememberedKey
+      ? resolveEffectiveRouteVariant({
+          route: params.route,
+          variant: key as TVariantKey,
+          schemas: params.schemas,
+          rememberedValue: (params.rememberedValues as Record<string, unknown>)[key],
+          defaultValue,
+        })
+      : defaultValue;
+    Object.defineProperty(resolved, key, {
+      value: effectiveValue,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
+
+  return resolved as TValues;
+}
+
+/**
+ * Determines whether route/RLS-scope clamping effects are allowed to clamp the user's
+ * remembered value for `variant` on `route`.
+ *
+ * Returns `false` whenever `!routeDeclaresVariant(route, variant, schemas)` so a route
+ * that does not declare `variant` (even with a narrower RLS allowlist) never overwrites
+ * the user's background remembered choice.
+ */
+export function shouldClampRememberedVariant<
+  TRouteId extends string,
+  TVariantKey extends string,
+>(
+  route: TRouteId,
+  variant: TVariantKey,
+  schemas: RouteVariantSchemaMap<TRouteId, TVariantKey>,
+): boolean {
+  return routeDeclaresVariant(route, variant, schemas);
+}
