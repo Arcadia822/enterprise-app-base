@@ -3,7 +3,7 @@
 以下为 `enterprise-app-base` 沉淀的长期架构、数据、性能、UI 与协作铁律（由 `.factory/factory.yaml` 配合本机 `.factory/local.yaml` 生效）。
 
 ## 1. 底座纯净度与 Base-First 边界
-- **Base-First 10 目录 0-diff 铁律**：`packages/{contracts,platform-core,analytics-core,mcp-bridge,ui-kit,bi-shell,app-shell}/src` 与 `apps/{api,web,status-page}/src` 这 10 个共享源码目录是下游领域应用的统一上游基线；任何平台级能力与缺陷修复必须先在 `enterprise-app-base` 实现、验证并通过独立空白 CR，再正向 0-diff 同步至下游应用，严禁下游反向污染底座。
+- **Base-First 15 个共享源码目录 0-diff 铁律**：`packages/{contracts,logs,notifications,i18n,platform-core,data-core,analytics-core,data-model,mcp-bridge,ui-kit,bi-shell,app-shell}/src`（12 个包）与 `apps/{api,web,status-page}/src`（3 个应用）这 15 个共享源码目录是下游领域应用的统一上游基线；任何平台级能力与缺陷修复必须先在 `enterprise-app-base` 实现、验证并通过独立空白 CR，再正向 0-diff 同步至下游应用，严禁下游反向污染底座。
 - **底座与业务严格分层**：`packages/*`、`apps/*`、`services/*`、`db/*`、`policies/cerbos/*`、`deploy/*`、`infra/*` 严禁包含任何具体组织/业务词汇或反向导入 `domains/*`（由 `pnpm run check:boundaries` 与 `pnpm run audit:cleanliness` 强制门禁，命中必须为 `0`）。
 - **隔离 `wt` worktree 与并发推进**：修改仓库代码的任务必须在独立 linked `wt` worktree 中执行，不在主检出目录直接改动；合入前必须通过 `pnpm run verify:foundation`、`pnpm run check:boundaries` 与 `pnpm run audit:cleanliness`。
 - **项目内建 Factory 优先**：`<factory>` 优先解析项目内建 `.agents/skills/factory`（缺失时回退 `~/.agents/skills/factory`）；严禁手改生成的 `.agents/skills/assign-{luna,hornet,watcher}/SKILL.md`，必须保证 `bun .agents/skills/factory/scripts/assign-skills.ts --project . --check` 退出码 `0`。

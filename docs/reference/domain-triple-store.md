@@ -2,6 +2,17 @@
 
 `@local-bi/platform-core` provides `EntityTripleStore` in `packages/platform-core/src/data/triple-store.ts` for schema-less operational domain CRUD without per-domain flat table DDL.
 
+## Storage selection boundary
+
+`EntityTripleStore` is restricted to small prototypes and dynamic extension attributes.
+
+| Workload | Required storage |
+| --- | --- |
+| Small prototype (fewer than 1,000 rows) or dynamic extension attributes | `EntityTripleStore` (`domain_oltp.entity_triples`) |
+| Core business entity (more than 1,000 rows, or requiring multi-column filtering, sorting, joins, or foreign keys) | Drizzle PostgreSQL relational table under `domain_<id>` via `defineDomainEntity` |
+
+Do not store core transactional tables, high-volume ledgers, or relational reporting entities in `domain_oltp.entity_triples`.
+
 ## Storage modes
 
 `EntityTripleStore` reports its active backend via `storageMode`:

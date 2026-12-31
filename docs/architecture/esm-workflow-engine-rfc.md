@@ -34,25 +34,25 @@
 +--------------------------------------+--------------------------------------+
                                        | HTTP / OpenAPI / Inbox SSE
 +--------------------------------------v--------------------------------------+
-|  构建态工具链 (独立隔离包: packages/esm-compiler)                              |
-|  - DynamicSchemaRegistry.emitTableDts() -> Schema-as-Types (.d.ts)          |
-|  - vtsls + ts-morph -> AST 静态控制流图提取 (graph_json)                      |
-|  - ESLint 9 自定义规则 (esm/single-flat-workflow-entry 等) -> Policy-as-Lint |
+|  构建态工具链                                                                 |
+|  - Stage 3A (默认): 复用仓内 oxlint + tsc，从声明式步骤定义直接产出 graph_json      |
+|  - Stage 3B (按单触发): 独立隔离包 packages/esm-compiler (ESLint 9+vtsls+ts-morph)|
 +--------------------------------------+--------------------------------------+
                                        | 发布不可变 WorkflowDefinition 版本
 +--------------------------------------v--------------------------------------+
 |  Host Bridge 安全边界 (@local-bi/platform-core)                              |
 |  - Per-run callbackToken (ticketId, workflowVersionId, runId, jti)          |
-|  - 运行态强校验 allowedTables / allowedActions (纵深防御，不只依赖 ESLint)     |
+|  - 运行态强校验 allowedTables / allowedActions (纵深防御，不只依赖静态检查)     |
 |  - 周期感知幂等键 ${ticketId}:${cycle}:${stepId}:${phase}                     |
 |  - 外部 SaaS 调用透传 Idempotency-Key + SSRF 校验                             |
 +--------------------------------------+--------------------------------------+
                                        | WorkflowExecutorProvider SPI
           +----------------------------+----------------------------+
-          | single-node (Zero-Docker)                               | multi-replica (Prod)
+          | Stage 3A (Git 受信任模块)                                | Stage 3B (按单触发 / 多副本)
 +---------v-----------------------+                       +---------v-----------------------+
-| LocalVmWorkflowExecutor         |                       | WindmillWorkflowExecutor        |
-| (node:vm / Worker 沙箱 + 内存态)  |                       | (独立 Worker 池 + 持久化休眠唤醒) |
+| TrustedModuleWorkflowExecutor   |                       | Isolated / Windmill Executor    |
+| (直接加载 domains/<id>/workflows)|                       | (子进程/容器, QuickJS-WASM,     |
+|                                 |                       |  isolated-vm 或 Windmill 池)    |
 +---------+-----------------------+                       +---------+-----------------------+
           +----------------------------+----------------------------+
                                        | 统一事务提交 (withTransactionLock + expected_version)
@@ -81,9 +81,14 @@
 
 ## 3. 构建态设计：Schema-as-Types 与 Policy-as-Lint
 
-### 3.1 独立隔离包 `packages/esm-compiler`（强加固 #7）
+### 3.1 分阶段静态分析策略：Stage 3A 复用 `oxlint` + `tsc`，Stage 3B 按单引入 `packages/esm-compiler`
 
-仓库根工程使用极速 `oxlint` 进行常规代码检查。ESM 流程引擎所需的语义类型检查与 AST 图提取依赖 **ESLint 9 + `vtsls` + `ts-morph`**，必须完全隔离在独立工作区包 `packages/esm-compiler` 中，不得污染根目录 `oxlint` 配置或拖慢主仓 `pnpm run lint:ox` 速度。
+主仓已统一使用高速 `oxlint` 和 `tsc`。不要仅为提取静态流程图而在仓库内长期维护双套静态分析工具链。
+
+- **Stage 3A（默认推进，Code-First）**：流程脚本作为 Git 评审后的 TypeScript 模块存放在 `domains/<id>/workflows/*.ts`，直接复用现有 `oxlint`、`tsc` 与单元测试。静态流程图 `graph_json` 由声明式步骤定义（`defineWorkflow` / `ctx.step.*` 注册表）在构建或注册阶段直接产出，无需引入 ESLint 9、`vtsls` 或 `ts-morph`。
+- **Stage 3B（按单启动，客户自助在线编排）**：仅在出现“终端客户需在浏览器内自助编写并发布复杂流程”的明确商业订单后，再引入完全隔离的独立工作区包 `packages/esm-compiler`（ESLint 9 + `vtsls` + `ts-morph`），并保证其不污染根目录 `oxlint` 配置或拖慢主仓 `pnpm run lint:ox`。
+
+3.2 与 3.3 节描述的 `.d.ts` 投影与 ESLint 9 规则均属于 Stage 3B 目标能力；Stage 3A 可先通过 TypeScript 类型约束与 Host Bridge 运行态白名单实现等效防越权保障。
 
 ### 3.2 Schema-as-Types：动态字段实时投影 `.d.ts`
 
@@ -221,14 +226,17 @@ export default defineWorkflow<AssetCheckoutForm>({
 
 ### 4.1 可插拔 `WorkflowExecutorProvider` SPI（强加固 #1）
 
-运行态通过 `WorkflowExecutorProvider` 抽象执行引擎，与 `DEPLOYMENT_TOPOLOGY` 保持严格对齐：
+运行态通过 `WorkflowExecutorProvider` 抽象执行引擎，严格区分受信任的 Git 代码与不可信的租户动态脚本：
 
-| Provider ID | `topologyScope` | 适用场景 | 执行机制 |
+> **安全红线**：不要依赖 `node:vm` 实现安全隔离。Node.js 官方明确说明 `node:vm` 不具备安全沙箱能力，不可执行不可信代码。
+
+| 阶段 / Provider ID | `topologyScope` | 适用场景 | 执行机制 |
 | --- | --- | --- | --- |
-| `local-vm` | `single-process` | Zero-Docker 本地开发、单节点部署、CI 单元测试 | 在受限 `node:vm` / Worker 线程中执行编译产物，步骤状态与审批挂起直接落入本地内存或单机文件/PG，启动耗时 < 50 ms |
-| `windmill` | `multi-node` | 多副本生产环境（`DEPLOYMENT_TOPOLOGY=multi-replica`） | 复用 Windmill Worker 池执行隔离脚本与长周期 Suspend/Resume，通过签名回调与 Host Bridge 通信 |
+| Stage 3A `trusted-local` | `single-process` 或 `multi-node` | Git 评审发布的受信任流程模块（`domains/<id>/workflows/*.ts`） | 直接作为普通 TypeScript 编译产物加载执行，复用 `tsc`、单测、代码评审与 Git 发布流程，无 `node:vm` 伪沙箱 |
+| Stage 3B `isolated-sandbox`（按需） | `multi-node` | 客户在线自助提交的不可信动态脚本 | 必须运行在独立子进程/容器、`QuickJS-WASM` 或 `isolated-vm` 强隔离边界内 |
+| Stage 3B `windmill`（按需） | `multi-node` | 需要长周期 Suspend/Resume 与在线编排 Worker 池的商业订单 | 复用 Windmill Worker 池执行隔离脚本，通过签名回调与 Host Bridge 通信 |
 
-与 `LockProviderRegistry` 一致，若 `DEPLOYMENT_TOPOLOGY=multi-replica` 时配置了 `local-vm`，启动阶段立即 **fail-closed** 拒绝启动。
+与 `LockProviderRegistry` 一致，多副本部署（`DEPLOYMENT_TOPOLOGY=multi-replica`）下任何依赖本地进程内存态的调度状态必须 fail-closed 拒绝启动，统一使用 PostgreSQL 持久化与 `control.distributed_leases`。
 
 ### 4.2 周期感知幂等键（强加固 #2）
 
@@ -289,28 +297,27 @@ idempotencyKey = `${ticketId}:${cycle}:${stepId}:${phase}`
 
 为了避免退回重提导致的环路把流程图画乱，前端明确分离两份数据：
 
-- **编译态静态 CFG（`WorkflowDefinition.graphJson`）**：由 `packages/esm-compiler` 在发布时从 `run(ctx)` AST 确定性提取，只描述节点拓扑、条件分支与 `forEachApproval` 循环块，永久不可变。
+- **编译态静态 CFG（`WorkflowDefinition.graphJson`）**：在 Stage 3A 中直接由 `defineWorkflow` 的声明式步骤定义导出，在 Stage 3B 中也可由 `packages/esm-compiler` 从受控 AST 确定性提取。该图只描述节点拓扑、条件分支与 `forEachApproval` 循环块，版本发布后不可变。
 - **运行态多轮次执行轨迹（`WorkflowActivity[]` 按 `cycle` 分组）**：工单详情页提供轮次选择器（如「第 1 轮（已退回）」/「第 2 轮（进行中）」），选中某一轮次时，将对应 `cycle` 的节点状态（已完成、进行中、已驳回、已补偿）叠加高亮到静态 CFG 上，并在侧栏展示该轮次的精确 `fieldDiffs` 时间线。
 
 ### 6.2 业务视角与工程视角双视图
 
 - **业务视角（面向业务管理员与审批人）**：基于 `@local-bi/app-shell/layouts` 与 `@local-bi/ui-kit` 渲染工单队列、只读/高亮流程图、审批动作条与历史字段对比；所有列表与审批操作严格走 `@local-bi/data-core` 的 `InteractiveDataEngine` 与 `/api/inbox/stream` SSE 增量刷新。
-- **工程视角（面向流程开发者与 AI 助手）**：内嵌受控 TypeScript 编辑器，连接 `packages/esm-compiler` 实时返回 `vtsls` 类型错误、ESLint 9 策略错误与实时预览的 `graph_json`，支持在提交发布前以 `local-vm` 执行器进行无副作用 Dry-Run 回放。
+- **工程视角（Stage 3A 为本地 IDE + Git，Stage 3B 按单提供在线编辑器）**：Stage 3A 流程开发者与 AI 助手直接在仓库内编写 `domains/<id>/workflows/*.ts`，复用 `oxlint`、`tsc` 与单元测试回放。进入 Stage 3B 后，再内嵌受控 TypeScript 编辑器连接 `packages/esm-compiler`，实时返回 `vtsls` 类型错误、ESLint 9 策略错误与 `graph_json` 预览。
 
 ---
 
-## 7. 落地路线：3 天 POC 实验与演进规划
+## 7. 落地路线：Stage 3A 先行与 Stage 3B 按单启动
 
-### 3 天最小可行 POC（Zero-Docker 验证）
+### Stage 3A 最小可行 POC（Zero-Docker 验证）
 
 | 阶段 | 目标与交付物 | 验收标准 |
 | --- | --- | --- |
-| **Day 1：构建态编译器** | 搭建独立 `packages/esm-compiler`，接入 `DynamicSchemaRegistry.emitTableDts()`、ESLint 9 `esm/single-flat-workflow-entry` 规则与 `ts-morph` CFG 提取器 | 资产领用示例脚本通过类型与规则校验并输出合法 `graph_json`；非法 `fetch` 或未声明表访问被编译期拦截 |
-| **Day 2：运行态与 Host Bridge** | 实现 `WorkflowExecutorProvider` SPI 与 `local-vm` 执行器、per-run `callbackToken` 校验、周期感知幂等键及 `withTransactionLock` 并发测试 | 单测验证两张工单并发抢占同一资产仅 1 张成功，退回重提 `cycle = 2` 不命中旧缓存，取消触发 `onCancel` 释放资源 |
-| **Day 3：Inbox 投影与双视图联调** | 接通 `domain_oltp.event_outbox` → `PlatformEventBus` → `Inbox` SSE，前端渲染静态 CFG + 轮次轨迹高亮与审批操作 | Zero-Docker 模式下完整跑通「提交 → 审批挂起 → 退回修改 → 第 2 轮重提 → 审批通过 → 资产状态变更为 `ASSIGNED`」闭环 |
+| **Day 1：声明式 SDK 与 `graph_json`** | 定义 `defineWorkflow` 运行时 SDK 与 `domains/<id>/workflows/*.ts` 示例，直接从声明式步骤产出静态 `graph_json`，复用现有 `oxlint` + `tsc` | 资产领用示例通过 `oxlint`、`tsc` 并输出合法 `graph_json`；未安装 ESLint 9、`vtsls` 或 `ts-morph` |
+| **Day 2：运行态与 Host Bridge** | 实现 `trusted-local` 受信任模块执行器、per-run `callbackToken` 校验、周期感知幂等键及 `withTransactionLock` 并发测试 | 单测验证两张工单并发抢占同一资产仅 1 张成功，退回重提 `cycle = 2` 不命中旧缓存，取消触发 `onCancel` 释放资源 |
+| **Day 3：Inbox 投影与审批联调** | 接通 `domain_oltp.event_outbox` → `PlatformEventBus` → `Inbox` SSE，前端渲染静态 CFG + 轮次轨迹高亮与审批抽屉 | Zero-Docker 模式下完整跑通「提交 → 审批挂起 → 退回修改 → 第 2 轮重提 → 审批通过 → 资产状态变更为 `ASSIGNED`」闭环 |
 
 ### 后续演进规划
 
-1. **Phase 1（PG Schema 与双执行器）**：补齐 `core.*`、`workflow.*` 与 `directory.*` 增量 PostgreSQL 迁移，落地生产级 `WindmillWorkflowExecutor` 与 `DEPLOYMENT_TOPOLOGY=multi-replica` 拓扑校验。
-2. **Phase 2（ReBAC、SoD 与 FLS）**：扩展 V3 PDP / Cerbos 策略输入，接入职责分离（申请人不可自批）与按流程节点控制的字段级可写白名单（FLS）。
-3. **Phase 3（AI 编排与可观测性）**：将 `packages/esm-compiler` 暴露为受控 MCP 工具，允许 AI 助手在沙箱中根据自然语言生成、校验并回放流程草案，经人工审阅后发布新版本。
+1. **Stage 3A（Roadmap Phase 3）**：补齐 `workflow.*` 4 对象表 PostgreSQL 迁移与存储层，落地 `withEntityLock`、Zero-HRIS 审批解析降级、SLA 租约扫描、SoD（申请人不可自批）与节点级 FLS 字段可写白名单。
+2. **Stage 3B（Roadmap Phase 4，按明确商业单启动）**：仅当客户合同要求在线自助编排流程时，再引入隔离包 `packages/esm-compiler`（ESLint 9 + `vtsls` + `ts-morph`）、强隔离租户脚本执行器（独立子进程/容器、`QuickJS-WASM` 或 `isolated-vm`）与 `WindmillWorkflowExecutor`。
