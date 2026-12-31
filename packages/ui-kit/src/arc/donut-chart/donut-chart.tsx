@@ -1,8 +1,9 @@
 "use client";
 
-import { useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type FocusEvent, type KeyboardEvent, type MouseEvent, type PointerEvent, type Ref } from "react";
-import { AnimatePresence, animate, frame, cancelFrame, motion, motionValue, useInView, useReducedMotion, type MotionValue, type Transition } from "motion/react";
-import { motionTokens } from "../lib/motion-tokens";
+import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type MouseEvent, type PointerEvent, type ReactNode, type Ref } from "react";
+import { animate, frame, cancelFrame, motion, motionValue, useInView, type MotionValue, type Transition } from "motion/react";
+import { motionTokens, useEffectiveReducedMotion } from "../../motion.ts";
+import { ChartLegend, normalizeLegendKeyList, type ChartLegendItem, type ChartLegendOrientation } from "../chart-legend/index.ts";
 import styles from "./donut-chart.module.css";
 
 export interface DonutChartDatum {
@@ -40,13 +41,17 @@ export interface DonutChartProps {
   /** Called when a slice (or a legend row in select mode) is clicked or activated via keyboard. */
   onSliceClick?: (datum: DonutChartDatum) => void;
   /** Controlled hidden segment keys. A hidden segment closes and the rest of the ring redistributes. */
-  hiddenKeys?: string[];
-  defaultHiddenKeys?: string[];
+  hiddenKeys?: ReadonlySet<string> | readonly string[];
+  defaultHiddenKeys?: readonly string[];
   onHiddenKeysChange?: (keys: string[]) => void;
   /** What clicking a legend row does: show or hide its segment, or pin it as the selected segment. */
   legendAction?: "toggle" | "select";
   /** The synced legend beside or below the ring. */
   legend?: boolean;
+  /** Responsive legend orientation: "auto" uses "column" on wide viewports and "row" on narrow/compact layouts. */
+  legendOrientation?: "auto" | ChartLegendOrientation;
+  /** Optional trailing slot rendered with the ChartLegend. */
+  legendTrailing?: ReactNode;
   emptyLabel?: string;
   ref?: Ref<HTMLElement>;
   className?: string;
@@ -168,26 +173,36 @@ const drum = (place: number, reduced: boolean): { animate: { opacity: number; y:
   transition: reduced ? { duration: 0 } : place === 0 ? { duration: duration.standard, ease: [...ease.enter] } : { duration: duration.fast, ease: [...ease.standard] },
 });
 
-const subscribeNothing = () => () => {};
-function useReducedMotionSafe() {
-  const hydrated = useSyncExternalStore(subscribeNothing, () => true, () => false);
-  return !!useReducedMotion() && hydrated;
-}
-
-export function DonutChart({ data, label, unit = "", formatValue = value => grouped.format(value), totalLabel = "Total", size = 208, thickness = 24, groupBelow = .04, maxSegments = 6, otherLabel = "Other", activeKey, defaultActiveKey = null, onActiveChange, onSliceClick, hiddenKeys, defaultHiddenKeys, onHiddenKeysChange, legendAction = "toggle", legend = true, emptyLabel = "No data yet", ref, className }: DonutChartProps) {
-  const reduced = useReducedMotionSafe();
+export function DonutChart({ data, label, unit = "", formatValue = value => grouped.format(value), totalLabel = "Total", size = 208, thickness = 24, groupBelow = .04, maxSegments = 6, otherLabel = "Other", activeKey, defaultActiveKey = null, onActiveChange, onSliceClick, hiddenKeys, defaultHiddenKeys, onHiddenKeysChange, legendAction = "toggle", legend = true, legendOrientation = "auto", legendTrailing, emptyLabel = "No data yet", ref, className }: DonutChartProps) {
+  const reduced = useEffectiveReducedMotion();
   const figure = useRef<HTMLElement>(null);
   useImperativeHandle(ref, () => figure.current as HTMLElement);
   const inView = useInView(figure, { once: true, amount: .35 });
-  const legendId = useId();
   const slices = sliceData(data, groupBelow, maxSegments, otherLabel);
 
+  // Track container width so "auto" legend switches between column (wide) and row (narrow/compact).
+  const [containerWidth, setContainerWidth] = useState(0);
+  useLayoutEffect(() => {
+    const node = figure.current;
+    if (!node) return;
+    const read = () => {
+      const nextWidth = Number(node.clientWidth) || 0;
+      setContainerWidth(prev => (prev === nextWidth ? prev : nextWidth));
+    };
+    read();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(read);
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, []);
+
   // Hidden segments are controlled or not, like selection.
-  const [ownHidden, setOwnHidden] = useState<string[]>(defaultHiddenKeys ?? []);
-  const hiddenList = hiddenKeys ?? ownHidden;
-  const hidden = new Set(hiddenList.filter(key => slices.some(item => item.key === key)));
+  const [ownHidden, setOwnHidden] = useState<string[]>(() => normalizeLegendKeyList(defaultHiddenKeys));
+  const hiddenList = useMemo(() => (hiddenKeys !== undefined ? normalizeLegendKeyList(hiddenKeys) : ownHidden), [hiddenKeys, ownHidden]);
+  const hidden = useMemo(() => new Set(hiddenList.filter(key => slices.some(item => item.key === key))), [hiddenList, slices]);
   const visible = slices.filter(item => !hidden.has(item.key));
   const total = visible.reduce((sum, item) => sum + item.value, 0);
+  const allHidden = slices.length > 0 && visible.length === 0;
   const signature = `${slices.map(item => `${item.key}:${item.value}${hidden.has(item.key) ? "h" : ""}`).join("|")}`;
   const suffix = unit ? ` ${unit}` : "";
 
@@ -223,16 +238,19 @@ export function DonutChart({ data, label, unit = "", formatValue = value => grou
   const activeSlice = visible.find(item => item.key === current) ?? null;
 
   const [announcement, setAnnouncement] = useState("");
-  const setHidden = (key: string) => {
-    const isHidden = hidden.has(key);
-    if (!isHidden && visible.length <= 1) return;
-    const next = isHidden ? hiddenList.filter(item => item !== key) : [...hiddenList, key];
+  const handleHiddenKeysChange = useCallback((next: string[]) => {
     if (hiddenKeys === undefined) setOwnHidden(next);
     onHiddenKeysChange?.(next);
+  }, [hiddenKeys, onHiddenKeysChange]);
+  const handleLegendToggle = useCallback((key: string, nextExcluded: boolean) => {
     const item = slices.find(slice => slice.key === key);
-    const nextTotal = slices.reduce((sum, slice) => sum + (next.includes(slice.key) ? 0 : slice.value), 0);
-    if (item) setAnnouncement(`${item.label} ${isHidden ? "shown" : "hidden"}. ${totalLabel} ${formatValue(nextTotal)}${suffix}.`);
-  };
+    if (!item) return;
+    const nextHidden = new Set(hidden);
+    if (nextExcluded) nextHidden.add(key);
+    else nextHidden.delete(key);
+    const nextTotal = slices.reduce((sum, slice) => sum + (nextHidden.has(slice.key) ? 0 : slice.value), 0);
+    setAnnouncement(`${item.label} ${nextExcluded ? "hidden" : "shown"}. ${totalLabel} ${formatValue(nextTotal)}${suffix}.`);
+  }, [formatValue, hidden, slices, suffix, totalLabel]);
 
   // Geometry in the chart's own units; the SVG scales with its container.
   const c = size / 2, outer = c - MARGIN, inner = Math.max(8, outer - thickness);
@@ -357,16 +375,8 @@ export function DonutChart({ data, label, unit = "", formatValue = value => grou
   const format = (value: number) => `${formatValue(value)}${suffix}`;
   const describe = (item: Slice) => `${item.label}, ${format(item.value)}, ${shareText(item.value / (total || 1))}${item.members ? `. Includes ${item.members.map(member => member.label).join(", ")}` : ""}`;
 
-  // Arrow keys walk the segments, in the legend or on the ring itself when there is no legend.
-  const rows = useRef<(HTMLButtonElement | null)[]>([]);
+  // Arrow keys walk the segments on the ring itself when there is no legend.
   const step = (key: string, index: number, count: number) => ({ ArrowDown: index + 1, ArrowRight: index + 1, ArrowUp: index - 1, ArrowLeft: index - 1, Home: 0, End: count - 1 } as Record<string, number>)[key];
-  const onLegendKey = (event: KeyboardEvent<HTMLButtonElement>, index: number) => {
-    if (event.key === "Escape" && selected) { event.preventDefault(); select(null); return; }
-    const next = step(event.key, index, slices.length);
-    if (next === undefined) return;
-    event.preventDefault();
-    rows.current[(next + slices.length) % slices.length]?.focus();
-  };
   const onRingKey = (event: KeyboardEvent<HTMLDivElement>) => {
     if (!visible.length) return;
     if (event.key === "Escape") { event.preventDefault(); setPreview(null); if (selected) select(null); return; }
@@ -379,7 +389,6 @@ export function DonutChart({ data, label, unit = "", formatValue = value => grou
     setPreview(item.key);
     setAnnouncement(describe(item));
   };
-  const onLegendBlur = (event: FocusEvent<HTMLButtonElement>) => { if (!(event.relatedTarget instanceof Node && event.currentTarget.closest("ul")?.contains(event.relatedTarget))) setPreview(null); };
 
   // One readout per segment plus the total; the active one rolls in from the side it sits on, so moving clockwise rolls the drum forward.
   const identity = activeSlice ? activeSlice.key : total ? "__total" : "__empty";
@@ -392,9 +401,34 @@ export function DonutChart({ data, label, unit = "", formatValue = value => grou
 
   const compact = size <= 180;
   const showLegend = legend && slices.length > 0;
+  const wideThreshold = compact ? 416 : 460;
+  const resolvedLegendOrientation: ChartLegendOrientation =
+    legendOrientation !== "auto"
+      ? legendOrientation
+      : containerWidth > 0
+        ? containerWidth >= wideThreshold
+          ? "column"
+          : "row"
+        : compact
+          ? "row"
+          : "column";
 
-  return <figure ref={figure} className={[styles.figure, className].filter(Boolean).join(" ")} aria-label={label} data-legend={legend || undefined} data-compact={compact || undefined}>
-    <div className={styles.layout} data-legend={showLegend || undefined} data-compact={compact || undefined}>
+  const legendItems: ChartLegendItem[] = slices.map(item => {
+    const off = hidden.has(item.key);
+    return {
+      key: item.key,
+      label: item.label,
+      description: resolvedLegendOrientation === "column" ? members(item) : undefined,
+      color: colorFor(item),
+      swatchVariant: "dot",
+      value: resolvedLegendOrientation === "column" ? <Count value={item.value} format={formatValue} reduced={reduced} /> : undefined,
+      share: <Count value={off || !total ? 0 : item.value / total} format={shareText} reduced={reduced} />,
+      ariaLabel: off ? `${item.label}, hidden` : describe(item),
+    };
+  });
+
+  return <figure ref={figure} className={[styles.figure, className].filter(Boolean).join(" ")} aria-label={label} data-legend={legend || undefined} data-compact={compact || undefined} data-all-excluded={allHidden ? "true" : undefined}>
+    <div className={styles.layout} data-legend={showLegend || undefined} data-compact={compact || undefined} data-legend-orientation={resolvedLegendOrientation}>
       <div className={styles.ring} style={{ width: size, "--ring-size": `${size}px`, "--inner": `${(inner * 2) / size * 100}%` } as CSSProperties}
         tabIndex={legend ? undefined : 0} role={legend ? undefined : "group"} aria-label={legend ? undefined : ringLabel} onKeyDown={legend ? undefined : onRingKey} onBlur={legend ? undefined : () => setPreview(null)}>
         <svg ref={svg} className={styles.svg} style={onSliceClick ? { cursor: "pointer" } : undefined} viewBox={`0 0 ${size} ${size}`} aria-hidden="true" focusable="false" onPointerMove={onRingMove} onPointerLeave={() => setPreview(null)} onClick={onRingClick} data-hovering={current !== null || undefined}>
@@ -409,29 +443,30 @@ export function DonutChart({ data, label, unit = "", formatValue = value => grou
           </motion.span>)}
         </div>
       </div>
-      {showLegend && <ul className={styles.legend} aria-label={`${label}, segments${legendAction === "toggle" ? ". Press a segment to show or hide it" : ""}`} id={legendId} onPointerLeave={() => setPreview(null)}>
-        <AnimatePresence initial={false}>{slices.map((item, index) => {
-          const off = hidden.has(item.key);
-          // A row that joins or leaves (a part folding into Other, say) opens or closes its height, so the rows below and the card around them glide instead of jumping.
-          return <motion.li key={item.key} className={styles.item} initial={{ height: 0, opacity: 0 }} animate={{ height: "auto", opacity: 1 }} exit={{ height: 0, opacity: 0 }} transition={reduced ? { duration: 0 } : spring.smooth}>
-            <button ref={node => { if (node) rows.current[index] = node; }} type="button" className={styles.row} aria-pressed={legendAction === "toggle" ? !off : selected === item.key} aria-label={off ? `${item.label}, hidden` : describe(item)} data-active={item.key === current || undefined} data-pinned={selected === item.key || undefined} data-hidden={off || undefined} style={{ "--slice": colorFor(item) } as CSSProperties}
-              onClick={() => {
-                if (legendAction === "toggle") setHidden(item.key);
-                else { select(selected === item.key ? null : item.key); emitSliceClick(item.key); }
-              }}
-              onPointerEnter={event => { if (event.pointerType === "mouse") setPreview(off ? null : item.key); }}
-              onFocus={event => { if (event.currentTarget.matches(":focus-visible")) setPreview(off ? null : item.key); }} onBlur={onLegendBlur} onKeyDown={event => onLegendKey(event, index)}>
-              <span className={styles.dot} aria-hidden="true" />
-              <span className={styles.rowText}>
-                <span className={styles.rowLabel}>{item.label}</span>
-                {item.members && <span className={styles.rowMembers}>{members(item)}</span>}
-              </span>
-              <span className={styles.rowValue} aria-hidden="true"><Count value={item.value} format={formatValue} reduced={reduced} /></span>
-              <span className={styles.rowShare} aria-hidden="true"><Count value={off || !total ? 0 : item.value / total} format={shareText} reduced={reduced} /></span>
-            </button>
-          </motion.li>;
-        })}</AnimatePresence>
-      </ul>}
+      {showLegend && (
+        <ChartLegend
+          items={legendItems}
+          orientation={resolvedLegendOrientation}
+          hiddenKeys={hiddenList}
+          onHiddenKeysChange={legendAction === "toggle" ? handleHiddenKeysChange : undefined}
+          onToggle={legendAction === "toggle" ? handleLegendToggle : undefined}
+          selectionMode={legendAction === "select"}
+          onItemActivate={
+            legendAction === "select"
+              ? key => {
+                  select(selected === key ? null : key);
+                  emitSliceClick(key);
+                }
+              : undefined
+          }
+          activeKey={current}
+          pinnedKey={selected}
+          onHoverChange={key => setPreview(key && !hidden.has(key) ? key : null)}
+          onEscape={() => select(null)}
+          trailing={legendTrailing}
+          ariaLabel={`${label}, segments${legendAction === "toggle" ? ". Press a segment to show or hide it" : ""}`}
+        />
+      )}
     </div>
     <p className={styles.srOnly}>{summary}</p>
     <p className={styles.srOnly} aria-live="polite">{announcement}</p>

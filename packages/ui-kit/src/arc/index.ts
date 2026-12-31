@@ -21,6 +21,7 @@ export * from "./date-range-picker/index.ts";
 export * from "./form-layout/index.ts";
 export * from "./field-badges/index.ts";
 export * from "./chart-doc-link/index.ts";
+export * from "./chart-legend/index.ts";
 export {
   OrgCascadeSelector,
   buildAuthorizedOrgHierarchy,

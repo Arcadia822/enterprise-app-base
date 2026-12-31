@@ -1,8 +1,9 @@
 "use client";
 
-import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type MouseEvent, type PointerEvent, type RefObject } from "react";
-import { AnimatePresence, animate, motion, useMotionValue, useReducedMotion, useTransform, type MotionValue } from "motion/react";
-import { motionTokens } from "../lib/motion-tokens";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type MouseEvent, type PointerEvent, type ReactNode, type RefObject } from "react";
+import { AnimatePresence, animate, motion, useMotionValue, useTransform, type MotionValue } from "motion/react";
+import { motionTokens, useEffectiveReducedMotion } from "../../motion.ts";
+import { ChartLegend, normalizeLegendKeyList, type ChartLegendItem, type ChartLegendOrientation } from "../chart-legend/index.ts";
 import { obfuscateNumber } from "../../lib/privacy-obfuscation";
 import styles from "./split-bar.module.css";
 
@@ -28,12 +29,16 @@ export interface SplitBarProps {
   /** Label for the total shown when nothing is highlighted. */
   totalLabel?: string;
   /** Ids of segments that are switched off (controlled). */
-  hidden?: readonly string[];
+  hidden?: ReadonlySet<string> | readonly string[];
   /** Ids switched off at first (uncontrolled). */
   defaultHidden?: readonly string[];
   onHiddenChange?: (hidden: string[]) => void;
   /** Show the legend, which also toggles segments. */
   legend?: boolean;
+  /** Orientation for the built-in ChartLegend. Defaults to "row". */
+  legendOrientation?: ChartLegendOrientation;
+  /** Optional trailing slot rendered beside/below the built-in ChartLegend. */
+  legendTrailing?: ReactNode;
   locale?: string;
   /** Accessible name. Defaults to the title. */
   label?: string;
@@ -221,6 +226,8 @@ export function SplitBar({
   defaultHidden = [],
   onHiddenChange,
   legend = true,
+  legendOrientation = "row",
+  legendTrailing,
   locale = "en-US",
   label,
   onSegmentClick,
@@ -228,12 +235,15 @@ export function SplitBar({
   className,
   style,
 }: SplitBarProps) {
-  const reduceMotion = !!useReducedMotion();
+  const reduceMotion = useEffectiveReducedMotion();
   const titleId = useId();
-  const [ownHidden, setOwnHidden] = useState<string[]>(() => [...defaultHidden]);
-  const hiddenList = hiddenProp ?? ownHidden;
+  const [ownHidden, setOwnHidden] = useState<string[]>(() => normalizeLegendKeyList(defaultHidden));
+  const hiddenList = useMemo(() => (hiddenProp !== undefined ? normalizeLegendKeyList(hiddenProp) : ownHidden), [hiddenProp, ownHidden]);
   const hidden = useMemo(() => new Set(hiddenList), [hiddenList]);
-  const setHidden = (next: string[]) => { if (!hiddenProp) setOwnHidden(next); onHiddenChange?.(next); };
+  const setHidden = useCallback((next: string[]) => {
+    if (hiddenProp === undefined) setOwnHidden(next);
+    onHiddenChange?.(next);
+  }, [hiddenProp, onHiddenChange]);
 
   const valueFormat = useMemo(() => new Intl.NumberFormat(locale, { maximumFractionDigits: 0, ...format, numberingSystem: "latn" }), [format, locale]);
   const shareFormat = useMemo(() => new Intl.NumberFormat(locale, { style: "percent", minimumFractionDigits: 1, maximumFractionDigits: 1, numberingSystem: "latn" }), [locale]);
@@ -256,11 +266,11 @@ export function SplitBar({
 
   const [active, setActive] = useState<string | null>(null);
   const [message, setMessage] = useState("");
-  const [nudge, setNudge] = useState<{ id: string; key: number } | null>(null);
 
   const colorOf = (segment: SplitSegment, index: number) => segment.color ?? PALETTE[index % PALETTE.length] ?? "var(--text-muted)";
   const visible = segments.filter(segment => !hidden.has(segment.id) && segment.value > 0);
   const total = visible.reduce((sum, segment) => sum + segment.value, 0);
+  const allExcluded = segments.some(segment => segment.value > 0) && visible.length === 0;
   const activeOn = active && visible.some(segment => segment.id === active) ? active : null;
   const shareOf = (segment: SplitSegment) => total > 0 && !hidden.has(segment.id) ? Math.max(0, segment.value) / total : 0;
 
@@ -274,11 +284,6 @@ export function SplitBar({
     const segment = segments.find(item => item.id === id);
     if (!segment) return;
     if (!hidden.has(id)) {
-      if (visible.length <= 1) {
-        setNudge(current => ({ id, key: (current?.key ?? 0) + 1 }));
-        setMessage(`${segment.label} is the only share shown, so it stays on.`);
-        return;
-      }
       setHidden([...hiddenList, id]);
       setMessage(`${segment.label} hidden.`);
     } else {
@@ -335,8 +340,19 @@ export function SplitBar({
   const activeIndex = activeSegment ? segments.indexOf(activeSegment) : -1;
   const summary = visible.map(segment => `${segment.label} ${shareFormat.format(shareOf(segment))}`).join(", ");
   const name = label ?? title ?? "Split bar";
+  const legendItems: ChartLegendItem[] = segments.map((segment, index) => {
+    const on = !hidden.has(segment.id);
+    return {
+      key: segment.id,
+      label: segment.label,
+      color: colorOf(segment, index),
+      swatchVariant: "square",
+      share: on ? <RollingNumber value={shareOf(segment)} formatter={shareFormat} reduceMotion={reduceMotion} /> : "—",
+      ariaLabel: `${segment.label}, ${on ? shareFormat.format(shareOf(segment)) : "hidden"}`,
+    };
+  });
 
-  return <figure className={[styles.figure, className].filter(Boolean).join(" ")} style={style} aria-labelledby={title ? titleId : undefined} aria-label={title ? undefined : name}>
+  return <figure className={[styles.figure, className].filter(Boolean).join(" ")} style={style} aria-labelledby={title ? titleId : undefined} aria-label={title ? undefined : name} data-all-excluded={allExcluded ? "true" : undefined}>
     <span ref={probe} className={styles.probe} aria-hidden="true">0</span>
     <div className={styles.head}>
       {(title || description) && <div className={styles.heading}>
@@ -380,6 +396,7 @@ export function SplitBar({
       className={styles.bar}
       style={onSegmentClick ? { cursor: "pointer" } : undefined}
       data-active={activeOn ? "" : undefined}
+      data-all-excluded={allExcluded ? "true" : undefined}
       tabIndex={0}
       role="group"
       aria-roledescription="split bar"
@@ -429,44 +446,22 @@ export function SplitBar({
       </AnimatePresence>
     </motion.div>
 
-    {legend && <ul className={styles.legend} aria-label={`${name} segments`}>
-      {segments.map((segment, index) => {
-        const on = !hidden.has(segment.id);
-        return <li key={segment.id}>
-          <button
-            type="button"
-            className={styles.legendItem}
-            data-off={!on || undefined}
-            data-active={activeOn === segment.id || undefined}
-            aria-pressed={on}
-            aria-label={`${segment.label}, ${on ? shareFormat.format(shareOf(segment)) : "hidden"}`}
-            style={{ ["--seg" as string]: colorOf(segment, index) }}
-            onClick={() => toggle(segment.id)}
-            onPointerEnter={event => { if (event.pointerType === "mouse" && on) setActive(segment.id); }}
-            onPointerLeave={event => { if (event.pointerType === "mouse") setActive(null); }}
-          >
-            {/* motion: a refused toggle shakes its label once (physical refusal feedback, own timing); the button itself stays put so focus is kept. */}
-            <motion.span
-              key={nudge?.id === segment.id ? nudge.key : 0}
-              className={styles.legendLabel}
-              initial={{ x: 0 }}
-              animate={nudge?.id === segment.id && !reduceMotion ? { x: [0, -3, 3, -2, 0] } : { x: 0 }}
-              transition={{ duration: .32, ease: motionTokens.ease.standard }}
-            >
-              <span className={styles.swatch} aria-hidden="true" />
-              <span className={styles.legendName}>{segment.label}</span>
-            </motion.span>
-            <span className={styles.legendShare} aria-hidden="true">
-              <AnimatePresence mode="popLayout" initial={false}>
-                {on
-                  ? <motion.span key="on" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} transition={{ duration: reduceMotion ? 0 : motionTokens.duration.fast }}><RollingNumber value={shareOf(segment)} formatter={shareFormat} reduceMotion={reduceMotion} /></motion.span>
-                  : <motion.span key="off" className={styles.legendOff} initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} transition={{ duration: reduceMotion ? 0 : motionTokens.duration.fast }}>Off</motion.span>}
-              </AnimatePresence>
-            </span>
-          </button>
-        </li>;
-      })}
-    </ul>}
+    {legend && (
+      <ChartLegend
+        items={legendItems}
+        orientation={legendOrientation}
+        hiddenKeys={hiddenList}
+        onHiddenKeysChange={setHidden}
+        onToggle={(id, nextExcluded) => {
+          const segment = segments.find(item => item.id === id);
+          if (segment) setMessage(`${segment.label} ${nextExcluded ? "hidden" : "shown"}.`);
+        }}
+        activeKey={activeOn}
+        onHoverChange={key => setActive(key && !hidden.has(key) ? key : null)}
+        trailing={legendTrailing}
+        ariaLabel={`${name} segments`}
+      />
+    )}
     <p className={styles.srOnly} role="status" aria-live="polite" aria-atomic="true">{message}</p>
   </figure>;
 }

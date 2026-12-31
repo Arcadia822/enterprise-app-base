@@ -387,6 +387,11 @@
   pointer-events: none;
 }
 
+.legendWrap {
+  margin-top: var(--space-3);
+  min-width: 0;
+}
+
 .srOnly {
   position: absolute;
   width: 1px;
@@ -405,4 +410,13 @@
   .tooltip {
     transition: none;
   }
+}
+
+:global(:root[data-reduce-motion="true"]) .stage,
+:global(:root[data-reduce-motion="true"]) .row,
+:global(:root[data-reduce-motion="true"]) .column,
+:global(:root[data-reduce-motion="true"]) .layer,
+:global(:root[data-reduce-motion="true"]) .glow,
+:global(:root[data-reduce-motion="true"]) .tooltip {
+  transition: none;
 }

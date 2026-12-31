@@ -27,6 +27,7 @@ export * from './arc/blocks/funnel-builder/index.ts';
 export * from './arc/entity-relation/index.ts';
 export * from './arc/entity-ref-cell/index.ts';
 export * from './arc/chart-doc-link/index.ts';
+export * from './arc/chart-legend/index.ts';
 export * from './arc/org-tree-picker/index.ts';
 export type {
   DrilldownColumn,

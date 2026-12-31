@@ -9,3 +9,11 @@ export {
   type PanelSurfaceProps,
   type PanelSurfaceTag,
 } from "./panel-surface";
+export {
+  DashboardPanelBlock,
+  PanelBlock,
+  isChartLegendProps,
+  type DashboardPanelBlockProps,
+  type PanelBlockLegendPlacement,
+  type PanelBlockProps,
+} from "./panel-block";

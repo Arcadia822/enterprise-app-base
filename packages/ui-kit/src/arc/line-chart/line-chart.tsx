@@ -1,8 +1,9 @@
 "use client";
 
-import { useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type KeyboardEvent, type MouseEvent, type PointerEvent, type Ref } from "react";
-import { AnimatePresence, animate, motion, useInView, useMotionValue, useMotionValueEvent, useReducedMotion, useSpring, useTransform, type MotionValue } from "motion/react";
-import { motionTokens } from "../lib/motion-tokens";
+import { useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type MouseEvent, type PointerEvent, type ReactNode, type Ref } from "react";
+import { AnimatePresence, animate, motion, useInView, useMotionValue, useMotionValueEvent, useSpring, useTransform, type MotionValue } from "motion/react";
+import { motionTokens, useEffectiveReducedMotion } from "../../motion.ts";
+import { ChartLegend, normalizeLegendKeyList, type ChartLegendItem, type ChartLegendOrientation } from "../chart-legend/index.ts";
 import styles from "./line-chart.module.css";
 
 export interface LineChartSeries {
@@ -44,8 +45,8 @@ export interface LineChartProps {
   /** Formats the value axis. Defaults to a compact number, such as 1.2K. */
   formatTick?: (value: number) => string;
   /** Controlled hidden series keys. */
-  hiddenSeries?: string[];
-  defaultHiddenSeries?: string[];
+  hiddenSeries?: ReadonlySet<string> | readonly string[];
+  defaultHiddenSeries?: readonly string[];
   onHiddenSeriesChange?: (hidden: string[]) => void;
   /** Called as the crosshair moves, and with null when it leaves. Use it to drive a headline readout. */
   onActiveChange?: (index: number | null, datum: LineChartDatum | null) => void;
@@ -55,8 +56,12 @@ export interface LineChartProps {
   loading?: boolean;
   /** Shown when there are no points. */
   emptyLabel?: string;
-  /** Series toggles above the plot. Shown by default when there is more than one series. */
+  /** Series legend below the plot. Shown by default when there is more than one series. */
   legend?: boolean;
+  /** Orientation for the built-in ChartLegend. Defaults to "row". */
+  legendOrientation?: ChartLegendOrientation;
+  /** Optional trailing slot rendered beside/below the built-in ChartLegend. */
+  legendTrailing?: ReactNode;
   /** Header of the first column in the data table read by screen readers. */
   categoryLabel?: string;
   /** Smooth monotone curves that never swing past the data, or straight segments. */
@@ -141,13 +146,6 @@ const update = (track: Track, patch: Partial<Track>) => Object.assign(track, pat
 
 const grid = Array.from({ length: 241 }, (_, index) => index / 240);
 
-const subscribeNothing = () => () => {};
-/** Reduced motion is only known in the browser, so the first client render matches the server before it takes effect. */
-function useReducedMotionSafe() {
-  const hydrated = useSyncExternalStore(subscribeNothing, () => true, () => false);
-  return !!useReducedMotion() && hydrated;
-}
-
 type Scale = { min: MotionValue<number>; max: MotionValue<number> };
 function useRowY(value: number, scale: Scale, height: number) {
   return useTransform(() => { const span = scale.max.get() - scale.min.get() || 1; return Math.round(TOP + (1 - (value - scale.min.get()) / span) * (height - TOP)) + .5; });
@@ -175,8 +173,8 @@ function axisPicks(data: LineChartDatum[], width: number) {
   return labeled.reverse().filter((_, rank) => rank % stride === 0).reverse();
 }
 
-export function LineChart({ data, series, label, unit = "", height = 220, formatValue, formatTick = value => compact.format(value), hiddenSeries, defaultHiddenSeries, onHiddenSeriesChange, onActiveChange, onPointClick, loading = false, emptyLabel = "No data for this range", legend, categoryLabel = "Date", curve = "smooth", ref, className }: LineChartProps) {
-  const reduced = useReducedMotionSafe();
+export function LineChart({ data, series, label, unit = "", height = 220, formatValue, formatTick = value => compact.format(value), hiddenSeries, defaultHiddenSeries, onHiddenSeriesChange, onActiveChange, onPointClick, loading = false, emptyLabel = "No data for this range", legend, legendOrientation = "row", legendTrailing, categoryLabel = "Date", curve = "smooth", ref, className }: LineChartProps) {
+  const reduced = useEffectiveReducedMotion();
   const figure = useRef<HTMLElement>(null);
   const plot = useRef<HTMLDivElement>(null);
   const tip = useRef<HTMLDivElement>(null);
@@ -193,15 +191,24 @@ export function LineChart({ data, series, label, unit = "", height = 220, format
   const empty = data.length === 0;
 
   // Hidden series, controlled or not.
-  const [ownHidden, setOwnHidden] = useState<string[]>(defaultHiddenSeries ?? []);
-  const hidden = hiddenSeries ?? ownHidden;
-  const toggle = (key: string) => {
-    const next = hidden.includes(key) ? hidden.filter(item => item !== key) : [...hidden, key];
+  const [ownHidden, setOwnHidden] = useState<string[]>(() => normalizeLegendKeyList(defaultHiddenSeries));
+  const hidden = useMemo(() => (hiddenSeries !== undefined ? normalizeLegendKeyList(hiddenSeries) : ownHidden), [hiddenSeries, ownHidden]);
+  const handleHiddenChange = useCallback((next: string[]) => {
     if (hiddenSeries === undefined) setOwnHidden(next);
     onHiddenSeriesChange?.(next);
-  };
+  }, [hiddenSeries, onHiddenSeriesChange]);
   const visible = series.filter(item => !hidden.includes(item.key));
   const showLegend = legend ?? series.length > 1;
+  const legendItems = useMemo<ChartLegendItem[]>(
+    () =>
+      series.map((line, at) => ({
+        key: line.key,
+        label: line.label,
+        color: colorOf(line, at) ?? "var(--accent)",
+        swatchVariant: line.dashed ? "dashed" : "line",
+      })),
+    [series],
+  );
 
   // Each series becomes a dense curve in data units; the scale fits only the series on show.
   const signature = `${curve}|${series.map(item => item.key).join(",")}|${data.map(item => `${item.key}:${series.map(line => item.values[line.key] ?? 0).join(",")}`).join(";")}`;
@@ -393,12 +400,6 @@ export function LineChart({ data, series, label, unit = "", height = 220, format
   const tipX = reduced ? tipTargetX : tipSpringX, tipY = reduced ? tipTargetY : tipSpringY;
 
   return <figure ref={figure} className={[styles.figure, className].filter(Boolean).join(" ")} aria-label={label} aria-busy={loading || undefined}>
-    {showLegend && <div className={styles.legend} role="group" aria-label={`${label} series`}>
-      {series.map((line, at) => <button key={line.key} type="button" className={styles.toggle} aria-pressed={!hidden.includes(line.key)} onClick={() => toggle(line.key)} style={{ "--series": colorOf(line, at) } as CSSProperties}>
-        <span className={styles.swatch} data-dashed={line.dashed || undefined} aria-hidden="true" />
-        <span className={styles.toggleLabel}>{line.label}</span>
-      </button>)}
-    </div>}
     <div className={styles.chart} data-scrubbing={scrubbing || undefined} data-loading={loading || undefined}>
       <div ref={plot} className={styles.plot} style={{ height, cursor: onPointClick && !empty ? "pointer" : undefined }} role="slider" tabIndex={empty ? -1 : 0} aria-label={`${label}, explore by ${categoryLabel.toLowerCase()}`} aria-orientation="horizontal" aria-valuemin={1} aria-valuemax={Math.max(1, data.length)} aria-valuenow={(index ?? last) + 1} aria-valuetext={valueText}
         onPointerDown={onPointerDown} onPointerMove={onPointerMove} onClick={onPlotClick} onPointerUp={event => { if (event.pointerType !== "mouse") setActive(null); }} onPointerCancel={() => setActive(null)} onPointerLeave={event => { if (event.pointerType === "mouse") setActive(null); }} onKeyDown={onKeyDown} onBlur={() => setActive(null)}
@@ -438,6 +439,16 @@ export function LineChart({ data, series, label, unit = "", height = 220, format
         </AnimatePresence>
       </div>
     </div>
+    {showLegend && (
+      <ChartLegend
+        items={legendItems}
+        orientation={legendOrientation}
+        hiddenKeys={hidden}
+        onHiddenKeysChange={handleHiddenChange}
+        trailing={legendTrailing}
+        ariaLabel={`${label} series`}
+      />
+    )}
     <p className={styles.srOnly}>{summary}</p>
     {!empty && <div className={styles.srOnly}><table>
       <caption>{label}</caption>

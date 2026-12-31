@@ -1,18 +1,5 @@
 .figure { display: grid; min-width: 0; max-width: 100%; overflow: hidden; gap: var(--space-4); margin: 0; color: var(--foreground); font-family: var(--font-body); letter-spacing: var(--tracking-body); }
 
-/* Series toggles: a plain line swatch beside each name. A hidden series keeps its place, its swatch empties and its name steps back. */
-.legend { display: flex; flex-wrap: wrap; gap: 2px 4px; min-width: 0; margin-inline: -8px; }
-.toggle { display: inline-flex; min-height: 32px; align-items: center; gap: 8px; padding: 0 10px 0 8px; border: 0; border-radius: var(--radius-pill); background: transparent; color: var(--text-secondary); cursor: pointer; font: inherit; font-size: var(--text-sm); line-height: var(--leading-body); -webkit-tap-highlight-color: transparent; transition: color var(--duration-fast) var(--ease-standard), background-color var(--duration-fast) var(--ease-standard), transform var(--duration-instant) var(--ease-standard); }
-.toggle:active { transform: scale(.97); }
-.toggle[aria-pressed="false"] { color: var(--text-muted); }
-.toggleLabel { white-space: nowrap; transition: opacity var(--duration-fast) var(--ease-standard); }
-.toggle[aria-pressed="false"] .toggleLabel { opacity: .72; text-decoration: line-through; text-decoration-color: color-mix(in oklab, currentColor 55%, transparent); }
-.swatch { position: relative; width: 14px; height: 10px; flex: none; }
-.swatch::before { position: absolute; top: 50%; left: 0; width: 100%; height: 2.5px; border-radius: calc(var(--radius-control) / 7); background: var(--series); content: ""; transform: translateY(-50%) scaleX(1); transform-origin: left; transition: transform var(--duration-standard) var(--ease-spring), opacity var(--duration-fast) var(--ease-standard); }
-.swatch[data-dashed]::before { height: 0; border-top: 2px dashed var(--series); background: transparent; border-radius: 0; }
-.toggle[aria-pressed="false"] .swatch::before { opacity: .45; transform: translateY(-50%) scaleX(.35); }
-@media (hover: hover) and (pointer: fine) { .toggle:hover { background: color-mix(in oklab, var(--foreground) 5%, transparent); color: var(--foreground); } }
-
 /* Plot, right-hand value axis, and the date axis beneath. */
 .chart { position: relative; display: grid; grid-template-columns: minmax(0, 1fr) 68px; grid-template-rows: auto 26px; min-width: 0; }
 .plot { position: relative; grid-area: 1 / 1; min-width: 0; outline: none; touch-action: pan-y; user-select: none; -webkit-user-select: none; -webkit-tap-highlight-color: transparent; }
@@ -58,6 +45,13 @@
 @keyframes breathe { from { opacity: .22; } to { opacity: .45; } }
 @media (max-width: 480px) { .chart { grid-template-columns: minmax(0, 1fr) 56px; } }
 @media (prefers-reduced-motion: reduce) {
-  .toggle, .swatch::before, .line, .tooltip, .crosshair, .dot, .series { transition: none; }
+  .line, .tooltip, .crosshair, .dot, .series { transition: none; }
   .chart[data-loading] .series, .skeleton { animation: none; }
 }
+:global(:root[data-reduce-motion="true"]) .line,
+:global(:root[data-reduce-motion="true"]) .tooltip,
+:global(:root[data-reduce-motion="true"]) .crosshair,
+:global(:root[data-reduce-motion="true"]) .dot,
+:global(:root[data-reduce-motion="true"]) .series { transition: none; }
+:global(:root[data-reduce-motion="true"]) .chart[data-loading] .series,
+:global(:root[data-reduce-motion="true"]) .skeleton { animation: none; }

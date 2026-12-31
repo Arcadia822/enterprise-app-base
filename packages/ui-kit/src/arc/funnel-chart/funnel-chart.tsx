@@ -9,7 +9,6 @@ import {
   useMemo,
   useRef,
   useState,
-  useSyncExternalStore,
   type KeyboardEvent,
   type MouseEvent,
   type PointerEvent,
@@ -24,7 +23,13 @@ import {
   useSpring,
   useTransform,
 } from "motion/react";
-import { motionTokens } from "../motion-tokens";
+import { motionTokens, useEffectiveReducedMotion } from "../../motion.ts";
+import {
+  ChartLegend,
+  normalizeLegendKeyList,
+  type ChartLegendItem,
+  type ChartLegendOrientation,
+} from "../chart-legend/index.ts";
 import styles from "./funnel-chart.module.css";
 
 export type FunnelLocale = "zh" | "zh-CN" | "en";
@@ -59,6 +64,7 @@ export interface FunnelChartLabels {
   bySegment?: string;
   all?: string;
   empty?: string;
+  allExcluded?: string;
   ariaRoleDescription?: string;
   ariaInstructions?: string;
   srStep?: string;
@@ -77,6 +83,18 @@ export interface FunnelChartProps {
   unit?: string;
   /** "total" draws one band, "split" stacks every segment with a gap, and a segment key isolates that segment and rescales to it. */
   view?: string;
+  /** Controlled excluded/hidden segment keys (active in split view). */
+  hiddenSegments?: ReadonlySet<string> | readonly string[];
+  /** Uncontrolled initial excluded/hidden segment keys (active in split view). */
+  defaultHiddenSegments?: readonly string[];
+  /** Fired with the next array of excluded segment keys whenever legend selection changes. */
+  onHiddenSegmentsChange?: (next: string[]) => void;
+  /** Built-in ChartLegend visibility. Defaults to true in split view when segments are provided. */
+  legend?: boolean;
+  /** Orientation for the built-in ChartLegend. Defaults to "row". */
+  legendOrientation?: ChartLegendOrientation;
+  /** Optional trailing slot rendered beside/below the built-in ChartLegend. */
+  legendTrailing?: ReactNode;
   flow?: boolean;
   orientation?: "auto" | "horizontal" | "vertical";
   height?: number;
@@ -130,34 +148,19 @@ const compactZh = new Intl.NumberFormat("zh-CN", { notation: "compact", maximumF
 const fullEn = new Intl.NumberFormat("en-US");
 const fullZh = new Intl.NumberFormat("zh-CN");
 
+const FUNNEL_SERIES_COLORS = [
+  "var(--series-1)",
+  "var(--series-2)",
+  "var(--series-3)",
+  "var(--series-4)",
+] as const;
+
+const funnelSegmentColor = (index: number) =>
+  FUNNEL_SERIES_COLORS[index] ??
+  "color-mix(in oklab, var(--foreground) 45%, var(--surface))";
+
 const percent = (value: number) =>
   `${Math.abs(value) >= 10 || value === 0 ? Math.round(value) : value.toFixed(1)}%`;
-
-const REDUCED_MOTION_QUERY = "(prefers-reduced-motion: reduce)";
-const subscribeReducedMotion = (onChange: () => void) => {
-  if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
-    return () => {};
-  }
-  const mql = window.matchMedia(REDUCED_MOTION_QUERY);
-  if (typeof mql?.addEventListener === "function") {
-    mql.addEventListener("change", onChange);
-    return () => mql.removeEventListener("change", onChange);
-  }
-  return () => {};
-};
-function getReducedMotionSnapshot() {
-  if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
-    return false;
-  }
-  return Boolean(window.matchMedia(REDUCED_MOTION_QUERY)?.matches);
-}
-function useReducedMotionSafe() {
-  return useSyncExternalStore(
-    subscribeReducedMotion,
-    getReducedMotionSnapshot,
-    () => false,
-  );
-}
 
 function thicknessAt(values: number[], s: number, length: number) {
   const n = values.length;
@@ -213,6 +216,12 @@ export function FunnelChart({
   label,
   unit = "",
   view = "total",
+  hiddenSegments,
+  defaultHiddenSegments,
+  onHiddenSegmentsChange,
+  legend,
+  legendOrientation = "row",
+  legendTrailing,
   flow = true,
   orientation = "auto",
   height = 200,
@@ -228,7 +237,7 @@ export function FunnelChart({
   ref,
   className,
 }: FunnelChartProps) {
-  const reduced = useReducedMotionSafe();
+  const reduced = useEffectiveReducedMotion();
   const clipId = `${useId().replace(/:/g, "")}-focus`;
   const figure = useRef<HTMLElement>(null);
   const area = useRef<HTMLDivElement>(null);
@@ -253,6 +262,9 @@ export function FunnelChart({
       bySegment: labels?.bySegment ?? (zh ? "按分组" : "by segment"),
       all: labels?.all ?? (zh ? "全部" : "all"),
       empty: emptyLabel ?? labels?.empty ?? (zh ? "暂无数据" : "No data"),
+      allExcluded:
+        labels?.allExcluded ??
+        (zh ? "已隐藏全部分组，点击图例恢复" : "All segments hidden — click legend to restore"),
       ariaRoleDescription: labels?.ariaRoleDescription ?? (zh ? "漏斗图" : "funnel chart"),
       ariaInstructions:
         labels?.ariaInstructions ??
@@ -283,14 +295,49 @@ export function FunnelChart({
     },
     [segments],
   );
+  const [ownHiddenSegments, setOwnHiddenSegments] = useState<string[]>(() =>
+    normalizeLegendKeyList(defaultHiddenSegments),
+  );
+  const hiddenSegmentList = useMemo(
+    () =>
+      hiddenSegments !== undefined
+        ? normalizeLegendKeyList(hiddenSegments)
+        : ownHiddenSegments,
+    [hiddenSegments, ownHiddenSegments],
+  );
+  const hiddenSegmentSet = useMemo(
+    () => new Set(hiddenSegmentList),
+    [hiddenSegmentList],
+  );
+  const handleHiddenSegmentsChange = useCallback(
+    (next: string[]) => {
+      if (hiddenSegments === undefined) {
+        setOwnHiddenSegments(next);
+      }
+      onHiddenSegmentsChange?.(next);
+    },
+    [hiddenSegments, onHiddenSegmentsChange],
+  );
+
   const isolated =
     view !== "total" && view !== "split" && parts.some((part) => part.key === view)
       ? view
       : null;
   const split = view === "split" && parts.length > 1;
-  const shownParts = isolated ? parts.filter((part) => part.key === isolated) : parts;
+  const shownParts = isolated
+    ? parts.filter((part) => part.key === isolated)
+    : split
+      ? parts.filter((part) => !hiddenSegmentSet.has(part.key))
+      : parts;
+  const hasExcludedSegments = split && shownParts.length < parts.length;
+  const allSegmentsExcluded = split && n > 0 && shownParts.length === 0;
   const totals = stages.map((stage) => {
-    if (!isolated && stage.value !== undefined && Number.isFinite(stage.value)) {
+    if (
+      !isolated &&
+      !hasExcludedSegments &&
+      stage.value !== undefined &&
+      Number.isFinite(stage.value)
+    ) {
       return Math.max(0, stage.value);
     }
     return shownParts.reduce((sum, part) => sum + countOf(stage, part.key), 0);
@@ -299,7 +346,7 @@ export function FunnelChart({
   const empty = n === 0 || maxTotal <= 0;
 
   // Target thickness per segment per stage, normalized to the authoritative stage total so non-additive metrics (e.g. avg) and sparse breakdowns preserve exact band proportions.
-  const signature = `${view}|${totals.join(",")}|${parts.map((part) => part.key).join(",")}|${stages
+  const signature = `${view}|${shownParts.map((part) => part.key).join(",")}|${totals.join(",")}|${parts.map((part) => part.key).join(",")}|${stages
     .map((stage) => parts.map((part) => countOf(stage, part.key)).join(","))
     .join(";")}`;
   const targets = useMemo(() => {
@@ -459,7 +506,7 @@ export function FunnelChart({
 
   const [ownActive, setOwnActive] = useState<number | null>(null);
   const active = activeIndex !== undefined ? activeIndex : ownActive;
-  const current = active !== null && active >= 0 && active < n ? active : null;
+  const current = !empty && active !== null && active >= 0 && active < n ? active : null;
   const setActive = (index: number | null) => {
     if (activeIndex === undefined) setOwnActive(index);
     if (index !== current) onActiveChange?.(index);
@@ -784,7 +831,7 @@ export function FunnelChart({
     stepRateText: string;
     overallRateText: string;
   }> = split
-    ? parts.map((part) => {
+    ? shownParts.map((part) => {
         const idx = colorIndex(part.key);
         if (!stage || current === null) {
           return {
@@ -846,6 +893,19 @@ export function FunnelChart({
           };
         })(),
       ];
+
+  const showLegend = (legend ?? split) && Boolean(segments?.length);
+  const legendItems = useMemo<ChartLegendItem[]>(
+    () =>
+      parts.map((part, idx) => ({
+        key: part.key,
+        label: part.label,
+        color: funnelSegmentColor(idx),
+        swatchVariant: "dot",
+        piiKind: part.piiKind,
+      })),
+    [parts],
+  );
 
   return (
     <figure
@@ -980,6 +1040,7 @@ export function FunnelChart({
               </defs>
               {parts.map((part) => {
                 const idx = colorIndex(part.key);
+                const isShown = shownParts.some((entry) => entry.key === part.key);
                 return (
                   <path
                     key={part.key}
@@ -990,7 +1051,8 @@ export function FunnelChart({
                     className={styles.layer}
                     data-testid={`${testId}-layer-${idx}`}
                     data-index={idx}
-                    data-shown={!isolated || isolated === part.key || undefined}
+                    data-shown={isShown || undefined}
+                    data-excluded={split && hiddenSegmentSet.has(part.key) ? "true" : undefined}
                   />
                 );
               })}
@@ -1181,8 +1243,35 @@ export function FunnelChart({
           </div>
         </motion.div>
 
-        {empty && <p className={styles.message}>{resolvedLabels.empty}</p>}
+        {empty && (
+          <p
+            className={styles.message}
+            data-testid={`${testId}-empty`}
+            data-all-excluded={allSegmentsExcluded ? "true" : undefined}
+          >
+            {allSegmentsExcluded ? resolvedLabels.allExcluded : resolvedLabels.empty}
+          </p>
+        )}
       </div>
+
+      {showLegend ? (
+        <div
+          className={styles.legendWrap}
+          data-testid={`${testId}-legend-wrap`}
+          data-legend-orientation={legendOrientation}
+        >
+          <ChartLegend
+            items={legendItems}
+            orientation={legendOrientation}
+            hiddenKeys={split ? hiddenSegmentList : undefined}
+            onHiddenKeysChange={split ? handleHiddenSegmentsChange : undefined}
+            interactive={split}
+            trailing={legendTrailing}
+            ariaLabel={zh ? `${label} 分组图例` : `${label} segment legend`}
+            testId={`${testId}-legend`}
+          />
+        </div>
+      ) : null}
 
       <p className={styles.srOnly} aria-live="polite" aria-atomic="true">
         {announce}
@@ -1196,7 +1285,7 @@ export function FunnelChart({
               <tr>
                 <th scope="col">{resolvedLabels.srStep}</th>
                 {segments?.length
-                  ? parts.map((part) => (
+                  ? (split ? shownParts : parts).map((part) => (
                       <th key={part.key} scope="col">
                         {part.label}
                       </th>
@@ -1212,7 +1301,7 @@ export function FunnelChart({
                 <tr key={item.key}>
                   <th scope="row">{item.label}</th>
                   {segments?.length
-                    ? parts.map((part) => (
+                    ? (split ? shownParts : parts).map((part) => (
                         <td key={part.key}>{withUnit(countOf(item, part.key))}</td>
                       ))
                     : null}

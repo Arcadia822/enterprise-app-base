@@ -4,10 +4,10 @@
 .layout > * { min-width: 0; }
 .layout[data-legend] { gap: var(--space-4); }
 @container (min-width: 416px) {
-  .layout[data-legend][data-compact] { grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: var(--space-4); }
+  .layout[data-legend][data-compact]:not([data-legend-orientation="row"]) { grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: var(--space-4); }
 }
 @container (min-width: 460px) {
-  .layout[data-legend] { grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: var(--space-5); }
+  .layout[data-legend]:not([data-legend-orientation="row"]) { grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: var(--space-5); }
 }
 
 .ring { position: relative; max-width: 100%; aspect-ratio: 1; justify-self: center; -webkit-tap-highlight-color: transparent; }
@@ -28,25 +28,7 @@
 .centerMeta { color: var(--text-muted); font-variant-numeric: tabular-nums; }
 .centerValue { display: block; max-width: 100%; min-height: calc(1em * var(--leading-display)); overflow: hidden; font-family: var(--font-display); font-size: clamp(1rem, calc(var(--ring-size, 208px) * 0.105), var(--text-2xl)); font-weight: 500; letter-spacing: var(--tracking-display); line-height: var(--leading-display); font-variant-numeric: tabular-nums; text-overflow: ellipsis; white-space: nowrap; }
 
-/* Legend rows mirror the segments: hovering either lights both. */
-/* Rows carry their own 2px spacing so a row closing its height takes its gap with it; the list's negative margin drops the last one. */
-.legend { display: grid; min-width: 0; max-width: 100%; margin: 0 0 -2px; padding: 0; list-style: none; }
-.item { min-width: 0; overflow: hidden; }
-.item > .row { margin-bottom: 2px; }
-.row { display: grid; width: 100%; min-width: 0; max-width: 100%; min-height: 36px; grid-template-columns: 8px minmax(0, 1fr) auto minmax(2.85em, auto); align-items: center; column-gap: 8px; padding: 5px 8px; border: 0; border-radius: calc(var(--radius-control) - 2px); background: transparent; color: var(--foreground); cursor: pointer; font: inherit; font-size: var(--text-sm); line-height: var(--leading-body); text-align: left; -webkit-tap-highlight-color: transparent; transition: background-color var(--duration-fast) var(--ease-standard), transform var(--duration-instant) var(--ease-standard); }
-.row:active { transform: scale(.985); }
-.row[data-active], .row[data-pinned] { background: color-mix(in oklab, var(--foreground) 5%, transparent); }
-.dot { width: 8px; height: 8px; border-radius: 50%; background: var(--slice); box-shadow: inset 0 0 0 1.5px var(--slice); transition: background-color var(--duration-standard) var(--ease-standard), box-shadow var(--duration-standard) var(--ease-standard); }
-/* A hidden segment keeps its row: the dot empties to a ring and the text quiets, so it can be shown again. */
-.row[data-hidden] .dot { background: transparent; }
-.row[data-hidden] .rowLabel, .row[data-hidden] .rowValue, .row[data-hidden] .rowShare { color: var(--text-muted); }
-.rowLabel, .rowValue, .rowShare { transition: color var(--duration-standard) var(--ease-standard); }
-.rowText { display: grid; min-width: 0; }
-.rowLabel, .rowMembers { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.rowMembers { color: var(--text-muted); font-size: var(--text-xs); }
-.rowValue { justify-self: end; color: var(--text-secondary); white-space: nowrap; font-variant-numeric: tabular-nums; }
-.rowShare { justify-self: end; color: var(--foreground); font-weight: 500; white-space: nowrap; font-variant-numeric: tabular-nums; }
-@media (hover: hover) and (pointer: fine) { .row:hover { background: color-mix(in oklab, var(--foreground) 5%, transparent); } }
-
 .srOnly { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; border: 0; overflow: hidden; clip: rect(0 0 0 0); clip-path: inset(50%); white-space: nowrap; }
-@media (prefers-reduced-motion: reduce) { .segment, .track, .row, .dot, .rowLabel, .rowValue, .rowShare { transition: none; } }
+@media (prefers-reduced-motion: reduce) { .segment, .track { transition: none; } }
+:global(:root[data-reduce-motion="true"]) .segment,
+:global(:root[data-reduce-motion="true"]) .track { transition: none; }

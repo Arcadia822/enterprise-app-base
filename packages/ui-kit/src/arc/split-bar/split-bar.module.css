@@ -31,19 +31,6 @@
 .outsideName { color: var(--text-secondary); font-weight: 400; }
 .outside[data-dimmed] { opacity: .45; }
 
-/* Legend: each item toggles its segment; the swatch empties when a segment is off. */
-.legend { display: flex; min-width: 0; max-width: 100%; flex-wrap: wrap; gap: 2px 4px; margin: 0; margin-left: -8px; padding: 0; list-style: none; }
-.legendItem { display: inline-flex; min-width: 0; max-width: 100%; min-height: 32px; align-items: baseline; gap: 8px; padding: 6px 10px 6px 8px; border: 0; border-radius: calc(var(--radius-control) - 4px); background: transparent; color: var(--foreground); font: inherit; font-size: var(--text-sm); cursor: pointer; -webkit-tap-highlight-color: transparent; transition: background-color var(--duration-fast) var(--ease-standard), color var(--duration-fast) var(--ease-standard); }
-.legendItem[data-active] { background: var(--surface-muted); }
-@media (hover: hover) and (pointer: fine) { .legendItem:hover { background: var(--surface-muted); } }
-.legendLabel { display: inline-flex; min-width: 0; max-width: 100%; align-items: baseline; gap: 8px; }
-.swatch { position: relative; width: 12px; height: 12px; flex: none; align-self: center; translate: 0 1px; box-sizing: border-box; border-right: 3px solid var(--seg); border-radius: calc(var(--radius-control) * 0.22); background: color-mix(in oklab, var(--seg) 42%, var(--surface)); transition: background-color var(--duration-standard) var(--ease-standard), border-color var(--duration-standard) var(--ease-standard), box-shadow var(--duration-standard) var(--ease-standard); }
-.legendItem[data-off] .swatch { border-right-color: transparent; background: transparent; box-shadow: inset 0 0 0 1.5px var(--border-strong); }
-.legendName { min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--text-secondary); transition: color var(--duration-fast) var(--ease-standard); }
-.legendItem[data-off] .legendName { color: var(--text-muted); text-decoration: line-through; text-decoration-color: var(--border-strong); }
-.legendShare { position: relative; display: inline-grid; min-width: 2.6em; justify-items: start; color: var(--foreground); font-variant-numeric: tabular-nums; }
-.legendOff { color: var(--text-muted); }
-
 /* Odometer digits. */
 .number { display: inline-flex; align-items: flex-start; white-space: nowrap; user-select: none; }
 .column { display: inline-block; overflow-x: clip; }
@@ -54,5 +41,9 @@
 .srOnly { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
 @media (prefers-reduced-motion: reduce) {
-  .segment, .cap, .leader, .outside, .swatch { transition: none; }
+  .segment, .cap, .leader, .outside { transition: none; }
 }
+:global(:root[data-reduce-motion="true"]) .segment,
+:global(:root[data-reduce-motion="true"]) .cap,
+:global(:root[data-reduce-motion="true"]) .leader,
+:global(:root[data-reduce-motion="true"]) .outside { transition: none; }
