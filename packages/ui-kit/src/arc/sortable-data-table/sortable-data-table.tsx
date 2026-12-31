@@ -404,14 +404,19 @@ export function SortableDataTable<T extends Record<string, unknown>>({ rows, col
   const lockedLayout = hasRows && locked?.signature === signature ? locked.layout : null;
 
   useLayoutEffect(() => {
+    if (!hasRows) {
+      setLocked((prev) => (prev ? null : prev));
+      return;
+    }
     const table = tableRef.current;
     const scroller = scrollerRef.current;
-    if (!hasRows || !table || !scroller || lockedLayout) return;
+    if (!table || !scroller || lockedLayout) return;
 
     let cancelled = false;
     let rafId = 0;
     let rafRetries = 0;
     const MAX_TRANSFORM_RETRIES = 30;
+    let observer: ResizeObserver | null = null;
 
     const measure = () => {
       if (cancelled) return true;
@@ -420,10 +425,18 @@ export function SortableDataTable<T extends Record<string, unknown>>({ rows, col
       const containerWidth = readContainerWidth(scroller);
       const tableRectWidth = table.getBoundingClientRect().width;
       if (containerWidth <= 0 || tableRectWidth <= 0) {
-        if (table.offsetWidth > 0 && tableRectWidth <= 0 && rafRetries < MAX_TRANSFORM_RETRIES) {
+        if (
+          !rafId &&
+          table.offsetWidth > 0 &&
+          tableRectWidth <= 0 &&
+          rafRetries < MAX_TRANSFORM_RETRIES
+        ) {
           rafRetries += 1;
           rafId = requestAnimationFrame(() => {
-            if (!cancelled) measure();
+            rafId = 0;
+            if (!cancelled && measure()) {
+              observer?.disconnect();
+            }
           });
         }
         return false;
@@ -466,15 +479,18 @@ export function SortableDataTable<T extends Record<string, unknown>>({ rows, col
     };
 
     if (measure()) return;
-    const observer = new ResizeObserver(() => {
-      if (measure()) observer.disconnect();
+    observer = new ResizeObserver(() => {
+      if (measure()) observer?.disconnect();
     });
     observer.observe(table);
     observer.observe(scroller);
     return () => {
       cancelled = true;
-      if (rafId) cancelAnimationFrame(rafId);
-      observer.disconnect();
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+      observer?.disconnect();
     };
   }, [columns, hasRows, lockedLayout, selectable, signature]);
 

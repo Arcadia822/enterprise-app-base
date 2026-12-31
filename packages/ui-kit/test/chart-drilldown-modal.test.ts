@@ -119,6 +119,18 @@ function installMeasurementDomHarness() {
     cb: (entries: unknown[]) => void;
     targets: Set<unknown>;
   }>();
+  let nextRafId = 1;
+  const rafQueue = new Map<number, (time: number) => void>();
+
+  const scheduleRaf = (cb: (time: number) => void): number => {
+    const id = nextRafId;
+    nextRafId += 1;
+    rafQueue.set(id, cb);
+    return id;
+  };
+  const cancelRaf = (id: number) => {
+    rafQueue.delete(id);
+  };
 
   class FakeEvent {
     type: string;
@@ -399,8 +411,8 @@ function installMeasurementDomHarness() {
     }),
     addEventListener() {},
     removeEventListener() {},
-    requestAnimationFrame: () => 0,
-    cancelAnimationFrame: () => {},
+    requestAnimationFrame: scheduleRaf,
+    cancelAnimationFrame: cancelRaf,
   };
   docObj.defaultView = fakeWin;
 
@@ -424,8 +436,8 @@ function installMeasurementDomHarness() {
       observe() {}
       disconnect() {}
     },
-    requestAnimationFrame: () => 0,
-    cancelAnimationFrame: () => {},
+    requestAnimationFrame: scheduleRaf,
+    cancelAnimationFrame: cancelRaf,
     IS_REACT_ACT_ENVIRONMENT: true,
   });
 
@@ -455,12 +467,23 @@ function installMeasurementDomHarness() {
         }
       }
     },
+    pendingRafCount(): number {
+      return rafQueue.size;
+    },
+    flushAnimationFrames() {
+      const entries = Array.from(rafQueue.entries());
+      rafQueue.clear();
+      for (const [, cb] of entries) {
+        cb(16);
+      }
+    },
     findAll(tagName: string): FakeLayoutElement[] {
       const upper = tagName.toUpperCase();
       return walk(rootContainer, (el) => el.tagName === upper) as unknown as FakeLayoutElement[];
     },
     cleanup() {
       resizeCallbacks.clear();
+      rafQueue.clear();
       for (const key of prevKeys) {
         if (prev[key] === undefined) delete (globalThis as Record<string, unknown>)[key];
         else (globalThis as Record<string, unknown>)[key] = prev[key];
@@ -548,12 +571,7 @@ describe('DrilldownSummaryBar & ChartDrilldownModal primitives', () => {
     assert.equal(uiKitArc.DrilldownSummaryBar, DrilldownSummaryBar);
   });
 
-  test('ChartDrilldownModal DOM behavior: summaryItems renders DrilldownSummaryBar, customHeader overrides summaryItems, empty summaryItems renders no ghost header', async () => {
-    const harness = installMeasurementDomHarness();
-    cleanups.push(harness.cleanup);
-
-    // Mount ChartDrilldownModal with Dialog mocked? Instead verify rendered element tree via DrilldownSummaryBar + ChartDrilldownModal props resolution
-    // Test ChartDrilldownModal directly by rendering with open=false/true using the full Portal-capable harness from React:
+  test('ChartDrilldownModal prop resolution: summaryItems renders DrilldownSummaryBar, customHeader overrides summaryItems, empty summaryItems renders no ghost header', () => {
     const elWithSummary = ChartDrilldownModal<TestRow>({
       open: true,
       onOpenChange: () => {},
@@ -833,6 +851,156 @@ describe('SortableDataTable column-width layout & premature-lock regressions', (
       wideTable.style.width,
       '1460px',
       'Wide table must lock to exact real pixel sum (1460px), never percentage/max-content blow-up',
+    );
+  });
+
+  test('SortableDataTable clears locked layout across populated -> empty -> resize -> populated, re-measures sparse-to-populated columns, preserves lock on <=1px ResizeObserver jitter, and deduplicates scale(0) rAF retries', async () => {
+    const harness = installMeasurementDomHarness();
+    cleanups.push(harness.cleanup);
+
+    const cols: DataColumn<TestRow>[] = [
+      { key: 'date', label: 'Date', width: 110 },
+      { key: 'account', label: 'Account' },
+      { key: 'notes', label: 'Notes' },
+      { key: 'amount', label: 'Amount', numeric: true },
+    ];
+
+    let root: Root | null = null;
+    cleanups.push(() => {
+      if (root) {
+        act(() => root?.unmount());
+        root = null;
+      }
+    });
+
+    // 1. Transform scale(0) frame (offsetWidth > 0, rectWidth === 0): schedules exactly 1 rAF even if ResizeObserver fires repeatedly
+    harness.setGeometry({
+      containerWidth: 1000,
+      tableWidth: 1000,
+      scale: 0,
+      thWidths: { date: 110, account: 180, notes: 240, amount: 120 },
+    });
+    await act(async () => {
+      root = createRoot(harness.rootContainer as unknown as Element);
+      root.render(
+        React.createElement(SortableDataTable<TestRow>, {
+          rows: ROWS,
+          columns: cols,
+          rowKey: 'id',
+        }),
+      );
+    });
+    assert.equal(harness.findAll('table')[0]!.hasAttribute('data-fixed'), false);
+    assert.equal(harness.pendingRafCount(), 1, 'Must schedule exactly 1 rAF retry while at scale(0)');
+    await act(async () => {
+      harness.fireResizeObservers();
+      harness.fireResizeObservers();
+    });
+    assert.equal(
+      harness.pendingRafCount(),
+      1,
+      'Repeated ResizeObserver callbacks while at scale(0) must NOT spawn overlapping rAF chains',
+    );
+
+    // Once scale reaches 1, flushing the single rAF locks cleanly at 1000px
+    harness.setGeometry({ scale: 1 });
+    await act(async () => {
+      harness.flushAnimationFrames();
+    });
+    assert.equal(harness.findAll('table')[0]!.hasAttribute('data-fixed'), true);
+    assert.equal(
+      harness.findAll('col').reduce((acc, c) => acc + Number.parseInt(c.style.width ?? '0', 10), 0),
+      1000,
+    );
+
+    // 2. <=1px ResizeObserver jitter must NOT unlock or re-measure (loop/jitter safety)
+    const beforeJitterWidths = harness.findAll('col').map((c) => c.style.width);
+    harness.setGeometry({
+      containerWidth: 1001,
+      tableWidth: 1001,
+      thWidths: { date: 110, account: 300, notes: 100, amount: 120 },
+    });
+    await act(async () => {
+      harness.fireResizeObservers();
+    });
+    assert.deepEqual(
+      harness.findAll('col').map((c) => c.style.width),
+      beforeJitterWidths,
+      '<=1px ResizeObserver jitter must keep locked widths unchanged',
+    );
+
+    // 3. populated -> rows=[] -> container resizes to 640px -> repopulated with same columns:
+    // MUST clear stale 1000px lock on empty and re-measure cleanly at 640px
+    await act(async () => {
+      root!.render(
+        React.createElement(SortableDataTable<TestRow>, {
+          rows: [],
+          columns: cols,
+          rowKey: 'id',
+        }),
+      );
+    });
+    assert.equal(harness.findAll('table')[0]!.hasAttribute('data-fixed'), false);
+
+    harness.setGeometry({
+      containerWidth: 640,
+      tableWidth: 640,
+      thWidths: { date: 110, account: 150, notes: 180, amount: 100 },
+    });
+    await act(async () => {
+      root!.render(
+        React.createElement(SortableDataTable<TestRow>, {
+          rows: ROWS,
+          columns: cols,
+          rowKey: 'id',
+        }),
+      );
+    });
+    assert.equal(harness.findAll('table')[0]!.hasAttribute('data-fixed'), true);
+    assert.equal(
+      harness.findAll('col').reduce((acc, c) => acc + Number.parseInt(c.style.width ?? '0', 10), 0),
+      640,
+      'Repopulating after rows=[] + resize must measure at 640px, never resurrect stale 1000px layout',
+    );
+
+    // 4. Sparse rows (empty notes column) -> populated notes column: MUST trigger re-measurement
+    const sparseRows: TestRow[] = [
+      { id: 's1', date: '2026-12-01', account: 'Northwind', notes: '', amount: 1200 },
+    ];
+    harness.setGeometry({
+      containerWidth: 1000,
+      tableWidth: 1000,
+      thWidths: { date: 110, account: 220, notes: 80, amount: 120 },
+    });
+    await act(async () => {
+      root!.render(
+        React.createElement(SortableDataTable<TestRow>, {
+          rows: sparseRows,
+          columns: cols,
+          rowKey: 'id',
+        }),
+      );
+    });
+    const sparseNotesWidth = Number.parseInt(harness.findAll('col')[2]!.style.width ?? '0', 10);
+
+    harness.setGeometry({
+      containerWidth: 1000,
+      tableWidth: 1000,
+      thWidths: { date: 110, account: 160, notes: 360, amount: 120 },
+    });
+    await act(async () => {
+      root!.render(
+        React.createElement(SortableDataTable<TestRow>, {
+          rows: ROWS,
+          columns: cols,
+          rowKey: 'id',
+        }),
+      );
+    });
+    const populatedNotesWidth = Number.parseInt(harness.findAll('col')[2]!.style.width ?? '0', 10);
+    assert.ok(
+      populatedNotesWidth > sparseNotesWidth,
+      `Populating a previously empty column must trigger re-measurement (sparse=${sparseNotesWidth}px, populated=${populatedNotesWidth}px)`,
     );
   });
 });

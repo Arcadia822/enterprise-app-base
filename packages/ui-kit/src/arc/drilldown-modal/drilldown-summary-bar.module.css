@@ -111,29 +111,41 @@
 }
 
 :global(:root[data-palette$="-high-contrast"]) .item,
-:global(:root[data-contrast="high"]) .item {
+:global(:root[data-palette$="-high-contrast"]) .item[data-tone],
+:global(:root[data-contrast="high"]) .item,
+:global(:root[data-contrast="high"]) .item[data-tone],
+:global(:root[data-theme="dark"][data-contrast="high"]) .item[data-tone] {
   border-color: var(--border-strong);
   background: var(--surface);
 }
 
-:global(:root[data-contrast="high"]) .item[data-tone="positive"] {
+:global(:root[data-contrast="high"]) .item[data-tone="positive"],
+:global(:root[data-theme="dark"][data-contrast="high"]) .item[data-tone="positive"] {
   border-color: var(--success);
+  background: var(--surface);
 }
 
-:global(:root[data-contrast="high"]) .item[data-tone="negative"] {
+:global(:root[data-contrast="high"]) .item[data-tone="negative"],
+:global(:root[data-theme="dark"][data-contrast="high"]) .item[data-tone="negative"] {
   border-color: var(--danger);
+  background: var(--surface);
 }
 
-:global(:root[data-contrast="high"]) .item[data-tone="accent"] {
+:global(:root[data-contrast="high"]) .item[data-tone="accent"],
+:global(:root[data-theme="dark"][data-contrast="high"]) .item[data-tone="accent"] {
   border-color: var(--foreground);
+  background: var(--surface);
 }
 
-:global(:root[data-contrast="high"]) .item[data-tone="warning"] {
+:global(:root[data-contrast="high"]) .item[data-tone="warning"],
+:global(:root[data-theme="dark"][data-contrast="high"]) .item[data-tone="warning"] {
   border-color: var(--warning);
+  background: var(--surface);
 }
 
 @media (prefers-contrast: more) {
-  .item {
+  .item,
+  .item[data-tone] {
     border-color: var(--border-strong);
   }
 }
