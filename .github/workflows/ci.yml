@@ -27,7 +27,6 @@ env:
   CERBOS_MODE: v3
   REPORT_SCHEDULER_ENABLED: 'false'
   NO_PROXY: 127.0.0.1,localhost
-  no_proxy: 127.0.0.1,localhost
   VITE_BI_DOMAIN: template-demo
   PNPM_STORE_DIR: .pnpm-store
   TURBO_CACHE_DIR: .turbo
@@ -54,10 +53,12 @@ jobs:
         run: |
           set -euo pipefail
           enable_all() {
-            echo "ts=true" >> "$GITHUB_OUTPUT"
-            echo "py=true" >> "$GITHUB_OUTPUT"
-            echo "boundary=true" >> "$GITHUB_OUTPUT"
-            echo "web_build=true" >> "$GITHUB_OUTPUT"
+            {
+              echo "ts=true"
+              echo "py=true"
+              echo "boundary=true"
+              echo "web_build=true"
+            } >> "$GITHUB_OUTPUT"
           }
 
           # Run full matrix unconditionally on main, release/*, and manual dispatch.
@@ -93,7 +94,7 @@ jobs:
               services/*|packages/feishu-bitable/*|pyproject.toml|uv.lock|deploy/*|infra/*)
                 py=true; boundary=true
                 ;;
-              domains/*.py|domains/*/*.py|domains/*/*/*.py|domains/*/*/*/*.py|scripts/*.py|scripts/cbictl|scripts/cbictl-lib/*|scripts/tests/*.py)
+              domains/*.py|scripts/*.py|scripts/cbictl|scripts/cbictl-lib/*)
                 py=true; boundary=true
                 ;;
               packages/contracts/*|packages/i18n/*|packages/data-model/*|packages/data-core/*|packages/analytics-core/*|packages/bi-shell/*|packages/app-shell/*|packages/ui-kit/*|packages/logs/*|packages/notifications/*|packages/mcp-bridge/*|apps/web/*|apps/status-page/*)
@@ -108,10 +109,12 @@ jobs:
             esac
           done <<< "${CHANGED_FILES}"
 
-          echo "ts=${ts}" >> "$GITHUB_OUTPUT"
-          echo "py=${py}" >> "$GITHUB_OUTPUT"
-          echo "boundary=${boundary}" >> "$GITHUB_OUTPUT"
-          echo "web_build=${web_build}" >> "$GITHUB_OUTPUT"
+          {
+            echo "ts=${ts}"
+            echo "py=${py}"
+            echo "boundary=${boundary}"
+            echo "web_build=${web_build}"
+          } >> "$GITHUB_OUTPUT"
 
   ci-ts-quality:
     name: TS Typecheck & Lint
