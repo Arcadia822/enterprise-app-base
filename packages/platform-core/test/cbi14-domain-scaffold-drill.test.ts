@@ -39,11 +39,16 @@ interface ScaffoldDomainModule {
     readonly displayZh?: string;
     readonly displayEn?: string;
     readonly targetDir?: string;
+    readonly minimal?: boolean;
+    readonly withAnalytics?: boolean;
     readonly dryRun?: boolean;
     readonly overwrite?: boolean;
   }) => {
     readonly ok: boolean;
     readonly dryRun: boolean;
+    readonly minimal: boolean;
+    readonly mode: string;
+    readonly totalLines: number;
     readonly domainId: string;
     readonly targetDir: string;
     readonly fileCount: number;
@@ -78,6 +83,7 @@ describe('CBI-14 Domain Scaffold CLI & Isolated Domain-Switch Drill', () => {
         'Inventory Pulse',
         '--target-dir',
         targetDir,
+        '--with-analytics',
         '--dry-run',
         '--json',
       ]);
@@ -205,9 +211,10 @@ describe('CBI-14 Domain Scaffold CLI & Isolated Domain-Switch Drill', () => {
     }
   });
 
-  test('full --drill --domain-id ops-tickets --json succeeds end-to-end and cleans up temp dir', () => {
+  test('full --drill --with-analytics --domain-id ops-tickets --json succeeds end-to-end and cleans up temp dir', () => {
     const proc = runBunScript(SCAFFOLD_CLI, [
       '--drill',
+      '--with-analytics',
       '--domain-id',
       'ops-tickets',
       '--json',
@@ -299,7 +306,7 @@ describe('CBI-14 Domain Scaffold CLI & Isolated Domain-Switch Drill', () => {
 
     try {
       const domainDirFalse = join(tmpFalse, 'forbidden-ro-false');
-      scaffoldDomain({ domainId: 'forbidden-ro-false', targetDir: domainDirFalse });
+      scaffoldDomain({ domainId: 'forbidden-ro-false', targetDir: domainDirFalse, withAnalytics: true });
       const mcpToolsFalsePath = join(domainDirFalse, 'api', 'mcp-tools.ts');
       const origFalse = readFileSync(mcpToolsFalsePath, 'utf-8');
       assert.ok(origFalse.includes('readOnly: true,'));
@@ -325,7 +332,7 @@ describe('CBI-14 Domain Scaffold CLI & Isolated Domain-Switch Drill', () => {
       );
 
       const domainDirGetter = join(tmpGetter, 'forbidden-ro-getter');
-      scaffoldDomain({ domainId: 'forbidden-ro-getter', targetDir: domainDirGetter });
+      scaffoldDomain({ domainId: 'forbidden-ro-getter', targetDir: domainDirGetter, withAnalytics: true });
       const mcpToolsGetterPath = join(domainDirGetter, 'api', 'mcp-tools.ts');
       const origGetter = readFileSync(mcpToolsGetterPath, 'utf-8');
       writeFileSync(
@@ -359,7 +366,7 @@ describe('CBI-14 Domain Scaffold CLI & Isolated Domain-Switch Drill', () => {
     const tmpRoot = mkdtempSync(join(tmpdir(), 'cbi14-tamper-gate5-'));
     try {
       const domainDir = join(tmpRoot, 'forbidden-bi-pack');
-      scaffoldDomain({ domainId: 'forbidden-bi-pack', targetDir: domainDir });
+      scaffoldDomain({ domainId: 'forbidden-bi-pack', targetDir: domainDir, withAnalytics: true });
 
       const packPath = join(domainDir, 'etl', 'pack.py');
       const origPack = readFileSync(packPath, 'utf-8');
@@ -414,6 +421,7 @@ describe('CBI-14 Domain Scaffold CLI & Isolated Domain-Switch Drill', () => {
         trickyEn,
         '--target-dir',
         domainDir,
+        '--with-analytics',
         '--json',
       ]);
       assert.equal(proc.status, 0, `Expected exit 0: ${proc.stderr || proc.stdout}`);
@@ -489,7 +497,7 @@ describe('CBI-14 Domain Scaffold CLI & Isolated Domain-Switch Drill', () => {
     const tmpRoot = mkdtempSync(join(tmpdir(), 'cbi14-spoof-legacy-id-'));
     try {
       const domainDir = join(tmpRoot, 'spoofed-legacy');
-      scaffoldDomain({ domainId: 'spoofed-legacy', targetDir: domainDir });
+      scaffoldDomain({ domainId: 'spoofed-legacy', targetDir: domainDir, withAnalytics: true });
 
       const legacyDomainId = ['cloud', 'wise'].join('');
       const manifestPath = join(domainDir, 'domain.manifest.json');

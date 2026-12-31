@@ -1,10 +1,14 @@
 #!/usr/bin/env bun
 /**
- * One-Command Domain Scaffold & Isolated Domain-Switch / Writable CRM Demo Drill CLI (CBI-14 / CBI-121).
+ * One-Command Domain Scaffold & Isolated Domain-Switch / Golden Path OLTP Drill CLI (CBI-14 / CBI-121).
+ *
+ * Default mode is `oltp-starter` (`--minimal` alias): <1,000 LOC, zero ETL/Parquet, powered by
+ * `defineDomainEntity`, `router.typedRoute` (OpenAPI 3.1), `usePlatformInbox`, and `InteractiveDataEngine`.
+ * Pass `--with-analytics` to scaffold the full lakehouse + Python ETL template from `domains/_template`.
  *
  * Usage:
- *   bun scripts/scaffold-domain.mjs --domain-id <slug> [--display-zh <text>] [--display-en <text>] [--target-dir <dir>] [--minimal] [--dry-run] [--json]
- *   bun scripts/scaffold-domain.mjs --drill [--minimal | --crm-demo] [--domain-id <slug>] [--verify-web-build | --skip-web-build] [--keep-temp] [--json]
+ *   bun scripts/scaffold-domain.mjs --domain-id <slug> [--display-zh <text>] [--display-en <text>] [--target-dir <dir>] [--with-analytics | --minimal] [--dry-run] [--json]
+ *   bun scripts/scaffold-domain.mjs --drill [--with-analytics | --minimal | --crm-demo] [--domain-id <slug>] [--verify-web-build | --skip-web-build] [--keep-temp] [--json]
  */
 
 import { spawnSync } from 'node:child_process';
@@ -24,6 +28,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { scanRepositoryCleanliness } from './audit-base-cleanliness.mjs';
+import { scanUiCopyAndNav } from './check-ui-copy-and-nav.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -416,10 +421,12 @@ const AUTO_DISCOVERED_REGISTRATION_POINTS = [
 ];
 
 /**
- * Generates a complete, zero-Parquet, zero-slices non-BI writable OLTP application domain
- * mounted declaratively on @local-bi/app-shell (Login, /device mcp:write, V3 PermissionsPage,
- * FilterBar/DisplayMenu CRUD) with controlled writable HTTP routes, writable MCP tools, and
- * generic V3 RLS driven purely by DomainPermissionsCatalog (zero custom RLS hooks).
+ * Generates a Golden Path `oltp-starter` operational domain (<1,000 LOC, zero ETL/Parquet):
+ * - `defineDomainEntity` from `@local-bi/platform-core` (Drizzle/PG + memory fallback, SQL V3 RLS,
+ *   optimistic locking 409 VERSION_CONFLICT, soft delete + restore, PG outbox, auto MCP tools)
+ * - `router.typedRoute` auto OpenAPI 3.1 + neutral error codes (`RECORD_NOT_FOUND` / `INVALID_REQUEST`)
+ * - `@local-bi/app-shell` declarative shell + `DataTablePageLayout` + `InteractiveDataEngine`
+ * - `usePlatformInbox` header notifications bell + zero duplicate `permissions` sidebar nav
  */
 function buildMinimalDomainFiles(tokens) {
   const manifest = {
@@ -451,16 +458,18 @@ function buildMinimalDomainFiles(tokens) {
     dependencies: {
       '@local-bi/app-shell': 'workspace:*',
       '@local-bi/contracts': 'workspace:*',
+      '@local-bi/data-core': 'workspace:*',
       '@local-bi/platform-core': 'workspace:*',
       '@local-bi/ui-kit': 'workspace:*',
+      zod: 'catalog:',
     },
     devDependencies: {
-      '@types/node': '^22.15.0',
-      '@types/react': '^19.1.0',
-      '@types/react-dom': '^19.1.0',
-      react: '^19.1.0',
-      'react-dom': '^19.1.0',
-      typescript: '^5.8.0',
+      '@types/node': 'catalog:',
+      '@types/react': 'catalog:',
+      '@types/react-dom': 'catalog:',
+      react: 'catalog:',
+      'react-dom': 'catalog:',
+      typescript: 'catalog:',
     },
   };
 
@@ -475,46 +484,11 @@ function buildMinimalDomainFiles(tokens) {
 } from '@local-bi/contracts';
 
 export const ${tokens.upperSnake}_ORG_NODES: readonly DomainPermissionOrgHierarchyNode[] = [
-  {
-    key: 'org_north',
-    canonicalId: 'org_north',
-    label: { zh: '北区销售大区', en: 'North Region' },
-    fullLabel: { zh: '北区销售大区', en: 'North Region' },
-    level: 1,
-    aliases: ['DEPT_NORTH'],
-  },
-  {
-    key: 'org_north_enterprise',
-    canonicalId: 'org_north_enterprise',
-    label: { zh: '北区大客户组', en: 'North Enterprise Team' },
-    fullLabel: { zh: '北区销售大区 / 北区大客户组', en: 'North Region / North Enterprise Team' },
-    level: 2,
-    parentKey: 'org_north',
-  },
-  {
-    key: 'org_north_midmarket',
-    canonicalId: 'org_north_midmarket',
-    label: { zh: '北区成长客户组', en: 'North Mid-Market Team' },
-    fullLabel: { zh: '北区销售大区 / 北区成长客户组', en: 'North Region / North Mid-Market Team' },
-    level: 2,
-    parentKey: 'org_north',
-  },
-  {
-    key: 'org_south',
-    canonicalId: 'org_south',
-    label: { zh: '南区销售大区', en: 'South Region' },
-    fullLabel: { zh: '南区销售大区', en: 'South Region' },
-    level: 1,
-    aliases: ['DEPT_SOUTH'],
-  },
-  {
-    key: 'org_south_smb',
-    canonicalId: 'org_south_smb',
-    label: { zh: '南区商业客户组', en: 'South SMB Team' },
-    fullLabel: { zh: '南区销售大区 / 南区商业客户组', en: 'South Region / South SMB Team' },
-    level: 2,
-    parentKey: 'org_south',
-  },
+  { key: 'org_north', canonicalId: 'org_north', label: { zh: '北区大区', en: 'North Region' }, fullLabel: { zh: '北区大区', en: 'North Region' }, level: 1, aliases: ['DEPT_NORTH'] },
+  { key: 'org_north_enterprise', canonicalId: 'org_north_enterprise', label: { zh: '北区大客户组', en: 'North Enterprise' }, fullLabel: { zh: '北区大区 / 北区大客户组', en: 'North Region / Enterprise' }, level: 2, parentKey: 'org_north' },
+  { key: 'org_north_midmarket', canonicalId: 'org_north_midmarket', label: { zh: '北区成长客户组', en: 'North Mid-Market' }, fullLabel: { zh: '北区大区 / 北区成长客户组', en: 'North Region / Mid-Market' }, level: 2, parentKey: 'org_north' },
+  { key: 'org_south', canonicalId: 'org_south', label: { zh: '南区大区', en: 'South Region' }, fullLabel: { zh: '南区大区', en: 'South Region' }, level: 1, aliases: ['DEPT_SOUTH'] },
+  { key: 'org_south_smb', canonicalId: 'org_south_smb', label: { zh: '南区商业客户组', en: 'South SMB' }, fullLabel: { zh: '南区大区 / 南区商业客户组', en: 'South Region / SMB' }, level: 2, parentKey: 'org_south' },
 ];
 
 export const ${tokens.upperSnake}_DEPARTMENTS: readonly DomainPermissionDeptMeta[] =
@@ -524,15 +498,10 @@ export const ${tokens.upperSnake}_VARIABLES: readonly DomainPermissionVariableMe
   {
     key: 'org_unit',
     kind: 'org_hierarchy',
-    label: { zh: '归属组织单元', en: 'Organization Unit' },
+    label: { zh: '归属组织', en: 'Organization Unit' },
     supportedOrgModes: ['self_and_descendants', 'ancestors_self_and_descendants'],
     supportedDynamicBindings: ['user.orgSubtree', 'user.orgAncestorsAndSubtree'],
-    defaultHeaderBinding: {
-      slot: 'primary',
-      controlType: 'tree_select',
-      paramKey: 'orgUnitId',
-      requiredForVisibility: true,
-    },
+    defaultHeaderBinding: { slot: 'primary', controlType: 'tree_select', paramKey: 'orgUnitId', requiredForVisibility: true },
     nodes: ${tokens.upperSnake}_ORG_NODES,
   },
 ];
@@ -541,76 +510,39 @@ export const ${tokens.upperSnake}_PAGES: readonly DomainPermissionPageMeta[] = [
   {
     id: 'overview',
     group: 'overview',
-    label: { zh: '${escapeSingleQuoted(tokens.displayZh)}总览', en: '${escapeSingleQuoted(tokens.displayEn)} Overview' },
+    label: { zh: '工作台', en: 'Overview' },
     supportsVariableFilter: true,
     variableKeys: ['org_unit'],
-    headerBindings: [
-      {
-        variableKey: 'org_unit',
-        slot: 'primary',
-        controlType: 'tree_select',
-        paramKey: 'orgUnitId',
-        requiredForVisibility: true,
-      },
-    ],
+    headerBindings: [{ variableKey: 'org_unit', slot: 'primary', controlType: 'tree_select', paramKey: 'orgUnitId', requiredForVisibility: true }],
   },
-  {
-    id: 'accounts',
-    group: 'core',
-    label: { zh: '客户台账', en: 'CRM Accounts' },
-    supportsVariableFilter: false,
-    variableKeys: [],
-    headerBindings: [],
-  },
+  { id: 'accounts', group: 'core', label: { zh: '客户台账', en: 'Accounts' }, supportsVariableFilter: false, variableKeys: [], headerBindings: [] },
 ];
 
 export const ${tokens.upperSnake}_DATA_SOURCES: readonly DomainPermissionDataSourceMeta[] = [
   {
     key: 'crm_accounts',
-    label: { zh: '客户主数据', en: 'CRM Accounts' },
-    description: {
-      zh: '零 Parquet 非 BI 可写客户主数据（支持读/建/改/删 V3 权限与通用 RLS）',
-      en: 'Zero-Parquet writable CRM accounts dataset with V3 CRUD actions and generic RLS',
-    },
+    label: { zh: '客户主数据', en: 'Accounts' },
+    description: { zh: '关系型可写客户主数据', en: 'Relational writable accounts dataset' },
     supportedActions: ['read', 'create', 'update', 'delete'],
     fields: [
       {
         key: 'org_unit',
         legacyKeys: ['attribution_dept', 'owner_dept_id', 'dept'],
-        label: { zh: '归属组织单元', en: 'Organization Unit' },
+        label: { zh: '归属组织', en: 'Organization Unit' },
         type: 'org_hierarchy',
-        supportedOrgTreeModes: [
-          'exact',
-          'self_and_descendants',
-          'self_and_ancestors',
-          'ancestors_self_and_descendants',
-        ],
-        operators: [
-          'org_matches_user',
-          'org_exact',
-          'org_self_and_descendants',
-          'org_self_and_ancestors',
-          'org_ancestors_self_and_descendants',
-          'in',
-          'not_in',
-        ],
+        supportedOrgTreeModes: ['exact', 'self_and_descendants', 'self_and_ancestors', 'ancestors_self_and_descendants'],
+        operators: ['org_matches_user', 'org_exact', 'org_self_and_descendants', 'org_self_and_ancestors', 'org_ancestors_self_and_descendants', 'in', 'not_in'],
       },
-      {
-        key: 'owner_id',
-        legacyKeys: ['assignee_id'],
-        label: { zh: '客户负责人', en: 'Account Owner' },
-        type: 'user_id',
-        operators: ['is_current_user', 'eq', 'neq', 'in', 'not_in'],
-      },
+      { key: 'owner_id', legacyKeys: ['assignee_id'], label: { zh: '负责人', en: 'Owner' }, type: 'user_id', operators: ['is_current_user', 'eq', 'neq', 'in', 'not_in'] },
       {
         key: 'stage',
-        label: { zh: '商机阶段', en: 'Lifecycle Stage' },
+        label: { zh: '阶段', en: 'Stage' },
         type: 'enum',
         operators: ['eq', 'neq', 'in', 'not_in'],
         enumOptions: [
-          { value: 'PROSPECT', label: { zh: '潜在客户', en: 'Prospect' } },
-          { value: 'ACTIVE', label: { zh: '活跃签约', en: 'Active' } },
-          { value: 'RENEWAL', label: { zh: '续约跟进', en: 'Renewal' } },
+          { value: 'PROSPECT', label: { zh: '潜在', en: 'Prospect' } },
+          { value: 'ACTIVE', label: { zh: '签约', en: 'Active' } },
+          { value: 'RENEWAL', label: { zh: '续约', en: 'Renewal' } },
         ],
       },
       {
@@ -629,18 +561,15 @@ export const ${tokens.upperSnake}_DATA_SOURCES: readonly DomainPermissionDataSou
 ];
 
 export const ${tokens.upperSnake}_USER_ATTRIBUTES: readonly DomainPermissionUserAttributeMeta[] = [
-  { key: 'user.userId', label: { zh: '当前用户 ID', en: 'Current User ID' }, valueType: 'scalar' },
-  { key: 'user.email', label: { zh: '当前用户邮箱', en: 'Current User Email' }, valueType: 'scalar' },
-  { key: 'user.name', label: { zh: '当前用户姓名', en: 'Current User Name' }, valueType: 'scalar' },
-  { key: 'user.orgSubtree', label: { zh: '当前用户组织树', en: 'Current User Org Tree' }, valueType: 'org_hierarchy' },
+  { key: 'user.userId', label: { zh: '用户 ID', en: 'User ID' }, valueType: 'scalar' },
+  { key: 'user.email', label: { zh: '邮箱', en: 'Email' }, valueType: 'scalar' },
+  { key: 'user.name', label: { zh: '姓名', en: 'Name' }, valueType: 'scalar' },
+  { key: 'user.orgSubtree', label: { zh: '组织树', en: 'Org Tree' }, valueType: 'org_hierarchy' },
 ];
 
 export const ${tokens.upperSnake}_PERMISSIONS_CATALOG: DomainPermissionsCatalog = {
   defaultLandingRoute: 'overview',
-  capabilities: {
-    readOnly: false,
-    supportedActions: ['read', 'create', 'update', 'delete'],
-  },
+  capabilities: { readOnly: false, supportedActions: ['read', 'create', 'update', 'delete'] },
   defaultDataSourceActions: ['read'],
   pages: ${tokens.upperSnake}_PAGES,
   departmentOptions: ${tokens.upperSnake}_DEPARTMENTS,
@@ -650,1182 +579,174 @@ export const ${tokens.upperSnake}_PERMISSIONS_CATALOG: DomainPermissionsCatalog 
 };
 `;
 
-  const apiRecordsStore = `import type {
-  CerbosPrincipal,
-  DataSourceFieldType,
-  DomainSqlExecutor,
-  EffectivePermissionsResponse,
-  V3RlsDynamicOrgNodeInput,
-  V3RlsOrgColumnRoles,
-} from '@local-bi/contracts';
-import {
-  createEntityTripleStore,
-  ENTITY_TRIPLES_TABLE,
-  MemoryTripleStore,
-  TripleStoreConflictError,
-  type EntitySubjectRecord,
-  type EntityTriple,
-  type TripleStorageMode,
-} from '@local-bi/platform-core/triple-store';
+  const apiAccountsEntity = `import { defineDomainEntity, z, type DomainEntityDefinition } from '@local-bi/platform-core';
 import { ${tokens.upperSnake}_PERMISSIONS_CATALOG } from './permissions.ts';
 
-export type ${tokens.pascalName}AccountStage = 'PROSPECT' | 'ACTIVE' | 'RENEWAL';
-export type ${tokens.pascalName}AccountStatus = 'OPEN' | 'WON' | 'PAUSED';
+export const ${tokens.upperSnake}_ACCOUNT_STAGES = ['PROSPECT', 'ACTIVE', 'RENEWAL'] as const;
+export const ${tokens.upperSnake}_ACCOUNT_STATUSES = ['OPEN', 'WON', 'PAUSED'] as const;
 
-export interface ${tokens.pascalName}AccountRecord {
-  readonly id: string;
-  readonly account_name: string;
-  readonly org_unit: string;
-  readonly stage: ${tokens.pascalName}AccountStage;
-  readonly status: ${tokens.pascalName}AccountStatus;
-  readonly owner_id: string;
-  readonly owner_name: string;
-  readonly annual_value: number;
-  readonly version: number;
-  readonly updated_at: string;
-  readonly updated_by: string;
-}
+export const Create${tokens.pascalName}AccountSchema = z.object({
+  account_name: z.string().trim().min(1).max(160),
+  org_unit: z.string().trim().min(1).max(80),
+  stage: z.enum(${tokens.upperSnake}_ACCOUNT_STAGES).optional().default('PROSPECT'),
+  status: z.enum(${tokens.upperSnake}_ACCOUNT_STATUSES).optional().default('OPEN'),
+  owner_id: z.string().trim().min(1).max(120).optional().default('usr_synth_analyst'),
+  owner_name: z.string().trim().min(1).max(120).optional().default('Account Owner'),
+  annual_value: z.number().finite().min(0).optional().default(0),
+});
 
-export interface Create${tokens.pascalName}AccountInput {
-  readonly account_name: string;
-  readonly org_unit: string;
-  readonly stage?: ${tokens.pascalName}AccountStage;
-  readonly status?: ${tokens.pascalName}AccountStatus;
-  readonly owner_id?: string;
-  readonly owner_name?: string;
-  readonly annual_value?: number;
-}
+export const Update${tokens.pascalName}AccountSchema = z
+  .object({
+    account_name: z.string().trim().min(1).max(160).optional(),
+    org_unit: z.string().trim().min(1).max(80).optional(),
+    stage: z.enum(${tokens.upperSnake}_ACCOUNT_STAGES).optional(),
+    status: z.enum(${tokens.upperSnake}_ACCOUNT_STATUSES).optional(),
+    owner_id: z.string().trim().min(1).max(120).optional(),
+    owner_name: z.string().trim().min(1).max(120).optional(),
+    annual_value: z.number().finite().min(0).optional(),
+  })
+  .strict();
 
-export interface Update${tokens.pascalName}AccountInput {
-  readonly account_name?: string;
-  readonly org_unit?: string;
-  readonly stage?: ${tokens.pascalName}AccountStage;
-  readonly status?: ${tokens.pascalName}AccountStatus;
-  readonly owner_id?: string;
-  readonly owner_name?: string;
-  readonly annual_value?: number;
-  readonly expected_version?: number;
-}
+export const ${tokens.pascalName}AccountRowSchema = z.object({
+  id: z.string(),
+  account_name: z.string(),
+  org_unit: z.string(),
+  stage: z.enum(${tokens.upperSnake}_ACCOUNT_STAGES),
+  status: z.enum(${tokens.upperSnake}_ACCOUNT_STATUSES),
+  owner_id: z.string(),
+  owner_name: z.string(),
+  annual_value: z.number(),
+  version: z.number().int().positive(),
+  deleted_at: z.string().nullable(),
+  created_at: z.string(),
+  updated_at: z.string(),
+  created_by: z.string(),
+  updated_by: z.string(),
+});
 
-export interface ${tokens.pascalName}AccountTriplesResult {
-  readonly account: ${tokens.pascalName}AccountRecord;
-  readonly version: number;
-  readonly triples: readonly EntityTriple[];
-}
+export type Create${tokens.pascalName}AccountInput = z.infer<typeof Create${tokens.pascalName}AccountSchema>;
+export type Update${tokens.pascalName}AccountInput = z.infer<typeof Update${tokens.pascalName}AccountSchema>;
+export type ${tokens.pascalName}AccountRow = z.infer<typeof ${tokens.pascalName}AccountRowSchema>;
 
-export interface ${tokens.pascalName}AccountStore {
-  readonly domainId: string;
-  readonly entityType: string;
-  list(domainDb?: DomainSqlExecutor | null): Promise<readonly ${tokens.pascalName}AccountRecord[]>;
-  getById(id: string, domainDb?: DomainSqlExecutor | null): Promise<${tokens.pascalName}AccountRecord | null>;
-  getTriplesById(
-    id: string,
-    domainDb?: DomainSqlExecutor | null,
-  ): Promise<${tokens.pascalName}AccountTriplesResult | null>;
-  create(
-    input: Create${tokens.pascalName}AccountInput,
-    actor: { readonly userId: string; readonly displayName: string },
-    domainDb?: DomainSqlExecutor | null,
-  ): Promise<${tokens.pascalName}AccountRecord>;
-  update(
-    id: string,
-    patch: Update${tokens.pascalName}AccountInput,
-    actor: { readonly userId: string },
-    domainDb?: DomainSqlExecutor | null,
-  ): Promise<${tokens.pascalName}AccountRecord | null>;
-  delete(
-    id: string,
-    domainDb?: DomainSqlExecutor | null,
-    options?: { readonly expectedVersion?: number },
-  ): Promise<boolean>;
-  reset(): void;
-}
-
-export const ${tokens.upperSnake}_TRIPLE_DOMAIN_ID = '${tokens.domainId}';
-export const ${tokens.upperSnake}_TRIPLE_ENTITY_TYPE = 'crm_account';
-export const ${tokens.upperSnake}_ACCOUNTS_TABLE = ENTITY_TRIPLES_TABLE;
-
-export function resolveTripleStorageMode(domainDb?: DomainSqlExecutor | null): TripleStorageMode {
-  return domainDb ? 'pg_triple_store' : 'memory_triple';
-}
-
-const VALID_STAGES = new Set<${tokens.pascalName}AccountStage>(['PROSPECT', 'ACTIVE', 'RENEWAL']);
-const VALID_STATUSES = new Set<${tokens.pascalName}AccountStatus>(['OPEN', 'WON', 'PAUSED']);
-
-export const ${tokens.upperSnake}_SEED_ACCOUNTS: readonly ${tokens.pascalName}AccountRecord[] = [
-  {
-    id: 'ACC-001',
-    account_name: 'Northstar Logistics',
-    org_unit: 'org_north_enterprise',
-    stage: 'ACTIVE',
-    status: 'WON',
-    owner_id: 'usr_synth_analyst',
-    owner_name: 'Synth Analyst',
-    annual_value: 48000,
-    version: 1,
-    updated_at: '2026-12-01T08:00:00.000Z',
-    updated_by: 'usr_synth_admin',
-  },
-  {
-    id: 'ACC-002',
-    account_name: 'Aurora Retail Group',
-    org_unit: 'org_north_midmarket',
-    stage: 'PROSPECT',
-    status: 'OPEN',
-    owner_id: 'usr_synth_analyst',
-    owner_name: 'Synth Analyst',
-    annual_value: 22000,
-    version: 1,
-    updated_at: '2026-12-02T09:00:00.000Z',
-    updated_by: 'usr_synth_admin',
-  },
-  {
-    id: 'ACC-003',
-    account_name: 'Harbor BioLabs',
-    org_unit: 'org_south_smb',
-    stage: 'RENEWAL',
-    status: 'OPEN',
-    owner_id: 'usr_synth_viewer',
-    owner_name: 'Synth Viewer',
-    annual_value: 31500,
-    version: 1,
-    updated_at: '2026-12-03T10:00:00.000Z',
-    updated_by: 'usr_synth_admin',
-  },
-  {
-    id: 'ACC-004',
-    account_name: 'Southern Precision Co',
-    org_unit: 'org_south',
-    stage: 'ACTIVE',
-    status: 'WON',
-    owner_id: 'usr_synth_admin',
-    owner_name: 'Synth Admin',
-    annual_value: 64000,
-    version: 1,
-    updated_at: '2026-12-04T11:00:00.000Z',
-    updated_by: 'usr_synth_admin',
-  },
+const SEED_TS = '2026-12-01T08:00:00.000Z';
+export const ${tokens.upperSnake}_SEED_ACCOUNTS: readonly ${tokens.pascalName}AccountRow[] = [
+  { id: 'ACC-001', account_name: 'Northstar Logistics', org_unit: 'org_north_enterprise', stage: 'ACTIVE', status: 'WON', owner_id: 'usr_synth_analyst', owner_name: 'Alex Chen', annual_value: 48000, version: 1, deleted_at: null, created_at: SEED_TS, updated_at: SEED_TS, created_by: 'usr_synth_admin', updated_by: 'usr_synth_admin' },
+  { id: 'ACC-002', account_name: 'Aurora Retail Group', org_unit: 'org_north_midmarket', stage: 'PROSPECT', status: 'OPEN', owner_id: 'usr_synth_analyst', owner_name: 'Alex Chen', annual_value: 22000, version: 1, deleted_at: null, created_at: SEED_TS, updated_at: SEED_TS, created_by: 'usr_synth_admin', updated_by: 'usr_synth_admin' },
+  { id: 'ACC-003', account_name: 'Harbor BioLabs', org_unit: 'org_south_smb', stage: 'RENEWAL', status: 'OPEN', owner_id: 'usr_synth_viewer', owner_name: 'Morgan Lin', annual_value: 31500, version: 1, deleted_at: null, created_at: SEED_TS, updated_at: SEED_TS, created_by: 'usr_synth_admin', updated_by: 'usr_synth_admin' },
+  { id: 'ACC-004', account_name: 'Southern Precision Co', org_unit: 'org_south', stage: 'ACTIVE', status: 'WON', owner_id: 'usr_synth_admin', owner_name: 'Taylor Wu', annual_value: 64000, version: 1, deleted_at: null, created_at: SEED_TS, updated_at: SEED_TS, created_by: 'usr_synth_admin', updated_by: 'usr_synth_admin' },
 ];
 
-const CRM_ORG_COLUMN_ROLES: V3RlsOrgColumnRoles = {
-  l1Columns: ['attribution_dept', 'dept'],
-  orgUnitIdColumns: ['org_unit', 'owner_dept_id'],
-};
-
-const CRM_ACCOUNTS_V3_SCHEMA = (() => {
-  const ds = ${tokens.upperSnake}_PERMISSIONS_CATALOG.dataSources.find((d) => d.key === 'crm_accounts');
-  const schemaCols: Record<string, string[]> = {};
-  const fieldTypes = new Map<string, DataSourceFieldType>();
-  for (const field of ds?.fields ?? []) {
-    fieldTypes.set(field.key, field.type);
-    const cols = [field.key, ...(field.legacyKeys ?? [])];
-    schemaCols[field.key] = cols;
-    for (const legacy of field.legacyKeys ?? []) {
-      const trimmed = legacy.trim();
-      if (!trimmed) continue;
-      if (!fieldTypes.has(trimmed)) fieldTypes.set(trimmed, field.type);
-      if (!schemaCols[trimmed]) schemaCols[trimmed] = cols;
-    }
-  }
-  return { schemaCols, fieldTypes };
-})();
-
-type ContractsV3RlsModule = Pick<
-  typeof import('@local-bi/contracts'),
-  'buildV3RlsOrgIndex' | 'createV3RlsOrgHierarchyMatcher' | 'evaluateV3RlsRow' | 'filterRowsWithV3Rls'
+export type ${tokens.pascalName}AccountsEntity = DomainEntityDefinition<
+  Create${tokens.pascalName}AccountInput,
+  Update${tokens.pascalName}AccountInput,
+  ${tokens.pascalName}AccountRow
 >;
 
-let cachedContractsRlsPromise: Promise<{
-  readonly contracts: ContractsV3RlsModule;
-  readonly staticOrgIndex: ReturnType<ContractsV3RlsModule['buildV3RlsOrgIndex']>;
-  readonly staticOrgMatcher: ReturnType<ContractsV3RlsModule['createV3RlsOrgHierarchyMatcher']>;
-}> | null = null;
-
-async function loadPlatformV3RlsEngine() {
-  if (!cachedContractsRlsPromise) {
-    cachedContractsRlsPromise = import('@local-bi/contracts')
-      .then((contracts) => {
-        const staticOrgIndex = contracts.buildV3RlsOrgIndex(${tokens.upperSnake}_PERMISSIONS_CATALOG);
-        const staticOrgMatcher = contracts.createV3RlsOrgHierarchyMatcher(staticOrgIndex);
-        return { contracts, staticOrgIndex, staticOrgMatcher };
-      })
-      .catch((err) => {
-        cachedContractsRlsPromise = null;
-        throw err;
-      });
-  }
-  return cachedContractsRlsPromise;
-}
-
-function extractDynamicOrgNodesFromPrincipal(
-  principal?: CerbosPrincipal | null,
-): readonly V3RlsDynamicOrgNodeInput[] {
-  const rawNodes = principal?.attr.custom?.orgTreeNodes;
-  if (!Array.isArray(rawNodes) || rawNodes.length === 0) return [];
-  const out: V3RlsDynamicOrgNodeInput[] = [];
-  for (const item of rawNodes) {
-    if (!item || typeof item !== 'object') continue;
-    const rec = item as Record<string, unknown>;
-    if (typeof rec.key !== 'string' || !rec.key.trim()) continue;
-    const rawTokens = Array.isArray(rec.tokens)
-      ? rec.tokens.filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
-      : undefined;
-    out.push({
-      key: rec.key.trim(),
-      ...(typeof rec.canonicalId === 'string' && rec.canonicalId.trim()
-        ? { canonicalId: rec.canonicalId.trim() }
-        : {}),
-      ...(typeof rec.parentKey === 'string' && rec.parentKey.trim()
-        ? { parentKey: rec.parentKey.trim() }
-        : {}),
-      ...(typeof rec.depth === 'number' && Number.isFinite(rec.depth) ? { depth: rec.depth } : {}),
-      ...(typeof rec.level === 'number' && Number.isFinite(rec.level) ? { level: rec.level } : {}),
-      ...(rawTokens && rawTokens.length > 0 ? { tokens: rawTokens } : {}),
-    });
-  }
-  return out;
-}
-
-export interface ${tokens.pascalName}V3RlsAuthzContext {
-  readonly isAdmin: boolean;
-  readonly effectivePermissions: EffectivePermissionsResponse | null | undefined;
-  readonly principal?: CerbosPrincipal | null;
-}
-
-export async function filter${tokens.pascalName}AccountsByV3Rls(
-  rows: readonly ${tokens.pascalName}AccountRecord[],
-  authz: ${tokens.pascalName}V3RlsAuthzContext,
-): Promise<${tokens.pascalName}AccountRecord[]> {
-  if (authz.isAdmin || authz.effectivePermissions?.isAdmin === true) {
-    return [...rows];
-  }
-  const rule = authz.effectivePermissions?.dataSources?.crm_accounts;
-  if (!rule || !rule.allowed || rule.mode === 'denied') {
-    return [];
-  }
-  const { contracts, staticOrgIndex, staticOrgMatcher } = await loadPlatformV3RlsEngine();
-  const dynamicNodes = extractDynamicOrgNodesFromPrincipal(authz.principal);
-  const orgIndex =
-    dynamicNodes.length > 0
-      ? contracts.buildV3RlsOrgIndex(${tokens.upperSnake}_PERMISSIONS_CATALOG, dynamicNodes, staticOrgIndex)
-      : staticOrgIndex;
-  const orgMatcher =
-    dynamicNodes.length > 0
-      ? contracts.createV3RlsOrgHierarchyMatcher(orgIndex)
-      : staticOrgMatcher;
-  return contracts.filterRowsWithV3Rls({
-    rows: rows as readonly (${tokens.pascalName}AccountRecord & Record<string, unknown>)[],
-    rule,
-    schemaCols: CRM_ACCOUNTS_V3_SCHEMA.schemaCols,
-    fieldTypes: CRM_ACCOUNTS_V3_SCHEMA.fieldTypes,
-    orgIndex,
-    orgMatcher,
-    orgColumnRoles: CRM_ORG_COLUMN_ROLES,
+export function create${tokens.pascalName}AccountsEntity(): ${tokens.pascalName}AccountsEntity {
+  return defineDomainEntity({
+    domainId: '${tokens.domainId}',
+    entityKey: 'accounts',
+    tableName: 'domain_${tokens.snakeId}.accounts',
+    dataSourceKey: 'crm_accounts',
+    columns: [
+      { name: 'account_name', type: 'text', searchable: true, sortable: true, updatable: true },
+      { name: 'org_unit', type: 'text', filterable: true, sortable: true, updatable: true, rlsField: 'org_unit', rlsFieldType: 'org_hierarchy' },
+      { name: 'stage', type: 'text', filterable: true, sortable: true, updatable: true, rlsField: 'stage', rlsFieldType: 'enum' },
+      { name: 'status', type: 'text', filterable: true, sortable: true, updatable: true, rlsField: 'status', rlsFieldType: 'enum' },
+      { name: 'owner_id', type: 'text', filterable: true, sortable: true, updatable: true, rlsField: 'owner_id', rlsFieldType: 'user_id' },
+      { name: 'owner_name', type: 'text', searchable: true, sortable: true, updatable: true },
+      { name: 'annual_value', type: 'number', filterable: true, sortable: true, updatable: true },
+    ],
+    createSchema: Create${tokens.pascalName}AccountSchema,
+    updateSchema: Update${tokens.pascalName}AccountSchema,
+    rowSchema: ${tokens.pascalName}AccountRowSchema,
+    softDelete: true,
+    optimisticLocking: true,
+    outboxEventPrefix: '${tokens.domainId}.account',
+    permissionsCatalog: ${tokens.upperSnake}_PERMISSIONS_CATALOG,
+    initialMemoryRows: ${tokens.upperSnake}_SEED_ACCOUNTS,
+    mcp: { enabled: true, toolPrefix: '${tokens.snakeId}_account' },
   });
 }
-
-export async function canAccess${tokens.pascalName}AccountByV3Rls(
-  row: ${tokens.pascalName}AccountRecord,
-  authz: ${tokens.pascalName}V3RlsAuthzContext,
-): Promise<boolean> {
-  if (authz.isAdmin || authz.effectivePermissions?.isAdmin === true) {
-    return true;
-  }
-  const rule = authz.effectivePermissions?.dataSources?.crm_accounts;
-  if (!rule || !rule.allowed || rule.mode === 'denied') {
-    return false;
-  }
-  const { contracts, staticOrgIndex, staticOrgMatcher } = await loadPlatformV3RlsEngine();
-  const dynamicNodes = extractDynamicOrgNodesFromPrincipal(authz.principal);
-  const orgIndex =
-    dynamicNodes.length > 0
-      ? contracts.buildV3RlsOrgIndex(${tokens.upperSnake}_PERMISSIONS_CATALOG, dynamicNodes, staticOrgIndex)
-      : staticOrgIndex;
-  const orgMatcher =
-    dynamicNodes.length > 0
-      ? contracts.createV3RlsOrgHierarchyMatcher(orgIndex)
-      : staticOrgMatcher;
-  return contracts.evaluateV3RlsRow({
-    row: row as unknown as Record<string, unknown>,
-    rule,
-    schemaCols: CRM_ACCOUNTS_V3_SCHEMA.schemaCols,
-    fieldTypes: CRM_ACCOUNTS_V3_SCHEMA.fieldTypes,
-    orgIndex,
-    orgMatcher,
-    orgColumnRoles: CRM_ORG_COLUMN_ROLES,
-  });
-}
-
-export function validateCreate${tokens.pascalName}AccountInput(
-  raw: Readonly<Record<string, unknown>>,
-): { readonly ok: true; readonly data: Create${tokens.pascalName}AccountInput } | { readonly ok: false; readonly message: string } {
-  const accountName = typeof raw.account_name === 'string' ? raw.account_name.trim() : '';
-  if (!accountName || accountName.length > 160) {
-    return { ok: false, message: 'account_name must be a non-empty string (1-160 chars)' };
-  }
-  const orgUnit = typeof raw.org_unit === 'string' ? raw.org_unit.trim() : '';
-  if (!orgUnit || orgUnit.length > 80) {
-    return { ok: false, message: 'org_unit must be a non-empty string' };
-  }
-  const stage = typeof raw.stage === 'string' ? raw.stage.trim().toUpperCase() : 'PROSPECT';
-  if (!VALID_STAGES.has(stage as ${tokens.pascalName}AccountStage)) {
-    return { ok: false, message: 'stage must be PROSPECT, ACTIVE, or RENEWAL' };
-  }
-  const status = typeof raw.status === 'string' ? raw.status.trim().toUpperCase() : 'OPEN';
-  if (!VALID_STATUSES.has(status as ${tokens.pascalName}AccountStatus)) {
-    return { ok: false, message: 'status must be OPEN, WON, or PAUSED' };
-  }
-  let annualValue = 0;
-  if (raw.annual_value !== undefined) {
-    const parsed = typeof raw.annual_value === 'number' ? raw.annual_value : Number(raw.annual_value);
-    if (!Number.isFinite(parsed) || parsed < 0) {
-      return { ok: false, message: 'annual_value must be a non-negative finite number' };
-    }
-    annualValue = Math.round((parsed + Number.EPSILON) * 100) / 100;
-  }
-  const ownerId = typeof raw.owner_id === 'string' && raw.owner_id.trim() ? raw.owner_id.trim() : undefined;
-  const ownerName = typeof raw.owner_name === 'string' && raw.owner_name.trim() ? raw.owner_name.trim() : undefined;
-  return {
-    ok: true,
-    data: {
-      account_name: accountName,
-      org_unit: orgUnit,
-      stage: stage as ${tokens.pascalName}AccountStage,
-      status: status as ${tokens.pascalName}AccountStatus,
-      annual_value: annualValue,
-      ...(ownerId ? { owner_id: ownerId } : {}),
-      ...(ownerName ? { owner_name: ownerName } : {}),
-    },
-  };
-}
-
-export function validateUpdate${tokens.pascalName}AccountInput(
-  raw: Readonly<Record<string, unknown>>,
-): { readonly ok: true; readonly data: Update${tokens.pascalName}AccountInput } | { readonly ok: false; readonly message: string } {
-  const patch: Record<string, unknown> = {};
-  if (raw.account_name !== undefined) {
-    const name = typeof raw.account_name === 'string' ? raw.account_name.trim() : '';
-    if (!name || name.length > 160) return { ok: false, message: 'account_name must be a non-empty string' };
-    patch.account_name = name;
-  }
-  if (raw.org_unit !== undefined) {
-    const orgUnit = typeof raw.org_unit === 'string' ? raw.org_unit.trim() : '';
-    if (!orgUnit || orgUnit.length > 80) return { ok: false, message: 'org_unit must be a non-empty string' };
-    patch.org_unit = orgUnit;
-  }
-  if (raw.stage !== undefined) {
-    const stage = typeof raw.stage === 'string' ? raw.stage.trim().toUpperCase() : '';
-    if (!VALID_STAGES.has(stage as ${tokens.pascalName}AccountStage)) {
-      return { ok: false, message: 'stage must be PROSPECT, ACTIVE, or RENEWAL' };
-    }
-    patch.stage = stage;
-  }
-  if (raw.status !== undefined) {
-    const status = typeof raw.status === 'string' ? raw.status.trim().toUpperCase() : '';
-    if (!VALID_STATUSES.has(status as ${tokens.pascalName}AccountStatus)) {
-      return { ok: false, message: 'status must be OPEN, WON, or PAUSED' };
-    }
-    patch.status = status;
-  }
-  if (raw.owner_id !== undefined) {
-    const ownerId = typeof raw.owner_id === 'string' ? raw.owner_id.trim() : '';
-    if (!ownerId || ownerId.length > 120) return { ok: false, message: 'owner_id must be a non-empty string' };
-    patch.owner_id = ownerId;
-  }
-  if (raw.owner_name !== undefined) {
-    const ownerName = typeof raw.owner_name === 'string' ? raw.owner_name.trim() : '';
-    if (!ownerName || ownerName.length > 120) return { ok: false, message: 'owner_name must be a non-empty string' };
-    patch.owner_name = ownerName;
-  }
-  if (raw.annual_value !== undefined) {
-    const parsed = typeof raw.annual_value === 'number' ? raw.annual_value : Number(raw.annual_value);
-    if (!Number.isFinite(parsed) || parsed < 0) return { ok: false, message: 'annual_value must be non-negative' };
-    patch.annual_value = Math.round((parsed + Number.EPSILON) * 100) / 100;
-  }
-  let expectedVersion: number | undefined;
-  const rawExpected = raw.expected_version ?? raw.version;
-  if (rawExpected !== undefined) {
-    const parsedVer = typeof rawExpected === 'number' ? rawExpected : Number(rawExpected);
-    if (!Number.isInteger(parsedVer) || parsedVer < 1) {
-      return { ok: false, message: 'expected_version must be a positive integer' };
-    }
-    expectedVersion = parsedVer;
-  }
-  if (Object.keys(patch).length === 0) {
-    return { ok: false, message: 'At least one mutable field is required' };
-  }
-  return {
-    ok: true,
-    data: {
-      ...(patch as Update${tokens.pascalName}AccountInput),
-      ...(expectedVersion !== undefined ? { expected_version: expectedVersion } : {}),
-    },
-  };
-}
-
-function accountToTripleAttributes(account: ${tokens.pascalName}AccountRecord): Record<string, unknown> {
-  return {
-    account_name: account.account_name,
-    org_unit: account.org_unit,
-    stage: account.stage,
-    status: account.status,
-    owner_id: account.owner_id,
-    owner_name: account.owner_name,
-    annual_value: account.annual_value,
-  };
-}
-
-function hydrateSubjectToAccount(subject: EntitySubjectRecord): ${tokens.pascalName}AccountRecord {
-  const attr = subject.attributes;
-  const rawStage = String(attr.stage ?? 'PROSPECT').toUpperCase();
-  const rawStatus = String(attr.status ?? 'OPEN').toUpperCase();
-  return {
-    id: subject.subjectId,
-    account_name: String(attr.account_name ?? ''),
-    org_unit: String(attr.org_unit ?? 'org_north'),
-    stage: (VALID_STAGES.has(rawStage as ${tokens.pascalName}AccountStage)
-      ? rawStage
-      : 'PROSPECT') as ${tokens.pascalName}AccountStage,
-    status: (VALID_STATUSES.has(rawStatus as ${tokens.pascalName}AccountStatus)
-      ? rawStatus
-      : 'OPEN') as ${tokens.pascalName}AccountStatus,
-    owner_id: String(attr.owner_id ?? ''),
-    owner_name: String(attr.owner_name ?? ''),
-    annual_value: Number.isFinite(Number(attr.annual_value)) ? Number(attr.annual_value) : 0,
-    version: subject.version,
-    updated_at: subject.updatedAt || new Date().toISOString(),
-    updated_by: subject.updatedBy || '',
-  };
-}
-
-export function buildCandidate${tokens.pascalName}Account(
-  id: string,
-  input: Create${tokens.pascalName}AccountInput,
-  actor: { readonly userId: string; readonly displayName: string },
-): ${tokens.pascalName}AccountRecord {
-  return {
-    id,
-    account_name: input.account_name,
-    org_unit: input.org_unit,
-    stage: input.stage ?? 'PROSPECT',
-    status: input.status ?? 'OPEN',
-    owner_id: input.owner_id ?? actor.userId,
-    owner_name: input.owner_name ?? actor.displayName,
-    annual_value: input.annual_value ?? 0,
-    version: 1,
-    updated_at: new Date().toISOString(),
-    updated_by: actor.userId,
-  };
-}
-
-export function apply${tokens.pascalName}AccountPatch(
-  existing: ${tokens.pascalName}AccountRecord,
-  patch: Update${tokens.pascalName}AccountInput,
-  actorUserId: string,
-): ${tokens.pascalName}AccountRecord {
-  return {
-    ...existing,
-    ...(patch.account_name !== undefined ? { account_name: patch.account_name } : {}),
-    ...(patch.org_unit !== undefined ? { org_unit: patch.org_unit } : {}),
-    ...(patch.stage !== undefined ? { stage: patch.stage } : {}),
-    ...(patch.status !== undefined ? { status: patch.status } : {}),
-    ...(patch.owner_id !== undefined ? { owner_id: patch.owner_id } : {}),
-    ...(patch.owner_name !== undefined ? { owner_name: patch.owner_name } : {}),
-    ...(patch.annual_value !== undefined ? { annual_value: patch.annual_value } : {}),
-    version: existing.version + 1,
-    updated_at: new Date().toISOString(),
-    updated_by: actorUserId,
-  };
-}
-
-export function create${tokens.pascalName}AccountStore(
-  initial: readonly ${tokens.pascalName}AccountRecord[] = ${tokens.upperSnake}_SEED_ACCOUNTS,
-): ${tokens.pascalName}AccountStore {
-  const domainId = ${tokens.upperSnake}_TRIPLE_DOMAIN_ID;
-  const entityType = ${tokens.upperSnake}_TRIPLE_ENTITY_TYPE;
-
-  const memoryTriples = new MemoryTripleStore({
-    domainId,
-    entityType,
-    initialSubjects: initial.map((item) => ({
-      subjectId: item.id,
-      attributes: accountToTripleAttributes(item),
-      updatedBy: item.updated_by,
-      createdAt: item.updated_at,
-      updatedAt: item.updated_at,
-      version: item.version ?? 1,
-    })),
-  });
-
-  const getStore = (domainDb?: DomainSqlExecutor | null) =>
-    createEntityTripleStore({
-      domainId,
-      entityType,
-      domainDb,
-      memoryStore: memoryTriples,
-    });
-
-  const allocateAccountId = (): string => {
-    const nextUuid = () => globalThis.crypto.randomUUID().replace(/-/g, '').slice(0, 12).toUpperCase();
-    let candidate = \`ACC-\${nextUuid()}\`;
-    while (memoryTriples.hasSubject(candidate)) {
-      candidate = \`ACC-\${nextUuid()}\`;
-    }
-    return candidate;
-  };
-
-  return {
-    domainId,
-    entityType,
-    async list(domainDb) {
-      const subjects = await getStore(domainDb).listSubjects();
-      return subjects.map(hydrateSubjectToAccount).sort((a, b) => a.id.localeCompare(b.id));
-    },
-    async getById(id, domainDb) {
-      const subject = await getStore(domainDb).getSubject(id);
-      return subject ? hydrateSubjectToAccount(subject) : null;
-    },
-    async getTriplesById(id, domainDb) {
-      const subject = await getStore(domainDb).getSubject(id);
-      if (!subject) return null;
-      return {
-        account: hydrateSubjectToAccount(subject),
-        version: subject.version,
-        triples: subject.triples,
-      };
-    },
-    async create(input, actor, domainDb) {
-      const id = allocateAccountId();
-      const created = buildCandidate${tokens.pascalName}Account(id, input, actor);
-      const subject = await getStore(domainDb).createSubject(
-        id,
-        accountToTripleAttributes(created),
-        { updatedBy: actor.userId, now: created.updated_at },
-      );
-      return hydrateSubjectToAccount(subject);
-    },
-    async update(id, patch, actor, domainDb) {
-      const tripleStore = getStore(domainDb);
-      const existingSubject = await tripleStore.getSubject(id);
-      if (!existingSubject) return null;
-      const existing = hydrateSubjectToAccount(existingSubject);
-      const next = apply${tokens.pascalName}AccountPatch(existing, patch, actor.userId);
-      const patchAttrs: Record<string, unknown> = {};
-      if (patch.account_name !== undefined) patchAttrs.account_name = next.account_name;
-      if (patch.org_unit !== undefined) patchAttrs.org_unit = next.org_unit;
-      if (patch.stage !== undefined) patchAttrs.stage = next.stage;
-      if (patch.status !== undefined) patchAttrs.status = next.status;
-      if (patch.owner_id !== undefined) patchAttrs.owner_id = next.owner_id;
-      if (patch.owner_name !== undefined) patchAttrs.owner_name = next.owner_name;
-      if (patch.annual_value !== undefined) patchAttrs.annual_value = next.annual_value;
-      const updatedSubject = await tripleStore.patchSubject(id, patchAttrs, {
-        updatedBy: actor.userId,
-        now: next.updated_at,
-        ...(patch.expected_version !== undefined
-          ? { expectedVersion: patch.expected_version }
-          : {}),
-      });
-      return updatedSubject ? hydrateSubjectToAccount(updatedSubject) : null;
-    },
-    async delete(id, domainDb, deleteOpts) {
-      return getStore(domainDb).deleteSubject(id, deleteOpts);
-    },
-    reset() {
-      memoryTriples.reset();
-    },
-  };
-}
-
-export { TripleStoreConflictError };
 `;
 
   const apiRoutes = `import type { DomainRouteRegistrationContext, DomainRouter } from '@local-bi/contracts';
+import { z } from '@local-bi/platform-core';
 import {
-  apply${tokens.pascalName}AccountPatch,
-  buildCandidate${tokens.pascalName}Account,
-  canAccess${tokens.pascalName}AccountByV3Rls,
-  filter${tokens.pascalName}AccountsByV3Rls,
-  resolveTripleStorageMode,
-  TripleStoreConflictError,
-  validateCreate${tokens.pascalName}AccountInput,
-  validateUpdate${tokens.pascalName}AccountInput,
-  type ${tokens.pascalName}AccountStore,
-} from './records-store.ts';
+  ${tokens.upperSnake}_ACCOUNT_STAGES,
+  type ${tokens.pascalName}AccountsEntity,
+} from './accounts-entity.ts';
+import { ${tokens.upperSnake}_PERMISSIONS_CATALOG } from './permissions.ts';
+
+const SummaryQuerySchema = z.object({
+  stage: z.enum(${tokens.upperSnake}_ACCOUNT_STAGES).optional(),
+});
+
+const SummaryOutputSchema = z.object({
+  ok: z.literal(true),
+  totalAccounts: z.number().int().nonnegative(),
+  totalAnnualValue: z.number().nonnegative(),
+  storageMode: z.enum(['postgres', 'memory']),
+});
 
 export function create${tokens.pascalName}RouteRegistrar(
-  store: ${tokens.pascalName}AccountStore,
+  entity: ${tokens.pascalName}AccountsEntity,
 ): (router: DomainRouter, ctx: DomainRouteRegistrationContext) => void {
   return (router) => {
-    const registerCollectionRoutes = (basePath: '/accounts' | '/records') => {
-      router.get(
-        basePath,
-        async (_req, _res, ctx) => {
-          const effectiveAdmin = ctx.isAdmin || ctx.effectivePermissions.isAdmin === true;
-          const all = await store.list(ctx.domainDb);
-          const visible = await filter${tokens.pascalName}AccountsByV3Rls(all, {
-            isAdmin: effectiveAdmin,
+    router.typedRoute({
+      method: 'GET',
+      path: '/accounts/summary',
+      authz: { kind: 'dataSource', dataSourceKey: 'crm_accounts', action: 'read' },
+      auditAction: '${tokens.upperSnake}_ACCOUNT_SUMMARY',
+      resourceKind: 'crm_account',
+      input: { query: SummaryQuerySchema },
+      output: SummaryOutputSchema,
+      handler: async ({ query }, ctx) => {
+        const result = await entity.repository.list(
+          {
+            domainId: ctx.domainId,
+            user: ctx.user,
+            isAdmin: ctx.isAdmin,
             effectivePermissions: ctx.effectivePermissions,
-          });
-          ctx.sendJson(200, {
-            ok: true,
-            domainId: ctx.domainId,
-            accounts: visible,
-            records: visible,
-            totalCount: visible.length,
-            rlsApplied: !effectiveAdmin,
-            storageMode: resolveTripleStorageMode(ctx.domainDb),
-          });
-        },
-        {
-          requiredDataSourceAction: { dataSourceKey: 'crm_accounts', action: 'read' },
-          auditAction: '${tokens.upperSnake}_ACCOUNT_LIST',
-          resourceKind: 'crm_account',
-        },
-      );
-
-      router.get(
-        \`\${basePath}/:id/triples\`,
-        async (_req, _res, ctx) => {
-          const id = ctx.params.id ?? '';
-          const result = await store.getTriplesById(id, ctx.domainDb);
-          if (!result) {
-            ctx.sendError(404, 'SLICE_NOT_FOUND', \`Account "\${id}" not found\`);
-            return;
-          }
-          if (
-            !(await canAccess${tokens.pascalName}AccountByV3Rls(result.account, {
-              isAdmin: ctx.isAdmin || ctx.effectivePermissions.isAdmin === true,
-              effectivePermissions: ctx.effectivePermissions,
-            }))
-          ) {
-            ctx.sendError(403, 'FORBIDDEN', 'Account is outside your V3 RLS data scope');
-            return;
-          }
-          ctx.sendJson(200, {
-            ok: true,
-            domainId: ctx.domainId,
-            entityType: store.entityType,
-            subjectId: id,
-            version: result.version,
-            triples: result.triples,
-            storageMode: resolveTripleStorageMode(ctx.domainDb),
-          });
-        },
-        {
-          requiredDataSourceAction: { dataSourceKey: 'crm_accounts', action: 'read' },
-          auditAction: '${tokens.upperSnake}_ACCOUNT_TRIPLES_GET',
-          resourceKind: 'crm_account',
-        },
-      );
-
-      router.get(
-        \`\${basePath}/:id\`,
-        async (_req, _res, ctx) => {
-          const id = ctx.params.id ?? '';
-          const account = await store.getById(id, ctx.domainDb);
-          if (!account) {
-            ctx.sendError(404, 'SLICE_NOT_FOUND', \`Account "\${id}" not found\`);
-            return;
-          }
-          if (
-            !(await canAccess${tokens.pascalName}AccountByV3Rls(account, {
-              isAdmin: ctx.isAdmin || ctx.effectivePermissions.isAdmin === true,
-              effectivePermissions: ctx.effectivePermissions,
-            }))
-          ) {
-            ctx.sendError(403, 'FORBIDDEN', 'Account is outside your V3 RLS data scope');
-            return;
-          }
-          ctx.sendJson(200, {
-            ok: true,
-            domainId: ctx.domainId,
-            account,
-            record: account,
-            storageMode: resolveTripleStorageMode(ctx.domainDb),
-          });
-        },
-        {
-          requiredDataSourceAction: { dataSourceKey: 'crm_accounts', action: 'read' },
-          auditAction: '${tokens.upperSnake}_ACCOUNT_GET',
-          resourceKind: 'crm_account',
-        },
-      );
-
-      router.post(
-        basePath,
-        async (_req, _res, ctx) => {
-          let body: Record<string, unknown>;
-          try {
-            body = await ctx.readJsonBody();
-          } catch {
-            ctx.sendError(400, 'INVALID_ADMIN_REQUEST', 'Invalid JSON request body');
-            return;
-          }
-          const validated = validateCreate${tokens.pascalName}AccountInput(body);
-          if (!validated.ok) {
-            ctx.sendError(400, 'INVALID_ADMIN_REQUEST', validated.message);
-            return;
-          }
-          const candidate = buildCandidate${tokens.pascalName}Account('PENDING', validated.data, {
-            userId: ctx.user.userId,
-            displayName: ctx.user.displayName,
-          });
-          if (
-            !(await canAccess${tokens.pascalName}AccountByV3Rls(candidate, {
-              isAdmin: ctx.isAdmin || ctx.effectivePermissions.isAdmin === true,
-              effectivePermissions: ctx.effectivePermissions,
-            }))
-          ) {
-            ctx.sendError(403, 'FORBIDDEN', 'Target org_unit violates V3 RLS data scope');
-            return;
-          }
-          const created = await store.create(
-            validated.data,
-            { userId: ctx.user.userId, displayName: ctx.user.displayName },
-            ctx.domainDb,
-          );
-          ctx.sendJson(201, {
-            ok: true,
-            domainId: ctx.domainId,
-            account: created,
-            record: created,
-            storageMode: resolveTripleStorageMode(ctx.domainDb),
-          });
-        },
-        {
-          requiredDataSourceAction: { dataSourceKey: 'crm_accounts', action: 'create' },
-          auditAction: '${tokens.upperSnake}_ACCOUNT_CREATE',
-          resourceKind: 'crm_account',
-        },
-      );
-
-      router.patch(
-        \`\${basePath}/:id\`,
-        async (_req, _res, ctx) => {
-          const id = ctx.params.id ?? '';
-          const existing = await store.getById(id, ctx.domainDb);
-          if (!existing) {
-            ctx.sendError(404, 'SLICE_NOT_FOUND', \`Account "\${id}" not found\`);
-            return;
-          }
-          const effectiveAdmin = ctx.isAdmin || ctx.effectivePermissions.isAdmin === true;
-          if (
-            !(await canAccess${tokens.pascalName}AccountByV3Rls(existing, {
-              isAdmin: effectiveAdmin,
-              effectivePermissions: ctx.effectivePermissions,
-            }))
-          ) {
-            ctx.sendError(403, 'FORBIDDEN', 'Account is outside your V3 RLS data scope');
-            return;
-          }
-          let body: Record<string, unknown>;
-          try {
-            body = await ctx.readJsonBody();
-          } catch {
-            ctx.sendError(400, 'INVALID_ADMIN_REQUEST', 'Invalid JSON request body');
-            return;
-          }
-          const validated = validateUpdate${tokens.pascalName}AccountInput(body);
-          if (!validated.ok) {
-            ctx.sendError(400, 'INVALID_ADMIN_REQUEST', validated.message);
-            return;
-          }
-          const candidateNext = apply${tokens.pascalName}AccountPatch(existing, validated.data, ctx.user.userId);
-          if (
-            !(await canAccess${tokens.pascalName}AccountByV3Rls(candidateNext, {
-              isAdmin: effectiveAdmin,
-              effectivePermissions: ctx.effectivePermissions,
-            }))
-          ) {
-            ctx.sendError(403, 'FORBIDDEN', 'Updated org_unit violates V3 RLS data scope');
-            return;
-          }
-          try {
-            const updated = await store.update(id, validated.data, { userId: ctx.user.userId }, ctx.domainDb);
-            if (!updated) {
-              ctx.sendError(404, 'SLICE_NOT_FOUND', \`Account "\${id}" not found\`);
-              return;
-            }
-            ctx.sendJson(200, {
-              ok: true,
-              domainId: ctx.domainId,
-              account: updated,
-              record: updated,
-              storageMode: resolveTripleStorageMode(ctx.domainDb),
-            });
-          } catch (err) {
-            if (err instanceof TripleStoreConflictError) {
-              ctx.sendJson(409, {
-                ok: false,
-                code: err.code,
-                message: err.message,
-                expectedVersion: err.expectedVersion,
-                actualVersion: err.actualVersion,
-              });
-              return;
-            }
-            throw err;
-          }
-        },
-        {
-          requiredDataSourceAction: { dataSourceKey: 'crm_accounts', action: 'update' },
-          auditAction: '${tokens.upperSnake}_ACCOUNT_UPDATE',
-          resourceKind: 'crm_account',
-        },
-      );
-
-      router.delete(
-        \`\${basePath}/:id\`,
-        async (_req, _res, ctx) => {
-          const id = ctx.params.id ?? '';
-          const existing = await store.getById(id, ctx.domainDb);
-          if (!existing) {
-            ctx.sendError(404, 'SLICE_NOT_FOUND', \`Account "\${id}" not found\`);
-            return;
-          }
-          if (
-            !(await canAccess${tokens.pascalName}AccountByV3Rls(existing, {
-              isAdmin: ctx.isAdmin || ctx.effectivePermissions.isAdmin === true,
-              effectivePermissions: ctx.effectivePermissions,
-            }))
-          ) {
-            ctx.sendError(403, 'FORBIDDEN', 'Account is outside your V3 RLS data scope');
-            return;
-          }
-          let expectedVersion: number | undefined;
-          if (ctx.url.searchParams.has('expected_version')) {
-            const rawExpectedVer = ctx.url.searchParams.get('expected_version')?.trim() ?? '';
-            const parsed = rawExpectedVer ? Number(rawExpectedVer) : Number.NaN;
-            if (!Number.isSafeInteger(parsed) || parsed < 1) {
-              ctx.sendError(400, 'INVALID_ADMIN_REQUEST', 'expected_version must be a positive integer');
-              return;
-            }
-            expectedVersion = parsed;
-          }
-          try {
-            const deleted = await store.delete(
-              id,
-              ctx.domainDb,
-              expectedVersion !== undefined ? { expectedVersion } : undefined,
-            );
-            if (!deleted) {
-              ctx.sendError(404, 'SLICE_NOT_FOUND', \`Account "\${id}" not found\`);
-              return;
-            }
-            ctx.sendJson(200, {
-              ok: true,
-              domainId: ctx.domainId,
-              deletedId: id,
-              storageMode: resolveTripleStorageMode(ctx.domainDb),
-            });
-          } catch (err) {
-            if (err instanceof TripleStoreConflictError) {
-              ctx.sendJson(409, {
-                ok: false,
-                code: err.code,
-                message: err.message,
-                expectedVersion: err.expectedVersion,
-                actualVersion: err.actualVersion,
-              });
-              return;
-            }
-            throw err;
-          }
-        },
-        {
-          requiredDataSourceAction: { dataSourceKey: 'crm_accounts', action: 'delete' },
-          auditAction: '${tokens.upperSnake}_ACCOUNT_DELETE',
-          resourceKind: 'crm_account',
-        },
-      );
-    };
-
-    registerCollectionRoutes('/accounts');
-    registerCollectionRoutes('/records');
-  };
-}
-`;
-
-  const apiMcpTools = `import type {
-  CerbosPrincipal,
-  DataSourceAction,
-  DomainMcpToolDef,
-  McpToolExecutionContext,
-} from '@local-bi/contracts';
-import {
-  apply${tokens.pascalName}AccountPatch,
-  buildCandidate${tokens.pascalName}Account,
-  canAccess${tokens.pascalName}AccountByV3Rls,
-  filter${tokens.pascalName}AccountsByV3Rls,
-  resolveTripleStorageMode,
-  validateCreate${tokens.pascalName}AccountInput,
-  validateUpdate${tokens.pascalName}AccountInput,
-  type ${tokens.pascalName}AccountStore,
-} from './records-store.ts';
-
-function isPrincipalActive(principal: CerbosPrincipal): boolean {
-  return principal.attr.status === 'active';
-}
-
-function isEffectiveAdmin(ctx: McpToolExecutionContext): boolean {
-  return (
-    (Array.isArray(ctx.principal.roles) && ctx.principal.roles.includes('platform_admin')) ||
-    ctx.effectivePermissions?.isAdmin === true
-  );
-}
-
-function assertMcpAuthorized(ctx: McpToolExecutionContext, action: DataSourceAction): void {
-  if (!isPrincipalActive(ctx.principal)) {
-    throw new Error('Principal is not active');
-  }
-  if (!isEffectiveAdmin(ctx) && ctx.checkDataSourceAction) {
-    const check = ctx.checkDataSourceAction('crm_accounts', action);
-    if (!check.allowed) {
-      throw new Error(\`Action "\${action}" on crm_accounts is denied (\${check.reason ?? 'forbidden'})\`);
-    }
-  }
-}
-
-export function create${tokens.pascalName}McpTools(
-  store: ${tokens.pascalName}AccountStore,
-): readonly DomainMcpToolDef[] {
-  return [
-    {
-      name: 'list_${tokens.snakeId}_accounts',
-      description: 'List CRM accounts visible under the caller V3 RLS scope (zero Parquet)',
-      readOnly: true,
-      tier: 'domain',
-      dataSourceKey: 'crm_accounts',
-      inputSchema: {
-        type: 'object',
-        additionalProperties: false,
-        properties: {
-          stage: { type: 'string', enum: ['PROSPECT', 'ACTIVE', 'RENEWAL'] },
-          status: { type: 'string', enum: ['OPEN', 'WON', 'PAUSED'] },
-        },
-      },
-      async execute(args, ctx) {
-        if (!isPrincipalActive(ctx.principal)) {
-          return {
-            accounts: [],
-            totalCount: 0,
-            storageMode: resolveTripleStorageMode(ctx.domainDb),
-          };
-        }
-        const isAdmin = isEffectiveAdmin(ctx);
-        if (!isAdmin && ctx.checkDataSourceAction) {
-          const check = ctx.checkDataSourceAction('crm_accounts', 'read');
-          if (!check.allowed) {
-            return {
-              accounts: [],
-              totalCount: 0,
-              storageMode: resolveTripleStorageMode(ctx.domainDb),
-            };
-          }
-        }
-        const all = await store.list(ctx.domainDb);
-        const visible = await filter${tokens.pascalName}AccountsByV3Rls(all, {
-          isAdmin,
-          effectivePermissions: ctx.effectivePermissions,
-          principal: ctx.principal,
-        });
-        const stageFilter = typeof args.stage === 'string' ? args.stage.trim().toUpperCase() : '';
-        const statusFilter = typeof args.status === 'string' ? args.status.trim().toUpperCase() : '';
-        const filtered = visible.filter((row) => {
-          if (stageFilter && row.stage !== stageFilter) return false;
-          if (statusFilter && row.status !== statusFilter) return false;
-          return true;
-        });
+            domainDb: ctx.domainDb,
+            permissionsCatalog: ${tokens.upperSnake}_PERMISSIONS_CATALOG,
+          },
+          {
+            ...(query.stage ? { filters: { stage: query.stage } } : {}),
+            limit: 200,
+          },
+        );
+        const totalAnnualValue = result.items.reduce((sum, item) => sum + item.annual_value, 0);
         return {
-          accounts: filtered.slice(0, ctx.maxRows),
-          totalCount: filtered.length,
-          storageMode: resolveTripleStorageMode(ctx.domainDb),
+          ok: true as const,
+          totalAccounts: result.total,
+          totalAnnualValue,
+          storageMode: result.storageMode,
         };
       },
-    },
-    {
-      name: 'create_${tokens.snakeId}_account',
-      description: 'Create a CRM account (requires mcp:write scope + V3 create permission)',
-      readOnly: false,
-      tier: 'domain',
-      dataSourceKey: 'crm_accounts',
-      requiredAction: 'create',
-      destructiveHint: false,
-      idempotentHint: false,
-      inputSchema: {
-        type: 'object',
-        additionalProperties: false,
-        required: ['account_name', 'org_unit'],
-        properties: {
-          account_name: { type: 'string' },
-          org_unit: { type: 'string' },
-          stage: { type: 'string', enum: ['PROSPECT', 'ACTIVE', 'RENEWAL'] },
-          status: { type: 'string', enum: ['OPEN', 'WON', 'PAUSED'] },
-          owner_id: { type: 'string' },
-          owner_name: { type: 'string' },
-          annual_value: { type: 'number', minimum: 0 },
-        },
-      },
-      async execute(args, ctx) {
-        assertMcpAuthorized(ctx, 'create');
-        const isAdmin = isEffectiveAdmin(ctx);
-        const validated = validateCreate${tokens.pascalName}AccountInput(args);
-        if (!validated.ok) throw new Error(validated.message);
-        const candidate = buildCandidate${tokens.pascalName}Account('PENDING', validated.data, {
-          userId: ctx.principal.id,
-          displayName: ctx.principal.id,
-        });
-        if (
-          !(await canAccess${tokens.pascalName}AccountByV3Rls(candidate, {
-            isAdmin,
-            effectivePermissions: ctx.effectivePermissions,
-            principal: ctx.principal,
-          }))
-        ) {
-          throw new Error('Target org_unit violates V3 RLS data scope');
-        }
-        const created = await store.create(
-          validated.data,
-          { userId: ctx.principal.id, displayName: ctx.principal.id },
-          ctx.domainDb,
-        );
-        return { created, storageMode: resolveTripleStorageMode(ctx.domainDb), grantedScopes: ctx.grantedScopes ?? [] };
-      },
-    },
-    {
-      name: 'update_${tokens.snakeId}_account',
-      description: 'Update an existing CRM account (requires mcp:write scope + V3 update permission)',
-      readOnly: false,
-      tier: 'domain',
-      dataSourceKey: 'crm_accounts',
-      requiredAction: 'update',
-      destructiveHint: false,
-      idempotentHint: true,
-      inputSchema: {
-        type: 'object',
-        additionalProperties: false,
-        required: ['id'],
-        properties: {
-          id: { type: 'string' },
-          account_name: { type: 'string' },
-          org_unit: { type: 'string' },
-          stage: { type: 'string', enum: ['PROSPECT', 'ACTIVE', 'RENEWAL'] },
-          status: { type: 'string', enum: ['OPEN', 'WON', 'PAUSED'] },
-          owner_id: { type: 'string' },
-          owner_name: { type: 'string' },
-          annual_value: { type: 'number', minimum: 0 },
-          expected_version: { type: 'integer', minimum: 1 },
-        },
-      },
-      async execute(args, ctx) {
-        assertMcpAuthorized(ctx, 'update');
-        const isAdmin = isEffectiveAdmin(ctx);
-        const id = typeof args.id === 'string' ? args.id.trim() : '';
-        if (!id) throw new Error('id is required');
-        const existing = await store.getById(id, ctx.domainDb);
-        if (!existing) throw new Error(\`Account "\${id}" not found\`);
-        if (
-          !(await canAccess${tokens.pascalName}AccountByV3Rls(existing, {
-            isAdmin,
-            effectivePermissions: ctx.effectivePermissions,
-            principal: ctx.principal,
-          }))
-        ) {
-          throw new Error(\`Account "\${id}" is outside your V3 RLS data scope\`);
-        }
-        const { id: _ignored, ...rest } = args;
-        const validated = validateUpdate${tokens.pascalName}AccountInput(rest);
-        if (!validated.ok) throw new Error(validated.message);
-        const candidateNext = apply${tokens.pascalName}AccountPatch(existing, validated.data, ctx.principal.id);
-        if (
-          !(await canAccess${tokens.pascalName}AccountByV3Rls(candidateNext, {
-            isAdmin,
-            effectivePermissions: ctx.effectivePermissions,
-            principal: ctx.principal,
-          }))
-        ) {
-          throw new Error('Updated org_unit violates V3 RLS data scope');
-        }
-        const updated = await store.update(id, validated.data, { userId: ctx.principal.id }, ctx.domainDb);
-        if (!updated) throw new Error(\`Account "\${id}" not found\`);
-        return { updated, storageMode: resolveTripleStorageMode(ctx.domainDb), grantedScopes: ctx.grantedScopes ?? [] };
-      },
-    },
-    {
-      name: 'delete_${tokens.snakeId}_account',
-      description: 'Delete a CRM account (requires mcp:write scope + V3 delete permission)',
-      readOnly: false,
-      tier: 'domain',
-      dataSourceKey: 'crm_accounts',
-      requiredAction: 'delete',
-      destructiveHint: true,
-      idempotentHint: true,
-      inputSchema: {
-        type: 'object',
-        additionalProperties: false,
-        required: ['id'],
-        properties: {
-          id: { type: 'string' },
-          expected_version: { type: 'integer', minimum: 1 },
-        },
-      },
-      async execute(args, ctx) {
-        assertMcpAuthorized(ctx, 'delete');
-        const isAdmin = isEffectiveAdmin(ctx);
-        const id = typeof args.id === 'string' ? args.id.trim() : '';
-        if (!id) throw new Error('id is required');
-        const existing = await store.getById(id, ctx.domainDb);
-        if (!existing) throw new Error(\`Account "\${id}" not found\`);
-        if (
-          !(await canAccess${tokens.pascalName}AccountByV3Rls(existing, {
-            isAdmin,
-            effectivePermissions: ctx.effectivePermissions,
-            principal: ctx.principal,
-          }))
-        ) {
-          throw new Error(\`Account "\${id}" is outside your V3 RLS data scope\`);
-        }
-        let expectedVersion: number | undefined;
-        if (args.expected_version !== undefined) {
-          if (
-            typeof args.expected_version !== 'number' ||
-            !Number.isInteger(args.expected_version) ||
-            args.expected_version < 1
-          ) {
-            throw new Error('expected_version must be a positive integer');
-          }
-          expectedVersion = args.expected_version;
-        }
-        const deleted = await store.delete(
-          id,
-          ctx.domainDb,
-          expectedVersion !== undefined ? { expectedVersion } : undefined,
-        );
-        if (!deleted) throw new Error(\`Account "\${id}" not found\`);
-        return { deletedId: id, storageMode: resolveTripleStorageMode(ctx.domainDb), grantedScopes: ctx.grantedScopes ?? [] };
-      },
-    },
-  ];
+    });
+
+    entity.registerRoutes(router, '/accounts');
+  };
 }
 `;
 
   const apiIndex = `import type { CoreApiDomainExtension } from '@local-bi/contracts';
-import { create${tokens.pascalName}McpTools } from './mcp-tools.ts';
-import { ${tokens.upperSnake}_PERMISSIONS_CATALOG } from './permissions.ts';
 import {
-  create${tokens.pascalName}AccountStore,
-  type ${tokens.pascalName}AccountStore,
-} from './records-store.ts';
+  create${tokens.pascalName}AccountsEntity,
+  type ${tokens.pascalName}AccountsEntity,
+} from './accounts-entity.ts';
+import { ${tokens.upperSnake}_PERMISSIONS_CATALOG } from './permissions.ts';
 import { create${tokens.pascalName}RouteRegistrar } from './routes.ts';
 
 export function create${tokens.pascalName}ApiExtension(
-  store: ${tokens.pascalName}AccountStore = create${tokens.pascalName}AccountStore(),
+  entity: ${tokens.pascalName}AccountsEntity = create${tokens.pascalName}AccountsEntity(),
 ): CoreApiDomainExtension {
   return {
     domainId: '${tokens.domainId}',
     permissionsCatalog: ${tokens.upperSnake}_PERMISSIONS_CATALOG,
-    registerRoutes: create${tokens.pascalName}RouteRegistrar(store),
-    mcpTools: create${tokens.pascalName}McpTools(store),
+    registerRoutes: create${tokens.pascalName}RouteRegistrar(entity),
+    mcpTools: entity.createMcpTools(),
   };
 }
 
@@ -1842,49 +763,30 @@ export const ${tokens.camelName}ApiExtension: CoreApiDomainExtension =
 .card {
   background: var(--surface);
   color: var(--foreground);
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-subtle);
   border-radius: var(--radius-control);
   padding: 16px;
 }
 
-.formGrid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
-  gap: 10px;
-  align-items: end;
-}
-
-.fieldGroup {
+.inlineCreateBar {
   display: flex;
-  flex-direction: column;
-  gap: 4px;
-  font-size: var(--text-xs);
-  color: var(--text-secondary);
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--surface);
 }
 
 .input,
 .select {
-  height: 34px;
+  height: 32px;
   padding: 0 10px;
   border-radius: var(--radius-control);
   border: 1px solid var(--border);
   background: var(--background);
   color: var(--foreground);
   font-size: var(--text-sm);
-}
-
-.table {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: var(--text-sm);
-}
-
-.table th,
-.table td {
-  text-align: left;
-  border-bottom: 1px solid var(--border);
-  padding: 8px 10px;
-  white-space: nowrap;
 }
 
 .actionRow {
@@ -1898,52 +800,44 @@ export const ${tokens.camelName}ApiExtension: CoreApiDomainExtension =
   font-size: var(--text-sm);
   color: var(--text-secondary);
 }
+
+.errorBanner {
+  padding: 8px 16px;
+  font-size: var(--text-sm);
+  color: var(--danger);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.monoCell {
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+}
+
+.fullBleedHost {
+  width: 100%;
+  min-height: 100%;
+}
 `;
 
   const webPages = `import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
 import type { BiShellRuntimeContext } from '@local-bi/contracts';
+import { createInteractiveDataEngine } from '@local-bi/app-shell/data';
+import { DataTablePageLayout, type DataTableColumn } from '@local-bi/app-shell/layouts';
 import { AppPermissionsPage } from '@local-bi/app-shell/permissions';
 import { formatDisplayAmount, maskDisplayValue } from '@local-bi/app-shell/shell';
-import {
-  DisplayMenu,
-  FilterBar,
-  type ActiveFilterCondition,
-  type TableDensity,
-} from '@local-bi/app-shell/workbench';
-import { Badge } from '@local-bi/ui-kit/arc/badge/badge.tsx';
-import { Button } from '@local-bi/ui-kit/arc/button/button.tsx';
-import { ScrollArea } from '@local-bi/ui-kit/arc/scroll-area';
+import type { ActiveFilterCondition, FilterFieldDef } from '@local-bi/app-shell/workbench';
+import { Badge } from '@local-bi/ui-kit/arc/badge';
+import { Button } from '@local-bi/ui-kit/arc/button';
+import type { ${tokens.pascalName}AccountRow } from '../api/accounts-entity.ts';
 import { ${tokens.upperSnake}_ORG_NODES } from '../api/permissions.ts';
-import type { ${tokens.pascalName}AccountRecord } from '../api/records-store.ts';
 import styles from './${tokens.pascalName}Workbench.module.css';
 
-const INITIAL_FALLBACK_ACCOUNTS: readonly ${tokens.pascalName}AccountRecord[] = [
-  {
-    id: 'ACC-001',
-    account_name: 'Northstar Logistics',
-    org_unit: 'org_north_enterprise',
-    stage: 'ACTIVE',
-    status: 'WON',
-    owner_id: 'usr_synth_analyst',
-    owner_name: 'Synth Analyst',
-    annual_value: 48000,
-    version: 1,
-    updated_at: '2026-12-01T08:00:00.000Z',
-    updated_by: 'usr_synth_admin',
-  },
-  {
-    id: 'ACC-002',
-    account_name: 'Aurora Retail Group',
-    org_unit: 'org_north_midmarket',
-    stage: 'PROSPECT',
-    status: 'OPEN',
-    owner_id: 'usr_synth_analyst',
-    owner_name: 'Synth Analyst',
-    annual_value: 22000,
-    version: 1,
-    updated_at: '2026-12-02T09:00:00.000Z',
-    updated_by: 'usr_synth_admin',
-  },
+type AccountTableRow = { readonly [K in keyof ${tokens.pascalName}AccountRow]: ${tokens.pascalName}AccountRow[K] };
+
+const FALLBACK_TS = '2026-12-01T08:00:00.000Z';
+const INITIAL_FALLBACK_ACCOUNTS: readonly ${tokens.pascalName}AccountRow[] = [
+  { id: 'ACC-001', account_name: 'Northstar Logistics', org_unit: 'org_north_enterprise', stage: 'ACTIVE', status: 'WON', owner_id: 'usr_synth_analyst', owner_name: 'Alex Chen', annual_value: 48000, version: 1, deleted_at: null, created_at: FALLBACK_TS, updated_at: FALLBACK_TS, created_by: 'usr_synth_admin', updated_by: 'usr_synth_admin' },
+  { id: 'ACC-002', account_name: 'Aurora Retail Group', org_unit: 'org_north_midmarket', stage: 'PROSPECT', status: 'OPEN', owner_id: 'usr_synth_analyst', owner_name: 'Alex Chen', annual_value: 22000, version: 1, deleted_at: null, created_at: FALLBACK_TS, updated_at: FALLBACK_TS, created_by: 'usr_synth_admin', updated_by: 'usr_synth_admin' },
 ];
 
 function resolveApiUrl(pathname: string, apiBaseUrl?: string): string {
@@ -1964,15 +858,15 @@ export function ${tokens.pascalName}OverviewPage({
       <section className={styles.card}>
         <p className={styles.mutedText}>
           {isZh
-            ? '${escapeSingleQuoted(tokens.displayZh)}：零 Parquet 非 BI 可写应用工作台（@local-bi/app-shell + V3 权限 + 受控可写 HTTP/MCP）。'
-            : '${escapeSingleQuoted(tokens.displayEn)}: Zero-Parquet writable OLTP workbench (@local-bi/app-shell + V3 permissions + controlled HTTP/MCP writes).'}
+            ? '${escapeSingleQuoted(tokens.displayZh)}工作台：管理客户记录、查看汇总并配置成员访问范围。'
+            : '${escapeSingleQuoted(tokens.displayEn)} workspace: manage accounts, review totals, and configure access rules.'}
         </p>
         <div className={styles.actionRow} style={{ marginTop: '12px' }}>
-          <Button type="button" variant="primary" size="sm" onClick={() => navigate('accounts')}>
-            {isZh ? '进入客户台账 CRUD' : 'Open CRM Accounts'}
+          <Button type="button" variant="primary" size="sm" onClick={() => navigate('/accounts')}>
+            {isZh ? '进入客户台账' : 'Open Accounts'}
           </Button>
-          <Button type="button" variant="secondary" size="sm" onClick={() => navigate('permissions')}>
-            {isZh ? '权限管理 (V3)' : 'V3 Permissions'}
+          <Button type="button" variant="secondary" size="sm" onClick={() => navigate('/permissions')}>
+            {isZh ? '权限管理' : 'Permissions'}
           </Button>
         </div>
       </section>
@@ -1987,16 +881,35 @@ export function ${tokens.pascalName}AccountsPage({
 }) {
   const isZh = runtime.locale === 'zh';
   const privacyMasked = Boolean(runtime.privacyMask);
-  const fetchClient = runtime.fetchProtected ?? runtime.fetchImpl ?? (typeof fetch === 'function' ? fetch : undefined);
+  const fetchClient =
+    runtime.fetchProtected ?? runtime.fetchImpl ?? (typeof fetch === 'function' ? fetch : undefined);
   const requestBaseUrl = runtime.fetchProtected ? undefined : runtime.apiBaseUrl;
-  const [accounts, setAccounts] = useState<readonly ${tokens.pascalName}AccountRecord[]>(INITIAL_FALLBACK_ACCOUNTS);
+
+  const engine = useMemo(
+    () =>
+      createInteractiveDataEngine({
+        initialDatasets: { accounts: INITIAL_FALLBACK_ACCOUNTS },
+        searchFieldsByDataset: { accounts: ['id', 'account_name', 'org_unit', 'owner_name'] },
+      }),
+    [],
+  );
+
+  const [accounts, setAccounts] = useState<readonly ${tokens.pascalName}AccountRow[]>(() =>
+    engine.getDatasetRows<${tokens.pascalName}AccountRow>('accounts'),
+  );
+  const [activeViewId, setActiveViewId] = useState('all');
   const [searchValue, setSearchValue] = useState('');
   const [conditions, setConditions] = useState<ActiveFilterCondition[]>([]);
-  const [density, setDensity] = useState<TableDensity>('standard');
   const [draftName, setDraftName] = useState('');
   const [draftOrg, setDraftOrg] = useState('org_north_enterprise');
   const [draftValue, setDraftValue] = useState('15000');
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+
+  useEffect(() => {
+    return engine.subscribe('accounts', () => {
+      setAccounts(engine.getDatasetRows<${tokens.pascalName}AccountRow>('accounts'));
+    });
+  }, [engine]);
 
   const loadAccounts = useCallback(async () => {
     if (!fetchClient || typeof window === 'undefined') return;
@@ -2006,21 +919,21 @@ export function ${tokens.pascalName}AccountsPage({
       });
       if (!res.ok) {
         if (res.status === 401 || res.status === 403) {
-          setAccounts([]);
+          engine.seedDataset('accounts', []);
         }
         const errBody = (await res.json().catch(() => ({}))) as { readonly message?: string };
         setErrorMessage(errBody.message ?? \`HTTP \${res.status}\`);
         return;
       }
-      const body = (await res.json()) as { readonly accounts?: readonly ${tokens.pascalName}AccountRecord[] };
-      if (Array.isArray(body.accounts)) {
-        setAccounts(body.accounts);
+      const body = (await res.json()) as { readonly items?: readonly ${tokens.pascalName}AccountRow[] };
+      if (Array.isArray(body.items)) {
+        engine.seedDataset('accounts', body.items);
         setErrorMessage(null);
       }
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : String(err));
     }
-  }, [fetchClient, requestBaseUrl]);
+  }, [engine, fetchClient, requestBaseUrl]);
 
   useEffect(() => {
     void loadAccounts();
@@ -2053,61 +966,128 @@ export function ${tokens.pascalName}AccountsPage({
     }
   };
 
-  const handleDelete = async (id: string) => {
-    if (!fetchClient) return;
-    setErrorMessage(null);
-    try {
-      const res = await fetchClient(
-        resolveApiUrl(\`/api/domain/accounts/\${encodeURIComponent(id)}\`, requestBaseUrl),
-        { method: 'DELETE', credentials: 'include' },
-      );
-      if (!res.ok) {
-        const errBody = (await res.json().catch(() => ({}))) as { readonly message?: string };
-        setErrorMessage(errBody.message ?? \`HTTP \${res.status}\`);
-        return;
+  const handleDelete = useCallback(
+    async (row: ${tokens.pascalName}AccountRow) => {
+      if (!fetchClient) return;
+      setErrorMessage(null);
+      try {
+        const res = await fetchClient(
+          resolveApiUrl(
+            \`/api/domain/accounts/\${encodeURIComponent(row.id)}?expectedVersion=\${row.version}\`,
+            requestBaseUrl,
+          ),
+          { method: 'DELETE', credentials: 'include' },
+        );
+        if (!res.ok) {
+          const errBody = (await res.json().catch(() => ({}))) as { readonly message?: string };
+          setErrorMessage(errBody.message ?? \`HTTP \${res.status}\`);
+          return;
+        }
+        await loadAccounts();
+      } catch (err) {
+        setErrorMessage(err instanceof Error ? err.message : String(err));
       }
-      await loadAccounts();
-    } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : String(err));
-    }
-  };
+    },
+    [fetchClient, loadAccounts, requestBaseUrl],
+  );
 
-  const visibleAccounts = useMemo(() => {
-    const q = searchValue.trim().toLowerCase();
-    return accounts.filter((row) => {
-      if (q && !\`\${row.id} \${row.account_name} \${row.org_unit} \${row.owner_name}\`.toLowerCase().includes(q)) {
-        return false;
-      }
-      for (const cond of conditions) {
-        if (cond.values.length === 0) continue;
-        const val = String((row as unknown as Record<string, unknown>)[cond.field] ?? '');
-        const matched = cond.values.includes(val);
-        const negated = cond.operator === 'not' || cond.operator === 'not_in' || cond.operator === 'neq';
-        if (negated ? matched : !matched) return false;
-      }
-      return true;
-    });
-  }, [accounts, conditions, searchValue]);
+  const filterFields = useMemo<FilterFieldDef[]>(
+    () => [
+      {
+        id: 'stage',
+        label: isZh ? '阶段' : 'Stage',
+        options: [
+          { value: 'PROSPECT', label: isZh ? '潜在' : 'Prospect' },
+          { value: 'ACTIVE', label: isZh ? '签约' : 'Active' },
+          { value: 'RENEWAL', label: isZh ? '续约' : 'Renewal' },
+        ],
+      },
+      {
+        id: 'status',
+        label: isZh ? '状态' : 'Status',
+        options: [
+          { value: 'OPEN', label: isZh ? '跟进中' : 'Open' },
+          { value: 'WON', label: isZh ? '已成交' : 'Won' },
+          { value: 'PAUSED', label: isZh ? '已暂停' : 'Paused' },
+        ],
+      },
+    ],
+    [isZh],
+  );
+
+  const tableRows = useMemo<AccountTableRow[]>(() => {
+    if (activeViewId === 'open') return accounts.filter((r) => r.status === 'OPEN');
+    if (activeViewId === 'won') return accounts.filter((r) => r.status === 'WON');
+    return [...accounts];
+  }, [accounts, activeViewId]);
+
+  const columns = useMemo<DataTableColumn<AccountTableRow>[]>(
+    () => [
+      { key: 'id', label: isZh ? '编号' : 'ID', width: 120, pinned: true, render: (val) => <span className={styles.monoCell}>{String(val ?? '')}</span> },
+      { key: 'account_name', label: isZh ? '客户名称' : 'Account', width: 220 },
+      { key: 'org_unit', label: isZh ? '归属组织' : 'Org Unit', width: 180 },
+      { key: 'stage', label: isZh ? '阶段' : 'Stage', width: 108, render: (val) => <Badge size="sm" tone="neutral">{String(val ?? '')}</Badge> },
+      {
+        key: 'status',
+        label: isZh ? '状态' : 'Status',
+        width: 108,
+        render: (val) => <Badge size="sm" tone={val === 'WON' ? 'success' : val === 'OPEN' ? 'warning' : 'neutral'}>{String(val ?? '')}</Badge>,
+      },
+      { key: 'owner_name', label: isZh ? '负责人' : 'Owner', width: 132, render: (_val, row) => maskDisplayValue(row.owner_name, privacyMasked, 'name') },
+      { key: 'annual_value', label: isZh ? '金额' : 'Annual Value', width: 128, numeric: true, render: (_val, row) => <span className={styles.monoCell}>{formatDisplayAmount(row.annual_value, privacyMasked)}</span> },
+      {
+        key: 'updated_by',
+        label: isZh ? '操作' : 'Actions',
+        width: 104,
+        sortable: false,
+        render: (_val, row) => <Button type="button" variant="ghost" size="sm" onClick={() => void handleDelete(row)}>{isZh ? '删除' : 'Delete'}</Button>,
+      },
+    ],
+    [handleDelete, isZh, privacyMasked],
+  );
 
   return (
-    <div className={styles.pageStack} data-testid="${tokens.domainId}-accounts-page">
-      <section className={styles.card}>
-        <form className={styles.formGrid} onSubmit={(e) => void handleCreate(e)}>
-          <label className={styles.fieldGroup}>
-            <span>{isZh ? '客户名称' : 'Account Name'}</span>
+    <DataTablePageLayout<AccountTableRow>
+      testId="${tokens.domainId}-accounts-page"
+      locale={runtime.locale}
+      privacyMask={privacyMasked}
+      savedViews={{
+        ariaLabel: isZh ? '视图' : 'Views',
+        builtInViews: [
+          { id: 'all', label: isZh ? '全部客户' : 'All Accounts' },
+          { id: 'open', label: isZh ? '跟进中' : 'Open' },
+          { id: 'won', label: isZh ? '已成交' : 'Won' },
+        ],
+        customViews: [],
+        activeViewId,
+        onSelectBuiltIn: setActiveViewId,
+        onSelectCustom: () => undefined,
+      }}
+      search={{
+        value: searchValue,
+        onChange: setSearchValue,
+        placeholder: isZh ? '搜索客户名称、编号或组织...' : 'Search accounts...',
+      }}
+      filterFields={filterFields}
+      conditions={conditions}
+      onConditionsChange={setConditions}
+      banners={
+        <>
+          {errorMessage ? <div className={styles.errorBanner} role="alert">{errorMessage}</div> : null}
+          <form className={styles.inlineCreateBar} onSubmit={(e) => void handleCreate(e)}>
             <input
               type="text"
               className={styles.input}
               value={draftName}
               onChange={(e) => setDraftName(e.target.value)}
+              placeholder={isZh ? '新增客户名称...' : 'New account name...'}
+              aria-label={isZh ? '客户名称' : 'Account Name'}
               required
             />
-          </label>
-          <label className={styles.fieldGroup}>
-            <span>{isZh ? '归属组织' : 'Org Unit'}</span>
             <select
               className={styles.select}
               value={draftOrg}
+              aria-label={isZh ? '归属组织' : 'Org Unit'}
               onChange={(e) => setDraftOrg(e.target.value)}
             >
               {${tokens.upperSnake}_ORG_NODES.map((node) => (
@@ -2116,88 +1096,26 @@ export function ${tokens.pascalName}AccountsPage({
                 </option>
               ))}
             </select>
-          </label>
-          <label className={styles.fieldGroup}>
-            <span>{isZh ? '年框金额' : 'Annual Value'}</span>
             <input
               type="number"
               min="0"
               className={styles.input}
               value={draftValue}
+              aria-label={isZh ? '金额' : 'Annual Value'}
               onChange={(e) => setDraftValue(e.target.value)}
             />
-          </label>
-          <Button type="submit" variant="primary" size="sm">
-            {isZh ? '新建客户' : 'Create Account'}
-          </Button>
-        </form>
-        {errorMessage ? <p className={styles.mutedText}>{errorMessage}</p> : null}
-      </section>
-
-      <section className={styles.card}>
-        <FilterBar
-          locale={runtime.locale}
-          privacyMask={privacyMasked}
-          search={{
-            value: searchValue,
-            onChange: setSearchValue,
-            placeholder: isZh ? '搜索客户...' : 'Search accounts...',
-          }}
-          fields={[
-            {
-              id: 'stage',
-              label: isZh ? '阶段' : 'Stage',
-              options: [
-                { value: 'PROSPECT', label: 'PROSPECT' },
-                { value: 'ACTIVE', label: 'ACTIVE' },
-                { value: 'RENEWAL', label: 'RENEWAL' },
-              ],
-            },
-          ]}
-          conditions={conditions}
-          onConditionsChange={setConditions}
-          right={
-            <DisplayMenu
-              locale={runtime.locale}
-              density={density}
-              onDensityChange={setDensity}
-            />
-          }
-        />
-        <ScrollArea axis="horizontal">
-          <table className={styles.table} data-density={density}>
-            <thead>
-              <tr>
-                <th>ID</th>
-                <th>{isZh ? '客户名称' : 'Account'}</th>
-                <th>{isZh ? '组织单元' : 'Org Unit'}</th>
-                <th>{isZh ? '阶段' : 'Stage'}</th>
-                <th>{isZh ? '负责人' : 'Owner'}</th>
-                <th>{isZh ? '金额' : 'Annual Value'}</th>
-                <th>{isZh ? '操作' : 'Actions'}</th>
-              </tr>
-            </thead>
-            <tbody>
-              {visibleAccounts.map((row) => (
-                <tr key={row.id}>
-                  <td>{row.id}</td>
-                  <td>{row.account_name}</td>
-                  <td>{row.org_unit}</td>
-                  <td><Badge size="sm" tone="neutral">{row.stage}</Badge></td>
-                  <td>{maskDisplayValue(row.owner_name, privacyMasked, 'name')}</td>
-                  <td>{formatDisplayAmount(row.annual_value, privacyMasked)}</td>
-                  <td>
-                    <Button type="button" variant="ghost" size="sm" onClick={() => void handleDelete(row.id)}>
-                      {isZh ? '删除' : 'Delete'}
-                    </Button>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </ScrollArea>
-      </section>
-    </div>
+            <Button type="submit" variant="primary" size="sm">
+              {isZh ? '新建客户' : 'Create Account'}
+            </Button>
+          </form>
+        </>
+      }
+      rows={tableRows}
+      columns={columns}
+      rowKey="id"
+      defaultSort={{ key: 'updated_at', direction: 'desc' }}
+      emptyMessage={isZh ? '暂无符合条件的客户记录。' : 'No accounts match the active filters.'}
+    />
   );
 }
 
@@ -2234,13 +1152,13 @@ export function ${tokens.pascalName}PermissionsPage({
   }, [fetchClient, requestBaseUrl, roleBasedAdmin, runtime.user?.userId]);
 
   return (
-    <div data-testid="${tokens.domainId}-permissions-page">
+    <div data-testid="${tokens.domainId}-permissions-page" className={styles.fullBleedHost}>
       <AppPermissionsPage
         domainId={runtime.plugin.domainId}
         locale={runtime.locale}
         privacyMask={runtime.privacyMask}
         apiBaseUrl={requestBaseUrl}
-        fetchProtected={runtime.fetchProtected ?? runtime.fetchImpl}
+        fetchProtected={fetchClient}
         authUser={runtime.user}
         authSession={runtime.session}
         isGuest={runtime.isGuest}
@@ -2252,18 +1170,57 @@ export function ${tokens.pascalName}PermissionsPage({
 }
 `;
 
-  const webIndex = `import type { CoreAppDomainPlugin } from '@local-bi/contracts';
+  const webIndex = `import type {
+  BiShellRuntimeContext,
+  CoreAppDomainPlugin,
+  DomainNavIcon,
+} from '@local-bi/contracts';
+import { usePlatformInbox } from '@local-bi/app-shell/data';
 import {
   ${tokens.pascalName}AccountsPage,
   ${tokens.pascalName}OverviewPage,
   ${tokens.pascalName}PermissionsPage,
 } from './${tokens.pascalName}WorkbenchPages.tsx';
 
+function OverviewNavIcon({ size = 16, strokeWidth = 1.75, className }: { size?: number | string; strokeWidth?: number | string; className?: string }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={strokeWidth} strokeLinecap="round" strokeLinejoin="round" className={className} aria-hidden="true">
+      <rect width="7" height="9" x="3" y="3" rx="1" />
+      <rect width="7" height="5" x="14" y="3" rx="1" />
+      <rect width="7" height="9" x="14" y="12" rx="1" />
+      <rect width="7" height="5" x="3" y="16" rx="1" />
+    </svg>
+  );
+}
+
+function AccountsNavIcon({ size = 16, strokeWidth = 1.75, className }: { size?: number | string; strokeWidth?: number | string; className?: string }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={strokeWidth} strokeLinecap="round" strokeLinejoin="round" className={className} aria-hidden="true">
+      <path d="M9 3H5a2 2 0 0 0-2 2v4m6-6h10a2 2 0 0 1 2 2v4M9 3v18m0 0h10a2 2 0 0 0 2-2V9M9 21H5a2 2 0 0 1-2-2V9m0 0h18" />
+    </svg>
+  );
+}
+
+const NAV_IDS = ['overview', 'accounts'] as const;
+
+const NAV_ICONS: Record<string, DomainNavIcon> = {
+  overview: OverviewNavIcon,
+  accounts: AccountsNavIcon,
+};
+
 const NAV_LABELS: Record<string, { readonly zh: string; readonly en: string }> = {
-  overview: { zh: '${escapeSingleQuoted(tokens.displayZh)}', en: '${escapeSingleQuoted(tokens.displayEn)}' },
-  accounts: { zh: '客户台账', en: 'CRM Accounts' },
+  overview: { zh: '工作台', en: 'Overview' },
+  accounts: { zh: '客户台账', en: 'Accounts' },
   permissions: { zh: '权限管理', en: 'Permissions' },
 };
+
+function use${tokens.pascalName}Notifications(runtime: BiShellRuntimeContext) {
+  return usePlatformInbox({
+    enabled: runtime.authPhase === 'authenticated' && typeof window !== 'undefined',
+    apiBaseUrl: runtime.fetchProtected ? undefined : runtime.apiBaseUrl,
+    fetchImpl: runtime.fetchProtected ?? runtime.fetchImpl,
+  });
+}
 
 export const ${tokens.camelName}WebPlugin: CoreAppDomainPlugin = {
   domainId: '${tokens.domainId}',
@@ -2275,17 +1232,19 @@ export const ${tokens.camelName}WebPlugin: CoreAppDomainPlugin = {
   },
   navigation: {
     defaultRoute: 'overview',
-    items: Object.entries(NAV_LABELS).map(([id, label], index) => ({
+    items: NAV_IDS.map((id, index) => ({
       id,
       menuCode: id,
-      label,
+      label: NAV_LABELS[id]!,
+      icon: NAV_ICONS[id],
       order: index + 1,
     })),
   },
   getPageTitle: ({ locale, routeId }) =>
-    (NAV_LABELS[routeId] ?? NAV_LABELS.overview)[locale],
+    (NAV_LABELS[routeId] ?? NAV_LABELS.overview)![locale],
   shell: {
     supportsMcpWrite: true,
+    useNotifications: use${tokens.pascalName}Notifications,
     routes: [
       {
         id: 'overview',
@@ -2297,11 +1256,14 @@ export const ${tokens.camelName}WebPlugin: CoreAppDomainPlugin = {
       {
         id: 'accounts',
         path: '/accounts',
+        layout: 'table',
+        fullBleed: true,
         render: ({ runtime }) => <${tokens.pascalName}AccountsPage runtime={runtime} />,
       },
       {
         id: 'permissions',
         path: '/permissions',
+        fullBleed: true,
         render: ({ runtime }) => <${tokens.pascalName}PermissionsPage runtime={runtime} />,
       },
     ],
@@ -2315,90 +1277,82 @@ export const ${tokens.camelName}WebPlugin: CoreAppDomainPlugin = {
     '',
   ].join('\n');
 
-  const etlPack = [
-    'from __future__ import annotations',
-    '',
-    'from typing import Sequence',
-    '',
-    'from local_bi_etl_core import AdsResult, DwdResult, LakeContext, ReportPayload',
-    '',
-    '',
-    `class ${tokens.pascalName}DomainPack:`,
-    `    domain_id = ${JSON.stringify(tokens.domainId)}`,
-    '    lake_artifacts: Sequence[str] = ()',
-    '    prewarm_slices: Sequence[str] = ()',
-    '',
-    '    def transform_dwd(self, ctx: LakeContext) -> DwdResult:',
-    '        return DwdResult(active_rows=[], excluded_rows=[])',
-    '',
-    '    def build_ads(self, ctx: LakeContext) -> AdsResult:',
-    '        return AdsResult(artifacts={})',
-    '',
-    '    def render_daily_reports(self, ctx: LakeContext, report_date: str) -> Sequence[ReportPayload]:',
-    '        return ()',
-    '',
-    '',
-    `__all__ = [${JSON.stringify(`${tokens.pascalName}DomainPack`)}]`,
-    '',
-  ].join('\n');
-
   const starterTest = `import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, test } from 'node:test';
+import { createInteractiveDataEngine } from '@local-bi/app-shell/data';
+import { DomainEntityError } from '@local-bi/platform-core';
+import { create${tokens.pascalName}AccountsEntity } from '../api/accounts-entity.ts';
 import { create${tokens.pascalName}ApiExtension } from '../api/index.ts';
-import {
-  create${tokens.pascalName}AccountStore,
-  validateUpdate${tokens.pascalName}AccountInput,
-} from '../api/records-store.ts';
 
-describe('domains/${tokens.domainId} minimal SPI & writable OLTP store', () => {
-  test('declares zero slices, zero custom RLS hooks, controlled routes, and writable MCP tools', () => {
-    const manifestPath = resolve(import.meta.dirname, '../domain.manifest.json');
-    const manifest = JSON.parse(readFileSync(manifestPath, 'utf-8')) as {
+const ADMIN_CTX = {
+  domainId: '${tokens.domainId}',
+  user: {
+    userId: 'usr_synth_admin',
+    departmentId: 'org_north',
+    ancestorDeptIds: ['org_north'],
+    roles: ['platform_admin'],
+  },
+  isAdmin: true,
+  effectivePermissions: {
+    ok: true as const,
+    userId: 'usr_synth_admin',
+    isAdmin: true,
+    isGuest: false,
+    loginAllowed: true,
+    permHash: 'starter-test',
+    policyRevision: 1,
+    allowedPages: ['*'],
+    variables: { mode: 'all' as const, allowUnfilteredAll: true, allowedValues: ['*'] },
+    dataSources: {},
+  },
+};
+
+describe('domains/${tokens.domainId} oltp-starter SPI & defineDomainEntity CRUD', () => {
+  test('declares zero slices, zero ETL, typed routes, and 5 auto-generated MCP tools', () => {
+    const domainRoot = resolve(import.meta.dirname, '..');
+    const manifest = JSON.parse(readFileSync(resolve(domainRoot, 'domain.manifest.json'), 'utf-8')) as {
       readonly domainId: string;
       readonly slices: readonly string[];
     };
     const ext = create${tokens.pascalName}ApiExtension();
     assert.equal(manifest.domainId, '${tokens.domainId}');
     assert.deepEqual(manifest.slices, []);
+    assert.equal(existsSync(resolve(domainRoot, 'etl')), false);
     assert.equal(ext.domainId, '${tokens.domainId}');
     assert.equal('slices' in ext, false);
-    assert.equal(ext.filterRowsByDataSourcePermissions, undefined);
-    assert.equal(ext.compileDataSourcePermissionsWhere, undefined);
     assert.equal(typeof ext.registerRoutes, 'function');
-    assert.equal(ext.mcpTools?.length, 4);
+    assert.equal(ext.mcpTools?.length, 5);
   });
 
-  test('in-memory OLTP account store generates collision-free IDs and supports CRUD', async () => {
-    const store = create${tokens.pascalName}AccountStore();
-    const createdA = await store.create(
-      { account_name: 'Starter Alpha', org_unit: 'org_north_enterprise', annual_value: 10000 },
-      { userId: 'usr_synth_analyst', displayName: 'Synth Analyst' },
-    );
-    const createdB = await store.create(
-      { account_name: 'Starter Beta', org_unit: 'org_north_enterprise', annual_value: 20000 },
-      { userId: 'usr_synth_analyst', displayName: 'Synth Analyst' },
-    );
-    assert.notEqual(createdA.id, createdB.id);
-    assert.equal(createdA.version, 1);
-    const triplesBefore = await store.getTriplesById(createdA.id);
-    assert.ok(triplesBefore);
-    assert.equal(triplesBefore.version, 1);
-    assert.ok(
-      triplesBefore.triples.some(
-        (t) => t.predicate === 'account_name' && t.objectText === 'Starter Alpha',
-      ),
-    );
-    const patchCheck = validateUpdate${tokens.pascalName}AccountInput({
-      owner_id: 'usr_owner_2',
-      owner_name: 'Owner Two',
+  test('defineDomainEntity supports CRUD, optimistic locking, soft delete, restore, and InteractiveDataEngine', async () => {
+    const entity = create${tokens.pascalName}AccountsEntity();
+    const created = await entity.repository.create(ADMIN_CTX, {
+      account_name: 'Starter Alpha',
+      org_unit: 'org_north_enterprise',
+      annual_value: 12000,
     });
-    assert.equal(patchCheck.ok, true);
-    const updated = await store.update(createdA.id, patchCheck.data, { userId: 'usr_synth_analyst' });
-    assert.equal(updated?.owner_id, 'usr_owner_2');
-    assert.equal(updated?.version, 2);
-    assert.equal(await store.delete(createdA.id), true);
+    assert.equal(created.version, 1);
+
+    await assert.rejects(
+      () => entity.repository.update(ADMIN_CTX, created.id, { status: 'WON' }, 99),
+      (err: unknown) => err instanceof DomainEntityError && err.code === 'VERSION_CONFLICT',
+    );
+
+    const updated = await entity.repository.update(ADMIN_CTX, created.id, { status: 'WON' }, 1);
+    assert.equal(updated.version, 2);
+    assert.equal(updated.status, 'WON');
+
+    const delRes = await entity.repository.softDelete(ADMIN_CTX, created.id, 2);
+    assert.equal(delRes.deleted, true);
+    assert.equal(await entity.repository.getById(ADMIN_CTX, created.id), null);
+
+    const restored = await entity.repository.restore(ADMIN_CTX, created.id);
+    assert.equal(restored.deleted_at, null);
+
+    const engine = createInteractiveDataEngine({ initialDatasets: { accounts: [restored] } });
+    assert.equal(engine.getDatasetSize('accounts'), 1);
   });
 });
 `;
@@ -2419,21 +1373,19 @@ describe('domains/${tokens.domainId} minimal SPI & writable OLTP store', () => {
   };
 
   return [
-    { source: '(minimal)', target: 'domain.manifest.json', content: `${JSON.stringify(manifest, null, 2)}\n` },
-    { source: '(minimal)', target: 'package.json', content: `${JSON.stringify(pkgJson, null, 2)}\n` },
-    { source: '(minimal)', target: 'tsconfig.json', content: `${JSON.stringify(tsconfigJson, null, 2)}\n` },
-    { source: '(minimal)', target: 'api/permissions.ts', content: apiPermissions },
-    { source: '(minimal)', target: 'api/records-store.ts', content: apiRecordsStore },
-    { source: '(minimal)', target: 'api/routes.ts', content: apiRoutes },
-    { source: '(minimal)', target: 'api/mcp-tools.ts', content: apiMcpTools },
-    { source: '(minimal)', target: 'api/index.ts', content: apiIndex },
-    { source: '(minimal)', target: 'web/css.d.ts', content: webCssTypes },
-    { source: '(minimal)', target: `web/${tokens.pascalName}Workbench.module.css`, content: webCss },
-    { source: '(minimal)', target: `web/${tokens.pascalName}WorkbenchPages.tsx`, content: webPages },
-    { source: '(minimal)', target: 'web/index.tsx', content: webIndex },
-    { source: '(minimal)', target: 'src/index.ts', content: srcIndex },
-    { source: '(minimal)', target: 'etl/pack.py', content: etlPack },
-    { source: '(minimal)', target: `tests/${tokens.domainId}-spi.test.ts`, content: starterTest },
+    { source: '(oltp-starter)', target: 'domain.manifest.json', content: `${JSON.stringify(manifest, null, 2)}\n` },
+    { source: '(oltp-starter)', target: 'package.json', content: `${JSON.stringify(pkgJson, null, 2)}\n` },
+    { source: '(oltp-starter)', target: 'tsconfig.json', content: `${JSON.stringify(tsconfigJson, null, 2)}\n` },
+    { source: '(oltp-starter)', target: 'api/permissions.ts', content: apiPermissions },
+    { source: '(oltp-starter)', target: 'api/accounts-entity.ts', content: apiAccountsEntity },
+    { source: '(oltp-starter)', target: 'api/routes.ts', content: apiRoutes },
+    { source: '(oltp-starter)', target: 'api/index.ts', content: apiIndex },
+    { source: '(oltp-starter)', target: 'web/css.d.ts', content: webCssTypes },
+    { source: '(oltp-starter)', target: `web/${tokens.pascalName}Workbench.module.css`, content: webCss },
+    { source: '(oltp-starter)', target: `web/${tokens.pascalName}WorkbenchPages.tsx`, content: webPages },
+    { source: '(oltp-starter)', target: 'web/index.tsx', content: webIndex },
+    { source: '(oltp-starter)', target: 'src/index.ts', content: srcIndex },
+    { source: '(oltp-starter)', target: `tests/${tokens.domainId}-spi.test.ts`, content: starterTest },
   ];
 }
 
@@ -2501,13 +1453,17 @@ export function wireWorkspaceRegistration(options = {}) {
 }
 
 export function scaffoldDomain(options = {}) {
+  if (options.minimal === true && options.withAnalytics === true) {
+    throw new Error('Cannot combine --minimal and --with-analytics');
+  }
   const tokens = buildReplacementTokens(options.domainId, {
     displayZh: options.displayZh,
     displayEn: options.displayEn,
   });
 
   const repoRoot = path.resolve(options.repoRoot ?? REPO_ROOT);
-  const minimal = Boolean(options.minimal);
+  const withAnalytics = Boolean(options.withAnalytics);
+  const minimal = options.minimal !== undefined ? Boolean(options.minimal) : !withAnalytics;
   const templateDir = path.resolve(options.templateDir ?? DEFAULT_TEMPLATE_DIR);
   if (!minimal && !existsSync(templateDir)) {
     throw new Error(`Template directory not found: ${templateDir}`);
@@ -2573,15 +1529,22 @@ export function scaffoldDomain(options = {}) {
     wireWorkspace: options.wireWorkspace,
   });
 
+  const totalLines = plannedFiles.reduce(
+    (sum, f) => sum + (f.content.length === 0 ? 0 : f.content.split('\n').length),
+    0,
+  );
+
   return {
     ok: true,
     dryRun,
     minimal,
+    mode: minimal ? 'oltp-starter' : 'with-analytics',
     domainId: tokens.domainId,
     templateDir,
     targetDir,
     tokens,
     fileCount: plannedFiles.length,
+    totalLines,
     files: plannedFiles.map((f) => ({
       source: f.source,
       target: f.target,
@@ -2725,6 +1688,12 @@ function runStaticBoundaryVerification(tmpRoot, domainDir) {
   if (!cleanliness.ok) {
     throw new Error(
       `Scaffolded domain cleanliness violations: ${JSON.stringify(cleanliness.hits)}`,
+    );
+  }
+  const uiCopyAndNav = scanUiCopyAndNav(tmpRoot);
+  if (!uiCopyAndNav.ok) {
+    throw new Error(
+      `Scaffolded domain UI copy/nav violations: ${JSON.stringify(uiCopyAndNav.violations)}`,
     );
   }
   const violations = [];
@@ -3044,17 +2013,23 @@ async function importExternalDomainModule(entryPath) {
     '@local-bi/i18n/namespaces/shell',
     '@local-bi/platform-core',
     '@local-bi/platform-core/triple-store',
+    '@local-bi/data-core',
     '@local-bi/analytics-core',
     '@local-bi/bi-shell',
     '@local-bi/bi-shell/shell',
     '@local-bi/bi-shell/layouts',
     '@local-bi/bi-shell/workbench',
+    '@local-bi/bi-shell/data',
     '@local-bi/app-shell',
     '@local-bi/app-shell/shell',
     '@local-bi/app-shell/layouts',
     '@local-bi/app-shell/permissions',
     '@local-bi/app-shell/workbench',
+    '@local-bi/app-shell/data',
     '@local-bi/ui-kit',
+    '@local-bi/ui-kit/arc/badge',
+    '@local-bi/ui-kit/arc/button',
+    '@local-bi/ui-kit/arc/scroll-area',
     '@local-bi/ui-kit/arc/page-layouts',
     '@local-bi/ui-kit/arc/saved-view-tabs',
     '@local-bi/ui-kit/arc/lightbox-gallery',
@@ -3323,10 +2298,10 @@ async function runHttpMcpAndWebDrill(domainDir, lakeRoot, tokens, options = {}) 
   const dsKey = minimal ? 'crm_accounts' : 'work_items';
   const routeBase = minimal ? '/api/domain/accounts' : '/api/domain/records';
   const writeToolName = minimal
-    ? `create_${tokens.snakeId}_account`
+    ? `${tokens.snakeId}_account_create`
     : `create_${tokens.snakeId}_record`;
   const readToolName = minimal
-    ? `list_${tokens.snakeId}_accounts`
+    ? `${tokens.snakeId}_account_list`
     : `query_${tokens.snakeId}_summary`;
 
   // Seed V3 permissions policy proving:
@@ -3605,49 +2580,77 @@ async function runHttpMcpAndWebDrill(domainDir, lakeRoot, tokens, options = {}) 
       throw new Error(`Expected 201 on authorized POST ${routeBase}, got ${createRes.status}: ${await createRes.text()}`);
     }
     const createBody = await createRes.json();
-    const createdId = minimal ? createBody.account?.id : createBody.record?.id;
+    const createdId = minimal ? createBody.item?.id : createBody.record?.id;
     if (!createdId) {
       throw new Error(`Missing created id from ${routeBase}: ${JSON.stringify(createBody)}`);
     }
-    if (createBody.storageMode !== 'memory_triple') {
-      throw new Error(`Expected storageMode=memory_triple, got: ${JSON.stringify(createBody)}`);
-    }
 
-    // Verify GET /:id/triples returns typed EAV triples & enforces V3 RLS
-    const triplesRes = await fetch(`${baseUrl}${routeBase}/${encodeURIComponent(createdId)}/triples`, {
-      headers: { cookie: analystCookie },
-    });
-    if (triplesRes.status !== 200) {
-      throw new Error(`GET ${routeBase}/${createdId}/triples returned ${triplesRes.status}: ${await triplesRes.text()}`);
-    }
-    const triplesBody = await triplesRes.json();
-    if (
-      triplesBody.storageMode !== 'memory_triple' ||
-      triplesBody.version !== 1 ||
-      !Array.isArray(triplesBody.triples) ||
-      triplesBody.triples.length === 0
-    ) {
-      throw new Error(`Unexpected triples payload: ${JSON.stringify(triplesBody)}`);
-    }
-    const crossOrgTriplesRes = await fetch(`${baseUrl}${routeBase}/${encodeURIComponent(createdId)}/triples`, {
-      headers: { cookie: viewerCookie },
-    });
-    if (crossOrgTriplesRes.status !== 403) {
-      throw new Error(`Expected 403 V3 RLS deny on cross-org GET /triples, got ${crossOrgTriplesRes.status}`);
-    }
     if (minimal) {
-      const recordsAliasTriplesRes = await fetch(
-        `${baseUrl}/api/domain/records/${encodeURIComponent(createdId)}/triples`,
-        { headers: { cookie: analystCookie } },
-      );
-      if (recordsAliasTriplesRes.status !== 200) {
-        throw new Error(
-          `GET /api/domain/records/${createdId}/triples returned ${recordsAliasTriplesRes.status}`,
-        );
+      // Verify auto OpenAPI 3.1 registration via router.typedRoute
+      const openApiRes = await fetch(`${baseUrl}/api/openapi.json`, {
+        headers: { cookie: analystCookie },
+      });
+      if (openApiRes.status === 200) {
+        const openApiDoc = await openApiRes.json();
+        const paths = Object.keys(openApiDoc.paths ?? {});
+        if (!paths.includes('/api/domain/accounts') || !paths.includes('/api/domain/accounts/summary')) {
+          throw new Error(`OpenAPI document missing typedRoute domain paths: ${JSON.stringify(paths)}`);
+        }
+      }
+
+      // Verify custom router.typedRoute summary endpoint
+      const summaryRes = await fetch(`${baseUrl}/api/domain/accounts/summary`, {
+        headers: { cookie: analystCookie },
+      });
+      if (summaryRes.status !== 200) {
+        throw new Error(`GET /api/domain/accounts/summary returned ${summaryRes.status}`);
+      }
+      const summaryBody = await summaryRes.json();
+      if (summaryBody.ok !== true || typeof summaryBody.totalAccounts !== 'number' || summaryBody.totalAccounts < 1) {
+        throw new Error(`Unexpected summary payload: ${JSON.stringify(summaryBody)}`);
+      }
+
+      // Verify neutral 404 RECORD_NOT_FOUND error code
+      const missingRes = await fetch(`${baseUrl}${routeBase}/NO-SUCH-ACCOUNT`, {
+        headers: { cookie: analystCookie },
+      });
+      if (missingRes.status !== 404) {
+        throw new Error(`Expected 404 for missing account, got ${missingRes.status}`);
+      }
+      const missingBody = await missingRes.json();
+      if (missingBody.code !== 'RECORD_NOT_FOUND') {
+        throw new Error(`Expected RECORD_NOT_FOUND on 404, got: ${JSON.stringify(missingBody)}`);
+      }
+    } else {
+      if (createBody.storageMode !== 'memory_triple') {
+        throw new Error(`Expected storageMode=memory_triple, got: ${JSON.stringify(createBody)}`);
+      }
+
+      // Verify GET /:id/triples returns typed EAV triples & enforces V3 RLS
+      const triplesRes = await fetch(`${baseUrl}${routeBase}/${encodeURIComponent(createdId)}/triples`, {
+        headers: { cookie: analystCookie },
+      });
+      if (triplesRes.status !== 200) {
+        throw new Error(`GET ${routeBase}/${createdId}/triples returned ${triplesRes.status}: ${await triplesRes.text()}`);
+      }
+      const triplesBody = await triplesRes.json();
+      if (
+        triplesBody.storageMode !== 'memory_triple' ||
+        triplesBody.version !== 1 ||
+        !Array.isArray(triplesBody.triples) ||
+        triplesBody.triples.length === 0
+      ) {
+        throw new Error(`Unexpected triples payload: ${JSON.stringify(triplesBody)}`);
+      }
+      const crossOrgTriplesRes = await fetch(`${baseUrl}${routeBase}/${encodeURIComponent(createdId)}/triples`, {
+        headers: { cookie: viewerCookie },
+      });
+      if (crossOrgTriplesRes.status !== 403) {
+        throw new Error(`Expected 403 V3 RLS deny on cross-org GET /triples, got ${crossOrgTriplesRes.status}`);
       }
     }
 
-    // Optimistic locking check: stale expected_version -> 409 CONFLICT
+    // Optimistic locking check: stale version -> 409 CONFLICT
     const conflictPatchRes = await fetch(`${baseUrl}${routeBase}/${encodeURIComponent(createdId)}`, {
       method: 'PATCH',
       headers: {
@@ -3657,12 +2660,12 @@ async function runHttpMcpAndWebDrill(domainDir, lakeRoot, tokens, options = {}) 
       },
       body: JSON.stringify(
         minimal
-          ? { status: 'WON', expected_version: 999 }
+          ? { status: 'WON', expectedVersion: 999 }
           : { status: 'CLOSED', expected_version: 999 },
       ),
     });
     if (conflictPatchRes.status !== 409) {
-      throw new Error(`Expected 409 on stale expected_version PATCH, got ${conflictPatchRes.status}`);
+      throw new Error(`Expected 409 on stale version PATCH, got ${conflictPatchRes.status}`);
     }
 
     // North writer lists records -> sees ONLY org_north subtree rows (including newly created row, ZERO org_south rows!)
@@ -3673,7 +2676,7 @@ async function runHttpMcpAndWebDrill(domainDir, lakeRoot, tokens, options = {}) 
       throw new Error(`GET ${routeBase} for analyst returned ${analystListRes.status}`);
     }
     const analystListBody = await analystListRes.json();
-    const analystRows = minimal ? analystListBody.accounts : analystListBody.records;
+    const analystRows = minimal ? analystListBody.items : analystListBody.records;
     if (
       !Array.isArray(analystRows) ||
       analystRows.length === 0 ||
@@ -3683,12 +2686,12 @@ async function runHttpMcpAndWebDrill(domainDir, lakeRoot, tokens, options = {}) 
       throw new Error(`Unexpected V3 RLS filtered rows for analyst: ${JSON.stringify(analystRows)}`);
     }
 
-    // South viewer tries to GET North record directly -> 403 fail-closed!
+    // South viewer tries to GET North record directly -> fail-closed (404 RECORD_NOT_FOUND in defineDomainEntity or 403)!
     const crossOrgGetRes = await fetch(`${baseUrl}${routeBase}/${encodeURIComponent(createdId)}`, {
       headers: { cookie: viewerCookie },
     });
-    if (crossOrgGetRes.status !== 403) {
-      throw new Error(`Expected 403 V3 RLS deny on cross-org GET, got ${crossOrgGetRes.status}`);
+    if (minimal ? crossOrgGetRes.status !== 404 : crossOrgGetRes.status !== 403) {
+      throw new Error(`Expected fail-closed V3 RLS deny on cross-org GET, got ${crossOrgGetRes.status}`);
     }
 
     // Authorized North writer updates & deletes the created record!
@@ -3699,14 +2702,15 @@ async function runHttpMcpAndWebDrill(domainDir, lakeRoot, tokens, options = {}) 
         cookie: analystCookie,
         origin: baseUrl,
       },
-      body: JSON.stringify(minimal ? { status: 'WON' } : { status: 'CLOSED' }),
+      body: JSON.stringify(minimal ? { status: 'WON', expectedVersion: 1 } : { status: 'CLOSED' }),
     });
     if (patchRes.status !== 200) {
       throw new Error(`PATCH ${routeBase}/${createdId} returned ${patchRes.status}`);
     }
 
+    const versionQueryKey = minimal ? 'expectedVersion' : 'expected_version';
     const conflictDeleteRes = await fetch(
-      `${baseUrl}${routeBase}/${encodeURIComponent(createdId)}?expected_version=999`,
+      `${baseUrl}${routeBase}/${encodeURIComponent(createdId)}?${versionQueryKey}=999`,
       {
         method: 'DELETE',
         headers: {
@@ -3716,11 +2720,11 @@ async function runHttpMcpAndWebDrill(domainDir, lakeRoot, tokens, options = {}) 
       },
     );
     if (conflictDeleteRes.status !== 409) {
-      throw new Error(`Expected 409 on stale expected_version DELETE, got ${conflictDeleteRes.status}`);
+      throw new Error(`Expected 409 on stale version DELETE, got ${conflictDeleteRes.status}`);
     }
 
     const deleteRes = await fetch(
-      `${baseUrl}${routeBase}/${encodeURIComponent(createdId)}?expected_version=2`,
+      `${baseUrl}${routeBase}/${encodeURIComponent(createdId)}?${versionQueryKey}=2`,
       {
         method: 'DELETE',
         headers: {
@@ -3731,6 +2735,19 @@ async function runHttpMcpAndWebDrill(domainDir, lakeRoot, tokens, options = {}) 
     );
     if (deleteRes.status !== 200) {
       throw new Error(`DELETE ${routeBase}/${createdId} returned ${deleteRes.status}`);
+    }
+
+    if (minimal) {
+      const restoreRes = await fetch(
+        `${baseUrl}${routeBase}/${encodeURIComponent(createdId)}/restore`,
+        {
+          method: 'POST',
+          headers: { cookie: analystCookie, origin: baseUrl },
+        },
+      );
+      if (restoreRes.status !== 200) {
+        throw new Error(`POST ${routeBase}/${createdId}/restore returned ${restoreRes.status}`);
+      }
     }
 
     // 2. Direct verification of platform's built-in generic V3 RLS SQL+JS compiler against DomainPermissionsCatalog
@@ -3825,7 +2842,7 @@ async function runHttpMcpAndWebDrill(domainDir, lakeRoot, tokens, options = {}) 
       throw new Error(`POST /api/mcp/tools/call (${readToolName}) returned ${mcpReadCallRes.status}: ${await mcpReadCallRes.text()}`);
     }
     const mcpReadCallBody = await mcpReadCallRes.json();
-    const readRows = minimal ? (mcpReadCallBody.data?.accounts ?? []) : (mcpReadCallBody.data?.rows ?? []);
+    const readRows = minimal ? (mcpReadCallBody.data?.items ?? []) : (mcpReadCallBody.data?.rows ?? []);
     if (mcpReadCallBody.readOnly !== true || !Array.isArray(readRows) || readRows.length === 0) {
       throw new Error(`Unexpected read-only MCP response: ${JSON.stringify(mcpReadCallBody)}`);
     }
@@ -3885,13 +2902,16 @@ async function runHttpMcpAndWebDrill(domainDir, lakeRoot, tokens, options = {}) 
       throw new Error(`Expected 200 on authorized writable MCP tool call, got ${writerMcpCallRes.status}: ${await writerMcpCallRes.text()}`);
     }
     const writerMcpCallBody = await writerMcpCallRes.json();
-    if (writerMcpCallBody.readOnly !== false || !writerMcpCallBody.data?.created?.id) {
+    const mcpCreatedId = minimal
+      ? writerMcpCallBody.data?.item?.id
+      : writerMcpCallBody.data?.created?.id;
+    if (writerMcpCallBody.readOnly !== false || !mcpCreatedId) {
       throw new Error(`Unexpected writable MCP response: ${JSON.stringify(writerMcpCallBody)}`);
     }
 
     const auditEntries = await controlPlaneStore.listAuditLogs({ limit: 200 });
     const hasHttpWriteAudit = auditEntries.some(
-      (e) => e.decision === 'ALLOW' && e.eventAction.includes('CREATE'),
+      (e) => e.decision === 'ALLOW' && e.eventAction.toLowerCase().includes('create'),
     );
     const hasMcpWriteAllowAudit = auditEntries.some(
       (e) =>
@@ -3938,13 +2958,20 @@ async function runHttpMcpAndWebDrill(domainDir, lakeRoot, tokens, options = {}) 
   }
 
   const pageTitleEn = webPlugin.getPageTitle({ locale: 'en', routeId: 'overview' });
+  const minNavItems = minimal ? 2 : 3;
   if (
     typeof pageTitleEn !== 'string' ||
     pageTitleEn.length === 0 ||
     !Array.isArray(webPlugin.navigation?.items) ||
-    webPlugin.navigation.items.length < 3
+    webPlugin.navigation.items.length < minNavItems
   ) {
     throw new Error('Scaffolded WebPlugin contract assertions failed');
+  }
+  if (webPlugin.navigation.items.some((item) => item.id === 'permissions')) {
+    throw new Error('Scaffolded WebPlugin must not duplicate permissions in navigation.items');
+  }
+  if (typeof webPlugin.shell?.useNotifications !== 'function') {
+    throw new Error('Scaffolded WebPlugin shell must wire usePlatformInbox via useNotifications');
   }
   if (!minimal) {
     const enumLabelZh = webPlugin.i18n?.formatEnumLabel('status', 'OPEN', 'zh');
@@ -3989,7 +3016,11 @@ async function runHttpMcpAndWebDrill(domainDir, lakeRoot, tokens, options = {}) 
 }
 
 export async function runDomainSwitchDrill(options = {}) {
-  const minimal = Boolean(options.minimal);
+  if (options.minimal === true && options.withAnalytics === true) {
+    throw new Error('Cannot combine --minimal and --with-analytics');
+  }
+  const withAnalytics = Boolean(options.withAnalytics);
+  const minimal = options.minimal !== undefined ? Boolean(options.minimal) : !withAnalytics;
   const defaultDomainId = minimal ? 'crm-demo' : 'ops-tickets';
   const domainId = validateScaffoldDomainId(options.domainId ?? defaultDomainId);
   const tokens = buildReplacementTokens(domainId, {
@@ -4012,6 +3043,7 @@ export async function runDomainSwitchDrill(options = {}) {
   let api = null;
   let web = null;
   let parquetFileCount = 0;
+  let totalLines = 0;
 
   try {
     const scaffoldResult = scaffoldDomain({
@@ -4020,14 +3052,24 @@ export async function runDomainSwitchDrill(options = {}) {
       displayEn: tokens.displayEn,
       targetDir: domainDir,
       minimal,
+      withAnalytics,
       dryRun: false,
     });
+    totalLines = scaffoldResult.totalLines;
+    if (minimal && totalLines >= 1000) {
+      throw new Error(`Expected oltp-starter < 1000 LOC, got ${totalLines}`);
+    }
+    if (minimal && existsSync(path.join(domainDir, 'etl'))) {
+      throw new Error('Expected zero etl/ directory in oltp-starter mode');
+    }
     const syntaxChecked = validateGeneratedFilesSyntax(domainDir);
     steps.push({
       step: 'scaffold_and_syntax',
       ok: true,
       minimal,
+      mode: scaffoldResult.mode,
       fileCount: scaffoldResult.fileCount,
+      totalLines,
       syntaxChecked,
     });
 
@@ -4044,42 +3086,47 @@ export async function runDomainSwitchDrill(options = {}) {
     const apiDiscovered = discoverApiDomainManifests(tmpDomainsRoot).some(
       (d) => d.domainId === domainId,
     );
-    const pyDiscoveryProc = spawnSync(
-      'python3',
-      [
-        '-c',
+    let pipelineDiscovered = false;
+    if (!minimal) {
+      const pyDiscoveryProc = spawnSync(
+        'python3',
         [
-          'import json, sys',
-          'from pathlib import Path',
-          'from pipeline.domain_registry import discover_domain_dirs, resolve_domain_pack',
-          'root = Path(sys.argv[1])',
-          'domain_id = sys.argv[2]',
-          'discovered = discover_domain_dirs(root)',
-          'pack = resolve_domain_pack(domain_id, domains_root=root)',
-          'assert pack.domain_id == domain_id',
-          'print(json.dumps({"ok": True, "discovered": sorted(discovered.keys()), "domainId": pack.domain_id}))',
-        ].join('\n'),
-        tmpDomainsRoot,
-        domainId,
-      ],
-      { cwd: REPO_ROOT, env: buildPythonEnv(), encoding: 'utf-8' },
-    );
-    if (pyDiscoveryProc.status !== 0) {
-      throw new Error(
-        `Python auto-discovery drill failed: ${(pyDiscoveryProc.stderr || pyDiscoveryProc.stdout || '').trim()}`,
+          '-c',
+          [
+            'import json, sys',
+            'from pathlib import Path',
+            'from pipeline.domain_registry import discover_domain_dirs, resolve_domain_pack',
+            'root = Path(sys.argv[1])',
+            'domain_id = sys.argv[2]',
+            'discovered = discover_domain_dirs(root)',
+            'pack = resolve_domain_pack(domain_id, domains_root=root)',
+            'assert pack.domain_id == domain_id',
+            'print(json.dumps({"ok": True, "discovered": sorted(discovered.keys()), "domainId": pack.domain_id}))',
+          ].join('\n'),
+          tmpDomainsRoot,
+          domainId,
+        ],
+        { cwd: REPO_ROOT, env: buildPythonEnv(), encoding: 'utf-8' },
       );
+      if (pyDiscoveryProc.status !== 0) {
+        throw new Error(
+          `Python auto-discovery drill failed: ${(pyDiscoveryProc.stderr || pyDiscoveryProc.stdout || '').trim()}`,
+        );
+      }
+      const pyDiscovery = JSON.parse(pyDiscoveryProc.stdout.trim());
+      pipelineDiscovered = Boolean(pyDiscovery.ok);
     }
-    const pyDiscovery = JSON.parse(pyDiscoveryProc.stdout.trim());
-    if (!webDiscovered || !apiDiscovered || !pyDiscovery.ok) {
+    if (!webDiscovered || !apiDiscovered || (!minimal && !pipelineDiscovered)) {
       throw new Error(
-        `Auto-discovery drill failed: web=${webDiscovered}, api=${apiDiscovered}, py=${JSON.stringify(pyDiscovery)}`,
+        `Auto-discovery drill failed: web=${webDiscovered}, api=${apiDiscovered}, py=${pipelineDiscovered}`,
       );
     }
     autoDiscovery = {
       ok: true,
       web: webDiscovered,
       api: apiDiscovered,
-      pipeline: pyDiscovery.ok,
+      pipeline: minimal ? false : pipelineDiscovered,
+      pipelineSkipped: minimal,
       manualEditsRequired: scaffoldResult.registration.manualEditsRequired,
     };
     steps.push({ step: 'auto_discovery', ok: true });
@@ -4118,6 +3165,8 @@ export async function runDomainSwitchDrill(options = {}) {
     ok: true,
     domainId,
     minimal,
+    mode: minimal ? 'oltp-starter' : 'with-analytics',
+    totalLines,
     tempDir: tmpRoot,
     cleanedUp,
     parquetFileCount,
@@ -4150,7 +3199,8 @@ function parseCliArgs(argv) {
     displayEn: undefined,
     targetDir: undefined,
     repoRoot: undefined,
-    minimal: false,
+    minimal: undefined,
+    withAnalytics: false,
     crmDemo: false,
     verifyWebBuild: undefined,
     wireWorkspace: true,
@@ -4172,6 +3222,8 @@ function parseCliArgs(argv) {
       args.dryRun = true;
     } else if (token === '--minimal') {
       args.minimal = true;
+    } else if (token === '--with-analytics') {
+      args.withAnalytics = true;
     } else if (token === '--crm-demo') {
       args.crmDemo = true;
       args.minimal = true;
@@ -4194,16 +3246,16 @@ function parseCliArgs(argv) {
         throw new Error(`${token} requires a value`);
       }
       args.domainId = val;
-    } else if (token === '--display-zh') {
+    } else if (token === '--display-zh' || token === '--name') {
       const val = argv[++i];
       if (val === undefined) {
-        throw new Error('--display-zh requires a value');
+        throw new Error(`${token} requires a value`);
       }
       args.displayZh = val;
-    } else if (token === '--display-en') {
+    } else if (token === '--display-en' || token === '--name-en') {
       const val = argv[++i];
       if (val === undefined) {
-        throw new Error('--display-en requires a value');
+        throw new Error(`${token} requires a value`);
       }
       args.displayEn = val;
     } else if (token === '--target-dir') {
@@ -4223,29 +3275,35 @@ function parseCliArgs(argv) {
     }
   }
 
+  if (args.minimal === true && args.withAnalytics === true) {
+    throw new Error('Cannot combine --minimal and --with-analytics');
+  }
+  args.minimal = args.minimal !== undefined ? args.minimal : !args.withAnalytics;
+
   return args;
 }
 
 function printUsage(json) {
   const usage = {
     usage:
-      'bun scripts/scaffold-domain.mjs (--domain-id <slug> | --drill [--minimal | --crm-demo] [--domain-id <slug>]) [--display-zh <text>] [--display-en <text>] [--target-dir <dir>] [--repo-root <dir>] [--minimal] [--verify-web-build | --skip-web-build] [--no-wire] [--dry-run] [--keep-temp] [--json]',
+      'bun scripts/scaffold-domain.mjs (--domain-id <slug> | --drill [--with-analytics | --minimal | --crm-demo] [--domain-id <slug>]) [--display-zh <text>] [--display-en <text>] [--target-dir <dir>] [--repo-root <dir>] [--with-analytics | --minimal] [--verify-web-build | --skip-web-build] [--no-wire] [--dry-run] [--keep-temp] [--json]',
     flags: [
-      '--domain-id <slug>   Domain slug matching /^[a-z][a-z0-9-]{1,31}$/ (defaults to "ops-tickets", or "crm-demo" under --drill --minimal)',
-      '--display-zh <text>  Chinese display name (defaults to "<PascalName> 业务域")',
-      '--display-en <text>  English display name (defaults to "<PascalName> Operations")',
-      '--target-dir <dir>   Target output directory (defaults to domains/<domainId>)',
-      '--repo-root <dir>    Repository root for workspace registration wiring (defaults to current repo)',
-      '--minimal            Generate non-BI writable OLTP app domain (zero slices, zero Parquet, full @local-bi/app-shell + V3 RLS + writable HTTP/MCP)',
-      '--crm-demo           Shortcut for --drill --minimal --domain-id crm-demo (full E2E non-BI writable CRM demo drill + Vite bundle hygiene check)',
-      '--verify-web-build   Force VITE_BI_DOMAIN=<id> pnpm run build:web bundle hygiene check during --drill (default true for --minimal)',
-      '--skip-web-build     Skip VITE_BI_DOMAIN=<id> pnpm run build:web check during --drill',
-      '--no-wire            Skip wiring @local-bi/domain-<id> workspace dependency into apps/*/package.json',
-      '--dry-run            Plan manifest, tokens, and registration with zero filesystem writes',
-      '--drill              Run end-to-end isolated domain-switch & writable app drill in a temp directory',
-      '--keep-temp          Preserve temp drill directory (only with --drill)',
-      '--json               Emit structured JSON output',
-      '--help, -h           Show usage and exit 0',
+      '--domain-id, --id <slug>    Domain slug matching /^[a-z][a-z0-9-]{1,31}$/ (defaults to "crm-demo", or "ops-tickets" under --with-analytics)',
+      '--display-zh, --name <text> Chinese display name (defaults to "<PascalName> 业务域")',
+      '--display-en, --name-en <t> English display name (defaults to "<PascalName> Operations")',
+      '--target-dir <dir>          Target output directory (defaults to domains/<domainId>)',
+      '--repo-root <dir>           Repository root for workspace registration wiring (defaults to current repo)',
+      '--with-analytics            Generate full lakehouse/ETL domain from domains/_template (DuckDB + Python ETL + Parquet slices)',
+      '--minimal                   Backward-compatible alias for the default oltp-starter mode (<1,000 LOC, zero ETL/Parquet, defineDomainEntity + typedRoute + usePlatformInbox + InteractiveDataEngine)',
+      '--crm-demo                  Shortcut for --drill --domain-id crm-demo (full E2E oltp-starter CRM drill + Vite bundle hygiene check)',
+      '--verify-web-build          Force VITE_BI_DOMAIN=<id> pnpm run build:web bundle hygiene check during --drill (default true for oltp-starter)',
+      '--skip-web-build            Skip VITE_BI_DOMAIN=<id> pnpm run build:web check during --drill',
+      '--no-wire                   Skip wiring @local-bi/domain-<id> workspace dependency into apps/*/package.json',
+      '--dry-run                   Plan manifest, tokens, and registration with zero filesystem writes',
+      '--drill                     Run end-to-end isolated domain-switch & writable app drill in a temp directory',
+      '--keep-temp                 Preserve temp drill directory (only with --drill)',
+      '--json                      Emit structured JSON output',
+      '--help, -h                  Show usage and exit 0',
     ],
   };
   if (json) {
@@ -4289,6 +3347,7 @@ async function main() {
           displayZh: args.displayZh,
           displayEn: args.displayEn,
           minimal: args.minimal,
+          withAnalytics: args.withAnalytics,
           verifyWebBuild: args.verifyWebBuild,
           keepTemp: args.keepTemp,
         });
@@ -4296,7 +3355,7 @@ async function main() {
       console.log(JSON.stringify(drillResult, null, 2));
     } else {
       console.log(
-        `[PASS] Domain-Switch Isolation Drill (${drillResult.domainId}, minimal=${drillResult.minimal}) — ` +
+        `[PASS] Domain-Switch Isolation Drill (${drillResult.domainId}, mode=${drillResult.mode}) — ` +
           `${drillResult.steps.length} steps passed, cleanedUp=${drillResult.cleanedUp}`,
       );
     }
@@ -4314,6 +3373,7 @@ async function main() {
     targetDir: args.targetDir,
     repoRoot: args.repoRoot,
     minimal: args.minimal,
+    withAnalytics: args.withAnalytics,
     wireWorkspace: args.wireWorkspace,
     dryRun: args.dryRun,
   });
@@ -4323,7 +3383,7 @@ async function main() {
   } else {
     const modeLabel = scaffoldResult.dryRun ? 'DRY-RUN' : 'CREATED';
     console.log(
-      `[${modeLabel}] ${scaffoldResult.domainId} -> ${scaffoldResult.targetDir} (${scaffoldResult.fileCount} files)`,
+      `[${modeLabel}] ${scaffoldResult.domainId} (${scaffoldResult.mode}, ${scaffoldResult.totalLines} LOC) -> ${scaffoldResult.targetDir} (${scaffoldResult.fileCount} files)`,
     );
   }
   process.exit(0);

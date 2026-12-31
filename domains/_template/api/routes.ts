@@ -78,7 +78,7 @@ export function createTemplateRouteRegistrar(
         const id = ctx.params.id ?? '';
         const result = await store.getTriplesById(id, ctx.domainDb);
         if (!result) {
-          ctx.sendError(404, 'SLICE_NOT_FOUND', `Record "${id}" not found`);
+          ctx.sendError(404, 'RECORD_NOT_FOUND', `Record "${id}" not found`);
           return;
         }
         if (
@@ -113,7 +113,7 @@ export function createTemplateRouteRegistrar(
         const id = ctx.params.id ?? '';
         const record = await store.getById(id, ctx.domainDb);
         if (!record) {
-          ctx.sendError(404, 'SLICE_NOT_FOUND', `Record "${id}" not found`);
+          ctx.sendError(404, 'RECORD_NOT_FOUND', `Record "${id}" not found`);
           return;
         }
         if (
@@ -146,12 +146,12 @@ export function createTemplateRouteRegistrar(
         try {
           body = await ctx.readJsonBody();
         } catch {
-          ctx.sendError(400, 'INVALID_ADMIN_REQUEST', 'Invalid JSON request body');
+          ctx.sendError(400, 'INVALID_REQUEST', 'Invalid JSON request body');
           return;
         }
         const validated = validateCreateTemplateRecordInput(body);
         if (!validated.ok) {
-          ctx.sendError(400, 'INVALID_ADMIN_REQUEST', validated.message);
+          ctx.sendError(400, 'INVALID_REQUEST', validated.message);
           return;
         }
 
@@ -194,7 +194,7 @@ export function createTemplateRouteRegistrar(
         const id = ctx.params.id ?? '';
         const existing = await store.getById(id, ctx.domainDb);
         if (!existing) {
-          ctx.sendError(404, 'SLICE_NOT_FOUND', `Record "${id}" not found`);
+          ctx.sendError(404, 'RECORD_NOT_FOUND', `Record "${id}" not found`);
           return;
         }
         if (
@@ -211,12 +211,12 @@ export function createTemplateRouteRegistrar(
         try {
           body = await ctx.readJsonBody();
         } catch {
-          ctx.sendError(400, 'INVALID_ADMIN_REQUEST', 'Invalid JSON request body');
+          ctx.sendError(400, 'INVALID_REQUEST', 'Invalid JSON request body');
           return;
         }
         const validated = validateUpdateTemplateRecordInput(body);
         if (!validated.ok) {
-          ctx.sendError(400, 'INVALID_ADMIN_REQUEST', validated.message);
+          ctx.sendError(400, 'INVALID_REQUEST', validated.message);
           return;
         }
 
@@ -234,7 +234,7 @@ export function createTemplateRouteRegistrar(
         try {
           const updated = await store.update(id, validated.data, { userId: ctx.user.userId }, ctx.domainDb);
           if (!updated) {
-            ctx.sendError(404, 'SLICE_NOT_FOUND', `Record "${id}" not found`);
+            ctx.sendError(404, 'RECORD_NOT_FOUND', `Record "${id}" not found`);
             return;
           }
           ctx.sendJson(200, {
@@ -270,7 +270,7 @@ export function createTemplateRouteRegistrar(
         const id = ctx.params.id ?? '';
         const existing = await store.getById(id, ctx.domainDb);
         if (!existing) {
-          ctx.sendError(404, 'SLICE_NOT_FOUND', `Record "${id}" not found`);
+          ctx.sendError(404, 'RECORD_NOT_FOUND', `Record "${id}" not found`);
           return;
         }
         if (
@@ -288,7 +288,7 @@ export function createTemplateRouteRegistrar(
           const rawExpectedVer = normalizeQueryString(ctx.url.searchParams.get('expected_version'));
           const parsed = rawExpectedVer !== undefined ? Number(rawExpectedVer) : Number.NaN;
           if (!Number.isSafeInteger(parsed) || parsed < 1) {
-            ctx.sendError(400, 'INVALID_ADMIN_REQUEST', 'expected_version must be a positive integer');
+            ctx.sendError(400, 'INVALID_REQUEST', 'expected_version must be a positive integer');
             return;
           }
           expectedVersion = parsed;
@@ -301,7 +301,7 @@ export function createTemplateRouteRegistrar(
             expectedVersion !== undefined ? { expectedVersion } : undefined,
           );
           if (!deleted) {
-            ctx.sendError(404, 'SLICE_NOT_FOUND', `Record "${id}" not found`);
+            ctx.sendError(404, 'RECORD_NOT_FOUND', `Record "${id}" not found`);
             return;
           }
           ctx.sendJson(200, {

@@ -492,7 +492,13 @@ describe('domains/_template SPI, policies, MCP tools, and analytics bridge', () 
     assert.equal(templateWebPlugin.storagePrefix, 'template_demo_bi');
     assert.equal(templateWebPlugin.renderApp, undefined, 'Must mount declaratively via shell, zero renderApp bypass');
     assert.equal(templateWebPlugin.shell?.supportsMcpWrite, true);
-    assert.equal(templateWebPlugin.navigation.items.length, 4);
+    assert.equal(typeof templateWebPlugin.shell?.useNotifications, 'function');
+    assert.equal(templateWebPlugin.navigation.items.length, 3);
+    assert.equal(
+      templateWebPlugin.navigation.items.some((item) => item.id === 'permissions'),
+      false,
+      'Must not duplicate built-in AppShell permissions sidebar entry',
+    );
     assert.deepEqual(
       templateWebPlugin.shell?.routes?.map((r) => r.id),
       ['overview', 'records', 'permissions', 'analytics'],
