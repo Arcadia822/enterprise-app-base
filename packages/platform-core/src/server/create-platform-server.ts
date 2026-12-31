@@ -4,12 +4,14 @@ import { verifySameOriginPost } from '../auth/middleware.ts';
 import { isFeatureEnabled } from '../config/enterprise-app-config.ts';
 import {
   createPlatformEventsSubsystem,
+  PostgresEventOutboxStore,
   type PlatformEventsSubsystem,
   type PlatformEventsSubsystemOptions,
 } from '../events/index.ts';
 import {
   createLockManager,
   ORG_SYNC_AUTO_RECONCILE_LEASE_KEY,
+  resolveDeploymentTopology,
   type CreateLockManagerOptions,
   type DistributedLeaseManager,
 } from '../locks/index.ts';
@@ -267,12 +269,28 @@ const PLATFORM_BRIDGE_BYPASS_PREFIXES: readonly string[] = [
 ] as const;
 
 function buildPlatformRuntimeAndHandler(options: ExtendedPlatformServerOptions) {
+  if (
+    options.env?.DEPLOYMENT_TOPOLOGY !== undefined &&
+    options.env.DEPLOYMENT_TOPOLOGY.trim().length > 0
+  ) {
+    resolveDeploymentTopology(options.env);
+  }
   const rt = createPlatformServerRuntime(options);
   const ownsEventsSubsystem = !isPlatformEventsSubsystem(options.events);
+  const resolvedDomainOutboxStore =
+    !isPlatformEventsSubsystem(options.events) &&
+    options.events?.domainOutboxStore === undefined &&
+    rt.domainDb !== null
+      ? new PostgresEventOutboxStore(rt.domainDb, {
+          tableName: 'domain_oltp.event_outbox',
+          nowMs: rt.nowMs,
+        })
+      : undefined;
   const eventsSubsystem: PlatformEventsSubsystem = isPlatformEventsSubsystem(options.events)
     ? options.events
     : createPlatformEventsSubsystem({
         nowMs: rt.nowMs,
+        ...(resolvedDomainOutboxStore ? { domainOutboxStore: resolvedDomainOutboxStore } : {}),
         ...(options.events ?? {}),
       });
 

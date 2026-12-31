@@ -261,7 +261,7 @@ describe('API domain registry auto-discovery, bundled fallback & env isolation',
     }
   });
 
-  test('apps/api/src/server.ts --help documents BI_ACTIVE_DOMAIN and BI_DOMAINS_DIR', () => {
+  test('apps/api/src/server.ts --help documents BI_ACTIVE_DOMAIN, BI_DOMAINS_DIR, DEPLOYMENT_TOPOLOGY, REQUIRE_DUCKDB, and ALLOW_SHARED_DOMAIN_PG_URL', () => {
     const proc = spawnSync('bun', ['apps/api/src/server.ts', '--help'], {
       cwd: REPO_ROOT,
       encoding: 'utf-8',
@@ -270,5 +270,8 @@ describe('API domain registry auto-discovery, bundled fallback & env isolation',
     const help = JSON.parse(proc.stdout.trim()) as { readonly env: readonly string[] };
     assert.ok(help.env.includes('BI_ACTIVE_DOMAIN'));
     assert.ok(help.env.includes('BI_DOMAINS_DIR'));
+    assert.ok(help.env.includes('DEPLOYMENT_TOPOLOGY'));
+    assert.ok(help.env.includes('REQUIRE_DUCKDB'));
+    assert.ok(help.env.includes('ALLOW_SHARED_DOMAIN_PG_URL'));
   });
 });
