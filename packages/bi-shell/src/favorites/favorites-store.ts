@@ -6,7 +6,7 @@ import {
   upsertSavedView,
   type SavedViewsClientOptions,
   type UpsertSavedViewBody,
-} from '@local-bi/analytics-core';
+} from '@local-bi/data-core';
 import { normalizeSafeRelativeUrl } from '../routing/route-state.ts';
 
 export const FAVORITES_SAVED_VIEW_SCOPE = 'favorites';

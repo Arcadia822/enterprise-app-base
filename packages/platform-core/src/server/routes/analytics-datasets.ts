@@ -12,9 +12,13 @@ import {
 } from 'node:path';
 
 import {
+  AnalyticsQueryApiResponse,
   ApiDomainExtension,
   AuthUserIdentity,
   CerbosPrincipal,
+  DataAggregationSpec,
+  DataFilterNode,
+  DataQuerySpec,
   DatasetManifestPartitions,
   DatasetManifestResponse,
   DatasetTaxonomyManifest,
@@ -24,6 +28,7 @@ import {
   EffectiveDataSourcePermission,
   EffectivePermissionsResponse,
   ErrorCode,
+  ServerAnalyticsQueryExecutor,
   type DataSourcePolicySet,
   SliceManifestItem,
   SlicePartitionManifestItem,
@@ -289,6 +294,274 @@ function sortJsonRowsByOrderBy(
     }
     return 0;
   });
+}
+
+function compareAnalyticsScalar(a: unknown, b: unknown): number {
+  if (a === b) return 0;
+  if (a === null || a === undefined) return -1;
+  if (b === null || b === undefined) return 1;
+  if (typeof a === 'number' && typeof b === 'number') return a - b;
+  if (typeof a === 'boolean' && typeof b === 'boolean') return Number(a) - Number(b);
+  return String(a).localeCompare(String(b));
+}
+
+function evaluateJsonAnalyticsFilterNode(
+  row: Readonly<Record<string, unknown>>,
+  node: DataFilterNode,
+  depth = 0,
+): boolean {
+  if (depth > 32) {
+    throw new InvalidDrilldownFilterError('Analytics filter nesting exceeds maximum depth');
+  }
+  switch (node.kind) {
+    case 'and':
+      return node.nodes.every((n) => evaluateJsonAnalyticsFilterNode(row, n, depth + 1));
+    case 'or':
+      return node.nodes.length > 0 && node.nodes.some((n) => evaluateJsonAnalyticsFilterNode(row, n, depth + 1));
+    case 'not':
+      return !evaluateJsonAnalyticsFilterNode(row, node.node, depth + 1);
+    case 'search': {
+      const terms = node.query.trim().split(/\s+/).filter(Boolean);
+      if (terms.length === 0) return true;
+      const keys = node.fields && node.fields.length > 0 ? node.fields : Object.keys(row);
+      const haystack = keys
+        .map((k) => (row[k] === null || row[k] === undefined ? '' : String(row[k]).toLowerCase()))
+        .join(' ');
+      return terms.every((t) => {
+        const neg = t.startsWith('-') && t.length > 1;
+        const clean = (neg ? t.slice(1) : t).toLowerCase();
+        return neg ? !haystack.includes(clean) : haystack.includes(clean);
+      });
+    }
+    case 'predicate': {
+      const val = row[node.field];
+      switch (node.op) {
+        case 'is_null':
+          return val === null || val === undefined;
+        case 'is_not_null':
+          return val !== null && val !== undefined;
+        case 'eq':
+          return val !== null && val !== undefined && compareAnalyticsScalar(val, node.value) === 0;
+        case 'neq':
+          return val === null || val === undefined || compareAnalyticsScalar(val, node.value) !== 0;
+        case 'gt':
+          return val !== null && val !== undefined && compareAnalyticsScalar(val, node.value) > 0;
+        case 'gte':
+          return val !== null && val !== undefined && compareAnalyticsScalar(val, node.value) >= 0;
+        case 'lt':
+          return val !== null && val !== undefined && compareAnalyticsScalar(val, node.value) < 0;
+        case 'lte':
+          return val !== null && val !== undefined && compareAnalyticsScalar(val, node.value) <= 0;
+        case 'in': {
+          const list = node.values ?? (Array.isArray(node.value) ? node.value : []);
+          return val !== null && val !== undefined && list.some((v) => compareAnalyticsScalar(val, v) === 0);
+        }
+        case 'not_in': {
+          const list = node.values ?? (Array.isArray(node.value) ? node.value : []);
+          return val === null || val === undefined || !list.some((v) => compareAnalyticsScalar(val, v) === 0);
+        }
+        case 'contains':
+          return val !== null && val !== undefined && String(val).toLowerCase().includes(String(node.value ?? '').toLowerCase());
+        case 'starts_with':
+          return val !== null && val !== undefined && String(val).toLowerCase().startsWith(String(node.value ?? '').toLowerCase());
+        case 'ends_with':
+          return val !== null && val !== undefined && String(val).toLowerCase().endsWith(String(node.value ?? '').toLowerCase());
+        case 'between':
+          return (
+            val !== null &&
+            val !== undefined &&
+            Array.isArray(node.range) &&
+            node.range.length === 2 &&
+            compareAnalyticsScalar(val, node.range[0]) >= 0 &&
+            compareAnalyticsScalar(val, node.range[1]) <= 0
+          );
+      }
+    }
+  }
+}
+
+function computeJsonTimeBucket(raw: unknown, granularity: string): string | null {
+  if (raw === null || raw === undefined) return null;
+  const str = raw instanceof Date ? raw.toISOString() : String(raw).trim();
+  const iso = /^(\d{4})-(\d{2})-(\d{2})/.exec(str);
+  const dt = iso ? new Date(str.includes('T') || str.includes(' ') ? str : `${iso[0]}T00:00:00.000Z`) : new Date(str);
+  if (Number.isNaN(dt.getTime())) return null;
+  const y = dt.getUTCFullYear();
+  const m = dt.getUTCMonth();
+  const d = dt.getUTCDate();
+  const h = dt.getUTCHours();
+  const pad2 = (n: number) => String(n).padStart(2, '0');
+  if (granularity === 'hour') return `${y}-${pad2(m + 1)}-${pad2(d)}T${pad2(h)}:00:00.000Z`;
+  if (granularity === 'day') return `${y}-${pad2(m + 1)}-${pad2(d)}`;
+  if (granularity === 'week') {
+    const dow = dt.getUTCDay();
+    const mon = new Date(Date.UTC(y, m, d + (dow === 0 ? -6 : 1 - dow)));
+    return `${mon.getUTCFullYear()}-${pad2(mon.getUTCMonth() + 1)}-${pad2(mon.getUTCDate())}`;
+  }
+  if (granularity === 'month') return `${y}-${pad2(m + 1)}-01`;
+  if (granularity === 'quarter') return `${y}-${pad2(Math.floor(m / 3) * 3 + 1)}-01`;
+  return `${y}-01-01`;
+}
+
+function computeJsonAggValue(rows: readonly Record<string, unknown>[], agg: DataAggregationSpec): number | null {
+  if (agg.fn === 'COUNT') {
+    return agg.field === '*' ? rows.length : rows.filter((r) => r[agg.field] !== null && r[agg.field] !== undefined).length;
+  }
+  if (agg.fn === 'COUNT_DISTINCT') {
+    const s = new Set<string>();
+    for (const r of rows) {
+      const v = r[agg.field];
+      if (v !== null && v !== undefined) s.add(`${typeof v}:${String(v)}`);
+    }
+    return s.size;
+  }
+  const nums: number[] = [];
+  for (const r of rows) {
+    const v = r[agg.field];
+    if (v === null || v === undefined || v === '') continue;
+    const n = typeof v === 'number' ? v : Number(v);
+    if (Number.isFinite(n)) nums.push(n);
+  }
+  if (nums.length === 0) return null;
+  if (agg.fn === 'SUM') return nums.reduce((a, b) => a + b, 0);
+  if (agg.fn === 'AVG') return nums.reduce((a, b) => a + b, 0) / nums.length;
+  if (agg.fn === 'MIN') return Math.min(...nums);
+  return Math.max(...nums);
+}
+
+function decodeAnalyticsCursorOffset(cursor: string): number {
+  if (typeof cursor !== 'string' || !cursor.startsWith('v1_')) {
+    throw new InvalidDrilldownFilterError('Invalid pagination cursor');
+  }
+  try {
+    const b64 = cursor.slice(3).replace(/-/g, '+').replace(/_/g, '/');
+    const parsed = JSON.parse(Buffer.from(b64, 'base64').toString('utf8')) as { readonly o?: unknown };
+    if (typeof parsed.o !== 'number' || !Number.isInteger(parsed.o) || parsed.o < 0) {
+      throw new Error('bad offset');
+    }
+    return parsed.o;
+  } catch {
+    throw new InvalidDrilldownFilterError('Malformed pagination cursor');
+  }
+}
+
+function encodeAnalyticsCursorOffset(offset: number): string {
+  const b64 = Buffer.from(JSON.stringify({ o: Math.max(0, Math.floor(offset)) }), 'utf8').toString('base64');
+  return `v1_${b64.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')}`;
+}
+
+function executeJsonAnalyticsQuerySpec(
+  sourceRows: readonly Record<string, unknown>[],
+  spec: DataQuerySpec,
+): {
+  readonly rows: readonly Record<string, unknown>[];
+  readonly total: number;
+  readonly columns: readonly string[];
+  readonly page?: number;
+  readonly pageSize?: number;
+  readonly nextCursor: string | null;
+  readonly truncated: boolean;
+} {
+  let working = [...sourceRows];
+  if (spec.search && spec.search.trim().length > 0) {
+    working = working.filter((r) => evaluateJsonAnalyticsFilterNode(r, { kind: 'search', query: spec.search! }));
+  }
+  if (spec.dateRange && (spec.dateRange.startDate || spec.dateRange.endDate)) {
+    working = filterJsonRowsByDateRange(working, {
+      column: spec.dateRange.field,
+      ...(spec.dateRange.startDate ? { startDate: spec.dateRange.startDate } : {}),
+      ...(spec.dateRange.endDate ? { endDate: spec.dateRange.endDate } : {}),
+    });
+  }
+  if (spec.filter) {
+    working = working.filter((r) => evaluateJsonAnalyticsFilterNode(r, spec.filter!));
+  }
+
+  let transformed: Record<string, unknown>[];
+  if ((spec.groupBy && spec.groupBy.length > 0) || spec.timeBucket || (spec.aggregations && spec.aggregations.length > 0)) {
+    const groups = new Map<string, { readonly keys: Record<string, unknown>; readonly rows: Record<string, unknown>[] }>();
+    for (const row of working) {
+      const keys: Record<string, unknown> = {};
+      const parts: string[] = [];
+      if (spec.timeBucket) {
+        const b = computeJsonTimeBucket(row[spec.timeBucket.field], spec.timeBucket.granularity);
+        keys[spec.timeBucket.alias] = b;
+        parts.push(`tb:${String(b ?? 'NULL')}`);
+      }
+      for (const dim of spec.groupBy ?? []) {
+        const val = row[dim] ?? null;
+        keys[dim] = val;
+        parts.push(`${typeof val}:${String(val)}`);
+      }
+      const key = parts.join('\u001f');
+      const existing = groups.get(key);
+      if (existing) existing.rows.push(row);
+      else groups.set(key, { keys, rows: [row] });
+    }
+    transformed = [];
+    for (const g of groups.values()) {
+      const outRow: Record<string, unknown> = { ...g.keys };
+      for (const agg of spec.aggregations ?? []) {
+        outRow[agg.alias] = computeJsonAggValue(g.rows, agg);
+      }
+      transformed.push(outRow);
+    }
+  } else if (spec.select && spec.select.length > 0) {
+    transformed = working.map((row) => {
+      const out: Record<string, unknown> = {};
+      for (const col of spec.select!) {
+        if (col in row) out[col] = row[col];
+      }
+      return out;
+    });
+  } else {
+    transformed = working;
+  }
+
+  if (spec.sort && spec.sort.length > 0) {
+    transformed = sortJsonRowsByOrderBy(
+      transformed,
+      spec.sort.map((s) => ({ column: s.field, ...(s.direction ? { direction: s.direction } : {}) })),
+    );
+  }
+
+  const total = transformed.length;
+  let offset = 0;
+  let limit = spec.limit ?? total;
+  let page: number | undefined;
+  let pageSize: number | undefined;
+
+  if (spec.pagination) {
+    if (spec.pagination.cursor) {
+      offset = decodeAnalyticsCursorOffset(spec.pagination.cursor);
+      limit = Math.max(1, Math.floor(spec.pagination.limit ?? spec.pagination.pageSize ?? spec.limit ?? 50));
+      pageSize = limit;
+      page = Math.floor(offset / limit) + 1;
+    } else if (spec.pagination.page !== undefined || spec.pagination.pageSize !== undefined) {
+      page = Math.max(1, Math.floor(spec.pagination.page ?? 1));
+      pageSize = Math.max(1, Math.floor(spec.pagination.pageSize ?? spec.limit ?? 50));
+      offset = (page - 1) * pageSize;
+      limit = pageSize;
+    } else {
+      offset = Math.max(0, Math.floor(spec.pagination.offset ?? 0));
+      limit = Math.max(0, Math.floor(spec.pagination.limit ?? spec.limit ?? total));
+    }
+  }
+
+  const paged = transformed.slice(offset, offset + Math.max(0, limit));
+  const truncated = offset + paged.length < total;
+  const nextCursor = truncated ? encodeAnalyticsCursorOffset(offset + paged.length) : null;
+  const columns =
+    paged[0] ? Object.keys(paged[0]) : transformed[0] ? Object.keys(transformed[0]) : [];
+  return {
+    rows: paged,
+    total,
+    columns,
+    ...(page !== undefined ? { page } : {}),
+    ...(pageSize !== undefined ? { pageSize } : {}),
+    nextCursor,
+    truncated,
+  };
 }
 
 function buildManifestSliceMetadata(
@@ -2575,6 +2848,470 @@ export async function handleAnalyticsDatasetRoutes(input: PlatformRouteRequest):
         : 'application/json; charset=utf-8';
       writeSliceSuccessResponse(fileBytes, contentType, isLayer1Cacheable);
       return;
+    }
+
+    if (method === 'POST' && path === '/api/analytics/query') {
+      const startMs = performance.now();
+      const originCheck = verifySameOriginPost(req, authConfig.allowedOrigins, {
+        cookieSecure: authConfig.cookieSecure,
+      });
+      if (!originCheck.ok) {
+        sendError(res, 403, 'INVALID_CSRF_ORIGIN', 'Cross-origin request rejected');
+        return;
+      }
+
+      const authed = await requireAuth(req, res);
+      if (!authed) {
+        return;
+      }
+
+      if (authed.epochState.killSwitchActive) {
+        sendError(
+          res,
+          403,
+          'KILL_SWITCH_ACTIVE',
+          'Emergency kill-switch is active; server analytics queries are halted',
+          'PURGE_LOCAL_CACHE',
+        );
+        return;
+      }
+
+      let body: Record<string, unknown>;
+      try {
+        body = await readJsonBody(req);
+      } catch {
+        sendError(res, 400, 'INVALID_DRILLDOWN_FILTER', 'Invalid JSON request body');
+        return;
+      }
+
+      const rawSpec =
+        body.spec && typeof body.spec === 'object' && !Array.isArray(body.spec)
+          ? (body.spec as Record<string, unknown>)
+          : body;
+      const dataset = typeof rawSpec.dataset === 'string' ? rawSpec.dataset.trim() : '';
+      if (!dataset || !SAFE_DRILLDOWN_IDENT_RE.test(dataset)) {
+        sendError(res, 400, 'INVALID_DRILLDOWN_FILTER', 'Analytics query requires a valid dataset name');
+        return;
+      }
+
+      const sliceDesc = domainSlices.find((s) => s.name === dataset);
+      if (!sliceDesc) {
+        sendError(res, 400, 'INVALID_DRILLDOWN_FILTER', `Unknown analytics dataset "${dataset}"`);
+        return;
+      }
+
+      const querySpec = {
+        ...(rawSpec as unknown as DataQuerySpec),
+        dataset: sliceDesc.name,
+        targetKind: sliceDesc.targetKind,
+      };
+      const targetKind = sliceDesc.targetKind;
+      const sliceLayer: 'layer1_summary' | 'layer2_row' = isLayer2SliceDescriptor(sliceDesc)
+        ? 'layer2_row'
+        : 'layer1_summary';
+
+      let effectiveWhere: CompiledDuckDbWhere = { allowed: true, sql: '1 = 1', params: [] };
+      let effectivePlan: CerbosPlanInput = { kind: 'KIND_ALWAYS_ALLOWED' };
+      let allowedColumns: readonly string[] | undefined;
+      let excludedColumns: readonly string[] | undefined;
+      let hasActiveExpr = false;
+      let builtPrincipal: CerbosPrincipal | undefined;
+      let extractedDsPerms: Readonly<Record<string, EffectiveDataSourcePermission>> | null = null;
+      let activeDataSourceKey: string | undefined;
+
+      if (cerbosActive && authorizer) {
+        const matchedDataSources = resolveMatchingCatalogDataSources({
+          catalog: getPermissionsCatalog(),
+          dataSourceCatalog: domainExtension.dataSourceCatalog,
+          sliceName: sliceDesc.name,
+          targetKind,
+          layer: sliceLayer,
+        });
+        activeDataSourceKey = matchedDataSources.length === 1 ? matchedDataSources[0]!.key : undefined;
+        const built = await buildEffectivePrincipal(authed.session, {
+          activeDrilldownDataSourceKey: activeDataSourceKey,
+        });
+        if (!built.allowed) {
+          sendError(res, 403, 'FORBIDDEN', 'User account is inactive in organization directory');
+          return;
+        }
+        builtPrincipal = built.principal;
+        extractedDsPerms = extractPrincipalDataSourcePermissions(built.principal);
+        const effectivePerms = extractInternalEffectivePermissions(built.principal);
+
+        try {
+          const authzResult = await authorizer.evaluateManifestAuthz(
+            built.principal,
+            [sliceDesc],
+            domainColumnWhitelists,
+            defaultMenus,
+          );
+          const sliceAuthz = authzResult.slices.find((s) => s.name === sliceDesc.name);
+          if (
+            !sliceAuthz ||
+            !sliceAuthz.allowed ||
+            (sliceLayer === 'layer2_row' && sliceAuthz.compiledWhere.sql.trim() === '1 = 0')
+          ) {
+            await auditLogger.logEvent({
+              actorUserId: authed.session.user.userId,
+              eventAction: 'ANALYTICS_QUERY_DENIED',
+              channel: 'WEB',
+              resourceKind: targetKind,
+              permHash: authed.session.permHash,
+              decision: 'DENY',
+              detail: { dataset, reason: 'policy_denied' },
+            });
+            sendJson(res, 403, {
+              ok: false,
+              code: 'FORBIDDEN',
+              message: 'Analytics query denied by authorization policy',
+              allowed: false,
+              rows: [],
+              total: 0,
+            });
+            return;
+          }
+
+          const catalog = getPermissionsCatalog();
+          const colPerms = resolveAllowedColumnsForSlice(extractedDsPerms, {
+            activeDataSourceKey,
+            catalog,
+            dataSourceCatalog: domainExtension.dataSourceCatalog,
+            sliceName: sliceDesc.name,
+            targetKind,
+            principal: built.principal,
+            effectivePermissions: effectivePerms,
+          });
+          if (colPerms.denied) {
+            await auditLogger.logEvent({
+              actorUserId: authed.session.user.userId,
+              eventAction: 'ANALYTICS_QUERY_DENIED',
+              channel: 'WEB',
+              resourceKind: targetKind,
+              permHash: authed.session.permHash,
+              decision: 'DENY',
+              detail: { dataset, reason: 'no_readable_fields' },
+            });
+            sendJson(res, 403, {
+              ok: false,
+              code: 'FORBIDDEN',
+              message: 'Analytics query denied because no readable fields are permitted',
+              allowed: false,
+              rows: [],
+              total: 0,
+            });
+            return;
+          }
+          allowedColumns = colPerms.allowedColumns ?? undefined;
+          excludedColumns = colPerms.excludedColumns ?? undefined;
+
+          const baseCerbosWhere = authzResult.baseSliceWheres?.[sliceDesc.name] ?? sliceAuthz.compiledWhere;
+          effectivePlan = authzResult.plans?.[sliceDesc.name] ?? { kind: 'KIND_ALWAYS_ALLOWED' };
+          if (body.plan && typeof body.plan === 'object') {
+            effectivePlan = intersectCerbosPlans(effectivePlan, body.plan as CerbosPlanInput);
+          }
+
+          const needsV3Rls =
+            pdp instanceof V3PermissionsPdp &&
+            !pdp.hasDeclarativePolicyForResource(targetKind) &&
+            !built.principal.roles.includes('platform_admin') &&
+            built.principal.attr.custom?.isGuest !== true &&
+            Boolean(extractedDsPerms) &&
+            Object.values(extractedDsPerms!).some((perm) => !perm || !perm.allowed || perm.mode !== 'all');
+          hasActiveExpr =
+            hasActiveDataSourceExpressions(extractedDsPerms, {
+              catalog,
+              dataSourceCatalog: domainExtension.dataSourceCatalog,
+              activeDataSourceKey,
+              sliceName: sliceDesc.name,
+              targetKind,
+              layer: sliceLayer,
+            }) ||
+            hasScopedDataSourcePolicy(extractedDsPerms, {
+              catalog,
+              dataSourceCatalog: domainExtension.dataSourceCatalog,
+              activeDataSourceKey,
+              sliceName: sliceDesc.name,
+              targetKind,
+              layer: sliceLayer,
+              principal: built.principal,
+            }) ||
+            needsV3Rls;
+
+          effectiveWhere = hasActiveExpr
+            ? compileEffectiveWhereWithDataSourceExpressions({
+                baseWhere: baseCerbosWhere,
+                targetKind,
+                sliceName: sliceDesc.name,
+                layer: sliceLayer,
+                activeDataSourceKey,
+                principal: built.principal,
+              })
+            : sliceAuthz.compiledWhere;
+
+          if (!effectiveWhere.allowed || effectiveWhere.sql.trim() === '1 = 0') {
+            await auditLogger.logEvent({
+              actorUserId: authed.session.user.userId,
+              eventAction: 'ANALYTICS_QUERY_DENIED',
+              channel: 'WEB',
+              resourceKind: targetKind,
+              permHash: authed.session.permHash,
+              decision: 'DENY',
+              detail: { dataset, reason: 'rls_denied' },
+            });
+            sendJson(res, 403, {
+              ok: false,
+              code: 'FORBIDDEN',
+              message: 'Analytics query denied by row-level security policy',
+              allowed: false,
+              rows: [],
+              total: 0,
+            });
+            return;
+          }
+        } catch (error) {
+          if (error instanceof CerbosUnavailableError) {
+            sendError(res, 503, 'CERBOS_UNAVAILABLE', error.message);
+            return;
+          }
+          sendError(res, 400, 'INVALID_DRILLDOWN_FILTER', 'Invalid analytics query authorization context');
+          return;
+        }
+      }
+
+      const pointer = await readActivePointer();
+      const manifest = await pointerAdapter.readActiveManifestAsync(domainExtension.domainId);
+      const dataVersion = pointer?.activeVersion ?? 'uninitialized';
+
+      if (dataVersion === 'uninitialized') {
+        const emptyRes: AnalyticsQueryApiResponse = {
+          ok: true,
+          domainId: domainExtension.domainId,
+          dataset: sliceDesc.name,
+          targetKind,
+          allowed: true,
+          rows: [],
+          total: 0,
+          columns: [],
+          nextCursor: null,
+          truncated: false,
+          engineId: 'server-olap',
+          latencyMs: Math.max(0, performance.now() - startMs),
+        };
+        sendJson(res, 200, emptyRes);
+        return;
+      }
+
+      const queryExecutor = options.slicePruner as
+        | (typeof options.slicePruner & Partial<ServerAnalyticsQueryExecutor>)
+        | undefined;
+      const hasParquetQueryExecutor = typeof queryExecutor?.executeAnalyticsQuery === 'function';
+
+      const artifacts = manifest?.artifacts ?? [];
+      const artifactStem = stripArtifactExtension(sliceDesc.lakeArtifact);
+      const matchedArtifact = artifacts.find(
+        (a) =>
+          a.name === sliceDesc.name ||
+          a.path === sliceDesc.lakeArtifact ||
+          stripArtifactExtension(a.path) === artifactStem,
+      );
+      const candidatePaths: string[] = [];
+      const pushCandidate = (p: string | undefined) => {
+        if (p && !candidatePaths.includes(p)) candidatePaths.push(p);
+      };
+      if (hasParquetQueryExecutor) {
+        pushCandidate(matchedArtifact?.alternates?.parquet?.path);
+        if (matchedArtifact?.format === 'parquet') pushCandidate(matchedArtifact.path);
+        pushCandidate(`${artifactStem}.parquet`);
+        pushCandidate(matchedArtifact?.alternates?.json?.path);
+        if (matchedArtifact?.format === 'json') pushCandidate(matchedArtifact.path);
+        pushCandidate(`${artifactStem}.json`);
+      } else {
+        pushCandidate(matchedArtifact?.alternates?.json?.path);
+        if (matchedArtifact?.format === 'json') pushCandidate(matchedArtifact.path);
+        pushCandidate(`${artifactStem}.json`);
+        pushCandidate(matchedArtifact?.alternates?.parquet?.path);
+        if (matchedArtifact?.format === 'parquet') pushCandidate(matchedArtifact.path);
+        pushCandidate(`${artifactStem}.parquet`);
+      }
+
+      try {
+        let sawParquetWithoutExecutor = false;
+        for (const candidatePath of candidatePaths) {
+          const readRes = await readLakeArtifactBytesIfExists(
+            domainExtension.domainId,
+            dataVersion,
+            candidatePath,
+          );
+          if (!readRes.ok) {
+            sendError(res, readRes.statusCode, readRes.code, readRes.message);
+            return;
+          }
+          if (!readRes.found) {
+            continue;
+          }
+
+          if (candidatePath.endsWith('.parquet')) {
+            if (!hasParquetQueryExecutor) {
+              sawParquetWithoutExecutor = true;
+              continue;
+            }
+            let parquetWhere = effectiveWhere;
+            if (hasActiveExpr && builtPrincipal && typeof queryExecutor?.inspectParquetColumns === 'function') {
+              const availableCols = await queryExecutor.inspectParquetColumns(readRes.bytes);
+              parquetWhere = compileEffectiveWhereWithDataSourceExpressions({
+                baseWhere: effectiveWhere,
+                targetKind,
+                sliceName: sliceDesc.name,
+                layer: sliceLayer,
+                activeDataSourceKey,
+                principal: builtPrincipal,
+                availableColumns: availableCols,
+              });
+            }
+            const execOut = await queryExecutor!.executeAnalyticsQuery!({
+              bytes: readRes.bytes,
+              spec: querySpec,
+              compiledWhere: parquetWhere,
+              ...(allowedColumns ? { allowedColumns } : {}),
+              ...(excludedColumns && excludedColumns.length > 0 ? { excludedColumns } : {}),
+            });
+            await auditLogger.logEvent({
+              actorUserId: authed.session.user.userId,
+              eventAction: 'ANALYTICS_QUERY_EVAL',
+              channel: 'WEB',
+              resourceKind: targetKind,
+              permHash: authed.session.permHash,
+              decision: 'ALLOW',
+              detail: { dataset: sliceDesc.name, total: execOut.total, format: 'parquet' },
+            });
+            const apiRes: AnalyticsQueryApiResponse = {
+              ok: true,
+              domainId: domainExtension.domainId,
+              dataset: sliceDesc.name,
+              targetKind,
+              allowed: true,
+              rows: execOut.rows,
+              total: execOut.total,
+              columns: execOut.columns,
+              ...(querySpec.pagination?.page !== undefined ? { page: querySpec.pagination.page } : {}),
+              ...(querySpec.pagination?.pageSize !== undefined ? { pageSize: querySpec.pagination.pageSize } : {}),
+              ...(execOut.nextCursor !== undefined ? { nextCursor: execOut.nextCursor } : {}),
+              truncated: execOut.truncated,
+              engineId: 'server-olap',
+              latencyMs: execOut.latencyMs,
+              ...(execOut.funnelStages ? { funnelStages: execOut.funnelStages } : {}),
+            };
+            sendJson(res, 200, apiRes);
+            return;
+          }
+
+          // JSON artifact evaluation path
+          const rawRows = parseJsonSliceRows(readRes.bytes).rows;
+          const cerbosFiltered = cerbosActive
+            ? filterRowsByCerbosPlan(effectivePlan, targetKind, domainColumnWhitelists, rawRows, {
+                maxDepth: 32,
+                maxNodes: 512,
+              })
+            : rawRows;
+          const exprFiltered =
+            hasActiveExpr && builtPrincipal
+              ? filterJsonRowsWithDataSourceExpressions({
+                  rows: cerbosFiltered,
+                  targetKind,
+                  sliceName: sliceDesc.name,
+                  layer: sliceLayer,
+                  activeDataSourceKey,
+                  principal: builtPrincipal,
+                  dataSourcePermissions: extractedDsPerms ?? undefined,
+                })
+              : cerbosFiltered;
+          let projected = allowedColumns
+            ? exprFiltered
+                .map((row) => projectRowToAllowedColumns(row, allowedColumns!))
+                .filter((row) => Object.keys(row).length > 0)
+            : exprFiltered;
+          if (excludedColumns && excludedColumns.length > 0) {
+            projected = projected.map((row) => excludeRowColumns(row, excludedColumns!));
+          }
+          const jsonOut = executeJsonAnalyticsQuerySpec(projected, querySpec);
+          await auditLogger.logEvent({
+            actorUserId: authed.session.user.userId,
+            eventAction: 'ANALYTICS_QUERY_EVAL',
+            channel: 'WEB',
+            resourceKind: targetKind,
+            permHash: authed.session.permHash,
+            decision: 'ALLOW',
+            detail: { dataset: sliceDesc.name, total: jsonOut.total, format: 'json' },
+          });
+          const apiRes: AnalyticsQueryApiResponse = {
+            ok: true,
+            domainId: domainExtension.domainId,
+            dataset: sliceDesc.name,
+            targetKind,
+            allowed: true,
+            rows: jsonOut.rows,
+            total: jsonOut.total,
+            columns: jsonOut.columns,
+            ...(jsonOut.page !== undefined ? { page: jsonOut.page } : {}),
+            ...(jsonOut.pageSize !== undefined ? { pageSize: jsonOut.pageSize } : {}),
+            nextCursor: jsonOut.nextCursor,
+            truncated: jsonOut.truncated,
+            engineId: 'server-olap',
+            latencyMs: Math.max(0, performance.now() - startMs),
+          };
+          sendJson(res, 200, apiRes);
+          return;
+        }
+
+        if (sawParquetWithoutExecutor) {
+          sendError(
+            res,
+            503,
+            'SLICE_PRUNER_UNAVAILABLE',
+            'Parquet server analytics query requires ServerAnalyticsQueryExecutor to be configured',
+          );
+          return;
+        }
+
+        const emptyRes: AnalyticsQueryApiResponse = {
+          ok: true,
+          domainId: domainExtension.domainId,
+          dataset: sliceDesc.name,
+          targetKind,
+          allowed: true,
+          rows: [],
+          total: 0,
+          columns: [],
+          nextCursor: null,
+          truncated: false,
+          engineId: 'server-olap',
+          latencyMs: Math.max(0, performance.now() - startMs),
+        };
+        sendJson(res, 200, emptyRes);
+        return;
+      } catch (error) {
+        if (error instanceof InvalidDrilldownFilterError) {
+          sendError(res, 400, 'INVALID_DRILLDOWN_FILTER', error.message);
+          return;
+        }
+        if (
+          error &&
+          typeof error === 'object' &&
+          'code' in error &&
+          (error as { code?: unknown }).code === 'INVALID_QUERY'
+        ) {
+          sendError(
+            res,
+            400,
+            'INVALID_DRILLDOWN_FILTER',
+            error instanceof Error ? error.message : 'Invalid analytics query',
+          );
+          return;
+        }
+        sendError(res, 503, 'SLICE_PRUNER_UNAVAILABLE', 'Failed to execute server analytics query');
+        return;
+      }
     }
 
     if (method === 'POST' && path === '/api/analytics/drilldown') {

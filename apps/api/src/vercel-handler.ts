@@ -2,7 +2,7 @@ import { existsSync } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createDuckDbNodeSlicePruner } from '@local-bi/analytics-core/server';
+import { createWorkerPoolDataExecutor } from '@local-bi/data-core/server';
 import { createLogger, resolveLogLevel, type Logger } from '@local-bi/logs';
 import {
   createControlPlaneStoreFromConfig,
@@ -193,9 +193,10 @@ export function createVercelHandler(
       domainId,
       level: resolveLogLevel(env.LOG_LEVEL),
     });
-  const slicePruner = createDuckDbNodeSlicePruner(
-    duckdbDistDir ? { distDir: duckdbDistDir } : undefined,
-  );
+  const slicePruner = createWorkerPoolDataExecutor({
+    ...(duckdbDistDir ? { distDir: duckdbDistDir } : {}),
+    poolSize: 1,
+  });
 
   let controlPlaneHandle: ControlPlaneStoreHandle | null = null;
   let controlPlaneOption: { readonly store?: ControlPlaneStore; readonly statePath?: string | null };
@@ -340,6 +341,7 @@ export function createVercelHandler(
   };
 
   vercelHandler.close = async (): Promise<void> => {
+    await slicePruner.dispose();
     await resolvedHandler?.close?.();
     await controlPlaneHandle?.close?.();
   };

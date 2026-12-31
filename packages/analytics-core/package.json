@@ -12,10 +12,11 @@
     "lint:ox": "oxlint --config ../../.oxlintrc.json ."
   },
   "dependencies": {
-    "@duckdb/duckdb-wasm": "catalog:",
-    "@local-bi/contracts": "workspace:*"
+    "@local-bi/contracts": "workspace:*",
+    "@local-bi/data-core": "workspace:*"
   },
   "devDependencies": {
+    "@duckdb/duckdb-wasm": "catalog:",
     "@types/node": "catalog:",
     "typescript": "catalog:"
   }

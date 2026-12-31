@@ -18,7 +18,7 @@ import {
   HeartbeatGuard,
   QueryCoordinator,
   createCrossTabPurgeChannel,
-} from '@local-bi/analytics-core';
+} from '@local-bi/data-core';
 import { AppShellHost } from './AppShell.tsx';
 import { getShellBasePath, normalizeShellPath } from './routing/route-state.ts';
 import {
