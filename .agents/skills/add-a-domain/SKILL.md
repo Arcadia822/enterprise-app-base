@@ -9,6 +9,7 @@ description: Scaffold and wire a new pluggable business domain under domains/<id
 
 - Adding a new pluggable business domain under `domains/<id>/` with isolated contracts, API routes, web workbench, and optional ETL pack.
 - Do NOT use for shared platform capabilities; edit `packages/*` in `enterprise-app-base` first instead.
+- Storage redline: use `EntityTripleStore` only for small prototypes (< 1,000 rows) and dynamic extension attributes; core business entities (> 1,000 rows or requiring multi-filter, sort, join, or FK) MUST use Drizzle PostgreSQL relational tables under `domain_<id>` via `defineDomainEntity`.
 
 ## Files to Touch
 
@@ -21,11 +22,11 @@ description: Scaffold and wire a new pluggable business domain under domains/<id
 
 ## Exact Steps
 
-1. Generate the starter skeleton from the template:
+1. Generate the starter skeleton (`--minimal` OLTP starter is default; add `--with-analytics` for BI/ETL):
    `bun scripts/scaffold-domain.mjs --domain-id <id> --display-zh "<中文名>" --display-en "<Title>"`
 2. Review `domains/<id>/domain.manifest.json` and declare `defaultRoute`, `slices`, and `warmup` tiers.
 3. Define domain permissions and data sources in `domains/<id>/contracts/permissions.ts`.
-4. Implement domain API routes in `domains/<id>/api/routes.ts` and export the plugin in `domains/<id>/api/index.ts`.
+4. Model core business entities with `defineDomainEntity` under `domain_<id>` (keep `EntityTripleStore` for < 1,000-row prototypes or dynamic extension attributes), register routes via `router.typedRoute` in `domains/<id>/api/routes.ts`, and export the plugin in `domains/<id>/api/index.ts`.
 5. Build domain UI views in `domains/<id>/web/` using `@local-bi/app-shell/layouts` and `@local-bi/ui-kit` (follow `build-on-app-base`).
 6. Add synthetic tests under `domains/<id>/tests/` without committing raw data files (`.parquet`, `.csv`, `.xlsx`).
 

@@ -81,15 +81,17 @@ Install these prerequisites before starting: **Node.js >= 24**, **`pnpm` 12.16.1
 
 ## Create a new domain
 
-Generate a compliant domain pack under `domains/<domain-id>` or run an isolated CRM writable-app drill in a temporary directory:
+The scaffold generator uses `--minimal` (an operational OLTP starter with no ETL or Parquet files) as its default mode. Add `--with-analytics` when a domain needs Python ETL and lakehouse slices, or run an isolated CRM drill in a temporary directory:
 
 ```bash
 pnpm run scaffold:domain -- --domain-id my-crm --display-en "My CRM" --display-zh "我的 CRM"
+pnpm run scaffold:domain -- --domain-id my-bi --display-en "My BI" --display-zh "我的 BI" --with-analytics
 node scripts/scaffold-domain.mjs --drill --crm-demo --json
 ```
 
 ## Core capabilities
 
+- **Relational domain CRUD kit.** `defineDomainEntity` in `@local-bi/platform-core` generates PostgreSQL relational repositories (with automatic memory fallback without Docker) for `domain_<id>` tables, including server-side filtering, search, sorting, pagination, optimistic locking (`409 VERSION_CONFLICT`), soft delete, V3 RLS SQL pushdown, transactional outbox events, optional MCP tools, and `router.typedRoute` OpenAPI 3.1 registration. Reserve `EntityTripleStore` for small prototypes (fewer than 1,000 rows) and dynamic extension attributes.
 - **Multi-engine data runtime.** `@local-bi/data-core` routes queries through `DataEngineRouter` across `InteractiveDataEngine` (zero-WASM mutable tables), lazy `LocalOlapDataEngine` (browser DuckDB-WASM initialized on first analytical query), and `ServerOlapDataEngine` backed by `POST /api/analytics/query`.
 - **Authorization and dual-database isolation.** The native V3 PDP enforces page access, row-level filters, column masks, and action permissions, with optional external Cerbos delegation (`CERBOS_MODE=http`). Runtime database access separates `app_control_rw` (`auth`, `control`, `cerbos_policies`) from `app_domain_rw` (`domain_oltp`), with schema definitions in [packages/platform-core/src/control-plane/schema/](packages/platform-core/src/control-plane/schema/index.ts) and [packages/data-model/](packages/data-model/src/index.ts).
 - **Topology-guarded locks and leases.** `packages/platform-core/src/locks/` provides `memory`, `file`, and `postgres` lock providers implementing `DistributedLeaseManager` and `TransactionLockManager`. `assertLockTopologyCompatibility` fails closed when `DEPLOYMENT_TOPOLOGY=multi-replica` receives a single-process or single-host lock driver.
