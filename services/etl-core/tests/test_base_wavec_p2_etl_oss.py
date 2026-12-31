@@ -128,7 +128,7 @@ class BaseWaveCP2EtlOssTests(unittest.TestCase):
             seen_calls.append((cmd, kwargs))
             return subprocess.CompletedProcess(cmd, 0, stdout="resolved-sk\n", stderr="")
 
-        with mock.patch("feishu_bitable_kit.auth.subprocess.run", side_effect=_fake_run):
+        with mock.patch("local_bi_etl_core.runtime_kit.subprocess.run", side_effect=_fake_run):
             adapter = build_object_storage_from_env(env_copy)
         self.assertIsInstance(adapter, S3CompatibleObjectStorageAdapter)
         self.assertEqual(len(seen_calls), 1)
@@ -142,7 +142,7 @@ class BaseWaveCP2EtlOssTests(unittest.TestCase):
             del kwargs
             return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="SENSITIVE_TOKEN_LEAK_XYZ")
 
-        with mock.patch("feishu_bitable_kit.auth.subprocess.run", side_effect=_fail_run):
+        with mock.patch("local_bi_etl_core.runtime_kit.subprocess.run", side_effect=_fail_run):
             with self.assertRaises(ObjectStorageConfigError) as ctx:
                 build_object_storage_from_env(env_copy)
         self.assertNotIn("SENSITIVE_TOKEN_LEAK_XYZ", str(ctx.exception))
@@ -151,7 +151,7 @@ class BaseWaveCP2EtlOssTests(unittest.TestCase):
         for bad_ref in ("--vault=evil", "-h", "http://bad", "op://", "op://vault/with space", "op://vault/a\nb"):
             bad_env = dict(env_copy)
             bad_env["OBJECT_STORAGE_SECRET_ACCESS_KEY_OP_REF"] = bad_ref
-            with mock.patch("feishu_bitable_kit.auth.subprocess.run") as run_mock:
+            with mock.patch("local_bi_etl_core.runtime_kit.subprocess.run") as run_mock:
                 with self.assertRaises(ObjectStorageConfigError):
                     build_object_storage_from_env(bad_env)
                 run_mock.assert_not_called()

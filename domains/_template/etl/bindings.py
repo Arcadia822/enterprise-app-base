@@ -5,7 +5,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Mapping
 
-from feishu_bitable_kit.bindings import FieldBinding, FieldBindingRegistry, SchemaContractError
+from local_bi_etl_core.runtime_kit import FieldBinding, FieldBindingRegistry, SchemaContractError
 
 ETL_DIR = Path(__file__).resolve().parent
 DEFAULT_TEMPLATE_SCHEMA_PATH = ETL_DIR / "schema.json"

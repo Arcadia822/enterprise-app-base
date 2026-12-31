@@ -13,12 +13,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Literal, Mapping, Protocol, Sequence, runtime_checkable
 
-from feishu_bitable_kit import (
+from .runtime_kit import (
     AuthConfigurationError,
     HttpResponse,
     HttpTransport,
     UpstreamTransportError,
     UrllibHttpTransport,
+    is_auth_configuration_error,
+    is_upstream_transport_error,
     resolve_secret_from_env_or_op,
 )
 
@@ -1175,7 +1177,9 @@ class S3CompatibleObjectStorageAdapter:
                     headers=signed.headers,
                     body=body if method.upper() in ("PUT", "POST") else None,
                 )
-            except UpstreamTransportError as exc:
+            except RuntimeError as exc:
+                if not is_upstream_transport_error(exc):
+                    raise
                 last_exc = exc
                 if attempt >= self._max_retries:
                     raise ObjectStorageError(
@@ -1325,6 +1329,10 @@ def _resolve_secret(
         return resolve_secret_from_env_or_op(direct_key, op_ref_key, env=env)
     except (AuthConfigurationError, RuntimeError) as exc:
         raise ObjectStorageConfigError(str(exc)) from exc
+    except ValueError as exc:
+        if is_auth_configuration_error(exc):
+            raise ObjectStorageConfigError(str(exc)) from exc
+        raise
 
 
 def build_object_storage_from_env(

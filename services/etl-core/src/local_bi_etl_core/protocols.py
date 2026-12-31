@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, Mapping, Protocol, Sequence, runtime_checkable
 
-from feishu_bitable_kit import (
+from .runtime_kit import (
     BindingValidationSummary,
     FieldBindingRegistry,
     TableSnapshot,

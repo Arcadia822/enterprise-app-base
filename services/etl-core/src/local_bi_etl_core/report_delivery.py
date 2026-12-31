@@ -11,12 +11,13 @@ import urllib.parse
 from dataclasses import dataclass
 from typing import Any, Callable, Iterable, Literal, Protocol, Sequence, runtime_checkable
 
-from feishu_bitable_kit import (
-    FeishuAuthClient,
+from .runtime_kit import (
     HttpTransport,
     UpstreamTransportError,
     UrllibHttpTransport,
 )
+
+DEFAULT_FEISHU_API_BASE_URL = "https://open.feishu.cn/open-apis"
 
 from .alerts import sanitize_sensitive_text, sanitize_webhook_url
 from .protocols import ReportPayload, ReportScope
@@ -484,13 +485,13 @@ class FeishuAppBotReportDeliveryAdapter:
         self,
         *,
         token_provider: Callable[[], str] | None = None,
-        auth_client: FeishuAuthClient | None = None,
+        auth_client: Any = None,
         api_base_url: str | None = None,
         transport: HttpTransport | None = None,
         timeout: float = 10.0,
         clock: Callable[[], float] | None = None,
     ) -> None:
-        raw_base = (api_base_url or FeishuAuthClient.DEFAULT_API_BASE_URL).strip().rstrip("/")
+        raw_base = (api_base_url or DEFAULT_FEISHU_API_BASE_URL).strip().rstrip("/")
         _validate_http_url(raw_base, "Feishu API base URL")
         self._api_base_url = raw_base
         self._token_provider = token_provider
@@ -647,7 +648,7 @@ def build_report_delivery_adapter(
     api_base_url: str | None = None,
     transport: HttpTransport | None = None,
     token_provider: Callable[[], str] | None = None,
-    auth_client: FeishuAuthClient | None = None,
+    auth_client: Any = None,
     fake_sink: InMemoryReportDeliveryAdapter | None = None,
 ) -> ReportDeliveryAdapter:
     """Factory creating a ReportDeliveryAdapter for the requested DeliveryMode."""

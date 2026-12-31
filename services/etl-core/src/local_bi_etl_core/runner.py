@@ -10,7 +10,7 @@ from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal, Mapping, Sequence
 
-from feishu_bitable_kit import (
+from .runtime_kit import (
     BindingValidationSummary,
     DateWindow,
     FieldBindingRegistry,
