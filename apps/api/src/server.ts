@@ -1,5 +1,5 @@
 import { join, resolve } from 'node:path';
-import { createDuckDbNodeSlicePruner } from '@local-bi/analytics-core/server';
+import { createWorkerPoolDataExecutor } from '@local-bi/data-core/server';
 import { createLogger, resolveLogLevel } from '@local-bi/logs';
 import {
   createControlPlaneStoreFromConfig,
@@ -181,12 +181,14 @@ const resolvedAiEnabled = resolvePlatformAiEnabled({
   ...(envAiEnabled !== undefined ? { aiEnabled: envAiEnabled } : {}),
 });
 
+const serverDataExecutor = createWorkerPoolDataExecutor();
+
 const server = createPlatformServer({
   domainExtension,
   lakeRoot,
   logger: apiLogger.child({ service: 'platform-core' }),
   ...(envAiEnabled !== undefined ? { aiEnabled: envAiEnabled } : {}),
-  slicePruner: createDuckDbNodeSlicePruner(),
+  slicePruner: serverDataExecutor,
   auth: {
     config: authConfig,
   },
@@ -233,6 +235,7 @@ const server = createPlatformServer({
 });
 
 server.once('close', () => {
+  void serverDataExecutor.dispose();
   void controlPlaneHandle.close();
 });
 

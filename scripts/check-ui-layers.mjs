@@ -72,6 +72,7 @@ const UI_KIT_FORBIDDEN_PACKAGES = [
   '@local-bi/app-shell',
   '@local-bi/platform-core',
   '@local-bi/analytics-core',
+  '@local-bi/data-core',
 ];
 
 const UI_KIT_FORBIDDEN_REL_PREFIXES = [
@@ -79,6 +80,7 @@ const UI_KIT_FORBIDDEN_REL_PREFIXES = [
   'packages/app-shell',
   'packages/platform-core',
   'packages/analytics-core',
+  'packages/data-core',
   'domains',
 ];
 
@@ -523,11 +525,18 @@ function isServerOnlyImport(cleanSpec, resolvedRel) {
   if (matchesPackage(cleanSpec, '@local-bi/analytics-core/server')) {
     return true;
   }
+  if (matchesPackage(cleanSpec, '@local-bi/data-core/server')) {
+    return true;
+  }
   if (resolvedRel !== null) {
     if (matchesRelPrefix(resolvedRel, 'packages/platform-core')) {
       return true;
     }
-    if (resolvedRel.startsWith('packages/analytics-core/src/server-')) {
+    if (
+      resolvedRel.startsWith('packages/analytics-core/src/server-') ||
+      resolvedRel.startsWith('packages/data-core/src/server-') ||
+      matchesRelPrefix(resolvedRel, 'packages/data-core/src/server')
+    ) {
       return true;
     }
     if (/^domains\/[^/]+\/api(?:\/|$)/.test(resolvedRel)) {

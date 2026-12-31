@@ -1,13 +1,4 @@
-export * from './errors.ts';
-export * from './integrity.ts';
-export * from './slice-cache.ts';
-export * from './duckdb-worker-engine.ts';
-export * from './wave-slice-loader.ts';
-export * from './search-dsl.ts';
-export * from './query-compiler.ts';
-export * from './manifest-loader.ts';
-export * from './heartbeat-guard.ts';
-export * from './coordinator.ts';
-export * from './purge-coordinator.ts';
-export * from './saved-views-client.ts';
-export * from './table-query-engine.ts';
+/**
+ * Backward-compatible pass-through facade for `@local-bi/data-core`.
+ */
+export * from '@local-bi/data-core';

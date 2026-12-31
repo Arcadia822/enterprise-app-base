@@ -406,8 +406,8 @@ export function resolveVendorChunk(id: string): string | undefined {
     return 'analytics-selectors';
   }
 
-  if (/\/packages\/analytics-core\/src\//.test(normalizedId)) {
-    return 'analytics-core';
+  if (/\/packages\/(?:analytics-core|data-core)\/src\//.test(normalizedId)) {
+    return 'data-core';
   }
 
   if (

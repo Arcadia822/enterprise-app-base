@@ -1,4 +1,4 @@
-import type { DuckDbBundleMap } from '@local-bi/analytics-core';
+import type { DuckDbBundleMap } from '@local-bi/data-core';
 import duckdbCoiWasm from '@duckdb/duckdb-wasm/dist/duckdb-coi.wasm?url';
 import duckdbCoiPthreadWorker from '@duckdb/duckdb-wasm/dist/duckdb-browser-coi.pthread.worker.js?url';
 import duckdbCoiWorker from '@duckdb/duckdb-wasm/dist/duckdb-browser-coi.worker.js?url';

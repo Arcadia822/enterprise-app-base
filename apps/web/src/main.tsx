@@ -3,7 +3,7 @@ import { createRoot } from 'react-dom/client';
 import '@fontsource-variable/inter';
 import '@fontsource-variable/geist';
 import '@local-bi/app-shell/shell.css';
-import { registerDefaultDuckDbBundles } from '@local-bi/analytics-core';
+import { registerDefaultDuckDbBundles } from '@local-bi/data-core';
 import {
   AppShell,
   ErrorBoundary,

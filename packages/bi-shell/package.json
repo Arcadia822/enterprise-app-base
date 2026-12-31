@@ -26,6 +26,7 @@
     "./permissions-utils": "./src/permissions-utils.ts",
     "./avatar-url": "./src/components/workbench/AvatarUrl.ts",
     "./reports-client": "./src/data/reports-client.ts",
+    "./data": "./src/data/index.ts",
     "./reports-pdf": "./src/pages/reports-pdf.ts",
     "./query": "./src/query/index.ts",
     "./shell.css": "./src/shell.css"
@@ -35,8 +36,8 @@
     "lint:ox": "oxlint --config ../../.oxlintrc.json ."
   },
   "dependencies": {
-    "@local-bi/analytics-core": "workspace:*",
     "@local-bi/contracts": "workspace:*",
+    "@local-bi/data-core": "workspace:*",
     "@local-bi/i18n": "workspace:*",
     "@local-bi/ui-kit": "workspace:*",
     "@radix-ui/react-dropdown-menu": "catalog:",

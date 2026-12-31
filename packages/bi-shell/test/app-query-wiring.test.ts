@@ -9,7 +9,7 @@ import {
   computeSha256Hex,
   createTieredSliceCache,
   type SliceCacheKey,
-} from '@local-bi/analytics-core';
+} from '@local-bi/data-core';
 import {
   DEFAULT_FALLBACK_ROLE_ID,
   PLATFORM_ADMIN_ROLE_ID,
