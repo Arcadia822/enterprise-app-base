@@ -2114,7 +2114,7 @@ async function runControlPlaneParitySuite(
 }
 
 describe('@local-bi/platform-core control-plane', () => {
-  test('loadControlPlaneMigrations loads 12 generic idempotent SQL migrations without business terms', () => {
+  test('loadControlPlaneMigrations loads 13 generic idempotent SQL migrations without business terms', () => {
     const migrations = loadControlPlaneMigrations();
     assert.deepEqual(
       migrations.map((m) => m.fileName),
@@ -2131,6 +2131,7 @@ describe('@local-bi/platform-core control-plane', () => {
         '0010_roles_saved_views_domain_and_normalize_permissions.sql',
         '0011_report_schedule_leases.sql',
         '0012_multi_replica_state_sync.sql',
+        '0013_platform_events_and_leases.sql',
       ],
     );
 
@@ -2208,8 +2209,12 @@ describe('@local-bi/platform-core control-plane', () => {
       'control.daily_report_archive',
       'control.data_release_pointer',
       'control.data_release_pointer_history',
+      'control.distributed_leases',
       'control.etl_batch_audit',
       'control.etl_field_binding',
+      'control.event_consumer_dedup',
+      'control.event_outbox',
+      'control.inbox_items',
       'control.lake_release_version',
       'control.login_allowlist',
       'control.permissions_policy_config',
@@ -2219,6 +2224,8 @@ describe('@local-bi/platform-core control-plane', () => {
       'control.saved_views',
       'control.schema_migrations',
       'control.user_role_assignments',
+      'control.webhook_inbound_endpoints',
+      'control.webhook_outbound_subscriptions',
     ]);
 
     const guardrailScript = readFileSync(
@@ -2241,7 +2248,7 @@ describe('@local-bi/platform-core control-plane', () => {
     assert.deepEqual(first, {
       applied: migrations.map((m) => m.version),
       skipped: [],
-      total: 12,
+      total: 13,
     });
 
     const epoch = pool.getSecurityEpochRow();
@@ -2253,7 +2260,7 @@ describe('@local-bi/platform-core control-plane', () => {
     assert.deepEqual(second, {
       applied: [],
       skipped: migrations.map((m) => m.version),
-      total: 12,
+      total: 13,
     });
 
     const tampered: ControlPlaneMigration[] = migrations.map((m, idx) =>

@@ -24,7 +24,11 @@ export type PermAuditChannel =
   | 'AI_SIDEBAR'
   | 'REPORT_JOB'
   | 'ADMIN_API'
-  | 'ORG_SYNC';
+  | 'ORG_SYNC'
+  | 'WORKFLOW'
+  | 'WEBHOOK'
+  | 'SERVICE_ACCOUNT'
+  | 'AUTOMATION';
 
 export type PermAuditDecision = 'ALLOW' | 'DENY' | 'PURGE';
 

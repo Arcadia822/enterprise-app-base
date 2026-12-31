@@ -17,3 +17,4 @@ export * from './reports.ts';
 export * from './table-policy.ts';
 export * from './data-engine.ts';
 export * from './spi-validator.ts';
+export * from './events.ts';

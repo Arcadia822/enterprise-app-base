@@ -295,9 +295,9 @@ describe('Frozen baseline migration checksums (.baseline-checksums.json)', () =>
     );
     const devAllMigrations = loadAllMigrations(REPO_ROOT);
 
-    assert.equal(pgControlMigrations.length, 12);
-    assert.equal(domainTripleMigrations.length, 2);
-    assert.equal(devAllMigrations.length, 14);
+    assert.equal(pgControlMigrations.length, 13);
+    assert.equal(domainTripleMigrations.length, 3);
+    assert.equal(devAllMigrations.length, 16);
 
     for (let i = 0; i < controlEntries.length; i += 1) {
       assert.equal(pgControlMigrations[i].version, controlEntries[i].version);
@@ -309,14 +309,14 @@ describe('Frozen baseline migration checksums (.baseline-checksums.json)', () =>
     for (let i = 0; i < domainEntries.length; i += 1) {
       assert.equal(`domain:${domainTripleMigrations[i].filename.replace(/\.sql$/, '')}`, domainEntries[i].version);
       assert.equal(domainTripleMigrations[i].sha256, domainEntries[i].sha256);
-      assert.equal(devAllMigrations[12 + i].version, domainEntries[i].version);
-      assert.equal(devAllMigrations[12 + i].checksum, domainEntries[i].sha256);
+      assert.equal(devAllMigrations[pgControlMigrations.length + i].version, domainEntries[i].version);
+      assert.equal(devAllMigrations[pgControlMigrations.length + i].checksum, domainEntries[i].sha256);
     }
 
     const report = verifyBaselineChecksums(REPO_ROOT);
     assert.equal(report.ok, true, `Unexpected violations: ${JSON.stringify(report.violations)}`);
     assert.equal(report.verifiedCount, 14);
-    assert.equal(report.postBaselineCount, 0);
+    assert.equal(report.postBaselineCount, 2);
 
     // Verify CLI --verify --json exits 0 and reports 14/14 verified
     const cliProc = spawnSync(
@@ -401,10 +401,16 @@ describe('Frozen baseline migration checksums (.baseline-checksums.json)', () =>
   });
 });
 
-describe('Single-source Drizzle schema parity with SQL migrations 0001..0012 + domain 0001..0002', () => {
+describe('Single-source Drizzle schema parity with SQL migrations 0001..0013 + domain 0001..0003', () => {
   test('matches every schema, table, column, composite PK, and FK cascade 1:1', () => {
-    const manifest = loadBaselineManifest(REPO_ROOT);
-    const sqlContents = manifest.migrations.map((m) => readFileSync(join(REPO_ROOT, m.path), 'utf8'));
+    const pgControlMigrations = loadControlPlaneMigrations(join(REPO_ROOT, 'db', 'migrations'));
+    const domainTripleMigrations = loadDomainTripleMigrations(
+      join(REPO_ROOT, 'db', 'domain-migrations'),
+    );
+    const sqlContents = [
+      ...pgControlMigrations.map((m) => m.sql),
+      ...domainTripleMigrations.map((m) => m.sql),
+    ];
     const sqlTables = extractSqlTablesAndColumns(sqlContents);
 
     // 4 schemas: auth, cerbos_policies, control, domain_oltp
@@ -415,7 +421,7 @@ describe('Single-source Drizzle schema parity with SQL migrations 0001..0012 + d
 
     const drizzleTableKeys = new Set(Object.keys(CONTROL_PLANE_SCHEMA_TABLES));
     const sqlTableKeys = new Set(sqlTables.keys());
-    assert.equal(drizzleTableKeys.size, 28);
+    assert.equal(drizzleTableKeys.size, 35);
     assert.deepEqual(
       drizzleTableKeys,
       sqlTableKeys,
@@ -1096,18 +1102,18 @@ describe('Additive migration generator & least-privilege safety audit (scripts/g
         dryRun: true,
       });
       assert.equal(dryRunResult.ok, true);
-      assert.equal(dryRunResult.relativePath, 'db/migrations/0013_dry_run_preview.sql');
+      assert.equal(dryRunResult.relativePath, 'db/migrations/0014_dry_run_preview.sql');
       assert.equal(existsSync(dryRunResult.filePath), false);
 
-      // Control-plane additive migration 0013
+      // Control-plane additive migration 0014
       const controlResult = generateAdditiveMigration({
         repoRoot: tmpRoot,
         scope: 'control',
         name: 'audit_export_jobs',
       });
       assert.equal(controlResult.ok, true);
-      assert.equal(controlResult.version, '0013_audit_export_jobs');
-      assert.equal(controlResult.relativePath, 'db/migrations/0013_audit_export_jobs.sql');
+      assert.equal(controlResult.version, '0014_audit_export_jobs');
+      assert.equal(controlResult.relativePath, 'db/migrations/0014_audit_export_jobs.sql');
       assert.ok(existsSync(controlResult.filePath));
       assert.match(controlResult.sql, /CREATE TABLE IF NOT EXISTS control\.audit_export_jobs/);
       assert.match(
@@ -1119,15 +1125,15 @@ describe('Additive migration generator & least-privilege safety audit (scripts/g
         /REVOKE ALL PRIVILEGES ON control\.audit_export_jobs FROM app_domain_rw;/,
       );
 
-      // Domain OLTP additive migration 0003
+      // Domain OLTP additive migration 0004
       const domainResult = generateAdditiveMigration({
         repoRoot: tmpRoot,
         scope: 'domain',
         name: 'entity_tags',
       });
       assert.equal(domainResult.ok, true);
-      assert.equal(domainResult.version, 'domain:0003_entity_tags');
-      assert.equal(domainResult.relativePath, 'db/domain-migrations/0003_entity_tags.sql');
+      assert.equal(domainResult.version, 'domain:0004_entity_tags');
+      assert.equal(domainResult.relativePath, 'db/domain-migrations/0004_entity_tags.sql');
       assert.ok(existsSync(domainResult.filePath));
       assert.match(domainResult.sql, /CREATE TABLE IF NOT EXISTS domain_oltp\.entity_tags/);
       assert.match(
@@ -1139,11 +1145,11 @@ describe('Additive migration generator & least-privilege safety audit (scripts/g
         /REVOKE ALL PRIVILEGES ON domain_oltp\.entity_tags FROM app_control_rw;/,
       );
 
-      // Full verifier passes with 14 frozen + 2 audited post-baseline migrations
+      // Full verifier passes with 14 frozen + 4 audited post-baseline migrations
       const postReport = verifyBaselineChecksums(tmpRoot);
       assert.equal(postReport.ok, true, JSON.stringify(postReport.violations));
       assert.equal(postReport.verifiedCount, 14);
-      assert.equal(postReport.postBaselineCount, 2);
+      assert.equal(postReport.postBaselineCount, 4);
     } finally {
       rmSync(tmpRoot, { recursive: true, force: true });
     }
@@ -1285,9 +1291,36 @@ describe('Additive migration generator & least-privilege safety audit (scripts/g
         MigrationGeneratorError,
       );
 
-      // Writing an unsafe post-baseline 0013 migration causes verifyBaselineChecksums to fail closed
+      // (j) Paired CHECK constraint widening is allowed; unpaired or non-CHECK DROP CONSTRAINT is rejected
+      const pairedCheckWidening = auditAdditiveMigrationSql(
+        `ALTER TABLE auth.auth_perm_audit_log DROP CONSTRAINT IF EXISTS auth_perm_audit_log_channel_check;
+         ALTER TABLE auth.auth_perm_audit_log ADD CONSTRAINT auth_perm_audit_log_channel_check CHECK (channel IN ('WEB', 'WEBHOOK'));
+         CREATE TABLE IF NOT EXISTS control.foo (id TEXT PRIMARY KEY);
+         GRANT SELECT ON control.foo TO app_control_rw;`,
+        'control',
+      );
+      assert.equal(pairedCheckWidening.length, 0, JSON.stringify(pairedCheckWidening));
+
+      const unpairedDropConstraint = auditAdditiveMigrationSql(
+        `ALTER TABLE auth.auth_perm_audit_log DROP CONSTRAINT IF EXISTS auth_perm_audit_log_channel_check;
+         CREATE TABLE IF NOT EXISTS control.foo (id TEXT PRIMARY KEY);
+         GRANT SELECT ON control.foo TO app_control_rw;`,
+        'control',
+      );
+      assert.ok(unpairedDropConstraint.some((v) => v.code === 'DESTRUCTIVE_DDL'));
+
+      const nonCheckDropConstraint = auditAdditiveMigrationSql(
+        `ALTER TABLE auth.org_user DROP CONSTRAINT IF EXISTS org_user_external_provider_external_subject_id_key;
+         ALTER TABLE auth.org_user ADD CONSTRAINT org_user_external_provider_external_subject_id_key UNIQUE (external_provider, external_subject_id);
+         CREATE TABLE IF NOT EXISTS control.foo (id TEXT PRIMARY KEY);
+         GRANT SELECT ON control.foo TO app_control_rw;`,
+        'control',
+      );
+      assert.ok(nonCheckDropConstraint.some((v) => v.code === 'DESTRUCTIVE_DDL'));
+
+      // Writing an unsafe post-baseline 0014 migration causes verifyBaselineChecksums to fail closed
       writeFileSync(
-        join(tmpRoot, 'db', 'migrations', '0013_unsafe_audit_mutation.sql'),
+        join(tmpRoot, 'db', 'migrations', '0014_unsafe_audit_mutation.sql'),
         'GRANT DELETE ON auth.auth_perm_audit_log TO app_control_rw;\n',
         'utf8',
       );

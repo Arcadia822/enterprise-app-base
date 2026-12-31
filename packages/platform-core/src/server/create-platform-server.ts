@@ -2,6 +2,17 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { EnterpriseAppFeatureFlagName } from '@local-bi/contracts';
 import { verifySameOriginPost } from '../auth/middleware.ts';
 import { isFeatureEnabled } from '../config/enterprise-app-config.ts';
+import {
+  createPlatformEventsSubsystem,
+  type PlatformEventsSubsystem,
+  type PlatformEventsSubsystemOptions,
+} from '../events/index.ts';
+import {
+  createLockManager,
+  ORG_SYNC_AUTO_RECONCILE_LEASE_KEY,
+  type CreateLockManagerOptions,
+  type DistributedLeaseManager,
+} from '../locks/index.ts';
 import { createDomainRouter } from './domain-router.ts';
 import { createNodeHonoBridge, DEFAULT_BYPASS_PREFIXES } from './http/node-bridge.ts';
 import {
@@ -99,6 +110,7 @@ export {
   DomainRouteShadowingError,
   normalizeAndValidateDomainRouteSubpath,
   RESERVED_PLATFORM_ROUTE_PREFIXES,
+  type DomainOpenApiRouteDescriptor,
   type DomainRouterDispatchDeps,
   type MountedDomainRouter,
 } from './domain-router.ts';
@@ -106,6 +118,106 @@ export {
   createPlatformTypedApiApp,
   type PlatformApiRoutes,
 } from './http/routes/index.ts';
+export * from '../events/index.ts';
+export * from '../locks/index.ts';
+
+export interface PlatformOrgSyncLeaseOptions extends CreateLockManagerOptions {
+  readonly manager?: DistributedLeaseManager;
+  readonly leaseKey?: string;
+  readonly ttlMs?: number;
+  readonly releaseOnSuccess?: boolean;
+}
+
+export interface PlatformServerExtensions {
+  readonly events?: PlatformEventsSubsystem | PlatformEventsSubsystemOptions;
+  readonly lockManager?: DistributedLeaseManager;
+  readonly orgSyncLease?: PlatformOrgSyncLeaseOptions;
+}
+
+export type ExtendedPlatformServerOptions = PlatformServerOptions & PlatformServerExtensions;
+
+function isPlatformEventsSubsystem(value: unknown): value is PlatformEventsSubsystem {
+  return (
+    value !== null &&
+    typeof value === 'object' &&
+    typeof (value as PlatformEventsSubsystem).close === 'function' &&
+    'outboxStore' in value &&
+    'bus' in value &&
+    'sseHub' in value
+  );
+}
+
+function resolveOrgSyncLeaseManager(
+  rt: ReturnType<typeof createPlatformServerRuntime>,
+  options: ExtendedPlatformServerOptions,
+): DistributedLeaseManager {
+  if (options.orgSyncLease?.manager) {
+    return options.orgSyncLease.manager;
+  }
+  if (options.lockManager) {
+    return options.lockManager;
+  }
+  const defaultTtlMs =
+    options.orgSyncLease?.ttlMs ??
+    Math.max(30_000, rt.reconcileIntervalMs > 0 ? Math.floor(rt.reconcileIntervalMs * 0.9) : 60_000);
+  return createLockManager({
+    ...options.orgSyncLease,
+    defaultTtlMs,
+    nowMs: options.orgSyncLease?.nowMs ?? rt.nowMs,
+    ...(options.env && !options.orgSyncLease?.env ? { env: options.env } : {}),
+  });
+}
+
+export function createOrgSyncAutoReconcileRunner(input: {
+  readonly domainId: string;
+  readonly providerId: string;
+  readonly reconcileIntervalMs: number;
+  readonly leaseManager: DistributedLeaseManager;
+  readonly triggerReconcile: () => Promise<void>;
+  readonly leaseKey?: string;
+  readonly ttlMs?: number;
+  readonly releaseOnSuccess?: boolean;
+  readonly logger?: { warn(msg: string, meta?: Record<string, unknown>): void };
+}): () => Promise<{ readonly executed: boolean; readonly reason?: string; readonly fenceToken?: number }> {
+  const leaseKey = input.leaseKey?.trim() || ORG_SYNC_AUTO_RECONCILE_LEASE_KEY;
+  const windowTtlMs =
+    input.ttlMs ??
+    Math.max(
+      1_000,
+      input.reconcileIntervalMs > 0 ? Math.floor(input.reconcileIntervalMs * 0.9) : 30_000,
+    );
+  const releaseOnSuccess = input.releaseOnSuccess ?? false;
+
+  return async () => {
+    try {
+      const outcome = await input.leaseManager.withLease(
+        leaseKey,
+        async () => {
+          await input.triggerReconcile();
+        },
+        {
+          ttlMs: windowTtlMs,
+          releaseOnSuccess,
+          releaseOnError: true,
+          metadata: {
+            domainId: input.domainId,
+            providerId: input.providerId,
+          },
+        },
+      );
+      if (!outcome.executed) {
+        return { executed: false, reason: outcome.reason };
+      }
+      return { executed: true, fenceToken: outcome.fenceToken };
+    } catch (err) {
+      input.logger?.warn('org_sync_leased_reconcile_failed', {
+        leaseKey,
+        errorName: err instanceof Error ? err.name : 'UnknownError',
+      });
+      return { executed: false, reason: 'error' };
+    }
+  };
+}
 export type {
   ApiDomainExtensionWithBackendSpi,
   DomainDefaultPermissionsContext,
@@ -154,9 +266,28 @@ const PLATFORM_BRIDGE_BYPASS_PREFIXES: readonly string[] = [
   '/agent-guide',
 ] as const;
 
-function buildPlatformRuntimeAndHandler(options: PlatformServerOptions) {
+function buildPlatformRuntimeAndHandler(options: ExtendedPlatformServerOptions) {
   const rt = createPlatformServerRuntime(options);
-  const typedApiApp = createPlatformTypedApiApp(rt);
+  const ownsEventsSubsystem = !isPlatformEventsSubsystem(options.events);
+  const eventsSubsystem: PlatformEventsSubsystem = isPlatformEventsSubsystem(options.events)
+    ? options.events
+    : createPlatformEventsSubsystem({
+        nowMs: rt.nowMs,
+        ...(options.events ?? {}),
+      });
+
+  const domainRouter = createDomainRouter(rt.domainExtension.domainId);
+  if (typeof rt.domainExtension.registerRoutes === 'function') {
+    rt.domainExtension.registerRoutes(domainRouter, {
+      domainId: rt.domainExtension.domainId,
+      domainDbAvailable: rt.domainDb !== null,
+    });
+  }
+
+  const typedApiApp = createPlatformTypedApiApp(rt, {
+    events: eventsSubsystem,
+    domainRouteDescriptors: domainRouter.getOpenApiRouteDescriptors(),
+  });
   const typedApiBridge = createNodeHonoBridge(typedApiApp, {
     bypassPrefixes: PLATFORM_BRIDGE_BYPASS_PREFIXES,
   });
@@ -166,13 +297,6 @@ function buildPlatformRuntimeAndHandler(options: PlatformServerOptions) {
         entry.requiredFeature === undefined || isFeatureEnabled(rt.appConfig, entry.requiredFeature),
     )
     .map((entry) => entry.handler);
-  const domainRouter = createDomainRouter(rt.domainExtension.domainId);
-  if (typeof rt.domainExtension.registerRoutes === 'function') {
-    rt.domainExtension.registerRoutes(domainRouter, {
-      domainId: rt.domainExtension.domainId,
-      domainDbAvailable: rt.domainDb !== null,
-    });
-  }
 
   const handler: PlatformRequestHandler = async (req: IncomingMessage, res: ServerResponse) => {
     requestHeadersByResponse.set(res, req.headers);
@@ -265,21 +389,36 @@ function buildPlatformRuntimeAndHandler(options: PlatformServerOptions) {
     }
   };
 
-  return { rt, handler };
+  return { rt, handler, eventsSubsystem, ownsEventsSubsystem };
 }
 
-export function createPlatformServer(options: PlatformServerOptions): Server {
-  const { rt, handler } = buildPlatformRuntimeAndHandler(options);
+export function createPlatformServer(options: ExtendedPlatformServerOptions): Server {
+  const { rt, handler, eventsSubsystem, ownsEventsSubsystem } =
+    buildPlatformRuntimeAndHandler(options);
   const server = createServer(handler);
 
   if (rt.shouldAutoReconcile) {
     let closed = false;
     let intervalTimer: ReturnType<typeof setInterval> | null = null;
+    const leaseManager = resolveOrgSyncLeaseManager(rt, options);
+    const runLeasedReconcile = createOrgSyncAutoReconcileRunner({
+      domainId: rt.domainExtension.domainId,
+      providerId: rt.activeProviderId,
+      reconcileIntervalMs: rt.reconcileIntervalMs,
+      leaseManager,
+      triggerReconcile: () => rt.triggerBackgroundReconcile(),
+      ...(options.orgSyncLease?.leaseKey ? { leaseKey: options.orgSyncLease.leaseKey } : {}),
+      ...(options.orgSyncLease?.ttlMs !== undefined ? { ttlMs: options.orgSyncLease.ttlMs } : {}),
+      ...(options.orgSyncLease?.releaseOnSuccess !== undefined
+        ? { releaseOnSuccess: options.orgSyncLease.releaseOnSuccess }
+        : {}),
+      logger: rt.logger,
+    });
     const runSafe = () => {
       if (closed) {
         return;
       }
-      void rt.triggerBackgroundReconcile();
+      void runLeasedReconcile();
     };
     server.once('listening', () => {
       if (closed) {
@@ -315,14 +454,25 @@ export function createPlatformServer(options: PlatformServerOptions): Server {
   }
 
   server.once('close', () => {
+    if (ownsEventsSubsystem) {
+      eventsSubsystem.close();
+    }
     void rt.close();
   });
 
   return server;
 }
 
-export function createPlatformRequestHandler(options: PlatformServerOptions): PlatformRequestHandler {
-  const { rt, handler } = buildPlatformRuntimeAndHandler(options);
-  handler.close = () => rt.close();
+export function createPlatformRequestHandler(
+  options: ExtendedPlatformServerOptions,
+): PlatformRequestHandler {
+  const { rt, handler, eventsSubsystem, ownsEventsSubsystem } =
+    buildPlatformRuntimeAndHandler(options);
+  handler.close = async () => {
+    if (ownsEventsSubsystem) {
+      eventsSubsystem.close();
+    }
+    await rt.close();
+  };
   return handler;
 }

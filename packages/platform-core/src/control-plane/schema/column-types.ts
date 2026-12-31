@@ -44,6 +44,10 @@ export const PERM_AUDIT_CHANNELS = [
   'REPORT_JOB',
   'ADMIN_API',
   'ORG_SYNC',
+  'WORKFLOW',
+  'WEBHOOK',
+  'SERVICE_ACCOUNT',
+  'AUTOMATION',
 ] as const;
 export type PermAuditLogChannel = (typeof PERM_AUDIT_CHANNELS)[number];
 
@@ -82,3 +86,20 @@ export type ReportScheduleLeaseStatusValue = (typeof REPORT_SCHEDULE_LEASE_STATU
 
 export const ENTITY_TRIPLE_OBJECT_TYPES = ['text', 'num', 'bool', 'json', 'ref'] as const;
 export type EntityTripleObjectType = (typeof ENTITY_TRIPLE_OBJECT_TYPES)[number];
+
+export const EVENT_OUTBOX_STATUSES = [
+  'pending',
+  'processing',
+  'dispatched',
+  'dead_letter',
+] as const;
+export type EventOutboxStatusValue = (typeof EVENT_OUTBOX_STATUSES)[number];
+
+export const INBOX_ITEM_SEVERITIES = ['info', 'success', 'warning', 'error'] as const;
+export type InboxItemSeverityValue = (typeof INBOX_ITEM_SEVERITIES)[number];
+
+export const INBOX_ITEM_STATUSES = ['unread', 'read', 'archived'] as const;
+export type InboxItemStatusValue = (typeof INBOX_ITEM_STATUSES)[number];
+
+export const WEBHOOK_INBOUND_AUTH_MODES = ['hmac_sha256', 'bearer'] as const;
+export type WebhookInboundAuthModeValue = (typeof WEBHOOK_INBOUND_AUTH_MODES)[number];

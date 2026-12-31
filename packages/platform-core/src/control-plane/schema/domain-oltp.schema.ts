@@ -11,7 +11,7 @@ import {
   text,
   timestamp,
 } from 'drizzle-orm/pg-core';
-import type { EntityTripleObjectType } from './column-types.ts';
+import type { EntityTripleObjectType, EventOutboxStatusValue } from './column-types.ts';
 
 export const domainOltpSchema = pgSchema('domain_oltp');
 
@@ -90,3 +90,58 @@ export const entityTriples = domainOltpSchema.table(
 
 export type EntityTripleRow = typeof entityTriples.$inferSelect;
 export type NewEntityTripleRow = typeof entityTriples.$inferInsert;
+
+/**
+ * Domain OLTP transactional event outbox (`db/domain-migrations/0003_domain_event_outbox.sql`).
+ * Strictly isolated in `domain_oltp`, writable exclusively by `app_domain_rw`.
+ */
+export const domainEventOutbox = domainOltpSchema.table(
+  'event_outbox',
+  {
+    outbox_id: text('outbox_id').primaryKey(),
+    event_id: text('event_id').notNull().unique(),
+    domain_id: text('domain_id').notNull(),
+    event_type: text('event_type').notNull(),
+    source: text('source').notNull(),
+    aggregate_type: text('aggregate_type'),
+    aggregate_id: text('aggregate_id'),
+    actor_user_id: text('actor_user_id'),
+    payload_json: jsonb('payload_json')
+      .$type<Record<string, unknown>>()
+      .notNull()
+      .default(sql`'{}'::jsonb`),
+    metadata_json: jsonb('metadata_json')
+      .$type<Record<string, unknown>>()
+      .notNull()
+      .default(sql`'{}'::jsonb`),
+    status: text('status').$type<EventOutboxStatusValue>().notNull().default('pending'),
+    attempts: integer('attempts').notNull().default(0),
+    max_attempts: integer('max_attempts').notNull().default(5),
+    next_attempt_at: timestamp('next_attempt_at', { withTimezone: true }).notNull().defaultNow(),
+    locked_at: timestamp('locked_at', { withTimezone: true }),
+    locked_by: text('locked_by'),
+    last_error: text('last_error'),
+    occurred_at: timestamp('occurred_at', { withTimezone: true }).notNull().defaultNow(),
+    created_at: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    dispatched_at: timestamp('dispatched_at', { withTimezone: true }),
+  },
+  (table) => [
+    index('idx_domain_oltp_event_outbox_status_next_attempt').on(
+      table.status,
+      table.next_attempt_at.asc(),
+    ),
+    index('idx_domain_oltp_event_outbox_domain_created').on(
+      table.domain_id,
+      table.created_at.desc(),
+    ),
+    check(
+      'domain_event_outbox_status_check',
+      sql`${table.status} IN ('pending', 'processing', 'dispatched', 'dead_letter')`,
+    ),
+    check('domain_event_outbox_attempts_check', sql`${table.attempts} >= 0`),
+    check('domain_event_outbox_max_attempts_check', sql`${table.max_attempts} >= 1`),
+  ],
+);
+
+export type DomainEventOutboxRow = typeof domainEventOutbox.$inferSelect;
+export type NewDomainEventOutboxRow = typeof domainEventOutbox.$inferInsert;

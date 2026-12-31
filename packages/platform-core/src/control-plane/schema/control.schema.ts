@@ -14,17 +14,22 @@ import {
   text,
   timestamp,
   unique,
+  uniqueIndex,
 } from 'drizzle-orm/pg-core';
 import type {
   DailyReportType,
   EtlBatchAuditStatus,
   EtlFieldContract,
+  EventOutboxStatusValue,
+  InboxItemSeverityValue,
+  InboxItemStatusValue,
   LoginAllowlistEntryTypeValue,
   ReleasePointerHistoryAction,
   ReportRunAiModeValue,
   ReportRunStatusValue,
   ReportRunTriggerKind,
   ReportScheduleLeaseStatusValue,
+  WebhookInboundAuthModeValue,
 } from './column-types.ts';
 
 export const controlSchema = pgSchema('control');
@@ -468,3 +473,215 @@ export type LoginAllowlistTableRow = typeof loginAllowlist.$inferSelect;
 export type NewLoginAllowlistTableRow = typeof loginAllowlist.$inferInsert;
 export type ReportScheduleLeaseTableRow = typeof reportScheduleLeases.$inferSelect;
 export type NewReportScheduleLeaseTableRow = typeof reportScheduleLeases.$inferInsert;
+
+/**
+ * General-purpose distributed lease locks (`0013_platform_events_and_leases.sql`).
+ */
+export const distributedLeases = controlSchema.table(
+  'distributed_leases',
+  {
+    lease_key: text('lease_key').primaryKey(),
+    holder_id: text('holder_id').notNull(),
+    fence_token: bigint('fence_token', { mode: 'number' }).notNull().default(1),
+    lease_until: timestamp('lease_until', { withTimezone: true }).notNull(),
+    metadata: jsonb('metadata')
+      .$type<Record<string, unknown>>()
+      .notNull()
+      .default(sql`'{}'::jsonb`),
+    updated_at: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [index('idx_distributed_leases_lease_until').on(table.lease_until.asc())],
+);
+
+/**
+ * Platform transactional event outbox (`0013_platform_events_and_leases.sql`).
+ */
+export const eventOutbox = controlSchema.table(
+  'event_outbox',
+  {
+    outbox_id: text('outbox_id').primaryKey(),
+    event_id: text('event_id').notNull().unique(),
+    domain_id: text('domain_id').notNull(),
+    event_type: text('event_type').notNull(),
+    source: text('source').notNull(),
+    aggregate_type: text('aggregate_type'),
+    aggregate_id: text('aggregate_id'),
+    actor_user_id: text('actor_user_id'),
+    payload_json: jsonb('payload_json')
+      .$type<Record<string, unknown>>()
+      .notNull()
+      .default(sql`'{}'::jsonb`),
+    metadata_json: jsonb('metadata_json')
+      .$type<Record<string, unknown>>()
+      .notNull()
+      .default(sql`'{}'::jsonb`),
+    status: text('status').$type<EventOutboxStatusValue>().notNull().default('pending'),
+    attempts: integer('attempts').notNull().default(0),
+    max_attempts: integer('max_attempts').notNull().default(5),
+    next_attempt_at: timestamp('next_attempt_at', { withTimezone: true }).notNull().defaultNow(),
+    locked_at: timestamp('locked_at', { withTimezone: true }),
+    locked_by: text('locked_by'),
+    last_error: text('last_error'),
+    occurred_at: timestamp('occurred_at', { withTimezone: true }).notNull().defaultNow(),
+    created_at: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    dispatched_at: timestamp('dispatched_at', { withTimezone: true }),
+  },
+  (table) => [
+    index('idx_control_event_outbox_status_next_attempt').on(
+      table.status,
+      table.next_attempt_at.asc(),
+    ),
+    index('idx_control_event_outbox_domain_created').on(table.domain_id, table.created_at.desc()),
+    check(
+      'event_outbox_status_check',
+      sql`${table.status} IN ('pending', 'processing', 'dispatched', 'dead_letter')`,
+    ),
+    check('event_outbox_attempts_check', sql`${table.attempts} >= 0`),
+    check('event_outbox_max_attempts_check', sql`${table.max_attempts} >= 1`),
+  ],
+);
+
+/**
+ * Idempotent event consumer deduplication ledger (`0013_platform_events_and_leases.sql`).
+ */
+export const eventConsumerDedup = controlSchema.table(
+  'event_consumer_dedup',
+  {
+    consumer_id: text('consumer_id').notNull(),
+    event_id: text('event_id').notNull(),
+    domain_id: text('domain_id').notNull(),
+    processed_at: timestamp('processed_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.consumer_id, table.event_id] }),
+    index('idx_control_event_consumer_dedup_processed_at').on(table.processed_at.desc()),
+  ],
+);
+
+/**
+ * User inbox items projected from platform/domain events (`0013_platform_events_and_leases.sql`).
+ */
+export const inboxItems = controlSchema.table(
+  'inbox_items',
+  {
+    id: text('id').primaryKey(),
+    domain_id: text('domain_id').notNull(),
+    user_id: text('user_id').notNull(),
+    event_id: text('event_id').notNull(),
+    event_type: text('event_type').notNull(),
+    title: text('title').notNull(),
+    body: text('body').notNull().default(''),
+    severity: text('severity').$type<InboxItemSeverityValue>().notNull().default('info'),
+    status: text('status').$type<InboxItemStatusValue>().notNull().default('unread'),
+    dedup_group_key: text('dedup_group_key'),
+    occurrence_count: integer('occurrence_count').notNull().default(1),
+    action_url: text('action_url'),
+    resource_kind: text('resource_kind'),
+    resource_id: text('resource_id'),
+    payload_json: jsonb('payload_json')
+      .$type<Record<string, unknown>>()
+      .notNull()
+      .default(sql`'{}'::jsonb`),
+    read_at: timestamp('read_at', { withTimezone: true }),
+    archived_at: timestamp('archived_at', { withTimezone: true }),
+    created_at: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updated_at: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index('idx_control_inbox_items_user_status_updated').on(
+      table.domain_id,
+      table.user_id,
+      table.status,
+      table.updated_at.desc(),
+    ),
+    uniqueIndex('idx_control_inbox_items_active_dedup')
+      .on(table.domain_id, table.user_id, table.dedup_group_key)
+      .where(sql`${table.dedup_group_key} IS NOT NULL AND ${table.status} <> 'archived'`),
+    check(
+      'inbox_items_severity_check',
+      sql`${table.severity} IN ('info', 'success', 'warning', 'error')`,
+    ),
+    check('inbox_items_status_check', sql`${table.status} IN ('unread', 'read', 'archived')`),
+    check('inbox_items_occurrence_count_check', sql`${table.occurrence_count} >= 1`),
+  ],
+);
+
+/**
+ * Inbound webhook endpoint registry (`0013_platform_events_and_leases.sql`).
+ */
+export const webhookInboundEndpoints = controlSchema.table(
+  'webhook_inbound_endpoints',
+  {
+    hook_id: text('hook_id').primaryKey(),
+    domain_id: text('domain_id').notNull(),
+    name: text('name').notNull(),
+    description: text('description'),
+    auth_mode: text('auth_mode').$type<WebhookInboundAuthModeValue>().notNull(),
+    secret_ciphertext: text('secret_ciphertext').notNull(),
+    signature_header: text('signature_header').notNull().default('x-webhook-signature'),
+    timestamp_header: text('timestamp_header').default('x-webhook-timestamp'),
+    event_type_prefix: text('event_type_prefix').notNull().default('webhook.received'),
+    enabled: boolean('enabled').notNull().default(true),
+    allowed_source_ips: text('allowed_source_ips')
+      .array()
+      .notNull()
+      .default(sql`'{}'::text[]`),
+    created_by: text('created_by'),
+    created_at: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updated_at: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index('idx_control_webhook_inbound_domain_enabled').on(table.domain_id, table.enabled),
+    check(
+      'webhook_inbound_endpoints_auth_mode_check',
+      sql`${table.auth_mode} IN ('hmac_sha256', 'bearer')`,
+    ),
+  ],
+);
+
+/**
+ * Outbound webhook subscriptions (`0013_platform_events_and_leases.sql`).
+ */
+export const webhookOutboundSubscriptions = controlSchema.table(
+  'webhook_outbound_subscriptions',
+  {
+    id: text('id').primaryKey(),
+    domain_id: text('domain_id').notNull(),
+    name: text('name').notNull(),
+    target_url: text('target_url').notNull(),
+    event_patterns: text('event_patterns')
+      .array()
+      .notNull()
+      .default(sql`ARRAY['*']::text[]`),
+    signing_secret_ciphertext: text('signing_secret_ciphertext').notNull(),
+    headers_json: jsonb('headers_json')
+      .$type<Record<string, string>>()
+      .notNull()
+      .default(sql`'{}'::jsonb`),
+    enabled: boolean('enabled').notNull().default(true),
+    max_retries: integer('max_retries').notNull().default(5),
+    timeout_ms: integer('timeout_ms').notNull().default(10_000),
+    created_by: text('created_by'),
+    created_at: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updated_at: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index('idx_control_webhook_outbound_domain_enabled').on(table.domain_id, table.enabled),
+    check('webhook_outbound_subscriptions_max_retries_check', sql`${table.max_retries} >= 0`),
+    check('webhook_outbound_subscriptions_timeout_ms_check', sql`${table.timeout_ms} >= 500`),
+  ],
+);
+
+export type DistributedLeaseTableRow = typeof distributedLeases.$inferSelect;
+export type NewDistributedLeaseTableRow = typeof distributedLeases.$inferInsert;
+export type EventOutboxTableRow = typeof eventOutbox.$inferSelect;
+export type NewEventOutboxTableRow = typeof eventOutbox.$inferInsert;
+export type EventConsumerDedupTableRow = typeof eventConsumerDedup.$inferSelect;
+export type NewEventConsumerDedupTableRow = typeof eventConsumerDedup.$inferInsert;
+export type InboxItemTableRow = typeof inboxItems.$inferSelect;
+export type NewInboxItemTableRow = typeof inboxItems.$inferInsert;
+export type WebhookInboundEndpointTableRow = typeof webhookInboundEndpoints.$inferSelect;
+export type NewWebhookInboundEndpointTableRow = typeof webhookInboundEndpoints.$inferInsert;
+export type WebhookOutboundSubscriptionTableRow = typeof webhookOutboundSubscriptions.$inferSelect;
+export type NewWebhookOutboundSubscriptionTableRow =
+  typeof webhookOutboundSubscriptions.$inferInsert;

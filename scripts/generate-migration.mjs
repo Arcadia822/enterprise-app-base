@@ -463,7 +463,12 @@ export function loadBaselineManifest(repoRoot = DEFAULT_REPO_ROOT) {
   return parsed;
 }
 
-function auditSingleSqlStatement(rawStmt, scope, relPath, violations, tracker) {
+const PAIRED_DROP_CHECK_CONSTRAINT_RE =
+  /^ALTER\s+TABLE\s+(?:ONLY\s+)?([a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*)\s+DROP\s+CONSTRAINT\s+IF\s+EXISTS\s+([a-z_][a-z0-9_]*)$/i;
+const PAIRED_ADD_CHECK_CONSTRAINT_RE =
+  /^ALTER\s+TABLE\s+(?:ONLY\s+)?([a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*)\s+ADD\s+CONSTRAINT\s+([a-z_][a-z0-9_]*)\s+CHECK\s*\(/i;
+
+function auditSingleSqlStatement(rawStmt, scope, relPath, violations, tracker, pairedCheckWideningKeys) {
   const norm = normalizeIdentifiers(rawStmt).trim();
   if (norm.length === 0) return;
 
@@ -484,6 +489,13 @@ function auditSingleSqlStatement(rawStmt, scope, relPath, violations, tracker) {
   }
 
   // 2. Disallow destructive DDL/DML statements.
+  const dropCheckMatch = PAIRED_DROP_CHECK_CONSTRAINT_RE.exec(norm);
+  const isPairedCheckWideningDrop =
+    dropCheckMatch !== null &&
+    pairedCheckWideningKeys.has(
+      `${dropCheckMatch[1].toLowerCase()}::${dropCheckMatch[2].toLowerCase()}`,
+    );
+
   const destructivePatterns = [
     { re: /\bDROP\s+(?:TABLE|SCHEMA|INDEX|VIEW|MATERIALIZED\s+VIEW|ROLE|TYPE|FUNCTION|SEQUENCE|TRIGGER)\b/i, label: 'DROP object' },
     { re: /\bALTER\s+TABLE\b[\s\S]*?\bDROP\s+(?:COLUMN|CONSTRAINT)\b/i, label: 'ALTER TABLE ... DROP' },
@@ -493,6 +505,9 @@ function auditSingleSqlStatement(rawStmt, scope, relPath, violations, tracker) {
     { re: /^UPDATE\s+[a-z_]/i, label: 'UPDATE' },
   ];
   for (const { re, label } of destructivePatterns) {
+    if (label === 'ALTER TABLE ... DROP' && isPairedCheckWideningDrop) {
+      continue;
+    }
     if (re.test(norm)) {
       violations.push({
         code: 'DESTRUCTIVE_DDL',
@@ -698,19 +713,29 @@ export function auditAdditiveMigrationSql(sql, scope, relPath = '<migration>') {
     hasPrimarySequenceGrant: false,
   };
 
+  const auditableStatements = [];
   for (const stmt of statements) {
     // Top-level DO blocks are audited statement-by-statement below so nested grants/DDL are checked accurately.
     if (/^DO\b/i.test(stmt)) {
       continue;
     }
-    auditSingleSqlStatement(stmt, scope, relPath, violations, tracker);
+    auditableStatements.push(stmt);
+  }
+  for (const body of doBlocks) {
+    auditableStatements.push(...extractDoBlockStatements(body));
   }
 
-  for (const body of doBlocks) {
-    const innerStatements = extractDoBlockStatements(body);
-    for (const innerStmt of innerStatements) {
-      auditSingleSqlStatement(innerStmt, scope, relPath, violations, tracker);
+  const pairedCheckWideningKeys = new Set();
+  for (const stmt of auditableStatements) {
+    const norm = normalizeIdentifiers(stmt).trim();
+    const addMatch = PAIRED_ADD_CHECK_CONSTRAINT_RE.exec(norm);
+    if (addMatch) {
+      pairedCheckWideningKeys.add(`${addMatch[1].toLowerCase()}::${addMatch[2].toLowerCase()}`);
     }
+  }
+
+  for (const stmt of auditableStatements) {
+    auditSingleSqlStatement(stmt, scope, relPath, violations, tracker, pairedCheckWideningKeys);
   }
 
   const expectedRole = scope === 'domain' ? 'app_domain_rw' : 'app_control_rw';

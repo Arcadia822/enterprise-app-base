@@ -28,12 +28,16 @@ import {
   cerbosPolicyRevision,
 } from './cerbos.schema.ts';
 import {
+  distributedLeases,
   controlSchema,
   dailyReportArchive,
   dataReleasePointer,
   dataReleasePointerHistory,
   etlBatchAudit,
   etlFieldBinding,
+  eventConsumerDedup,
+  eventOutbox,
+  inboxItems,
   lakeReleaseVersion,
   loginAllowlist,
   permissionsPolicyConfig,
@@ -43,8 +47,10 @@ import {
   savedViews,
   schemaMigrations,
   userRoleAssignments,
+  webhookInboundEndpoints,
+  webhookOutboundSubscriptions,
 } from './control.schema.ts';
-import { domainOltpSchema, entityTriples } from './domain-oltp.schema.ts';
+import { domainEventOutbox, domainOltpSchema, entityTriples } from './domain-oltp.schema.ts';
 
 export * from './column-types.ts';
 export * from './auth.schema.ts';
@@ -64,7 +70,7 @@ export const CONTROL_PLANE_PG_SCHEMAS = {
 } as const;
 
 /**
- * Complete registry of all 28 PostgreSQL tables keyed by `<schema>.<table>`.
+ * Complete registry of all 35 PostgreSQL tables keyed by `<schema>.<table>`.
  */
 export const CONTROL_PLANE_SCHEMA_TABLES = {
   'auth.org_department': orgDepartment,
@@ -94,7 +100,14 @@ export const CONTROL_PLANE_SCHEMA_TABLES = {
   'control.user_role_assignments': userRoleAssignments,
   'control.login_allowlist': loginAllowlist,
   'control.report_schedule_leases': reportScheduleLeases,
+  'control.distributed_leases': distributedLeases,
+  'control.event_outbox': eventOutbox,
+  'control.event_consumer_dedup': eventConsumerDedup,
+  'control.inbox_items': inboxItems,
+  'control.webhook_inbound_endpoints': webhookInboundEndpoints,
+  'control.webhook_outbound_subscriptions': webhookOutboundSubscriptions,
   'domain_oltp.entity_triples': entityTriples,
+  'domain_oltp.event_outbox': domainEventOutbox,
 } as const;
 
 export type ControlPlaneTableKey = keyof typeof CONTROL_PLANE_SCHEMA_TABLES;
