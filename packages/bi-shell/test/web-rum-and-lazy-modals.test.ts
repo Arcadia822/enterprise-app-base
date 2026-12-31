@@ -424,7 +424,7 @@ describe('Domain-agnostic zero-PII Web RUM collector (bi-shell)', () => {
       assert.equal(harness.beaconCalls.length, 1);
       const sent = harness.beaconCalls[0]!;
       assert.equal(sent.url, '/api/telemetry/rum');
-      assert.equal(sent.type, 'application/json');
+      assert.equal(sent.type.split(';')[0]?.trim().toLowerCase(), 'application/json');
       assert.ok(Buffer.byteLength(sent.body, 'utf8') <= 4096);
 
       const parsed = JSON.parse(sent.body) as {

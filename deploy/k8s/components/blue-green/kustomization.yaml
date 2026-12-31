@@ -9,4 +9,25 @@ resources:
   - web-blue-green.yaml
 
 patches:
-  - path: delete-unslotted.yaml
+  - target:
+      group: apps
+      version: v1
+      kind: Deployment
+      name: app-base-api
+    patch: |-
+      $patch: delete
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: app-base-api
+  - target:
+      group: apps
+      version: v1
+      kind: Deployment
+      name: app-base-web
+    patch: |-
+      $patch: delete
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: app-base-web

@@ -49,108 +49,86 @@ afterEach(() => {
 });
 
 describe('CI parallel grouping, path pruning, and Turbo caching', () => {
-  test('.gitlab-ci.yml parses cleanly, defines parallel .ci_runner jobs, caches, path pruning, and preserves security invariants', () => {
-    const raw = readFileSync(path.join(REPO_ROOT, '.gitlab-ci.yml'), 'utf-8');
+  test('.github/workflows/ci.yml parses cleanly, defines parallel jobs, caches, path pruning, and preserves security invariants', () => {
+    const ciPath = path.join(REPO_ROOT, '.github', 'workflows', 'ci.yml');
+    const raw = readFileSync(ciPath, 'utf-8');
     expect(raw).not.toContain('/tmp/');
-    expect(raw).toContain('CBI_PG_BACKUP_DIR');
+    expect(raw).not.toContain('/Users/');
+    expect(raw).not.toContain('/home/');
 
-    const py = spawnSync(
-      'python3',
-      [
-        '-c',
-        `
-import json, sys, yaml
-with open(sys.argv[1], 'r', encoding='utf-8') as f:
-    doc = yaml.safe_load(f)
-print(json.dumps(doc))
-`,
-        path.join(REPO_ROOT, '.gitlab-ci.yml'),
-      ],
-      { encoding: 'utf-8' },
+    const ci = Bun.YAML.parse(raw) as Record<string, any>;
+
+    expect(ci.permissions?.contents).toBe('read');
+    expect(ci.concurrency?.['cancel-in-progress']).toBe(true);
+    expect(ci.env?.KUBECONFIG).toBe('/dev/null');
+    expect(ci.env?.CONTROL_PLANE_DRIVER).toBe('memory');
+    expect(ci.env?.COOKIE_SECURE).toBe('false');
+    expect(ci.env?.CERBOS_MODE).toBe('v3');
+    expect(ci.env?.REPORT_SCHEDULER_ENABLED).toBe('false');
+    expect(ci.env?.NO_PROXY).toBe('127.0.0.1,localhost');
+    expect(ci.env?.PNPM_STORE_DIR).toBe('.pnpm-store');
+    expect(ci.env?.TURBO_CACHE_DIR).toBe('.turbo');
+    expect(ci.env?.UV_CACHE_DIR).toBe('.uv-cache');
+
+    // Path-filter job exists and runs full matrix on non-PR pushes / root config changes
+    const changesJob = ci.jobs?.changes;
+    expect(changesJob).toBeDefined();
+    expect(changesJob.outputs?.ts).toBeDefined();
+    expect(changesJob.outputs?.py).toBeDefined();
+    expect(changesJob.outputs?.boundary).toBeDefined();
+    expect(changesJob.outputs?.web_build).toBeDefined();
+    const filterScript = String(
+      changesJob.steps.find((s: any) => s.id === 'filter')?.run ?? '',
     );
-    expect(py.status).toBe(0);
-    const ci = JSON.parse(py.stdout) as Record<string, any>;
+    expect(filterScript).toContain('GITHUB_EVENT_NAME');
+    expect(filterScript).toContain('pnpm-lock.yaml');
+    expect(filterScript).toContain('.github/workflows/ci.yml');
+    expect(filterScript).toContain('services/*');
+    expect(filterScript).toContain('packages/ui-kit/*');
 
-    expect(ci.default?.interruptible).toBe(true);
-    expect(ci.default?.tags).toBeUndefined();
+    const parallelJobs: Record<string, { output: string; cmd: string }> = {
+      'ci-ts-quality': {
+        output: 'ts',
+        cmd: 'pnpm run typecheck:workspace && pnpm run lint:ox',
+      },
+      'ci-ts-tests': {
+        output: 'ts',
+        cmd: 'pnpm run test:ts',
+      },
+      'ci-py-tests': {
+        output: 'py',
+        cmd: 'pnpm run test:py',
+      },
+      'ci-boundary-gates': {
+        output: 'boundary',
+        cmd: 'pnpm run check:boundaries',
+      },
+      'ci-web-builds': {
+        output: 'web_build',
+        cmd: 'VITE_BI_DOMAIN=template-demo pnpm run build:web && pnpm run build:status-page',
+      },
+    };
 
-    // Reusable cache templates exist
-    expect(ci['.cache_pnpm']?.cache?.[0]?.paths).toContain('.pnpm-store/');
-    expect(ci['.cache_turbo']?.cache?.[0]?.paths).toContain('.turbo/');
-    expect(ci['.cache_uv']?.cache?.[0]?.paths).toContain('.uv-cache/');
-
-    const parallelJobs = [
-      'ci-ts-quality',
-      'ci-ts-tests',
-      'ci-py-tests',
-      'ci-boundary-gates',
-      'ci-web-builds',
-    ];
-    for (const jobName of parallelJobs) {
-      const job = ci[jobName];
+    for (const [jobName, spec] of Object.entries(parallelJobs)) {
+      const job = ci.jobs?.[jobName];
       expect(job, `Missing parallel job ${jobName}`).toBeDefined();
-      expect(job.extends).toBe('.ci_runner');
-      expect(job.stage).toBe('lint-and-test');
-      expect(job.variables?.KUBECONFIG).toBe('/dev/null');
-      expect(job.variables?.CONTROL_PLANE_DRIVER).toBe('memory');
-
-      // Default and release branches always run unconditionally (no changes filter)
-      const defaultRule = job.rules.find(
-        (r: any) => r.if === '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH',
-      );
-      const releaseRule = job.rules.find(
-        (r: any) => r.if === '$CI_COMMIT_BRANCH =~ /^release\\/.*/',
-      );
-      expect(defaultRule, `${jobName} missing default branch rule`).toBeDefined();
-      expect(defaultRule.changes).toBeUndefined();
-      expect(releaseRule, `${jobName} missing release branch rule`).toBeDefined();
-      expect(releaseRule.changes).toBeUndefined();
-
-      // MR rule is path-pruned
-      const mrRule = job.rules.find(
-        (r: any) => r.if === '$CI_PIPELINE_SOURCE == "merge_request_event"',
-      );
-      expect(mrRule, `${jobName} missing MR rule`).toBeDefined();
-      expect(Array.isArray(mrRule.changes) && mrRule.changes.length > 0).toBe(true);
+      expect(job.needs).toBe('changes');
+      expect(job.if).toBe(`needs.changes.outputs.${spec.output} == 'true'`);
+      expect(job['runs-on']).toBe('ubuntu-latest');
+      const runCommands = (job.steps ?? [])
+        .map((s: any) => String(s.run ?? ''))
+        .join('\n');
+      expect(runCommands).toContain(spec.cmd);
     }
 
-    // Python-only changes trigger ci-py-tests + ci-boundary-gates, NOT ci-web-builds / ci-ts-tests
-    const tsMrChanges = ci['ci-ts-tests'].rules.find((r: any) => r.changes).changes as string[];
-    const pyMrChanges = ci['ci-py-tests'].rules.find((r: any) => r.changes).changes as string[];
-    const boundaryMrChanges = ci['ci-boundary-gates'].rules.find((r: any) => r.changes)
-      .changes as string[];
-    const webBuildMrChanges = ci['ci-web-builds'].rules.find((r: any) => r.changes)
-      .changes as string[];
+    // Verify pnpm store, .turbo, and uv caches are configured
+    expect(raw).toContain('path: .pnpm-store');
+    expect(raw).toContain('path: .turbo');
+    expect(raw).toContain('path: .uv-cache');
+    expect(raw).toContain('astral-sh/setup-uv');
 
-    expect(pyMrChanges).toContain('services/**/*');
-    expect(boundaryMrChanges).toContain('services/**/*');
-    expect(tsMrChanges).not.toContain('services/**/*');
-    expect(webBuildMrChanges).not.toContain('services/**/*');
-    expect(pyMrChanges).not.toContain('packages/ui-kit/**/*');
-    expect(webBuildMrChanges).toContain('packages/ui-kit/**/*');
-
-    // Aggregator gate depends optionally on all 5 parallel jobs and stays on .ci_runner
-    const gate = ci['lint-and-test'];
-    expect(gate.extends).toBe('.ci_runner');
-    expect(gate.variables.KUBECONFIG).toBe('/dev/null');
-    const gateNeeds = (gate.needs as Array<{ job: string; optional?: boolean }>).map((n) => n.job);
-    for (const jobName of parallelJobs) {
-      expect(gateNeeds).toContain(jobName);
-    }
-    expect(gate.needs.every((n: any) => n.optional === true)).toBe(true);
-
-    // ci-ts-quality supports TURBO --affected on MRs when base SHA is present
-    const tsQualityScript = ci['ci-ts-quality'].script.join('\n');
-    expect(tsQualityScript).toContain('TURBO_SCM_BASE');
-    expect(tsQualityScript).toContain('--affected');
-    expect(tsQualityScript).toContain('format:check');
-
-    // Runner separation intact
-    expect(ci['build-images'].extends).toBe('.deploy_runner');
-    expect(ci['build-images'].needs).toContain('lint-and-test');
-    expect(ci['.ci_runner'].tags).not.toContain('local-deploy');
-    expect(ci['.ci_runner'].tags).not.toContain('k8s');
-    expect(ci['.deploy_runner'].tags).toContain('local-deploy');
+    // No privileged self-hosted deploy tags
+    expect(raw).not.toContain('local-deploy');
   });
 
   test('turbo.json defines clean cache and inputs settings across tasks', () => {

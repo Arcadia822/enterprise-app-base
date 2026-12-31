@@ -1,0 +1,324 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - 'release/*'
+  pull_request:
+    branches:
+      - main
+      - 'release/*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  LANG: en_US.UTF-8
+  LC_ALL: en_US.UTF-8
+  KUBECONFIG: /dev/null
+  CONTROL_PLANE_DRIVER: memory
+  COOKIE_SECURE: 'false'
+  CERBOS_MODE: v3
+  REPORT_SCHEDULER_ENABLED: 'false'
+  NO_PROXY: 127.0.0.1,localhost
+  no_proxy: 127.0.0.1,localhost
+  VITE_BI_DOMAIN: template-demo
+  PNPM_STORE_DIR: .pnpm-store
+  TURBO_CACHE_DIR: .turbo
+  UV_CACHE_DIR: .uv-cache
+
+jobs:
+  changes:
+    name: Detect Changed Areas
+    runs-on: ubuntu-latest
+    outputs:
+      ts: ${{ steps.filter.outputs.ts }}
+      py: ${{ steps.filter.outputs.py }}
+      boundary: ${{ steps.filter.outputs.boundary }}
+      web_build: ${{ steps.filter.outputs.web_build }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Compute path filters
+        id: filter
+        shell: bash
+        run: |
+          set -euo pipefail
+          enable_all() {
+            echo "ts=true" >> "$GITHUB_OUTPUT"
+            echo "py=true" >> "$GITHUB_OUTPUT"
+            echo "boundary=true" >> "$GITHUB_OUTPUT"
+            echo "web_build=true" >> "$GITHUB_OUTPUT"
+          }
+
+          # Run full matrix unconditionally on main, release/*, and manual dispatch.
+          if [[ "${GITHUB_EVENT_NAME}" != "pull_request" ]]; then
+            enable_all
+            exit 0
+          fi
+
+          BASE_SHA="${{ github.event.pull_request.base.sha }}"
+          HEAD_SHA="${{ github.event.pull_request.head.sha }}"
+          if [[ -z "${BASE_SHA}" || -z "${HEAD_SHA}" ]] || ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+            enable_all
+            exit 0
+          fi
+
+          CHANGED_FILES="$(git diff --name-only "${BASE_SHA}...${HEAD_SHA}")"
+          if [[ -z "${CHANGED_FILES}" ]]; then
+            enable_all
+            exit 0
+          fi
+
+          ts=false
+          py=false
+          boundary=false
+          web_build=false
+
+          while IFS= read -r file; do
+            [[ -z "${file}" ]] && continue
+            case "${file}" in
+              package.json|pnpm-lock.yaml|pnpm-workspace.yaml|tsconfig.base.json|turbo.json|.oxlintrc.json|.oxfmtrc.json|bunfig.toml|.github/workflows/ci.yml)
+                ts=true; py=true; boundary=true; web_build=true
+                ;;
+              services/*|packages/feishu-bitable/*|pyproject.toml|uv.lock|deploy/*|infra/*)
+                py=true; boundary=true
+                ;;
+              domains/*.py|domains/*/*.py|domains/*/*/*.py|domains/*/*/*/*.py|scripts/*.py|scripts/cbictl|scripts/cbictl-lib/*|scripts/tests/*.py)
+                py=true; boundary=true
+                ;;
+              packages/contracts/*|packages/i18n/*|packages/data-model/*|packages/data-core/*|packages/analytics-core/*|packages/bi-shell/*|packages/app-shell/*|packages/ui-kit/*|packages/logs/*|packages/notifications/*|packages/mcp-bridge/*|apps/web/*|apps/status-page/*)
+                ts=true; boundary=true; web_build=true
+                ;;
+              packages/*|apps/*|domains/*|scripts/*)
+                ts=true; boundary=true
+                ;;
+              db/*|policies/*)
+                boundary=true
+                ;;
+            esac
+          done <<< "${CHANGED_FILES}"
+
+          echo "ts=${ts}" >> "$GITHUB_OUTPUT"
+          echo "py=${py}" >> "$GITHUB_OUTPUT"
+          echo "boundary=${boundary}" >> "$GITHUB_OUTPUT"
+          echo "web_build=${web_build}" >> "$GITHUB_OUTPUT"
+
+  ci-ts-quality:
+    name: TS Typecheck & Lint
+    needs: changes
+    if: needs.changes.outputs.ts == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12.16.1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Cache pnpm store
+        uses: actions/cache@v4
+        with:
+          path: .pnpm-store
+          key: pnpm-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}
+          restore-keys: |
+            pnpm-${{ runner.os }}-
+
+      - name: Cache Turborepo
+        uses: actions/cache@v4
+        with:
+          path: .turbo
+          key: turbo-${{ runner.os }}-${{ github.ref_name }}-${{ github.sha }}
+          restore-keys: |
+            turbo-${{ runner.os }}-${{ github.ref_name }}-
+            turbo-${{ runner.os }}-
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile --store-dir "${PNPM_STORE_DIR}"
+
+      - name: Run typecheck and lint
+        run: pnpm run typecheck:workspace && pnpm run lint:ox
+
+  ci-ts-tests:
+    name: TS Unit Tests
+    needs: changes
+    if: needs.changes.outputs.ts == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12.16.1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
+
+      - name: Cache pnpm store
+        uses: actions/cache@v4
+        with:
+          path: .pnpm-store
+          key: pnpm-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}
+          restore-keys: |
+            pnpm-${{ runner.os }}-
+
+      - name: Cache Turborepo
+        uses: actions/cache@v4
+        with:
+          path: .turbo
+          key: turbo-${{ runner.os }}-${{ github.ref_name }}-${{ github.sha }}
+          restore-keys: |
+            turbo-${{ runner.os }}-${{ github.ref_name }}-
+            turbo-${{ runner.os }}-
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile --store-dir "${PNPM_STORE_DIR}"
+
+      - name: Run TypeScript tests
+        run: pnpm run test:ts
+
+  ci-py-tests:
+    name: Python Unit Tests
+    needs: changes
+    if: needs.changes.outputs.py == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12.16.1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
+
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: pyproject.toml
+
+      - name: Cache uv
+        uses: actions/cache@v4
+        with:
+          path: .uv-cache
+          key: uv-${{ runner.os }}-${{ hashFiles('pyproject.toml') }}
+          restore-keys: |
+            uv-${{ runner.os }}-
+
+      - name: Run Python tests
+        run: pnpm run test:py
+
+  ci-boundary-gates:
+    name: Boundary & Hygiene Gates
+    needs: changes
+    if: needs.changes.outputs.boundary == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12.16.1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
+
+      - name: Cache pnpm store
+        uses: actions/cache@v4
+        with:
+          path: .pnpm-store
+          key: pnpm-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}
+          restore-keys: |
+            pnpm-${{ runner.os }}-
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile --store-dir "${PNPM_STORE_DIR}"
+
+      - name: Run boundary gates
+        run: pnpm run check:boundaries
+
+  ci-web-builds:
+    name: Web & Status Page Builds
+    needs: changes
+    if: needs.changes.outputs.web_build == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12.16.1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Cache pnpm store
+        uses: actions/cache@v4
+        with:
+          path: .pnpm-store
+          key: pnpm-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}
+          restore-keys: |
+            pnpm-${{ runner.os }}-
+
+      - name: Cache Turborepo
+        uses: actions/cache@v4
+        with:
+          path: .turbo
+          key: turbo-${{ runner.os }}-${{ github.ref_name }}-${{ github.sha }}
+          restore-keys: |
+            turbo-${{ runner.os }}-${{ github.ref_name }}-
+            turbo-${{ runner.os }}-
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile --store-dir "${PNPM_STORE_DIR}"
+
+      - name: Build web app and status page
+        run: VITE_BI_DOMAIN=template-demo pnpm run build:web && pnpm run build:status-page
