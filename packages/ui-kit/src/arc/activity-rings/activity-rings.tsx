@@ -64,7 +64,6 @@ const BAND_GAP = 7;
 const OUTER = 106;
 const clamp = (value: number, min: number, max: number) => Math.min(max, Math.max(min, value));
 const lerp = (a: number, b: number, t: number) => a + (b - a) * t;
-const number = new Intl.NumberFormat("en-US");
 
 function bandFor(index: number) {
   const outer = OUTER - index * (BAND + BAND_GAP);

@@ -130,13 +130,13 @@
 
 @media (hover: hover) and (pointer: fine) {
   .inlineLink:hover {
-    color: color-mix(in oklab, var(--tone-sky, #0284c7) 78%, var(--foreground));
+    color: color-mix(in oklab, var(--tone-sky, var(--info, var(--accent))) 78%, var(--foreground));
     text-decoration: underline;
     text-underline-offset: 2px;
   }
 
   .unstyledLink:hover {
-    color: color-mix(in oklab, var(--tone-sky, #0284c7) 78%, var(--foreground));
+    color: color-mix(in oklab, var(--tone-sky, var(--info, var(--accent))) 78%, var(--foreground));
   }
 }
 

@@ -11,6 +11,7 @@
 .chart[data-scrubbing] .crosshair { opacity: 1; }
 
 .series { transition: opacity var(--duration-standard) var(--ease-standard); }
+/* design-token-lint-ignore: Continuous loading breathing loop for chart series */
 .chart[data-loading] .series { opacity: .32; animation: breathe 1.4s var(--ease-in-out) infinite alternate; }
 .line { fill: none; stroke: var(--series); stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; transition: stroke var(--duration-standard) var(--ease-standard); }
 .line[data-dashed] { stroke-dasharray: 4 5; stroke-width: 1.75; }
@@ -31,6 +32,7 @@
 
 .message { position: absolute; inset: 0; display: grid; place-items: center; margin: 0; color: var(--text-muted); font-size: var(--text-sm); pointer-events: none; }
 /* First load with nothing to keep on screen: a calm band that breathes where the lines will be. */
+/* design-token-lint-ignore: Continuous loading breathing loop for chart skeleton */
 .skeleton { position: absolute; inset: 30% 0 25%; border-radius: calc(var(--radius-control) - 2px); background: linear-gradient(to bottom, transparent, color-mix(in oklab, var(--foreground) 5%, transparent)); animation: breathe 1.4s var(--ease-in-out) infinite alternate; }
 
 .gutter { position: relative; grid-area: 1 / 2; min-width: 0; overflow-x: clip; overflow-y: visible; }

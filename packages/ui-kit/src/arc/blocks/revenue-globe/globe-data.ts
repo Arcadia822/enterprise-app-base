@@ -298,7 +298,6 @@ const DEFAULT_CURRENCY = "USD";
 const DEFAULT_NUMBER_LOCALE = "en-US";
 const DEFAULT_CURRENCY_SYMBOL = "$";
 
-const integer = new Intl.NumberFormat("en-US", { maximumFractionDigits: 0 });
 const currencyFormatterCache = new Map<string, Intl.NumberFormat>();
 const currencySymbolCache = new Map<string, string>();
 
@@ -345,7 +344,7 @@ export function formatMoney(value: number, config?: GlobeCurrencyConfig): string
   if (config?.currency === undefined && config?.currencySymbol !== undefined) {
     const rounded = Math.round(value);
     const sign = rounded < 0 ? "-" : "";
-    return `${sign}${config.currencySymbol}${integer.format(Math.abs(rounded))}`;
+    return `${sign}${config.currencySymbol}${getNumberFormatter(config?.numberLocale, { maximumFractionDigits: 0 }).format(Math.abs(rounded))}`;
   }
   const currency = config?.currency ?? DEFAULT_CURRENCY;
   const numberLocale = config?.numberLocale ?? DEFAULT_NUMBER_LOCALE;
