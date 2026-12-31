@@ -462,7 +462,7 @@ export function DonutChart({ data, label, unit = "", formatValue = value => grou
           activeKey={current}
           pinnedKey={selected}
           onHoverChange={key => setPreview(key && !hidden.has(key) ? key : null)}
-          onEscape={() => select(null)}
+          onEscape={selected ? () => select(null) : undefined}
           trailing={legendTrailing}
           ariaLabel={`${label}, segments${legendAction === "toggle" ? ". Press a segment to show or hide it" : ""}`}
         />

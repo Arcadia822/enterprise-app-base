@@ -92,6 +92,7 @@ function PanelBlockInner<T extends PanelSurfaceTag = "section">(
   forwardedRef: React.ForwardedRef<PanelSurfaceElementMap[T]>,
 ) {
   const hostRef = React.useRef<PanelSurfaceElementMap[T] | null>(null);
+  const contentRef = React.useRef<HTMLDivElement | null>(null);
   const [containerWidth, setContainerWidth] = React.useState(0);
 
   const setMergedRef = React.useCallback(
@@ -104,15 +105,19 @@ function PanelBlockInner<T extends PanelSurfaceTag = "section">(
 
   React.useLayoutEffect(() => {
     if (legendPlacement !== "right") return;
-    const node = hostRef.current;
+    const node = contentRef.current ?? hostRef.current;
     if (!node) return;
-    const read = () => {
-      const nextWidth = Number(node.clientWidth) || 0;
+    const updateWidth = (rawWidth: number) => {
+      const nextWidth = Number.isFinite(rawWidth) ? Math.round(rawWidth) : 0;
       setContainerWidth((prev) => (prev === nextWidth ? prev : nextWidth));
     };
-    read();
+    updateWidth(Number(node.clientWidth) || 0);
     if (typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(read);
+    const observer = new ResizeObserver((entries) => {
+      const entry = entries[0];
+      const boxWidth = entry?.contentBoxSize?.[0]?.inlineSize ?? entry?.contentRect?.width;
+      updateWidth(boxWidth !== undefined ? boxWidth : Number(node.clientWidth) || 0);
+    });
     observer.observe(node);
     return () => observer.disconnect();
   }, [legendPlacement]);
@@ -128,7 +133,14 @@ function PanelBlockInner<T extends PanelSurfaceTag = "section">(
     headerActions !== undefined && headerActions !== null && headerActions !== false;
   const hasHeader = hasTitle || hasBadges || hasSubtitle || hasHeaderActions;
   const hasControls = controls !== undefined && controls !== null && controls !== false;
-  const hasLegend = legend !== undefined && legend !== null && legend !== false;
+  const legendIsSpec = isChartLegendProps(legend);
+  const hasLegend =
+    legend !== undefined &&
+    legend !== null &&
+    legend !== false &&
+    (!legendIsSpec ||
+      legend.items.length > 0 ||
+      (legend.trailing !== undefined && legend.trailing !== null));
   const hasFooter = footer !== undefined && footer !== null && footer !== false;
 
   const autoLegendOrientation: ChartLegendOrientation =
@@ -139,7 +151,7 @@ function PanelBlockInner<T extends PanelSurfaceTag = "section">(
       : "row";
 
   const resolvedLegendNode = hasLegend
-    ? isChartLegendProps(legend)
+    ? legendIsSpec
       ? React.createElement(ChartLegend, {
           ...legend,
           orientation: legend.orientation ?? autoLegendOrientation,
@@ -149,7 +161,7 @@ function PanelBlockInner<T extends PanelSurfaceTag = "section">(
     : null;
 
   const resolvedLegendOrientation: ChartLegendOrientation | undefined = hasLegend
-    ? isChartLegendProps(legend)
+    ? legendIsSpec
       ? (legend.orientation ?? autoLegendOrientation)
       : autoLegendOrientation
     : undefined;
@@ -262,6 +274,7 @@ function PanelBlockInner<T extends PanelSurfaceTag = "section">(
       ) : null}
 
       <div
+        ref={contentRef}
         className={styles.content}
         data-legend-placement={hasLegend ? legendPlacement : undefined}
         data-resolved-legend-orientation={resolvedLegendOrientation}

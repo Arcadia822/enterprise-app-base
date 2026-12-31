@@ -10,8 +10,6 @@ import {
   normalizeLegendKeyList,
   type ChartLegendItem,
 } from '../src/arc/chart-legend/index.ts';
-import { ChartLegend as ArcBarrelChartLegend } from '../src/arc/index.ts';
-import { ChartLegend as RootBarrelChartLegend } from '../src/index.ts';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const UI_KIT_ROOT = path.resolve(TEST_DIR, '..');
@@ -350,7 +348,12 @@ const SAMPLE_ITEMS: ChartLegendItem[] = [
 ];
 
 describe('ChartLegend primitive', () => {
-  test('1. Explicit package.json subpath, barrel re-exports, semantic CSS tokens, reduced-motion, high-contrast, and zero raw scrollbars/colors', () => {
+  test('1. Explicit package.json subpath, barrel re-exports, semantic CSS tokens, reduced-motion, high-contrast, and zero raw scrollbars/colors', async () => {
+    const harness = installDomHarness({ reduceMotion: true });
+    activeCleanup = harness.cleanup;
+    const [{ ChartLegend: ArcBarrelChartLegend }, { ChartLegend: RootBarrelChartLegend }] =
+      await Promise.all([import('../src/arc/index.ts'), import('../src/index.ts')]);
+
     assert.strictEqual(ChartLegend, ArcBarrelChartLegend);
     assert.strictEqual(ChartLegend, RootBarrelChartLegend);
     assert.deepEqual(normalizeLegendKeyList(['a', 'b', 'a']), ['a', 'b']);
@@ -378,6 +381,21 @@ describe('ChartLegend primitive', () => {
     assert.match(css, /:root\[data-reduce-motion="true"\]/, 'Must respect :root[data-reduce-motion="true"]');
     assert.match(css, /:root\[data-theme="dark"\]/, 'Must support dark theme');
     assert.match(css, /:root\[data-contrast="high"\]/, 'Must support high-contrast theme');
+    assert.match(
+      css,
+      /:root\[data-contrast="high"\]\)\s*\.swatch\[data-variant="dot"\]\[data-excluded="true"\]/,
+      'High-contrast excluded box-shadow must be scoped to dot/square swatches',
+    );
+    assert.match(
+      css,
+      /:root\[data-contrast="high"\]\)\s*\.swatch\[data-variant="line"\]\[data-excluded="true"\]::before/,
+      'High-contrast excluded line swatch must style ::before stroke',
+    );
+    assert.match(
+      css,
+      /:root\[data-contrast="high"\]\)\s*\.swatch\[data-variant="dashed"\]\[data-excluded="true"\]::before/,
+      'High-contrast excluded dashed swatch must style ::before stroke',
+    );
     assert.match(tsx, /useEffectiveReducedMotion/, 'Must use unified reduced-motion hook');
   });
 

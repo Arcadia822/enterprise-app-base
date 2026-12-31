@@ -12,14 +12,6 @@ import {
   PanelSurface,
   isChartLegendProps,
 } from '../src/arc/panel-surface/index.ts';
-import {
-  DashboardPanelBlock as ArcDashboardPanelBlock,
-  PanelBlock as ArcPanelBlock,
-} from '../src/arc/index.ts';
-import {
-  DashboardPanelBlock as RootDashboardPanelBlock,
-  PanelBlock as RootPanelBlock,
-} from '../src/index.ts';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const UI_KIT_ROOT = path.resolve(TEST_DIR, '..');
@@ -335,6 +327,19 @@ afterEach(async () => {
 
 describe('PanelBlock / DashboardPanelBlock structured panel layer (#238)', () => {
   test('1. Preserves DashboardPanel === PanelSurface, exports PanelBlock / DashboardPanelBlock across barrels and @local-bi/bi-shell/layouts, and satisfies semantic CSS guardrails', async () => {
+    const harness = installPanelDomHarness({ clientWidth: 640 });
+    activeCleanup = harness.cleanup;
+
+    const [
+      { PanelBlock: ArcPanelBlock, DashboardPanelBlock: ArcDashboardPanelBlock },
+      { PanelBlock: RootPanelBlock, DashboardPanelBlock: RootDashboardPanelBlock },
+      biShellLayouts,
+    ] = await Promise.all([
+      import('../src/arc/index.ts'),
+      import('../src/index.ts'),
+      import('../../bi-shell/src/layouts.ts'),
+    ]);
+
     assert.strictEqual(DashboardPanel, PanelSurface, 'DashboardPanel === PanelSurface MUST remain unchanged');
     assert.strictEqual(DashboardPanelBlock, PanelBlock);
     assert.strictEqual(ArcPanelBlock, PanelBlock);
@@ -348,7 +353,6 @@ describe('PanelBlock / DashboardPanelBlock structured panel layer (#238)', () =>
     assert.match(biShellLayoutsSrc, /\bisChartLegendProps\b/);
 
     // Also verify runtime identity through packages/bi-shell/src/layouts.ts
-    const biShellLayouts = await import('../../bi-shell/src/layouts.ts');
     assert.strictEqual(biShellLayouts.DashboardPanel, PanelSurface);
     assert.strictEqual(biShellLayouts.PanelBlock, PanelBlock);
     assert.strictEqual(biShellLayouts.DashboardPanelBlock, PanelBlock);
@@ -511,7 +515,7 @@ describe('PanelBlock / DashboardPanelBlock structured panel layer (#238)', () =>
     const rightLegend = findByAttr(wideHarness.rootContainer, 'data-testid', 'metric-panel-legend')[0]!;
     assert.equal(rightLegend.getAttribute('data-orientation'), 'column');
 
-    // Narrow viewport (360px < 520px) with legendPlacement="right" collapses to row
+    // Narrow viewport (519px < 520px content-box threshold) with legendPlacement="right" collapses to row
     await act(async () => {
       activeRoot?.unmount();
     });
@@ -519,7 +523,7 @@ describe('PanelBlock / DashboardPanelBlock structured panel layer (#238)', () =>
     wideHarness.cleanup();
     activeCleanup = null;
 
-    const narrowHarness = installPanelDomHarness({ clientWidth: 360 });
+    const narrowHarness = installPanelDomHarness({ clientWidth: 519 });
     activeCleanup = narrowHarness.cleanup;
     await act(async () => {
       activeRoot = createRoot(narrowHarness.rootContainer as unknown as Element);
@@ -541,7 +545,7 @@ describe('PanelBlock / DashboardPanelBlock structured panel layer (#238)', () =>
     assert.equal(narrowLegend.getAttribute('data-orientation'), 'row');
   });
 
-  test('4. Passes custom ReactNode legend through unchanged without wrapping in ChartLegend', async () => {
+  test('4. Passes custom ReactNode legend through unchanged and omits ghost legend slot for empty ChartLegendProps', async () => {
     const harness = installPanelDomHarness({ clientWidth: 640 });
     activeCleanup = harness.cleanup;
 
@@ -566,5 +570,26 @@ describe('PanelBlock / DashboardPanelBlock structured panel layer (#238)', () =>
       'Custom Legend Content',
     );
     assert.equal(findByAttr(harness.rootContainer, 'data-chart-legend').length, 0);
+
+    // Empty ChartLegendProps without trailing must NOT render a ghost legend slot or right column
+    await act(async () => {
+      activeRoot!.render(
+        React.createElement(
+          PanelBlock,
+          {
+            testId: 'empty-legend-panel',
+            title: 'Empty Legend',
+            legend: { items: [] },
+            legendPlacement: 'right',
+          },
+          React.createElement('div', null, 'Chart'),
+        ),
+      );
+      await flushMicrotasks();
+    });
+
+    assert.equal(findByAttr(harness.rootContainer, 'data-testid', 'empty-legend-panel-legend-slot').length, 0);
+    const emptyContent = findByAttr(harness.rootContainer, 'data-testid', 'empty-legend-panel-content')[0]!;
+    assert.equal(emptyContent.getAttribute('data-legend-placement'), null);
   });
 });

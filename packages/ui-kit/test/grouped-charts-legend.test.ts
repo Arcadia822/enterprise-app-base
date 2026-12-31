@@ -417,7 +417,7 @@ describe('FunnelChart multi-segment exclusion & ChartLegend integration', () => 
     assert.equal(stageVal('paid'), '90');
     assert.equal(stageRate('paid'), '30% of start');
 
-    // Exclude "partner" (150 -> 30): remaining Visit = 150, Paid = 60 (40% of start)
+    // Exclude "partner" (middle segment, 150 -> 30): remaining Visit = 150, Paid = 60 (40% of start)
     await act(async () => {
       legendBtn('partner').click();
       await flushMicrotasks();
@@ -430,6 +430,27 @@ describe('FunnelChart multi-segment exclusion & ChartLegend integration', () => 
     assert.equal(stageVal('visit'), '150');
     assert.equal(stageVal('paid'), '60');
     assert.equal(stageRate('paid'), '40% of start');
+
+    // Verify 2px split gap is preserved between top ("direct", layer 0) and bottom ("organic", layer 2)
+    // even when middle segment ("partner", layer 1) is excluded!
+    const layer0Path = findByAttr(harness.rootContainer, 'data-testid', 'funnel-chart-layer-0')[0]!.getAttribute('d') ?? '';
+    const layer2Path = findByAttr(harness.rootContainer, 'data-testid', 'funnel-chart-layer-2')[0]!.getAttribute('d') ?? '';
+    const parseLastY = (d: string) => {
+      const m = d.match(/L[\d.-]+,([\d.-]+)Z$/);
+      return m ? Number(m[1]) : NaN;
+    };
+    const parseFirstY = (d: string) => {
+      const m = d.match(/^M[\d.-]+,([\d.-]+)/);
+      return m ? Number(m[1]) : NaN;
+    };
+    const layer0BottomAtStart = parseLastY(layer0Path);
+    const layer2TopAtStart = parseFirstY(layer2Path);
+    assert.ok(
+      Number.isFinite(layer0BottomAtStart) &&
+        Number.isFinite(layer2TopAtStart) &&
+        Math.abs(layer2TopAtStart - layer0BottomAtStart - 2) < 0.25,
+      `Expected ~2px split gap between layer 0 bottom (${layer0BottomAtStart}) and layer 2 top (${layer2TopAtStart})`,
+    );
 
     // Exclude "direct" too -> only "organic" left: Visit = 50, Paid = 10 (20% of start)
     await act(async () => {
@@ -667,6 +688,67 @@ describe('LineChart, DonutChart, and SplitBar unified ChartLegend behavior', () 
     });
     const narrowLegend = findByAttr(narrowHarness.rootContainer, 'data-chart-legend')[0]!;
     assert.equal(narrowLegend.getAttribute('data-orientation'), 'row', 'Narrow DonutChart should use row legend');
+  });
+
+  test('2b. DonutChart preserves legendAction="select" backwards compatibility and guards Escape when unselected', async () => {
+    const harness = installChartDomHarness({ clientWidth: 640 });
+    activeCleanup = harness.cleanup;
+    const activeEvents: Array<string | null> = [];
+    const sliceClicks: string[] = [];
+    const hiddenEvents: string[][] = [];
+
+    const data = [
+      { key: 'a', label: 'Alpha', value: 60 },
+      { key: 'b', label: 'Beta', value: 40 },
+    ];
+
+    await act(async () => {
+      activeRoot = createRoot(harness.rootContainer as unknown as Element);
+      activeRoot.render(
+        React.createElement(DonutChart, {
+          data,
+          label: 'Traffic mix',
+          legendAction: 'select',
+          onActiveChange: (key) => activeEvents.push(key),
+          onSliceClick: (datum) => sliceClicks.push(datum.key),
+          onHiddenKeysChange: (next) => hiddenEvents.push(next),
+        }),
+      );
+      await flushMicrotasks();
+    });
+
+    const legend = findByAttr(harness.rootContainer, 'data-chart-legend')[0]!;
+    const btnA = findByAttr(legend, 'data-legend-item', 'a')[0]!;
+    const btnB = findByAttr(legend, 'data-legend-item', 'b')[0]!;
+
+    // Initially unselected: aria-pressed="false", Escape does NOT fire onActiveChange or preventDefault
+    assert.equal(btnA.getAttribute('aria-pressed'), 'false');
+    await act(async () => {
+      const notPrevented = btnA.dispatchEvent({ type: 'keydown', key: 'Escape' });
+      assert.equal(notPrevented, true, 'Escape when unselected must not call preventDefault');
+    });
+    assert.deepEqual(activeEvents, []);
+
+    // Click A -> selects/pins A without mutating hiddenKeys
+    await act(async () => {
+      btnA.click();
+      await flushMicrotasks();
+    });
+    assert.equal(btnA.getAttribute('aria-pressed'), 'true');
+    assert.equal(btnA.getAttribute('data-pinned'), 'true');
+    assert.equal(btnB.getAttribute('aria-pressed'), 'false');
+    assert.deepEqual(activeEvents, ['a']);
+    assert.deepEqual(sliceClicks, ['a']);
+    assert.deepEqual(hiddenEvents, []);
+
+    // Pressing Escape when selected clears selection and prevents default
+    await act(async () => {
+      const notPrevented = btnA.dispatchEvent({ type: 'keydown', key: 'Escape' });
+      assert.equal(notPrevented, false, 'Escape when selected must call preventDefault');
+      await flushMicrotasks();
+    });
+    assert.equal(btnA.getAttribute('aria-pressed'), 'false');
+    assert.deepEqual(activeEvents, ['a', null]);
   });
 
   test('3. SplitBar uses bottom ChartLegend (row, square swatches), supports multi-exclude including all-excluded, and click-to-restore', async () => {

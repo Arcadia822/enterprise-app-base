@@ -399,12 +399,16 @@ export function FunnelChart({
       top: new Array(count),
       bottom: new Array(count),
     }));
+    const maxAfter = Array.from({ length: parts.length }, () => 0);
+    for (let i = parts.length - 2; i >= 0; i--) {
+      maxAfter[i] = Math.max(weight[i + 1] ?? 0, maxAfter[i + 1] ?? 0);
+    }
     for (let j = 0; j < count; j++) {
       const s = Math.min(length, j * STEP);
       const widths = layers.map((layer) => thicknessAt(layer, s, length) * available * g);
       const gaps = widths
         .slice(1)
-        .map((_, i) => GAP * splitAmount.current * Math.min(weight[i] ?? 0, weight[i + 1] ?? 0));
+        .map((_, i) => GAP * splitAmount.current * Math.min(weight[i] ?? 0, maxAfter[i] ?? 0));
       const whole =
         widths.reduce((sum, value) => sum + value, 0) +
         gaps.reduce((sum, value) => sum + value, 0);
