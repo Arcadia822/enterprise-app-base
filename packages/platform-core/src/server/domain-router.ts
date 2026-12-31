@@ -61,6 +61,8 @@ export const RESERVED_PLATFORM_ROUTE_PREFIXES: readonly string[] = [
   '/api/directory',
   '/api/org',
   '/api/control',
+  '/api/inbox',
+  '/api/webhooks',
   '/agent-guide',
 ] as const;
 
@@ -234,8 +236,29 @@ export interface DomainRouterDispatchDeps {
   ) => void;
 }
 
+export interface DomainOpenApiRouteDescriptor {
+  readonly domainId: string;
+  readonly method: DomainRouteMethod;
+  readonly subpath: string;
+  readonly fullPath: string;
+  readonly openApiPath: string;
+  readonly summary: string;
+  readonly description?: string;
+  readonly tags: readonly string[];
+  readonly statusCode: number;
+  readonly authz: DomainTypedRouteAuthz;
+  readonly auditAction?: string;
+  readonly resourceKind?: string;
+  readonly pathParams: readonly string[];
+  readonly paramsSchema?: unknown;
+  readonly querySchema?: unknown;
+  readonly bodySchema?: unknown;
+  readonly responseSchema?: unknown;
+}
+
 export interface MountedDomainRouter extends DomainRouter {
   readonly routeCount: number;
+  getOpenApiRouteDescriptors(): readonly DomainOpenApiRouteDescriptor[];
   dispatch(
     req: IncomingMessage,
     res: ServerResponse,
@@ -351,13 +374,14 @@ function mapTypedRouteAuthzToOptions(
 export function createDomainRouter(domainId: string): MountedDomainRouter {
   const routes: RegisteredDomainRoute[] = [];
   const registeredKeys = new Set<string>();
+  const openApiDescriptors: DomainOpenApiRouteDescriptor[] = [];
 
   const registerRoute = (
     method: DomainRouteMethod,
     pattern: string,
     handler: DomainRouteHandler,
     options: DomainRouteOptions = {},
-  ): void => {
+  ): { readonly method: DomainRouteMethod; readonly subpath: string; readonly segments: readonly CompiledSegment[] } => {
     const normalizedMethod = method.toUpperCase() as DomainRouteMethod;
     if (!VALID_METHODS.has(normalizedMethod)) {
       throw new DomainRouteShadowingError(`Unsupported domain route HTTP method "${String(method)}"`);
@@ -380,18 +404,34 @@ export function createDomainRouter(domainId: string): MountedDomainRouter {
       handler,
       options,
     });
+    return { method: normalizedMethod, subpath, segments };
   };
 
   return {
     get routeCount(): number {
       return routes.length;
     },
-    route: registerRoute,
-    get: (pattern, handler, options) => registerRoute('GET', pattern, handler, options),
-    post: (pattern, handler, options) => registerRoute('POST', pattern, handler, options),
-    put: (pattern, handler, options) => registerRoute('PUT', pattern, handler, options),
-    patch: (pattern, handler, options) => registerRoute('PATCH', pattern, handler, options),
-    delete: (pattern, handler, options) => registerRoute('DELETE', pattern, handler, options),
+    getOpenApiRouteDescriptors(): readonly DomainOpenApiRouteDescriptor[] {
+      return [...openApiDescriptors];
+    },
+    route: (method, pattern, handler, options) => {
+      registerRoute(method, pattern, handler, options);
+    },
+    get: (pattern, handler, options) => {
+      registerRoute('GET', pattern, handler, options);
+    },
+    post: (pattern, handler, options) => {
+      registerRoute('POST', pattern, handler, options);
+    },
+    put: (pattern, handler, options) => {
+      registerRoute('PUT', pattern, handler, options);
+    },
+    patch: (pattern, handler, options) => {
+      registerRoute('PATCH', pattern, handler, options);
+    },
+    delete: (pattern, handler, options) => {
+      registerRoute('DELETE', pattern, handler, options);
+    },
     typedRoute<
       TParams = Readonly<Record<string, string>>,
       TQuery = Readonly<Record<string, string>>,
@@ -510,7 +550,53 @@ export function createDomainRouter(domainId: string): MountedDomainRouter {
         });
       };
 
-      registerRoute(definition.method, definition.path, wrappedHandler, routeOptions);
+      const registered = registerRoute(definition.method, definition.path, wrappedHandler, routeOptions);
+
+      const openApiSubpath = registered.segments
+        .map((seg) => (seg.kind === 'param' ? `{${seg.value}}` : seg.value))
+        .join('/');
+      const pathParams = registered.segments
+        .filter((seg) => seg.kind === 'param')
+        .map((seg) => seg.value);
+      const extMeta = definition as unknown as {
+        readonly summary?: unknown;
+        readonly description?: unknown;
+        readonly tags?: unknown;
+      };
+      const summary =
+        typeof extMeta.summary === 'string' && extMeta.summary.trim().length > 0
+          ? extMeta.summary.trim()
+          : `${registered.method} ${DOMAIN_ROUTE_PREFIX}${registered.subpath}`;
+      const description =
+        typeof extMeta.description === 'string' && extMeta.description.trim().length > 0
+          ? extMeta.description.trim()
+          : undefined;
+      const tags =
+        Array.isArray(extMeta.tags) &&
+        extMeta.tags.every((t): t is string => typeof t === 'string' && t.trim().length > 0) &&
+        extMeta.tags.length > 0
+          ? extMeta.tags.map((t) => t.trim())
+          : [`Domain: ${domainId}`];
+
+      openApiDescriptors.push({
+        domainId,
+        method: registered.method,
+        subpath: registered.subpath,
+        fullPath: `${DOMAIN_ROUTE_PREFIX}${registered.subpath}`,
+        openApiPath: `${DOMAIN_ROUTE_PREFIX}/${openApiSubpath}`,
+        summary,
+        ...(description ? { description } : {}),
+        tags,
+        statusCode: definition.statusCode ?? 200,
+        authz: definition.authz ?? { kind: 'authenticated' },
+        ...(definition.auditAction ? { auditAction: definition.auditAction } : {}),
+        ...(definition.resourceKind ? { resourceKind: definition.resourceKind } : {}),
+        pathParams,
+        ...(definition.input?.params ? { paramsSchema: definition.input.params } : {}),
+        ...(definition.input?.query ? { querySchema: definition.input.query } : {}),
+        ...(definition.input?.body ? { bodySchema: definition.input.body } : {}),
+        ...(definition.output ? { responseSchema: definition.output } : {}),
+      });
     },
 
     async dispatch(req, res, method, path, parsedUrl, deps): Promise<boolean> {

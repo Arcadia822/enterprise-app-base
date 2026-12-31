@@ -239,7 +239,7 @@ export const authPermAuditLog = authSchema.table(
     index('idx_auth_perm_audit_log_time_actor').on(table.occurred_at.desc(), table.actor_user_id),
     check(
       'auth_perm_audit_log_channel_check',
-      sql`${table.channel} IN ('WEB', 'MCP', 'AI_SIDEBAR', 'REPORT_JOB', 'ADMIN_API', 'ORG_SYNC')`,
+      sql`${table.channel} IN ('WEB', 'MCP', 'AI_SIDEBAR', 'REPORT_JOB', 'ADMIN_API', 'ORG_SYNC', 'WORKFLOW', 'WEBHOOK', 'SERVICE_ACCOUNT', 'AUTOMATION')`,
     ),
     check(
       'auth_perm_audit_log_decision_check',

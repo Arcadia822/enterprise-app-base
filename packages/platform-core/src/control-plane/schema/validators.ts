@@ -26,6 +26,9 @@ import {
   ENTITY_TRIPLE_OBJECT_TYPES,
   ETL_BATCH_AUDIT_STATUSES,
   ETL_FIELD_CONTRACTS,
+  EVENT_OUTBOX_STATUSES,
+  INBOX_ITEM_SEVERITIES,
+  INBOX_ITEM_STATUSES,
   LOGIN_ALLOWLIST_ENTRY_TYPES,
   ORG_USER_STATUSES,
   PERM_AUDIT_CHANNELS,
@@ -35,13 +38,18 @@ import {
   REPORT_RUN_STATUSES,
   REPORT_RUN_TRIGGER_KINDS,
   REPORT_SCHEDULE_LEASE_STATUSES,
+  WEBHOOK_INBOUND_AUTH_MODES,
 } from './column-types.ts';
 import {
+  distributedLeases,
   dailyReportArchive,
   dataReleasePointer,
   dataReleasePointerHistory,
   etlBatchAudit,
   etlFieldBinding,
+  eventConsumerDedup,
+  eventOutbox,
+  inboxItems,
   lakeReleaseVersion,
   loginAllowlist,
   permissionsPolicyConfig,
@@ -51,8 +59,10 @@ import {
   savedViews,
   schemaMigrations,
   userRoleAssignments,
+  webhookInboundEndpoints,
+  webhookOutboundSubscriptions,
 } from './control.schema.ts';
-import { entityTriples } from './domain-oltp.schema.ts';
+import { domainEventOutbox, entityTriples } from './domain-oltp.schema.ts';
 
 /**
  * Structured JSON object validator for control-plane JSONB columns that store key-value maps
@@ -311,6 +321,83 @@ export const reportScheduleLeasesInsertSchema = createInsertSchema(reportSchedul
   status: z.enum(REPORT_SCHEDULE_LEASE_STATUSES),
 });
 
+export const distributedLeasesSelectSchema = createSelectSchema(distributedLeases, {
+  metadata: jsonObjectSchema,
+});
+export const distributedLeasesInsertSchema = createInsertSchema(distributedLeases, {
+  metadata: jsonObjectSchema.optional(),
+});
+
+export const eventOutboxSelectSchema = createSelectSchema(eventOutbox, {
+  payload_json: jsonObjectSchema,
+  metadata_json: jsonObjectSchema,
+  status: z.enum(EVENT_OUTBOX_STATUSES),
+  attempts: z.number().int().min(0).max(PG_INT32_MAX),
+  max_attempts: z.number().int().min(1).max(PG_INT32_MAX),
+});
+export const eventOutboxInsertSchema = createInsertSchema(eventOutbox, {
+  payload_json: jsonObjectSchema.optional(),
+  metadata_json: jsonObjectSchema.optional(),
+  status: z.enum(EVENT_OUTBOX_STATUSES).optional(),
+  attempts: z.number().int().min(0).max(PG_INT32_MAX).optional(),
+  max_attempts: z.number().int().min(1).max(PG_INT32_MAX).optional(),
+});
+
+export const eventConsumerDedupSelectSchema = createSelectSchema(eventConsumerDedup);
+export const eventConsumerDedupInsertSchema = createInsertSchema(eventConsumerDedup);
+
+export const inboxItemsSelectSchema = createSelectSchema(inboxItems, {
+  severity: z.enum(INBOX_ITEM_SEVERITIES),
+  status: z.enum(INBOX_ITEM_STATUSES),
+  occurrence_count: z.number().int().min(1).max(PG_INT32_MAX),
+  payload_json: jsonObjectSchema,
+});
+export const inboxItemsInsertSchema = createInsertSchema(inboxItems, {
+  severity: z.enum(INBOX_ITEM_SEVERITIES).optional(),
+  status: z.enum(INBOX_ITEM_STATUSES).optional(),
+  occurrence_count: z.number().int().min(1).max(PG_INT32_MAX).optional(),
+  payload_json: jsonObjectSchema.optional(),
+});
+
+export const webhookInboundEndpointsSelectSchema = createSelectSchema(webhookInboundEndpoints, {
+  auth_mode: z.enum(WEBHOOK_INBOUND_AUTH_MODES),
+});
+export const webhookInboundEndpointsInsertSchema = createInsertSchema(webhookInboundEndpoints, {
+  auth_mode: z.enum(WEBHOOK_INBOUND_AUTH_MODES),
+});
+
+export const webhookOutboundSubscriptionsSelectSchema = createSelectSchema(
+  webhookOutboundSubscriptions,
+  {
+    headers_json: z.record(z.string(), z.string()),
+    max_retries: z.number().int().min(0).max(PG_INT32_MAX),
+    timeout_ms: z.number().int().min(500).max(PG_INT32_MAX),
+  },
+);
+export const webhookOutboundSubscriptionsInsertSchema = createInsertSchema(
+  webhookOutboundSubscriptions,
+  {
+    headers_json: z.record(z.string(), z.string()).optional(),
+    max_retries: z.number().int().min(0).max(PG_INT32_MAX).optional(),
+    timeout_ms: z.number().int().min(500).max(PG_INT32_MAX).optional(),
+  },
+);
+
+export const domainEventOutboxSelectSchema = createSelectSchema(domainEventOutbox, {
+  payload_json: jsonObjectSchema,
+  metadata_json: jsonObjectSchema,
+  status: z.enum(EVENT_OUTBOX_STATUSES),
+  attempts: z.number().int().min(0).max(PG_INT32_MAX),
+  max_attempts: z.number().int().min(1).max(PG_INT32_MAX),
+});
+export const domainEventOutboxInsertSchema = createInsertSchema(domainEventOutbox, {
+  payload_json: jsonObjectSchema.optional(),
+  metadata_json: jsonObjectSchema.optional(),
+  status: z.enum(EVENT_OUTBOX_STATUSES).optional(),
+  attempts: z.number().int().min(0).max(PG_INT32_MAX).optional(),
+  max_attempts: z.number().int().min(1).max(PG_INT32_MAX).optional(),
+});
+
 // ============================================================================
 // domain_oltp schema validators (enforcing SQL discriminated-union CHECK)
 // ============================================================================
@@ -503,8 +590,36 @@ export const CONTROL_PLANE_VALIDATORS = {
     select: reportScheduleLeasesSelectSchema,
     insert: reportScheduleLeasesInsertSchema,
   },
+  'control.distributed_leases': {
+    select: distributedLeasesSelectSchema,
+    insert: distributedLeasesInsertSchema,
+  },
+  'control.event_outbox': {
+    select: eventOutboxSelectSchema,
+    insert: eventOutboxInsertSchema,
+  },
+  'control.event_consumer_dedup': {
+    select: eventConsumerDedupSelectSchema,
+    insert: eventConsumerDedupInsertSchema,
+  },
+  'control.inbox_items': {
+    select: inboxItemsSelectSchema,
+    insert: inboxItemsInsertSchema,
+  },
+  'control.webhook_inbound_endpoints': {
+    select: webhookInboundEndpointsSelectSchema,
+    insert: webhookInboundEndpointsInsertSchema,
+  },
+  'control.webhook_outbound_subscriptions': {
+    select: webhookOutboundSubscriptionsSelectSchema,
+    insert: webhookOutboundSubscriptionsInsertSchema,
+  },
   'domain_oltp.entity_triples': {
     select: entityTriplesSelectSchema,
     insert: entityTriplesInsertSchema,
+  },
+  'domain_oltp.event_outbox': {
+    select: domainEventOutboxSelectSchema,
+    insert: domainEventOutboxInsertSchema,
   },
 } as const;

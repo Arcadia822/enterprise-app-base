@@ -51,6 +51,10 @@ export const PermAuditChannelSchema = z.enum([
   'REPORT_JOB',
   'ADMIN_API',
   'ORG_SYNC',
+  'WORKFLOW',
+  'WEBHOOK',
+  'SERVICE_ACCOUNT',
+  'AUTOMATION',
 ]);
 export const PermAuditDecisionSchema = z.enum(['ALLOW', 'DENY', 'PURGE']);
 

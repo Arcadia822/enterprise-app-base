@@ -1071,12 +1071,12 @@ describe('CBI-113 (W1-C): Real PG Control Plane Wiring, Role Split, domain_id Is
     assert.equal(unmigratedPool.releasedCount, 2);
     assert.ok(unmigratedPool.releaseArgs[1] instanceof Error, 'Failed ROLLBACK must pass Error to client.release(err)');
 
-    // Readiness with autoMigrate=true runs all 12 migrations and becomes ready
+    // Readiness with autoMigrate=true runs all 13 migrations and becomes ready
     const readyRes = await verifyPostgresControlPlaneReadiness(executor, { autoMigrate: true });
     assert.equal(readyRes.ready, true);
     assert.equal(readyRes.securityEpochPresent, true);
-    assert.equal(readyRes.migrationResult?.applied.length, 12);
-    assert.equal(readyRes.appliedMigrationsCount, 12);
+    assert.equal(readyRes.migrationResult?.applied.length, 13);
+    assert.equal(readyRes.appliedMigrationsCount, 13);
 
     // Factory wiring for postgres
     const handle = createControlPlaneStoreFromConfig({

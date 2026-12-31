@@ -4,7 +4,16 @@ import type {
   PermAuditDecision,
   PermAuditLogRecord,
 } from '@local-bi/contracts';
+import { PERM_AUDIT_CHANNELS } from './schema/column-types.ts';
 import type { AuditLogFilter, ControlPlaneStore } from './store.ts';
+
+export const ALLOWED_PERM_AUDIT_CHANNELS: readonly PermAuditChannel[] = PERM_AUDIT_CHANNELS;
+
+const ALLOWED_PERM_AUDIT_CHANNEL_SET = new Set<string>(PERM_AUDIT_CHANNELS);
+
+export function isValidPermAuditChannel(value: unknown): value is PermAuditChannel {
+  return typeof value === 'string' && ALLOWED_PERM_AUDIT_CHANNEL_SET.has(value);
+}
 
 export class ControlPlaneAuditLogger {
   private readonly store: ControlPlaneStore;
