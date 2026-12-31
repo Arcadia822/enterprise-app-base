@@ -30,6 +30,8 @@ const SKIP_DIRS = new Set([
   'node_modules',
   'dist',
   '.turbo',
+  '.pnpm-store',
+  '.uv-cache',
   '__pycache__',
   '.venv',
   '.pytest_cache',
