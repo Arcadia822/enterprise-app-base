@@ -6,7 +6,7 @@ import os
 from dataclasses import dataclass, replace
 from typing import Any, Iterable, Mapping, Sequence
 
-from feishu_bitable_kit import BindingValidationSummary, FieldBindingRegistry
+from .runtime_kit import BindingValidationSummary, FieldBindingRegistry
 
 from .protocols import (
     GateEvaluationContext,

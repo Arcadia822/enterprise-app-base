@@ -70,22 +70,60 @@ REGIONAL_POP_PRESETS: Mapping[str, tuple[str, ...]] = {
 }
 
 
-def resolve_region_group(region_code: str) -> str:
+@dataclass(frozen=True)
+class EdgeTopologyConfig:
+    """Configurable edge POP topology presets with backward-compatible defaults."""
+
+    presets: Mapping[str, tuple[str, ...]] = field(default_factory=lambda: dict(REGIONAL_POP_PRESETS))
+    group_prefixes: Mapping[str, str] = field(
+        default_factory=lambda: {"sea": "SEA", "mea": "MEA", "hmt": "HMT", "cn": "CN"}
+    )
+
+    @classmethod
+    def from_env(cls, env: Mapping[str, str] | None = None) -> EdgeTopologyConfig:
+        src = os.environ if env is None else env
+        raw_json = (
+            src.get("ETL_EDGE_POP_PRESETS_JSON")
+            or src.get("DCDN_POP_PRESETS_JSON")
+            or ""
+        ).strip()
+        merged: dict[str, tuple[str, ...]] = dict(REGIONAL_POP_PRESETS)
+        if raw_json:
+            parsed = json.loads(raw_json)
+            if not isinstance(parsed, dict):
+                raise ValueError("ETL_EDGE_POP_PRESETS_JSON must be a JSON object mapping preset -> region list")
+            for k, v in parsed.items():
+                if not isinstance(k, str) or not k.strip() or not isinstance(v, list) or not v:
+                    raise ValueError(f"Invalid edge preset entry for {k!r}")
+                merged[k.strip().lower()] = tuple(str(item).strip().lower() for item in v if str(item).strip())
+        return cls(presets=merged)
+
+
+def resolve_region_group(
+    region_code: str,
+    *,
+    topology: EdgeTopologyConfig | None = None,
+) -> str:
     """Classify an edge POP/region identifier into its macro region group."""
     cleaned = str(region_code or "").strip().lower()
-    if cleaned.startswith("sea-") or cleaned == "sea":
-        return "SEA"
-    if cleaned.startswith("mea-") or cleaned == "mea":
-        return "MEA"
-    if cleaned.startswith("hmt-") or cleaned == "hmt":
-        return "HMT"
-    if cleaned.startswith("cn-") or cleaned == "cn":
-        return "CN"
+    prefixes = topology.group_prefixes if topology is not None else {
+        "sea": "SEA",
+        "mea": "MEA",
+        "hmt": "HMT",
+        "cn": "CN",
+    }
+    for prefix, label in prefixes.items():
+        if cleaned.startswith(f"{prefix}-") or cleaned == prefix:
+            return label
     return "GLOBAL"
 
 
-def resolve_edge_regions(raw_regions: str | Sequence[str]) -> tuple[str, ...]:
-    """Expand preset names (e.g. 'sea-mea-hmt') and deduplicate validated ASCII edge region tokens."""
+def resolve_edge_regions(
+    raw_regions: str | Sequence[str],
+    *,
+    topology: EdgeTopologyConfig | None = None,
+) -> tuple[str, ...]:
+    """Expand preset names (built-in or env-configured) and deduplicate validated ASCII edge region tokens."""
     if isinstance(raw_regions, (bytes, bytearray)):
         raise ValueError("edge_regions must be a string or sequence of strings, not bytes")
     if isinstance(raw_regions, str):
@@ -101,6 +139,7 @@ def resolve_edge_regions(raw_regions: str | Sequence[str]) -> tuple[str, ...]:
     else:
         raise ValueError("edge_regions must be a non-empty sequence of region strings")
 
+    active_presets = topology.presets if topology is not None else EdgeTopologyConfig.from_env().presets
     expanded: list[str] = []
     for token in tokens:
         if _has_control_or_backslash(token):
@@ -108,11 +147,11 @@ def resolve_edge_regions(raw_regions: str | Sequence[str]) -> tuple[str, ...]:
         normalized = token.lower()
         if normalized.startswith("preset:"):
             preset_key = normalized[len("preset:") :]
-            if preset_key not in REGIONAL_POP_PRESETS:
+            if preset_key not in active_presets:
                 raise ValueError(f"Unknown warmup region preset: {token!r}")
-            expanded.extend(REGIONAL_POP_PRESETS[preset_key])
-        elif normalized in REGIONAL_POP_PRESETS:
-            expanded.extend(REGIONAL_POP_PRESETS[normalized])
+            expanded.extend(active_presets[preset_key])
+        elif normalized in active_presets:
+            expanded.extend(active_presets[normalized])
         else:
             if _SAFE_REGION_TOKEN_PATTERN.fullmatch(normalized) is None:
                 raise ValueError(

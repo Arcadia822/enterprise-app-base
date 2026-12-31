@@ -14,7 +14,12 @@ import urllib.parse
 from dataclasses import dataclass, field
 from typing import Any, Callable, Literal, Mapping, Protocol, Sequence, runtime_checkable
 
-from feishu_bitable_kit import HttpTransport, UpstreamTransportError, UrllibHttpTransport
+from .runtime_kit import (
+    HttpTransport,
+    UpstreamTransportError,
+    UrllibHttpTransport,
+    is_upstream_transport_error,
+)
 
 TZ_UTC8 = dt.timezone(dt.timedelta(hours=8))
 AlertSeverity = Literal["info", "warning", "critical"]
@@ -382,7 +387,9 @@ class FeishuWebhookAlertNotifier:
                 body=body,
                 timeout=self._timeout,
             )
-        except UpstreamTransportError as exc:
+        except RuntimeError as exc:
+            if not is_upstream_transport_error(exc):
+                raise
             raise AlertDeliveryError(
                 f"Webhook transport failed for {self._sanitized_url}: "
                 f"{_sanitize_text(str(exc), secrets)}"

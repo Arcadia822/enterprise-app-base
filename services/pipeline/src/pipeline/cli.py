@@ -4,6 +4,7 @@ import argparse
 import contextlib
 from contextvars import ContextVar
 import datetime as dt
+import importlib
 import json
 import logging
 import os
@@ -17,40 +18,30 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Literal
 
-from feishu_bitable_kit import (
-    AuthConfigurationError,
-    BindingValidationSummary,
-    BitableClient,
-    BitableConfigurationError,
-    FeishuAuthClient,
-    FeishuBitableSourceAdapter,
-    FieldBindingRegistry,
-    HttpTransport,
-    PaginationLoopError,
-    ReadOnlyViolationError,
-    SchemaContractError,
-    UpstreamPayloadError,
-    UpstreamTransportError,
-    WindowLimitExceededError,
-)
 from local_bi_etl_core import (
     DEFAULT_EDGE_SIGNATURE_TTL_SECONDS,
     DEFAULT_WINDOW_ID,
     AlertEvent,
     AlertNotifier,
+    AuthConfigurationError,
     BatchAuditRecord,
     BatchAuditStore,
+    BindingValidationSummary,
     ControlPlanePointerError,
     ControlPlanePointerStore,
     DailyBatchOrchestrator,
     DailyWindowSpec,
     DeliveryMode,
+    DltPipelineConfig,
+    DltPipelineEngine,
     EdgeSlicePathStyle,
     EtlDomainPack,
+    FieldBindingRegistry,
     FileControlPlanePointerStore,
     FileSchedulerStore,
     FileWarmupLedgerStore,
     Gate3DriftConfig,
+    HttpTransport,
     IdempotencyLedgerRecord,
     ImmutableVersionExistsError,
     IncrementalSyncOptions,
@@ -61,17 +52,24 @@ from local_bi_etl_core import (
     ObjectStorageAdapter,
     ObjectStorageConfigError,
     ObjectStorageError,
+    OptionalConnectorUnavailableError,
     ParquetError,
     PipelineRunner,
     PointerNotFoundError,
+    ProviderRegistryError,
     ReportDeliveryAdapter,
     ReportDeliveryError,
     ReportDeliveryReceipt,
     RollbackDrillStore,
+    ScheduleWindowConfig,
     SchedulerLockConflictError,
+    SchemaContractError,
+    SourceConfigurationError,
     SyncMode,
     ThreeTierWarmupOrchestrator,
     UnsafeStorageKeyError,
+    UpstreamPayloadError,
+    UpstreamTransportError,
     WarmupConfig,
     WarmupTransport,
     build_alert_notifier_from_env,
@@ -79,6 +77,8 @@ from local_bi_etl_core import (
     build_object_storage_from_env,
     build_report_delivery_adapter,
     build_schedule_plan,
+    create_default_source_registry,
+    create_default_target_registry,
     derive_edge_signing_key,
     load_both_checkpoints_readonly,
     pointer_record_to_json_dict,
@@ -98,164 +98,61 @@ from .domain_registry import (
     synthetic_source_dir,
 )
 from .observability import emit_etl_observability, resolve_runtime_env
+from .plugins import (
+    PipelinePluginRegistry,
+    create_default_plugin_registry,
+)
+from .plugins.org_reconcile import (
+    ORG_SYNC_CLI_PATH,
+    OrgSyncRunner,
+    default_control_plane_state_path,
+    default_org_snapshot_path,
+    extract_reconcile_error as _extract_reconcile_error,
+    extract_reconcile_report as _extract_reconcile_report,
+    run_org_reconciliation,
+    validate_org_snapshot,
+)
 
 TZ_UTC8 = dt.timezone(dt.timedelta(hours=8))
 _LOGGER = logging.getLogger("pipeline.cli")
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
-ORG_SYNC_CLI_PATH = REPO_ROOT / "packages/platform-core/src/org-sync/cli.ts"
-
-OrgSyncRunner = Callable[[list[str]], subprocess.CompletedProcess[str]]
-
-
-def default_org_snapshot_path(lake_root: Path) -> Path:
-    """Return the default platform org directory snapshot path under a lake root."""
-    return lake_root / "_platform" / "org-directory.json"
-
-
-def default_control_plane_state_path(lake_root: Path) -> Path:
-    """Return the default unified control-plane state path under a lake root."""
-    return lake_root / "_platform" / "control-plane-state.json"
+BASE_CLI_COMMANDS: tuple[str, ...] = (
+    "status",
+    "run",
+    "run-local",
+    "validate-source",
+    "publish",
+    "swap-pointer",
+    "rollback",
+    "rollback-drill",
+)
 
 
-def validate_org_snapshot(snapshot_path: Path) -> tuple[bool, dict[str, Any]]:
-    """Validate an existing org-directory JSON snapshot (schemaVersion == 1)."""
-    if not snapshot_path.is_file():
-        return False, {"error": f"Org snapshot not found: {snapshot_path}"}
-
+def _lazy_import_feishu_bitable_kit() -> Any:
+    """Lazily import optional `feishu_bitable_kit` only when Feishu source/bot mode is activated."""
     try:
-        raw = snapshot_path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as exc:
-        return False, {"error": f"Failed to read org snapshot {snapshot_path}: {exc}"}
-
-    try:
-        data = json.loads(raw)
-    except json.JSONDecodeError as exc:
-        return False, {"error": f"Malformed org snapshot JSON in {snapshot_path}: {exc}"}
-
-    if not isinstance(data, dict):
-        return False, {"error": f"Invalid org snapshot in {snapshot_path}: root must be a JSON object"}
-
-    schema_version = data.get("schemaVersion")
-    if type(schema_version) is not int or schema_version != 1:
-        return False, {"error": f"Unsupported org snapshot schemaVersion: {schema_version!r}"}
-
-    provider_id = data.get("providerId")
-    if not isinstance(provider_id, str) or not provider_id.strip():
-        return False, {"error": "Invalid org snapshot: missing non-empty providerId"}
-
-    generated_at = data.get("generatedAt")
-    if not isinstance(generated_at, str) or not generated_at.strip():
-        return False, {"error": "Invalid org snapshot: missing non-empty generatedAt"}
-
-    departments = data.get("departments")
-    if not isinstance(departments, list):
-        return False, {"error": "Invalid org snapshot: departments must be a list"}
-
-    users = data.get("users")
-    if not isinstance(users, list):
-        return False, {"error": "Invalid org snapshot: users must be a list"}
-
-    return True, {
-        "snapshot_path": str(snapshot_path),
-        "schema_version": 1,
-        "provider_id": provider_id,
-        "generated_at": generated_at,
-        "department_count": len(departments),
-        "user_count": len(users),
-    }
-
-
-def run_org_reconciliation(
-    *,
-    provider: str,
-    snapshot_path: Path,
-    control_plane_state_path: Path | None = None,
-    dry_run: bool = False,
-    force_circuit_override: bool = False,
-    max_deactivation_ratio: float | None = None,
-    min_baseline: int | None = None,
-    runner: OrgSyncRunner | None = None,
-    cli_path: Path | None = None,
-) -> tuple[bool, dict[str, Any]]:
-    """Invoke the platform-core org-sync CLI reconciler and parse its JSON output."""
-    target_cli = cli_path or ORG_SYNC_CLI_PATH
-    cmd: list[str] = [
-        "bun",
-        str(target_cli),
-        "reconcile",
-        "--provider",
-        provider,
-        "--out",
-        str(snapshot_path),
-    ]
-    cp_driver = (os.environ.get("CONTROL_PLANE_DRIVER") or "memory").strip().lower() or "memory"
-    if cp_driver not in ("memory", "file", "postgres"):
-        return False, {
-            "error": (
-                f"Unsupported CONTROL_PLANE_DRIVER {cp_driver!r}; "
-                "expected 'memory', 'file', or 'postgres'"
-            )
-        }
-    effective_cp_state_path = control_plane_state_path
-    if effective_cp_state_path is None and cp_driver != "postgres":
-        cp_state_env = (os.environ.get("CONTROL_PLANE_STATE_PATH") or "").strip()
-        if cp_state_env:
-            effective_cp_state_path = Path(cp_state_env).resolve()
-        elif snapshot_path.parent.name == "_platform":
-            effective_cp_state_path = snapshot_path.parent / "control-plane-state.json"
-    if cp_driver != "postgres" and effective_cp_state_path is not None:
-        cmd.extend(["--control-plane-state", str(effective_cp_state_path)])
-    if dry_run:
-        cmd.append("--dry-run")
-    if force_circuit_override:
-        cmd.append("--force-circuit-override")
-    if max_deactivation_ratio is not None:
-        cmd.extend(["--max-deactivation-ratio", str(max_deactivation_ratio)])
-    if min_baseline is not None:
-        cmd.extend(["--min-baseline", str(min_baseline)])
-
-    exec_fn = runner or (
-        lambda argv: subprocess.run(argv, cwd=str(REPO_ROOT), capture_output=True, text=True)
-    )
-    try:
-        proc = exec_fn(cmd)
-    except OSError as exc:
-        return False, {"error": f"Failed to run org-sync CLI: {exc}"}
-
-    raw_stdout = (proc.stdout or "").strip()
-    raw_stderr = (proc.stderr or "").strip()
-    if not raw_stdout:
-        return False, {
-            "error": raw_stderr or f"org-sync CLI exited with code {proc.returncode} and no output",
-            "returncode": proc.returncode,
-        }
-
-    try:
-        parsed = json.loads(raw_stdout)
-    except json.JSONDecodeError as exc:
-        return False, {
-            "error": raw_stderr or f"org-sync CLI emitted invalid JSON (exit {proc.returncode}): {exc}",
-            "returncode": proc.returncode,
-        }
-
-    if not isinstance(parsed, dict):
-        return False, {
-            "error": f"org-sync CLI emitted unexpected JSON payload (exit {proc.returncode})",
-            "returncode": proc.returncode,
-        }
-
-    payload = dict(parsed)
-    ok = (proc.returncode == 0) and (payload.get("ok") is True if "ok" in payload else True)
-    if not ok and "error" not in payload and raw_stderr:
-        payload["stderr"] = raw_stderr
-    return ok, payload
+        return importlib.import_module("feishu_bitable_kit")
+    except ImportError as exc:
+        raise OptionalConnectorUnavailableError(
+            "Feishu connector requires optional dependency 'feishu-bitable-kit' "
+            "(install with `pip install 'local-bi-etl-core[feishu]'`)"
+        ) from exc
 
 
 __all__ = [
+    "BASE_CLI_COMMANDS",
+    "ORG_SYNC_CLI_PATH",
+    "OrgSyncRunner",
+    "build_parser",
+    "default_control_plane_state_path",
+    "default_org_snapshot_path",
+    "main",
     "materialize_default_source_dir",
     "resolve_domain_pack",
+    "run_org_reconciliation",
     "synthetic_source_dir",
+    "validate_org_snapshot",
 ]
 
 
@@ -304,21 +201,20 @@ _LAKE_PUBLISH_ERRORS = (
 )
 _SOURCE_CONFIG_ERRORS = (
     AuthConfigurationError,
-    BitableConfigurationError,
+    OptionalConnectorUnavailableError,
     SchemaContractError,
+    SourceConfigurationError,
     OSError,
     ValueError,
     RuntimeError,
 )
 _SOURCE_EXTRACT_ERRORS = (
     AuthConfigurationError,
-    BitableConfigurationError,
-    PaginationLoopError,
-    ReadOnlyViolationError,
+    OptionalConnectorUnavailableError,
     SchemaContractError,
+    SourceConfigurationError,
     UpstreamPayloadError,
     UpstreamTransportError,
-    WindowLimitExceededError,
     OSError,
     ValueError,
     RuntimeError,
@@ -597,14 +493,20 @@ def _resolve_biz_date_and_window(
     if eff_report_dispatch is None and window_id is None:
         eff_report_dispatch = _resolve_env_nonempty("ETL_SCHEDULE_REPORT_DISPATCH")
     eff_tz = _resolve_env_nonempty("ETL_SCHEDULE_TIMEZONE") or "Asia/Shanghai"
-    if eff_tz != "Asia/Shanghai":
+    allowed_tz_raw = _resolve_env_nonempty("ETL_SCHEDULE_ALLOWED_TIMEZONES") or "Asia/Shanghai"
+    allowed_tzs = {tok.strip() for tok in allowed_tz_raw.split(",") if tok.strip()}
+    if "*" not in allowed_tzs and eff_tz not in allowed_tzs:
         raise ValueError(
-            f"Unsupported ETL_SCHEDULE_TIMEZONE {eff_tz!r}; daily pipeline window requires 'Asia/Shanghai'"
+            f"Unsupported ETL_SCHEDULE_TIMEZONE {eff_tz!r}; daily pipeline window requires 'Asia/Shanghai' "
+            f"(or configure ETL_SCHEDULE_ALLOWED_TIMEZONES)"
         )
+    schedule_cfg = ScheduleWindowConfig.from_env()
     window_spec = resolve_daily_window(
         eff_window_id,
         batch_start=eff_batch_start,
         report_dispatch=eff_report_dispatch,
+        timezone=eff_tz,
+        schedule_config=schedule_cfg,
     )
     return clean_domain, eff_biz_date, window_spec
 
@@ -685,9 +587,10 @@ def _resolve_delivery_adapter(
     mode = _DELIVERY_MODE_MAP.get(raw_mode)
     if mode is None:
         raise ValueError(f"Unsupported delivery mode: {raw_mode!r}")
-    auth_client: FeishuAuthClient | None = None
+    auth_client: Any = None
     if mode == "feishu-app-bot" and not dry_run and push_reports:
-        auth_client = FeishuAuthClient.from_env(transport=http_transport)
+        fb = _lazy_import_feishu_bitable_kit()
+        auth_client = fb.FeishuAuthClient.from_env(transport=http_transport)
 
     adapter = build_report_delivery_adapter(
         mode,
@@ -889,20 +792,21 @@ def _build_feishu_source_adapter(
     app_token: str | None,
     is_synthetic: bool,
     http_transport: HttpTransport | None = None,
-) -> FeishuBitableSourceAdapter:
-    """Build a strictly read-only Feishu Bitable source adapter with fail-closed auth and binding checks."""
+) -> Any:
+    """Build a strictly read-only Feishu Bitable source adapter with lazy connector loading."""
+    fb = _lazy_import_feishu_bitable_kit()
     explicit_app_token = (
         app_token if app_token is not None else os.environ.get("BITABLE_APP_TOKEN", "").strip()
     )
     if not explicit_app_token:
-        raise BitableConfigurationError(
+        raise fb.BitableConfigurationError(
             "Missing required BITABLE_APP_TOKEN (or --app-token) for feishu-bitable source"
         )
 
-    auth_client = FeishuAuthClient.from_env(transport=http_transport)
-    api_base = os.environ.get("FEISHU_API_BASE_URL", "").strip() or FeishuAuthClient.DEFAULT_API_BASE_URL
+    auth_client = fb.FeishuAuthClient.from_env(transport=http_transport)
+    api_base = os.environ.get("FEISHU_API_BASE_URL", "").strip() or fb.FeishuAuthClient.DEFAULT_API_BASE_URL
     bitable_base_url = f"{api_base.rstrip('/')}/bitable/v1"
-    client = BitableClient(
+    client = fb.BitableClient(
         auth_client.get_tenant_access_token,
         base_url=bitable_base_url,
         transport=http_transport,
@@ -935,7 +839,7 @@ def _build_feishu_source_adapter(
             f"Domain pack {pack.domain_id!r} resolved empty table_slug_to_id bindings"
         )
 
-    return FeishuBitableSourceAdapter(
+    return fb.FeishuBitableSourceAdapter(
         client,
         effective_app_token,
         registry,
@@ -1108,10 +1012,58 @@ def _resolve_incremental_cli_args(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
-def build_parser() -> argparse.ArgumentParser:
+def _plugin_subparser_helpers() -> dict[str, Any]:
+    return {
+        "add_source_arguments": _add_source_arguments,
+        "add_schedule_window_arguments": _add_schedule_window_arguments,
+        "add_delivery_arguments": _add_delivery_arguments,
+        "add_incremental_arguments": _add_incremental_arguments,
+        "valid_storage_drivers": _VALID_STORAGE_DRIVERS,
+        "valid_artifact_formats": _VALID_ARTIFACT_FORMATS,
+        "valid_parquet_compressions": _VALID_PARQUET_COMPRESSIONS,
+        "default_artifact_format": _default_artifact_format,
+        "default_parquet_compression": _default_parquet_compression,
+    }
+
+
+def _add_provider_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--source-provider",
+        default=None,
+        help="格式无关数据源提供方（local-json/csv/parquet/sqlite/postgres/kafka/feishu-bitable）",
+    )
+    parser.add_argument(
+        "--target-provider",
+        default=None,
+        help="格式无关目标存储提供方（filesystem-parquet/filesystem-csv/filesystem-jsonl/sqlite/pglite-export/postgres/duckdb/kafka）",
+    )
+    parser.add_argument(
+        "--output-dir",
+        default=None,
+        help="可选格式无关输出目录（供 filesystem-*/sqlite/pglite-export 目标使用）",
+    )
+    parser.add_argument(
+        "--write-disposition",
+        default="replace",
+        choices=("replace", "append", "merge"),
+        help="dlt 写入策略（replace/append/merge，默认 replace）",
+    )
+    parser.add_argument(
+        "--dlt-runtime",
+        default="auto",
+        choices=("auto", "require", "native"),
+        help="dlt 执行引擎模式（auto/require/native，默认 auto）",
+    )
+
+
+def build_parser(
+    *,
+    include_plugins: bool | None = None,
+    plugin_registry: PipelinePluginRegistry | None = None,
+) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="pipeline.cli",
-        description="Local BI 模板化数据管线命令入口（支持只读状态查询、离线跑批与原子版本切换）",
+        description="Format-neutral ETL pipeline CLI（支持最小核心管线命令及可选运营插件）",
     )
     parser.add_argument(
         "--domain",
@@ -1136,9 +1088,33 @@ def build_parser() -> argparse.ArgumentParser:
         help="对象存储后端（local/memory/s3/oss/tos，默认取 OBJECT_STORAGE_DRIVER）",
     )
 
+    p_dlt = sub.add_parser(
+        "run",
+        help="基于格式无关 SourceProvider -> Transform/Gates -> TargetProvider (dlt) 引擎执行 ETL",
+    )
+    p_dlt.add_argument("--domain", dest="sub_domain", default=None, help="目标业务域 ID")
+    p_dlt.add_argument("--lake-root", dest="sub_lake_root", default=None, help="湖仓根目录")
+    p_dlt.add_argument("--source-dir", default=None, help="源数据目录（供 local-json/csv/parquet/sqlite 使用）")
+    _add_provider_arguments(p_dlt)
+    p_dlt.add_argument("--version", default=None, help="显式指定数据版本号（默认按时间戳生成）")
+    p_dlt.add_argument("--dry-run", action="store_true", help="仅校验并演练，不执行写入")
+    p_dlt.add_argument("--no-promote", action="store_true", help="不切换控制面活跃发布指针")
+    p_dlt.add_argument(
+        "--skip-pack",
+        action="store_true",
+        help="跳过领域 Pack 转换，直接透传表数据进行格式无关抽取与加载",
+    )
+    p_dlt.add_argument(
+        "--storage-driver",
+        default=None,
+        choices=_VALID_STORAGE_DRIVERS,
+        help="对象存储后端（local/memory/s3/oss/tos，默认取 OBJECT_STORAGE_DRIVER）",
+    )
+
     p_run = sub.add_parser("run-local", help="基于本地 JSON 或受控飞书 Bitable 源跑通 ETL 转换、质量闸门与湖仓发布")
     p_run.add_argument("--domain", dest="sub_domain", default=None, help="目标业务域 ID")
     p_run.add_argument("--lake-root", dest="sub_lake_root", default=None, help="湖仓根目录")
+    _add_provider_arguments(p_run)
     _add_source_arguments(p_run)
     _add_incremental_arguments(p_run)
     p_run.add_argument("--version", default=None, help="显式指定数据版本号（默认按时间戳生成）")
@@ -1221,24 +1197,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_val.add_argument("--lake-root", dest="sub_lake_root", default=None, help="湖仓根目录")
     _add_source_arguments(p_val)
 
-    p_org = sub.add_parser("org-reconcile", help="执行每日跑批前组织目录全量对账并可选落盘快照")
-    p_org.add_argument("--domain", dest="sub_domain", default=None, help="目标业务域 ID")
-    p_org.add_argument("--lake-root", dest="sub_lake_root", default=None, help="湖仓根目录")
-    p_org.add_argument(
-        "--provider",
-        default=os.environ.get("AUTH_PROVIDER", "mock"),
-        help="组织目录同步提供方（mock 或 feishu）",
-    )
-    p_org.add_argument(
-        "--snapshot-path",
-        default=None,
-        help="组织目录快照路径（默认 <lake-root>/_platform/org-directory.json）",
-    )
-    p_org.add_argument("--dry-run", action="store_true", help="仅演练对账与熔断校验，不向磁盘写入任何文件")
-    p_org.add_argument("--force-circuit-override", action="store_true", help="强制覆盖批量离职熔断保护")
-    p_org.add_argument("--max-deactivation-ratio", type=float, default=None, help="批量离职熔断比例阈值")
-    p_org.add_argument("--min-baseline", type=int, default=None, help="触发熔断校验的最小基线人数")
-
     p_pub = sub.add_parser(
         "publish",
         help="将本地已校验的不可变版本目录上传至对象存储并可选原子切换控制面指针",
@@ -1310,235 +1268,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_rbd.add_argument("--dry-run", action="store_true", help="仅演练校验目标版本完整性，零写入")
     p_rbd.add_argument("--yes", action="store_true", help="确认执行指针回滚演练（未传 --dry-run 时必填）")
 
-    p_plan = sub.add_parser("schedule-plan", help="只读计算并校验指定业务日与 19:00 Asia/Shanghai 调度窗口计划")
-    p_plan.add_argument("--domain", dest="sub_domain", default=None, help="目标业务域 ID")
-    p_plan.add_argument("--lake-root", dest="sub_lake_root", default=None, help="湖仓根目录")
-    _add_schedule_window_arguments(p_plan)
-
-    p_daily = sub.add_parser(
-        "daily-run",
-        help="按单写入锁与幂等台账执行每日 19:00 跑批编排、质量闸门发布及定向报告推送",
+    effective_registry = (
+        plugin_registry
+        if plugin_registry is not None
+        else create_default_plugin_registry(include_bi_ops=include_plugins)
     )
-    p_daily.add_argument("--domain", dest="sub_domain", default=None, help="目标业务域 ID")
-    p_daily.add_argument("--lake-root", dest="sub_lake_root", default=None, help="湖仓根目录")
-    _add_source_arguments(p_daily)
-    _add_schedule_window_arguments(p_daily)
-    _add_incremental_arguments(p_daily)
-    p_daily.add_argument("--version", default=None, help="显式指定数据版本号（默认按业务日与时间戳生成）")
-    p_daily.add_argument("--dry-run", action="store_true", help="仅演练校验，零磁盘写入、零锁定、零外部推送/告警")
-    p_daily.add_argument("--force", action="store_true", help="强制重跑并重新发布/推送已成功的 (domain, biz_date, window) 批次")
-    p_daily.add_argument("--no-promote", action="store_true", help="仅上传并校验不可变版本，不切换控制面活跃发布指针")
-    p_daily.add_argument("--no-push-reports", action="store_true", help="仅执行跑批与报告归档，暂不推送报告（供 19:00 push-report 使用）")
-    p_daily.add_argument(
-        "--storage-driver",
-        default=None,
-        choices=_VALID_STORAGE_DRIVERS,
-        help="对象存储后端（local/memory/s3/oss/tos，默认取 OBJECT_STORAGE_DRIVER）",
-    )
-    p_daily.add_argument(
-        "--format",
-        dest="artifact_format",
-        default=_default_artifact_format(),
-        choices=_VALID_ARTIFACT_FORMATS,
-        help="湖仓切片输出格式（both/parquet/json，默认取 LAKE_ARTIFACT_FORMAT 或 both）",
-    )
-    p_daily.add_argument(
-        "--compression",
-        dest="parquet_compression",
-        default=_default_parquet_compression(),
-        choices=_VALID_PARQUET_COMPRESSIONS,
-        help="Parquet 页面压缩方式（默认取 LAKE_PARQUET_COMPRESSION 或 gzip；支持 gzip 或 uncompressed）",
-    )
-    p_daily.add_argument("--org-reconcile", action="store_true", help="跑批前执行组织目录全量对账钩子")
-    p_daily.add_argument(
-        "--org-provider",
-        default=os.environ.get("AUTH_PROVIDER", "mock"),
-        help="组织目录同步提供方（mock 或 feishu）",
-    )
-    p_daily.add_argument(
-        "--org-snapshot",
-        default=None,
-        help="组织目录快照路径（默认 <lake-root>/_platform/org-directory.json）",
-    )
-    p_daily.add_argument("--force-circuit-override", action="store_true", help="强制覆盖批量离职熔断保护")
-    p_daily.add_argument("--max-deactivation-ratio", type=float, default=None, help="批量离职熔断比例阈值")
-    p_daily.add_argument("--min-baseline", type=int, default=None, help="触发熔断校验的最小基线人数")
-    p_daily.add_argument("--batch-id", default=None, help="可选批次审计 ID")
-    p_daily.add_argument(
-        "--gate3-max-drop-ratio",
-        type=float,
-        default=None,
-        help="Gate 3 行数跌落容忍比例阈值（默认取 ETL_GATE3_MAX_DROP_RATIO 或 0.20）",
-    )
-    p_daily.add_argument(
-        "--gate3-max-spike-multiplier",
-        type=float,
-        default=None,
-        help="Gate 3 行数激增倍数阈值（默认取 ETL_GATE3_MAX_SPIKE_MULTIPLIER 或 3.0）",
-    )
-    p_daily.add_argument(
-        "--alert-webhook-url",
-        default=None,
-        help="飞书自定义机器人告警 Webhook URL（默认取 ETL_ALERT_WEBHOOK_URL）",
-    )
-    p_daily.add_argument(
-        "--alert-webhook-secret",
-        default=None,
-        help="飞书自定义机器人告警 Webhook 签名密钥（默认取 ETL_ALERT_WEBHOOK_SECRET）",
-    )
-    _add_delivery_arguments(p_daily)
-    p_daily.add_argument(
-        "--warmup",
-        action="store_true",
-        help="指针原子切换成功后执行三层边缘切片预热",
-    )
-    p_daily.add_argument(
-        "--warmup-base-url",
-        default=None,
-        help="三层切片预热边缘基准 URL（默认取 DCDN_WARMUP_BASE_URL）",
-    )
-    p_daily.add_argument(
-        "--warmup-regions",
-        default=None,
-        help="边缘区域逗号分隔列表（默认取 DCDN_WARMUP_REGIONS 或 default）",
-    )
-    p_daily.add_argument(
-        "--warmup-concurrency",
-        type=int,
-        default=4,
-        help="单层预热最大并发数（默认 4）",
-    )
-    p_daily.add_argument(
-        "--warmup-path-style",
-        default="version_prefix",
-        choices=("version_prefix", "domain_first"),
-        help="签名切片路径风格（version_prefix 或 domain_first）",
-    )
-    p_daily.add_argument(
-        "--allow-insecure-http",
-        action="store_true",
-        help="允许非回环地址使用 http:// 执行预热（默认仅允许 https:// 与本地回环）",
-    )
-
-    p_warmup = sub.add_parser(
-        "warmup-slices",
-        help="按三层优先级与严格层间屏障预热已发布版本的可边缘缓存切片",
-    )
-    p_warmup.add_argument("--domain", dest="sub_domain", default=None, help="目标业务域 ID")
-    p_warmup.add_argument("--lake-root", dest="sub_lake_root", default=None, help="湖仓根目录")
-    p_warmup.add_argument("--version", default=None, help="目标数据版本号（默认取当前活跃发布指针）")
-    p_warmup.add_argument(
-        "--base-url",
-        default=None,
-        help="边缘基准 URL（默认取 DCDN_WARMUP_BASE_URL）",
-    )
-    p_warmup.add_argument(
-        "--edge-regions",
-        default=None,
-        help="边缘区域逗号分隔列表（默认取 DCDN_WARMUP_REGIONS 或 default）",
-    )
-    p_warmup.add_argument("--max-concurrency", type=int, default=4, help="单层最大并发请求数（默认 4）")
-    p_warmup.add_argument("--max-retries", type=int, default=2, help="429/5xx/传输异常最大重试次数（默认 2）")
-    p_warmup.add_argument(
-        "--path-style",
-        default="version_prefix",
-        choices=("version_prefix", "domain_first"),
-        help="签名切片路径风格（version_prefix 或 domain_first）",
-    )
-    p_warmup.add_argument(
-        "--http-method",
-        default="GET",
-        choices=("GET", "HEAD"),
-        help="预热 HTTP 方法（GET 或 HEAD）",
-    )
-    p_warmup.add_argument(
-        "--security-epoch",
-        type=int,
-        default=None,
-        help="边缘签名安全纪元（默认取 AUTH_SECURITY_EPOCH 或 1）",
-    )
-    p_warmup.add_argument(
-        "--signature-ttl",
-        type=int,
-        default=DEFAULT_EDGE_SIGNATURE_TTL_SECONDS,
-        help="边缘签名有效期秒数（1..900，默认 300）",
-    )
-    p_warmup.add_argument(
-        "--include-non-edge",
-        action="store_true",
-        help="同时预热 edge_cacheable=false 的切片（默认仅预热可边缘缓存切片）",
-    )
-    p_warmup.add_argument(
-        "--allow-insecure-http",
-        action="store_true",
-        help="允许非回环地址使用 http://（默认仅允许 https:// 与本地回环）",
-    )
-    p_warmup.add_argument(
-        "--storage-driver",
-        default=None,
-        choices=_VALID_STORAGE_DRIVERS,
-        help="对象存储后端（local/memory/s3/oss/tos，默认取 OBJECT_STORAGE_DRIVER）",
-    )
-    p_warmup.add_argument("--dry-run", action="store_true", help="仅生成三层预热计划，零网络请求、零台账写入")
-    p_warmup.add_argument("--force", action="store_true", help="忽略已完成预热台账，强制重新执行预热")
-
-    p_push = sub.add_parser(
-        "push-report",
-        help="基于已成功跑批归档的日报执行 19:00 定向报告推送或失败重试",
-    )
-    p_push.add_argument("--domain", dest="sub_domain", default=None, help="目标业务域 ID")
-    p_push.add_argument("--lake-root", dest="sub_lake_root", default=None, help="湖仓根目录")
-    _add_schedule_window_arguments(p_push)
-    p_push.add_argument("--version", default=None, help="可选指定报告数据版本号（默认取台账记录版本）")
-    p_push.add_argument("--dry-run", action="store_true", help="仅预览推送卡片与目标，零外部发送、零台账修改")
-    p_push.add_argument("--force", action="store_true", help="强制重推已发送的目标")
-    p_push.add_argument(
-        "--target",
-        dest="targets",
-        action="append",
-        default=None,
-        help="仅推送指定 target_key（可重复传入）",
-    )
-    p_push.add_argument(
-        "--alert-webhook-url",
-        default=None,
-        help="飞书自定义机器人告警 Webhook URL（默认取 ETL_ALERT_WEBHOOK_URL）",
-    )
-    p_push.add_argument(
-        "--alert-webhook-secret",
-        default=None,
-        help="飞书自定义机器人告警 Webhook 签名密钥（默认取 ETL_ALERT_WEBHOOK_SECRET）",
-    )
-    _add_delivery_arguments(p_push)
+    effective_registry.register_all_subparsers(sub, _plugin_subparser_helpers())
 
     return parser
 
 
 def _print_json(payload: dict[str, Any]) -> None:
     print(json.dumps(payload, ensure_ascii=False, indent=2))
-
-
-def _extract_reconcile_report(payload: dict[str, Any]) -> dict[str, Any] | None:
-    nested = payload.get("report")
-    if isinstance(nested, dict):
-        return nested
-    if any(k in payload for k in ("circuitBreaker", "providerId", "applied")):
-        return payload
-    return None
-
-
-def _extract_reconcile_error(payload: dict[str, Any], report: dict[str, Any] | None) -> str:
-    err = payload.get("error")
-    if isinstance(err, str) and err:
-        return err
-    if isinstance(report, dict):
-        cb = report.get("circuitBreaker")
-        if isinstance(cb, dict) and cb.get("tripped"):
-            return "Org reconciliation circuit breaker tripped"
-    stderr = payload.get("stderr")
-    if isinstance(stderr, str) and stderr:
-        return stderr
-    return "Org reconciliation failed"
 
 
 def _prepare_source_inputs(
@@ -1660,6 +1401,94 @@ def main(
                     pass
 
 
+def _run_format_neutral_pipeline(
+    *,
+    command: str,
+    domain_id: str,
+    lake_root: Path,
+    args: argparse.Namespace,
+    object_storage: ObjectStorageAdapter | None,
+    pointer_store: ControlPlanePointerStore | None,
+    http_transport: HttpTransport | None,
+) -> int:
+    source_provider = (getattr(args, "source_provider", None) or "local-json").strip()
+    target_provider = (getattr(args, "target_provider", None) or "filesystem-parquet").strip()
+    output_dir_raw = getattr(args, "output_dir", None)
+    output_dir = Path(output_dir_raw).resolve() if output_dir_raw else None
+    skip_pack = bool(getattr(args, "skip_pack", False))
+    dlt_runtime = getattr(args, "dlt_runtime", "auto") or "auto"
+    write_disposition = getattr(args, "write_disposition", "replace") or "replace"
+
+    try:
+        clean_domain = validate_lake_identifier(domain_id, "domain_id")
+        pack = None if skip_pack else resolve_domain_pack(clean_domain)
+        storage, cp_store = _resolve_storage_and_pointer_store(
+            lake_root=lake_root,
+            storage_driver=getattr(args, "storage_driver", None),
+            object_storage=object_storage,
+            pointer_store=pointer_store,
+            http_transport=http_transport,
+        )
+    except (*_LAKE_PUBLISH_ERRORS, ProviderRegistryError) as exc:
+        _print_json({
+            "ok": False,
+            "command": command,
+            "stage": "provider-config",
+            "error": _sanitize_error_message(str(exc)),
+        })
+        return 1
+
+    with contextlib.ExitStack() as source_stack:
+        raw_src_dir = getattr(args, "source_dir", None)
+        source_dir: Path | None = Path(raw_src_dir).resolve() if raw_src_dir else None
+        if source_dir is None and source_provider in ("local-json", "local-synthetic", "json") and pack is not None:
+            source_dir = source_stack.enter_context(synthetic_source_dir(clean_domain))
+
+        engine = DltPipelineEngine(
+            source_registry=create_default_source_registry(),
+            target_registry=create_default_target_registry(),
+        )
+        cfg = DltPipelineConfig(
+            domain_id=clean_domain,
+            source_provider=source_provider,
+            target_provider=target_provider,
+            write_disposition=write_disposition,
+            use_dlt_runtime=dlt_runtime,
+        )
+        try:
+            report = engine.run(
+                cfg,
+                pack=pack,
+                source_dir=source_dir,
+                lake_root=lake_root,
+                output_dir=output_dir,
+                storage=storage if output_dir is None else None,
+                pointer_store=cp_store if output_dir is None else None,
+                data_version=getattr(args, "version", None),
+                promote=not bool(getattr(args, "no_promote", False)),
+                dry_run=bool(getattr(args, "dry_run", False)),
+                is_synthetic=True,
+            )
+        except (*_LAKE_PUBLISH_ERRORS, *_SOURCE_EXTRACT_ERRORS, ProviderRegistryError, ImportError) as exc:
+            _print_json({
+                "ok": False,
+                "command": command,
+                "domain_id": clean_domain,
+                "source_provider": source_provider,
+                "target_provider": target_provider,
+                "stage": "dlt-run",
+                "error": _sanitize_error_message(str(exc)),
+            })
+            return 1
+
+    payload = {
+        "command": command,
+        **report.to_dict(),
+    }
+    _print_json(payload)
+    return 0 if report.ok else 1
+
+
 def _main_impl(
     argv: list[str] | None = None,
     *,
@@ -1672,7 +1501,8 @@ def _main_impl(
     warmup_transport: WarmupTransport | None = None,
     warmup_signing_key: bytes | None = None,
 ) -> int:
-    parser = build_parser()
+    plugin_registry = create_default_plugin_registry()
+    parser = build_parser(plugin_registry=plugin_registry)
     args = parser.parse_args(argv)
     raw_domain = getattr(args, "sub_domain", None) or args.domain
     domain_id = (
@@ -1681,6 +1511,58 @@ def _main_impl(
         else resolve_default_domain_id()
     )
     lake_root = Path(getattr(args, "sub_lake_root", None) or args.lake_root).resolve()
+
+    if plugin_registry.has_command(args.command):
+        plugin_ctx: dict[str, Any] = {
+            "domain_id": domain_id,
+            "lake_root": lake_root,
+            "org_sync_runner": org_sync_runner,
+            "http_transport": http_transport,
+            "object_storage": object_storage,
+            "pointer_store": pointer_store,
+            "alert_notifier": alert_notifier,
+            "report_delivery_adapter": report_delivery_adapter,
+            "warmup_transport": warmup_transport,
+            "warmup_signing_key": warmup_signing_key,
+            "print_json": _print_json,
+            "sanitize_error_message": _sanitize_error_message,
+            "resolve_env_nonempty": _resolve_env_nonempty,
+            "collect_cli_secrets": _collect_cli_secrets,
+            "resolve_biz_date_and_window": _resolve_biz_date_and_window,
+            "resolve_lock_ttl_seconds": _resolve_lock_ttl_seconds,
+            "resolve_incremental_cli_args": _resolve_incremental_cli_args,
+            "resolve_domain_pack": resolve_domain_pack,
+            "prepare_source_inputs": _prepare_source_inputs,
+            "resolve_storage_and_pointer_store": _resolve_storage_and_pointer_store,
+            "extract_storage_secrets": _extract_storage_secrets,
+            "parse_artifact_formats": _parse_artifact_formats,
+            "build_drift_config": _build_drift_config,
+            "build_effective_alert_notifier": _build_effective_alert_notifier,
+            "resolve_delivery_adapter": _resolve_delivery_adapter,
+            "parse_bool_env": _parse_bool_env,
+            "build_warmup_config_for_cli": _build_warmup_config_for_cli,
+            "load_release_manifest_for_warmup": _load_release_manifest_for_warmup,
+            "build_cli_target_resolver": _build_cli_target_resolver,
+            "default_omit_deprecated_legacy_artifacts": _default_omit_deprecated_legacy_artifacts,
+            "sanitize_receipt_list": _sanitize_receipt_list,
+            "sanitize_alert_list": _sanitize_alert_list,
+            "lake_publish_errors": _LAKE_PUBLISH_ERRORS,
+            "source_extract_errors": _SOURCE_EXTRACT_ERRORS,
+        }
+        rc = plugin_registry.dispatch(args.command, args, plugin_ctx)
+        if rc is not None:
+            return rc
+
+    if args.command == "run":
+        return _run_format_neutral_pipeline(
+            command="run",
+            domain_id=domain_id,
+            lake_root=lake_root,
+            args=args,
+            object_storage=object_storage,
+            pointer_store=pointer_store,
+            http_transport=http_transport,
+        )
 
     if args.command == "status":
         storage: ObjectStorageAdapter | None = None
@@ -1814,37 +1696,17 @@ def _main_impl(
             })
             return 1
 
-    if args.command == "org-reconcile":
-        snapshot_path = (
-            Path(args.snapshot_path).resolve()
-            if args.snapshot_path
-            else default_org_snapshot_path(lake_root)
-        )
-        ok, payload = run_org_reconciliation(
-            provider=args.provider,
-            snapshot_path=snapshot_path,
-            dry_run=bool(args.dry_run),
-            force_circuit_override=bool(args.force_circuit_override),
-            max_deactivation_ratio=args.max_deactivation_ratio,
-            min_baseline=args.min_baseline,
-            runner=org_sync_runner,
-        )
-        report_obj = _extract_reconcile_report(payload)
-        out: dict[str, Any] = {
-            "ok": ok,
-            "command": "org-reconcile",
-            "provider": args.provider,
-            "snapshot_path": str(snapshot_path),
-            "dry_run": bool(args.dry_run),
-        }
-        if report_obj is not None:
-            out["report"] = report_obj
-        if not ok:
-            out["error"] = _extract_reconcile_error(payload, report_obj)
-        _print_json(out)
-        return 0 if ok else 1
-
     if args.command == "run-local":
+        if getattr(args, "source_provider", None) or getattr(args, "target_provider", None):
+            return _run_format_neutral_pipeline(
+                command="run-local",
+                domain_id=domain_id,
+                lake_root=lake_root,
+                args=args,
+                object_storage=object_storage,
+                pointer_store=pointer_store,
+                http_transport=http_transport,
+            )
         try:
             effective_report_date = validate_biz_date(
                 args.report_date.strip()
@@ -2334,561 +2196,6 @@ def _main_impl(
             "receipt": receipt.to_dict(),
         })
         return 0 if overall_ok else 1
-
-    if args.command == "schedule-plan":
-        try:
-            clean_domain, eff_biz_date, window_spec = _resolve_biz_date_and_window(
-                domain_id=domain_id,
-                biz_date=args.biz_date,
-                window_id=args.window,
-                batch_start=args.batch_start,
-                report_dispatch=args.report_dispatch,
-            )
-            plan = build_schedule_plan(
-                domain_id=clean_domain,
-                biz_date=eff_biz_date,
-                window=window_spec,
-            )
-        except ValueError as exc:
-            _print_json({
-                "ok": False,
-                "command": "schedule-plan",
-                "error": _sanitize_error_message(str(exc)),
-            })
-            return 1
-        _print_json({
-            "ok": True,
-            "command": "schedule-plan",
-            "plan": asdict(plan),
-            "window": asdict(window_spec),
-        })
-        return 0
-
-    if args.command == "daily-run":
-        daily_started_at = time.monotonic()
-        runtime_env = resolve_runtime_env()
-        all_extra_secrets = _collect_cli_secrets(args)
-        try:
-            clean_domain, eff_biz_date, window_spec = _resolve_biz_date_and_window(
-                domain_id=domain_id,
-                biz_date=args.biz_date,
-                window_id=args.window,
-                batch_start=args.batch_start,
-                report_dispatch=args.report_dispatch,
-            )
-            lock_ttl_seconds = _resolve_lock_ttl_seconds(args.lock_ttl_seconds)
-            incremental_kwargs = _resolve_incremental_cli_args(args)
-            pack = resolve_domain_pack(clean_domain)
-        except ValueError as exc:
-            sanitized_err = _sanitize_error_message(str(exc), extra_secrets=all_extra_secrets)
-            _print_json({
-                "ok": False,
-                "command": "daily-run",
-                **({"env": runtime_env} if runtime_env else {}),
-                "stage": "schedule-config",
-                "error": sanitized_err,
-            })
-            emit_etl_observability(
-                command="daily-run",
-                domain_id=domain_id,
-                ok=False,
-                gates_passed=False,
-                dry_run=bool(args.dry_run),
-                duration_seconds=time.monotonic() - daily_started_at,
-                error_message=sanitized_err,
-            )
-            return 1
-
-        with contextlib.ExitStack() as source_stack:
-            prepared = _prepare_source_inputs(
-                command="daily-run",
-                domain_id=clean_domain,
-                args=args,
-                pack=pack,
-                http_transport=http_transport,
-                source_stack=source_stack,
-            )
-            if prepared is None:
-                return 1
-            source_mode, effective_is_synthetic, source_dir, source_adapter, bindings_path, app_token = prepared
-
-            storage: ObjectStorageAdapter | None = None
-            try:
-                storage, cp_store = _resolve_storage_and_pointer_store(
-                    lake_root=lake_root,
-                    storage_driver=getattr(args, "storage_driver", None),
-                    object_storage=object_storage,
-                    pointer_store=pointer_store,
-                    http_transport=http_transport,
-                )
-                all_extra_secrets = (*all_extra_secrets, *_extract_storage_secrets(storage))
-                artifact_formats = _parse_artifact_formats(getattr(args, "artifact_format", None))
-                drift_config = _build_drift_config(args)
-                effective_notifier = _build_effective_alert_notifier(
-                    alert_notifier=alert_notifier,
-                    alert_webhook_url=args.alert_webhook_url,
-                    alert_webhook_secret=args.alert_webhook_secret,
-                    http_transport=http_transport,
-                )
-                effective_delivery_adapter, eff_report_url, eff_report_secret = _resolve_delivery_adapter(
-                    report_delivery_adapter=report_delivery_adapter,
-                    delivery_mode=args.delivery_mode,
-                    report_webhook_url=args.report_webhook_url,
-                    report_webhook_secret=args.report_webhook_secret,
-                    dry_run=bool(args.dry_run),
-                    push_reports=not bool(args.no_push_reports),
-                    http_transport=http_transport,
-                )
-                scheduler_store = FileSchedulerStore(
-                    lake_root,
-                    lock_ttl_seconds=lock_ttl_seconds,
-                )
-                warmup_orchestrator: ThreeTierWarmupOrchestrator | None = None
-                warmup_enabled = bool(args.warmup) or _parse_bool_env("DCDN_WARMUP_ENABLED", default=False)
-                if warmup_enabled:
-                    warmup_cfg, warmup_secrets = _build_warmup_config_for_cli(
-                        base_url=args.warmup_base_url,
-                        edge_regions=args.warmup_regions,
-                        max_concurrency=args.warmup_concurrency,
-                        max_retries=2,
-                        path_style=args.warmup_path_style,
-                        http_method="GET",
-                        security_epoch=None,
-                        signature_ttl=DEFAULT_EDGE_SIGNATURE_TTL_SECONDS,
-                        edge_only=True,
-                        allow_insecure_http=bool(args.allow_insecure_http),
-                        dry_run=bool(args.dry_run),
-                        explicit_signing_key=warmup_signing_key,
-                    )
-                    all_extra_secrets = (*all_extra_secrets, *warmup_secrets)
-                    warmup_orchestrator = ThreeTierWarmupOrchestrator(
-                        pack,
-                        warmup_cfg,
-                        transport=warmup_transport,
-                        lake_root=lake_root,
-                    )
-            except (*_LAKE_PUBLISH_ERRORS, AuthConfigurationError, ReportDeliveryError) as exc:
-                sanitized_err = _sanitize_error_message(str(exc), extra_secrets=all_extra_secrets)
-                _print_json({
-                    "ok": False,
-                    "command": "daily-run",
-                    **({"env": runtime_env} if runtime_env else {}),
-                    "stage": "scheduler-config",
-                    "error": sanitized_err,
-                })
-                emit_etl_observability(
-                    command="daily-run",
-                    domain_id=clean_domain,
-                    ok=False,
-                    gates_passed=False,
-                    dry_run=bool(args.dry_run),
-                    duration_seconds=time.monotonic() - daily_started_at,
-                    error_message=sanitized_err,
-                )
-                return 1
-
-            effective_daily_org_snapshot_path = (
-                Path(args.org_snapshot).resolve()
-                if args.org_snapshot
-                else default_org_snapshot_path(lake_root)
-            )
-            org_reconcile_fn: Callable[[], tuple[bool, dict[str, Any]]] | None = None
-            if args.org_reconcile:
-                snapshot_path = effective_daily_org_snapshot_path
-
-                def _do_org_reconcile() -> tuple[bool, dict[str, Any]]:
-                    ok_rec, payload_rec = run_org_reconciliation(
-                        provider=args.org_provider,
-                        snapshot_path=snapshot_path,
-                        dry_run=bool(args.dry_run),
-                        force_circuit_override=bool(args.force_circuit_override),
-                        max_deactivation_ratio=args.max_deactivation_ratio,
-                        min_baseline=args.min_baseline,
-                        runner=org_sync_runner,
-                    )
-                    report_obj = _extract_reconcile_report(payload_rec)
-                    if not ok_rec:
-                        details: dict[str, Any] = {
-                            "provider": args.org_provider,
-                            "snapshot_path": str(snapshot_path),
-                            "error": _extract_reconcile_error(payload_rec, report_obj),
-                        }
-                        if report_obj is not None:
-                            details["report"] = report_obj
-                        return False, details
-                    return True, {
-                        "provider": args.org_provider,
-                        "snapshot_path": str(snapshot_path),
-                        "report": report_obj if report_obj is not None else payload_rec,
-                    }
-
-                org_reconcile_fn = _do_org_reconcile
-
-            target_resolver = _build_cli_target_resolver(
-                pack,
-                report_webhook_url=args.report_webhook_url,
-                report_webhook_secret=args.report_webhook_secret,
-                eff_report_url=eff_report_url,
-                eff_report_secret=eff_report_secret,
-            )
-
-            orchestrator = DailyBatchOrchestrator(
-                pack,
-                lake_root=lake_root,
-                scheduler_store=scheduler_store,
-                storage=storage,
-                pointer_store=cp_store,
-                alert_notifier=effective_notifier,
-                delivery_adapter=effective_delivery_adapter,
-                drift_config=drift_config,
-                warmup_orchestrator=warmup_orchestrator,
-            )
-            try:
-                result = orchestrator.run_daily(
-                    biz_date=eff_biz_date,
-                    window_id=window_spec.window_id,
-                    source_mode=source_mode,
-                    source_dir=source_dir,
-                    source_adapter=source_adapter,
-                    bindings_path=bindings_path,
-                    app_token=app_token,
-                    is_synthetic=effective_is_synthetic,
-                    data_version=args.version,
-                    dry_run=bool(args.dry_run),
-                    force=bool(args.force),
-                    promote=not bool(args.no_promote),
-                    push_reports=not bool(args.no_push_reports),
-                    artifact_formats=artifact_formats,
-                    parquet_compression=args.parquet_compression,
-                    omit_deprecated_legacy_artifacts=_default_omit_deprecated_legacy_artifacts(),
-                    org_reconcile_fn=org_reconcile_fn,
-                    target_resolver=target_resolver,
-                    batch_id=args.batch_id,
-                    org_snapshot_path=effective_daily_org_snapshot_path,
-                    **incremental_kwargs,
-                )
-            except SchedulerLockConflictError as exc:
-                sanitized_err = _sanitize_error_message(str(exc), extra_secrets=all_extra_secrets)
-                _print_json({
-                    "ok": False,
-                    "command": "daily-run",
-                    **({"env": runtime_env} if runtime_env else {}),
-                    "stage": "scheduler-lock",
-                    "error": sanitized_err,
-                })
-                emit_etl_observability(
-                    command="daily-run",
-                    domain_id=clean_domain,
-                    ok=False,
-                    gates_passed=False,
-                    dry_run=bool(args.dry_run),
-                    duration_seconds=time.monotonic() - daily_started_at,
-                    error_message=sanitized_err,
-                )
-                return 1
-            except (*_LAKE_PUBLISH_ERRORS, *_SOURCE_EXTRACT_ERRORS, ReportDeliveryError) as exc:
-                sanitized_err = _sanitize_error_message(str(exc), extra_secrets=all_extra_secrets)
-                _print_json({
-                    "ok": False,
-                    "command": "daily-run",
-                    **({"env": runtime_env} if runtime_env else {}),
-                    "stage": "daily-run",
-                    "error": sanitized_err,
-                })
-                emit_etl_observability(
-                    command="daily-run",
-                    domain_id=clean_domain,
-                    ok=False,
-                    gates_passed=False,
-                    dry_run=bool(args.dry_run),
-                    duration_seconds=time.monotonic() - daily_started_at,
-                    error_message=sanitized_err,
-                )
-                return 1
-
-            run_report = result.pipeline_report
-            if run_report is not None:
-                gates_passed = bool(run_report.gates_passed)
-                batch_id_val = run_report.batch_id
-                eff_is_synthetic_out = bool(run_report.is_synthetic)
-                eff_source_mode_out = run_report.source_mode
-                pointer_val = run_report.pointer
-            else:
-                batch_id_val = (
-                    result.ledger_record.batch_id
-                    if result.ledger_record is not None
-                    else args.batch_id
-                )
-                eff_is_synthetic_out = effective_is_synthetic
-                eff_source_mode_out = source_mode
-                if result.skipped_duplicate and result.ledger_record is not None and result.ledger_record.status == "SUCCEEDED":
-                    gates_passed = True
-                elif result.blocked_stage is not None or result.status in ("BLOCKED", "FAILED"):
-                    gates_passed = False
-                else:
-                    gates_passed = bool(result.ok)
-                cp_ptr = cp_store.get_release_pointer(clean_domain)
-                pointer_val = pointer_record_to_json_dict(cp_ptr) if cp_ptr is not None else None
-
-            out_payload: dict[str, Any] = {
-                "ok": bool(result.ok),
-                "command": "daily-run",
-                **({"env": runtime_env} if runtime_env else {}),
-                "domain_id": result.domain_id,
-                "biz_date": result.biz_date,
-                "window_id": result.window_id,
-                "run_id": result.run_id,
-                "batch_id": batch_id_val,
-                "data_version": result.data_version,
-                "active_version": result.active_version_after,
-                "retained_version": result.retained_version,
-                "fallback_to_retained": result.fallback_to_retained,
-                "dry_run": result.dry_run,
-                "force": bool(args.force),
-                "skipped_duplicate": result.skipped_duplicate,
-                "gates_passed": gates_passed,
-                "blocked_stage": result.blocked_stage,
-                "is_synthetic": eff_is_synthetic_out,
-                "source_mode": eff_source_mode_out,
-                "reports_dispatched": result.reports_dispatched,
-                "report_targets_sent": list(result.report_targets_sent),
-                "report_targets_failed": list(result.report_targets_failed),
-                "deliveries": _sanitize_receipt_list(result.receipts, all_extra_secrets),
-                "alerts": _sanitize_alert_list(result.alerts, all_extra_secrets),
-                "pointer": pointer_val,
-            }
-            if result.warmup_receipt is not None:
-                out_payload["warmup"] = result.warmup_receipt.to_dict()
-            if run_report is not None and run_report.incremental_summary is not None:
-                out_payload["incremental_state"] = run_report.incremental_summary.to_dict()
-            if run_report is not None and run_report.partitions_manifest is not None:
-                out_payload["partitions_manifest"] = run_report.partitions_manifest
-            if result.error:
-                out_payload["error"] = _sanitize_error_message(
-                    result.error,
-                    extra_secrets=all_extra_secrets,
-                )
-            _print_json(out_payload)
-            emit_etl_observability(
-                command="daily-run",
-                domain_id=result.domain_id,
-                ok=bool(result.ok),
-                gates_passed=gates_passed,
-                dry_run=bool(result.dry_run),
-                duration_seconds=time.monotonic() - daily_started_at,
-                error_message=out_payload.get("error"),
-            )
-            return 0 if result.ok else 1
-
-    if args.command == "warmup-slices":
-        all_extra_secrets: tuple[str | None, ...] = (
-            _resolve_env_nonempty("AUTH_EDGE_SIGNING_SECRET"),
-            _resolve_env_nonempty("AUTH_SESSION_SECRET"),
-        )
-        storage: ObjectStorageAdapter | None = None
-        try:
-            clean_domain = validate_lake_identifier(domain_id, "domain_id")
-            pack = resolve_domain_pack(clean_domain)
-            storage, cp_store = _resolve_storage_and_pointer_store(
-                lake_root=lake_root,
-                storage_driver=getattr(args, "storage_driver", None),
-                object_storage=object_storage,
-                pointer_store=pointer_store,
-                http_transport=http_transport,
-            )
-            all_extra_secrets = (*all_extra_secrets, *_extract_storage_secrets(storage))
-            if args.version is not None:
-                target_version = validate_lake_identifier(str(args.version).strip(), "version")
-            else:
-                cp_ptr = cp_store.get_release_pointer(clean_domain)
-                if cp_ptr is not None:
-                    target_version = cp_ptr.active_version
-                else:
-                    disk_status = LakeWriter(lake_root).inspect_status(clean_domain)
-                    if not disk_status.active_version:
-                        _print_json({
-                            "ok": False,
-                            "command": "warmup-slices",
-                            "domain_id": clean_domain,
-                            "stage": "version-resolve",
-                            "error": f"No active release pointer found for domain {clean_domain!r}; pass --version explicitly",
-                        })
-                        return 1
-                    target_version = disk_status.active_version
-
-            warmup_cfg, warmup_secrets = _build_warmup_config_for_cli(
-                base_url=args.base_url,
-                edge_regions=args.edge_regions,
-                max_concurrency=args.max_concurrency,
-                max_retries=args.max_retries,
-                path_style=args.path_style,
-                http_method=args.http_method,
-                security_epoch=args.security_epoch,
-                signature_ttl=args.signature_ttl,
-                edge_only=not bool(args.include_non_edge),
-                allow_insecure_http=bool(args.allow_insecure_http),
-                dry_run=bool(args.dry_run),
-                explicit_signing_key=warmup_signing_key,
-            )
-            all_extra_secrets = (*all_extra_secrets, *warmup_secrets)
-        except (*_LAKE_PUBLISH_ERRORS,) as exc:
-            _print_json({
-                "ok": False,
-                "command": "warmup-slices",
-                "stage": "warmup-config",
-                "error": _sanitize_error_message(str(exc), extra_secrets=all_extra_secrets),
-            })
-            return 1
-
-        release_manifest = _load_release_manifest_for_warmup(
-            storage,
-            lake_root,
-            clean_domain,
-            target_version,
-        )
-        warmup_orchestrator = ThreeTierWarmupOrchestrator(
-            pack,
-            warmup_cfg,
-            transport=warmup_transport,
-            lake_root=lake_root,
-        )
-        try:
-            receipt = warmup_orchestrator.run_warmup(
-                data_version=target_version,
-                dry_run=bool(args.dry_run),
-                force=bool(args.force),
-                release_manifest=release_manifest,
-            )
-        except Exception as exc:
-            _print_json({
-                "ok": False,
-                "command": "warmup-slices",
-                "domain_id": clean_domain,
-                "data_version": target_version,
-                "stage": "warmup-exec",
-                "error": _sanitize_error_message(str(exc), extra_secrets=all_extra_secrets),
-            })
-            return 1
-
-        warmup_payload: dict[str, Any] = {
-            "command": "warmup-slices",
-            **receipt.to_dict(),
-        }
-        if warmup_payload.get("error"):
-            warmup_payload["error"] = _sanitize_error_message(
-                str(warmup_payload["error"]),
-                extra_secrets=all_extra_secrets,
-            )
-        _print_json(warmup_payload)
-        return 0 if receipt.ok else 1
-
-    if args.command == "push-report":
-        all_extra_secrets = _collect_cli_secrets(args, storage=object_storage)
-        try:
-            clean_domain, eff_biz_date, window_spec = _resolve_biz_date_and_window(
-                domain_id=domain_id,
-                biz_date=args.biz_date,
-                window_id=args.window,
-                batch_start=args.batch_start,
-                report_dispatch=args.report_dispatch,
-            )
-            lock_ttl_seconds = _resolve_lock_ttl_seconds(args.lock_ttl_seconds)
-            pack = resolve_domain_pack(clean_domain)
-            effective_notifier = _build_effective_alert_notifier(
-                alert_notifier=alert_notifier,
-                alert_webhook_url=args.alert_webhook_url,
-                alert_webhook_secret=args.alert_webhook_secret,
-                http_transport=http_transport,
-            )
-            effective_delivery_adapter, eff_report_url, eff_report_secret = _resolve_delivery_adapter(
-                report_delivery_adapter=report_delivery_adapter,
-                delivery_mode=args.delivery_mode,
-                report_webhook_url=args.report_webhook_url,
-                report_webhook_secret=args.report_webhook_secret,
-                dry_run=bool(args.dry_run),
-                push_reports=True,
-                http_transport=http_transport,
-            )
-            scheduler_store = FileSchedulerStore(
-                lake_root,
-                lock_ttl_seconds=lock_ttl_seconds,
-            )
-        except (ValueError, AuthConfigurationError, ReportDeliveryError) as exc:
-            _print_json({
-                "ok": False,
-                "command": "push-report",
-                "stage": "scheduler-config",
-                "error": _sanitize_error_message(str(exc), extra_secrets=all_extra_secrets),
-            })
-            return 1
-
-        target_resolver = _build_cli_target_resolver(
-            pack,
-            report_webhook_url=args.report_webhook_url,
-            report_webhook_secret=args.report_webhook_secret,
-            eff_report_url=eff_report_url,
-            eff_report_secret=eff_report_secret,
-        )
-
-        orchestrator = DailyBatchOrchestrator(
-            pack,
-            lake_root=lake_root,
-            scheduler_store=scheduler_store,
-            storage=object_storage,
-            pointer_store=pointer_store,
-            alert_notifier=effective_notifier,
-            delivery_adapter=effective_delivery_adapter,
-        )
-        try:
-            push_res = orchestrator.push_reports(
-                biz_date=eff_biz_date,
-                window_id=window_spec.window_id,
-                data_version=args.version,
-                dry_run=bool(args.dry_run),
-                force=bool(args.force),
-                target_keys=args.targets,
-                target_resolver=target_resolver,
-            )
-        except SchedulerLockConflictError as exc:
-            _print_json({
-                "ok": False,
-                "command": "push-report",
-                "stage": "scheduler-lock",
-                "error": _sanitize_error_message(str(exc), extra_secrets=all_extra_secrets),
-            })
-            return 1
-        except (ValueError, OSError, ReportDeliveryError) as exc:
-            _print_json({
-                "ok": False,
-                "command": "push-report",
-                "stage": "push-report",
-                "error": _sanitize_error_message(str(exc), extra_secrets=all_extra_secrets),
-            })
-            return 1
-
-        push_payload: dict[str, Any] = {
-            "ok": bool(push_res.ok),
-            "command": "push-report",
-            "domain_id": push_res.domain_id,
-            "biz_date": push_res.biz_date,
-            "window_id": push_res.window_id,
-            "data_version": push_res.data_version,
-            "dry_run": push_res.dry_run,
-            "force": bool(args.force),
-            "skipped_duplicate": push_res.skipped_duplicate,
-            "reports_dispatched": push_res.reports_dispatched,
-            "report_targets_sent": list(push_res.report_targets_sent),
-            "report_targets_failed": list(push_res.report_targets_failed),
-            "deliveries": _sanitize_receipt_list(push_res.receipts, all_extra_secrets),
-            "alerts": _sanitize_alert_list(push_res.alerts, all_extra_secrets),
-        }
-        if push_res.error:
-            push_payload["error"] = _sanitize_error_message(
-                push_res.error,
-                extra_secrets=all_extra_secrets,
-            )
-        _print_json(push_payload)
-        return 0 if push_res.ok else 1
 
     return 2
 

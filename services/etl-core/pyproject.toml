@@ -1,15 +1,30 @@
 [project]
 name = "local-bi-etl-core"
 version = "0.1.0"
-description = "Business-agnostic lakehouse ETL kernel, quality gates, and atomic pointer switcher"
+description = "Business-agnostic format-neutral ETL kernel with pluggable dlt providers, quality gates, and atomic pointer switcher"
 requires-python = ">=3.12"
 dependencies = [
-  "feishu-bitable-kit",
+  "dlt>=1.8.0",
 ]
 
 [project.optional-dependencies]
 postgres = [
   "psycopg[binary]>=3.1",
+  "dlt[postgres]>=1.8.0",
+]
+duckdb = [
+  "duckdb>=1.1.0",
+  "dlt[duckdb]>=1.8.0",
+]
+parquet = [
+  "pyarrow>=17.0.0",
+  "dlt[parquet]>=1.8.0",
+]
+kafka = [
+  "confluent-kafka>=2.5.0",
+]
+feishu = [
+  "feishu-bitable-kit",
 ]
 
 [build-system]

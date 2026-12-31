@@ -11,9 +11,10 @@ import tempfile
 import threading
 import time
 import uuid
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Callable, Literal, Protocol, Sequence, runtime_checkable
+from typing import Any, Callable, Literal, Mapping, Protocol, Sequence, runtime_checkable
 
 fcntl: Any
 try:
@@ -21,7 +22,7 @@ try:
 except ImportError:
     fcntl = None
 
-from feishu_bitable_kit import UpstreamTableSource
+from .runtime_kit import UpstreamTableSource
 
 from .alerts import AlertEvent, AlertNotifier, sanitize_sensitive_text
 from .control_plane import (
@@ -91,6 +92,50 @@ def _parse_hhmm_minutes(value: str, label: str) -> tuple[str, int]:
 
 
 @dataclass(frozen=True)
+class ScheduleWindowConfig:
+    """Configurable batch schedule window policy (backward-compatible 19:00 Asia/Shanghai default)."""
+
+    timezone: str = DEFAULT_TIMEZONE_NAME
+    window_id: str = DEFAULT_WINDOW_ID
+    batch_start_hhmm: str = DEFAULT_BATCH_START_HHMM
+    report_dispatch_hhmm: str = DEFAULT_REPORT_DISPATCH_HHMM
+    allowed_window_start_hhmm: str = "19:00"
+    allowed_window_end_hhmm: str = "19:59"
+
+    @classmethod
+    def from_env(cls, env: Mapping[str, str] | None = None) -> ScheduleWindowConfig:
+        src = os.environ if env is None else env
+        tz = (src.get("ETL_SCHEDULE_TIMEZONE") or DEFAULT_TIMEZONE_NAME).strip() or DEFAULT_TIMEZONE_NAME
+        win_id = (src.get("ETL_SCHEDULE_WINDOW_ID") or DEFAULT_WINDOW_ID).strip() or DEFAULT_WINDOW_ID
+        b_start = (src.get("ETL_SCHEDULE_BATCH_START") or DEFAULT_BATCH_START_HHMM).strip() or DEFAULT_BATCH_START_HHMM
+        r_disp = (src.get("ETL_SCHEDULE_REPORT_DISPATCH") or DEFAULT_REPORT_DISPATCH_HHMM).strip() or DEFAULT_REPORT_DISPATCH_HHMM
+        allow_start = (src.get("ETL_SCHEDULE_ALLOWED_START") or "").strip()
+        allow_end = (src.get("ETL_SCHEDULE_ALLOWED_END") or "").strip()
+        if not allow_start:
+            allow_start = "19:00" if b_start.startswith("19:") else "00:00"
+        if not allow_end:
+            allow_end = "19:59" if r_disp.startswith("19:") else "23:59"
+        return cls(
+            timezone=tz,
+            window_id=win_id,
+            batch_start_hhmm=b_start,
+            report_dispatch_hhmm=r_disp,
+            allowed_window_start_hhmm=allow_start,
+            allowed_window_end_hhmm=allow_end,
+        )
+
+
+def _resolve_tzinfo(tz_name: str) -> dt.tzinfo:
+    cleaned = (tz_name or DEFAULT_TIMEZONE_NAME).strip()
+    if cleaned in ("Asia/Shanghai", "UTC+8", "+08:00"):
+        return TZ_UTC8
+    try:
+        return ZoneInfo(cleaned)
+    except ZoneInfoNotFoundError as exc:
+        raise ValueError(f"Unsupported timezone: {tz_name!r}") from exc
+
+
+@dataclass(frozen=True)
 class DailyWindowSpec:
     window_id: str
     timezone: str = DEFAULT_TIMEZONE_NAME
@@ -115,11 +160,30 @@ def resolve_daily_window(
     *,
     batch_start: str | None = None,
     report_dispatch: str | None = None,
+    timezone: str | None = None,
+    allowed_start: str | None = None,
+    allowed_end: str | None = None,
+    schedule_config: ScheduleWindowConfig | None = None,
 ) -> DailyWindowSpec:
-    """Resolve and fail-closed validate a daily window strictly within 19:00-19:59 Asia/Shanghai (default 19:00)."""
-    eff_window_id = (window_id or DEFAULT_WINDOW_ID).strip()
+    """Resolve and fail-closed validate a daily window against ScheduleWindowConfig (default 19:00-19:59 Asia/Shanghai)."""
+    cfg = schedule_config or ScheduleWindowConfig()
+    eff_tz = (timezone or cfg.timezone or DEFAULT_TIMEZONE_NAME).strip()
+    _resolve_tzinfo(eff_tz)
+    _, min_mins = _parse_hhmm_minutes(
+        allowed_start if allowed_start is not None else cfg.allowed_window_start_hhmm,
+        "allowed_start",
+    )
+    _, max_mins = _parse_hhmm_minutes(
+        allowed_end if allowed_end is not None else cfg.allowed_window_end_hhmm,
+        "allowed_end",
+    )
+    eff_window_id = (window_id or cfg.window_id or DEFAULT_WINDOW_ID).strip()
     validate_lake_identifier(eff_window_id, "window_id")
 
+    bounds_label = (
+        f"{allowed_start or cfg.allowed_window_start_hhmm}-"
+        f"{allowed_end or cfg.allowed_window_end_hhmm} {eff_tz}"
+    )
     parsed_start: str | None = None
     parsed_dispatch: str | None = None
     single_match = _WINDOW_ID_SINGLE_RE.fullmatch(eff_window_id)
@@ -127,10 +191,8 @@ def resolve_daily_window(
     if single_match is not None:
         hhmm = f"{single_match.group(1)}:{single_match.group(2)}"
         _, w_mins = _parse_hhmm_minutes(hhmm, "window_id")
-        if w_mins < _MIN_WINDOW_MINUTES or w_mins > _MAX_WINDOW_MINUTES:
-            raise ValueError(
-                f"window_id {eff_window_id!r} must lie within 19:00-19:59 Asia/Shanghai"
-            )
+        if w_mins < min_mins or w_mins > max_mins:
+            raise ValueError(f"window_id {eff_window_id!r} must lie within {bounds_label}")
         parsed_start = hhmm
         parsed_dispatch = hhmm
     elif win_match is not None:
@@ -138,23 +200,23 @@ def resolve_daily_window(
         parsed_dispatch = f"{win_match.group(3)}:{win_match.group(4)}"
         _, w_start_mins = _parse_hhmm_minutes(parsed_start, "window_id start")
         _, w_end_mins = _parse_hhmm_minutes(parsed_dispatch, "window_id end")
-        if w_start_mins < _MIN_WINDOW_MINUTES or w_end_mins > _MAX_WINDOW_MINUTES or w_start_mins > w_end_mins:
+        if w_start_mins < min_mins or w_end_mins > max_mins or w_start_mins > w_end_mins:
             raise ValueError(
-                f"window_id {eff_window_id!r} must lie within 19:00-19:59 Asia/Shanghai with start <= end"
+                f"window_id {eff_window_id!r} must lie within {bounds_label} with start <= end"
             )
 
     eff_start_raw = batch_start if batch_start is not None else parsed_start
     eff_dispatch_raw = report_dispatch if report_dispatch is not None else parsed_dispatch
     if eff_start_raw is None or eff_dispatch_raw is None:
         raise ValueError(
-            f"Unrecognized window_id {eff_window_id!r}; expected HHMM or HHMM-HHMM within 19:00-19:59 Asia/Shanghai or explicit batch_start/report_dispatch"
+            f"Unrecognized window_id {eff_window_id!r}; expected HHMM or HHMM-HHMM within {bounds_label} or explicit batch_start/report_dispatch"
         )
 
     eff_start, start_mins = _parse_hhmm_minutes(eff_start_raw, "batch_start")
     eff_dispatch, dispatch_mins = _parse_hhmm_minutes(eff_dispatch_raw, "report_dispatch")
-    if start_mins < _MIN_WINDOW_MINUTES or dispatch_mins > _MAX_WINDOW_MINUTES:
+    if start_mins < min_mins or dispatch_mins > max_mins:
         raise ValueError(
-            f"Daily window {eff_start}-{eff_dispatch} must lie strictly within 19:00-19:59 Asia/Shanghai"
+            f"Daily window {eff_start}-{eff_dispatch} must lie strictly within {bounds_label}"
         )
     if start_mins > dispatch_mins:
         raise ValueError(
@@ -163,7 +225,7 @@ def resolve_daily_window(
 
     return DailyWindowSpec(
         window_id=eff_window_id,
-        timezone=DEFAULT_TIMEZONE_NAME,
+        timezone=eff_tz,
         batch_start_hhmm=eff_start,
         report_dispatch_hhmm=eff_dispatch,
     )
@@ -175,31 +237,35 @@ def build_schedule_plan(
     biz_date: str,
     window: DailyWindowSpec | None = None,
     now: dt.datetime | None = None,
+    schedule_config: ScheduleWindowConfig | None = None,
 ) -> SchedulePlan:
-    """Build a concrete UTC+8 schedule plan for (domain_id, biz_date, window)."""
+    """Build a concrete schedule plan for (domain_id, biz_date, window)."""
     clean_domain = validate_lake_identifier(domain_id, "domain_id")
     clean_date = validate_biz_date(biz_date)
-    eff_window = window or resolve_daily_window()
+    eff_window = window or resolve_daily_window(schedule_config=schedule_config)
     start_str, _ = _parse_hhmm_minutes(eff_window.batch_start_hhmm, "batch_start_hhmm")
     dispatch_str, _ = _parse_hhmm_minutes(eff_window.report_dispatch_hhmm, "report_dispatch_hhmm")
     resolve_daily_window(
         eff_window.window_id,
         batch_start=start_str,
         report_dispatch=dispatch_str,
+        timezone=eff_window.timezone,
+        schedule_config=schedule_config,
     )
 
+    tzinfo = _resolve_tzinfo(eff_window.timezone)
     date_obj = dt.date.fromisoformat(clean_date)
     sh, sm = (int(p) for p in start_str.split(":"))
     eh, em = (int(p) for p in dispatch_str.split(":"))
-    start_dt = dt.datetime(date_obj.year, date_obj.month, date_obj.day, sh, sm, 0, tzinfo=TZ_UTC8)
-    dispatch_dt = dt.datetime(date_obj.year, date_obj.month, date_obj.day, eh, em, 0, tzinfo=TZ_UTC8)
+    start_dt = dt.datetime(date_obj.year, date_obj.month, date_obj.day, sh, sm, 0, tzinfo=tzinfo)
+    dispatch_dt = dt.datetime(date_obj.year, date_obj.month, date_obj.day, eh, em, 0, tzinfo=tzinfo)
 
     if now is None:
-        eval_dt = dt.datetime.now(TZ_UTC8)
+        eval_dt = dt.datetime.now(tzinfo)
     elif now.tzinfo is None:
-        eval_dt = now.replace(tzinfo=TZ_UTC8)
+        eval_dt = now.replace(tzinfo=tzinfo)
     else:
-        eval_dt = now.astimezone(TZ_UTC8)
+        eval_dt = now.astimezone(tzinfo)
 
     return SchedulePlan(
         domain_id=clean_domain,

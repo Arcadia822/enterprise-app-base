@@ -12,7 +12,7 @@ from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from typing import Any, Collection, Literal, Mapping, Sequence
 
-from feishu_bitable_kit import (
+from .runtime_kit import (
     DateWindow,
     FieldUnpacker,
     MixedDateParser,

@@ -9,7 +9,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from feishu_bitable_kit import FieldBindingRegistry, TableSyncSpec
+from .runtime_kit import (
+    FieldBindingRegistry,
+    TableSyncSpec,
+    is_field_binding_registry,
+    is_table_sync_spec,
+)
 
 from .protocols import BitableSchemaSpec, EtlDomainPack, QualityGate, WarmupSliceTierSpec
 
@@ -286,7 +291,7 @@ def _validate_pack_incremental_specs(
     seen_slugs: set[str] = set()
     for idx, spec in enumerate(specs_list):
         s_path = f"get_incremental_table_specs[{idx}]"
-        if not isinstance(spec, TableSyncSpec):
+        if not is_table_sync_spec(spec):
             issues.append(
                 SpiValidationIssue(
                     code="ETL_INVALID_INCREMENTAL_SPEC",
@@ -730,7 +735,7 @@ def validate_etl_domain_pack(
                     )
                 else:
                     registry, slug_to_id = binding_res
-                    if not isinstance(registry, FieldBindingRegistry):
+                    if not is_field_binding_registry(registry):
                         issues.append(
                             SpiValidationIssue(
                                 code="ETL_INVALID_BINDING_REGISTRY_TYPE",
@@ -764,7 +769,7 @@ def validate_etl_domain_pack(
                                 message="second element must be a non-empty dict[str, str]",
                             )
                         )
-                    elif isinstance(registry, FieldBindingRegistry) and not set(slug_to_id.values()).issubset(
+                    elif is_field_binding_registry(registry) and not set(slug_to_id.values()).issubset(
                         set(registry.table_ids)
                     ):
                         missing_tids = sorted(set(slug_to_id.values()) - set(registry.table_ids))

@@ -5,7 +5,15 @@
     "timezone": "Asia/Shanghai",
     "utcOffset": "+08:00",
     "batchStartHhmm": "19:00",
-    "reportDispatchHhmm": "19:00"
+    "reportDispatchHhmm": "19:00",
+    "envOverrides": {
+      "timezone": "ETL_SCHEDULE_TIMEZONE",
+      "windowId": "ETL_SCHEDULE_WINDOW_ID",
+      "batchStartHhmm": "ETL_SCHEDULE_BATCH_START",
+      "reportDispatchHhmm": "ETL_SCHEDULE_REPORT_DISPATCH",
+      "allowedStartHhmm": "ETL_SCHEDULE_ALLOWED_START",
+      "allowedEndHhmm": "ETL_SCHEDULE_ALLOWED_END"
+    }
   },
   "lock": {
     "ttlSeconds": 3600

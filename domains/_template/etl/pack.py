@@ -3,7 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-from feishu_bitable_kit import FieldBindingRegistry, MixedDateParser
+from local_bi_etl_core.runtime_kit import FieldBindingRegistry, MixedDateParser
 from local_bi_etl_core import (
     AdsResult,
     BitableSchemaSpec,
