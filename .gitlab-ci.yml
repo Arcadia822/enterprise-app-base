@@ -18,6 +18,144 @@ default:
     - app-base
     - local-deploy
 
+.ci_env: &ci_env
+  LANG: "en_US.UTF-8"
+  LC_ALL: "en_US.UTF-8"
+  KUBECONFIG: "/dev/null"
+  CONTROL_PLANE_DRIVER: "memory"
+  COOKIE_SECURE: "false"
+  CERBOS_MODE: "v3"
+  REPORT_SCHEDULER_ENABLED: "false"
+  NO_PROXY: "127.0.0.1,localhost"
+  no_proxy: "127.0.0.1,localhost"
+  PNPM_STORE_DIR: "${CI_PROJECT_DIR}/.pnpm-store"
+  TURBO_CACHE_DIR: "${CI_PROJECT_DIR}/.turbo"
+  UV_CACHE_DIR: "${CI_PROJECT_DIR}/.uv-cache"
+
+# Reusable GitLab cache templates for pnpm store, Turborepo, and uv.
+.cache_pnpm:
+  cache:
+    - &pnpm_cache
+      key:
+        files:
+          - pnpm-lock.yaml
+      paths:
+        - .pnpm-store/
+      policy: pull-push
+
+.cache_turbo:
+  cache:
+    - &turbo_cache
+      key: "turbo-${CI_COMMIT_REF_SLUG}"
+      fallback_keys:
+        - turbo-default
+      paths:
+        - .turbo/
+      policy: pull-push
+
+.cache_uv:
+  cache:
+    - &uv_cache
+      key:
+        files:
+          - pyproject.toml
+      paths:
+        - .uv-cache/
+      policy: pull-push
+
+# Path-pruning change globs for merge-request pipelines.
+# Default branch and release/* pipelines always execute all 5 parallel jobs unconditionally.
+.ci_path_patterns:
+  ts: &ts_changes
+    - "packages/**/*"
+    - "apps/**/*"
+    - "domains/**/*.ts"
+    - "domains/**/*.tsx"
+    - "domains/**/*.js"
+    - "domains/**/*.jsx"
+    - "domains/**/*.mjs"
+    - "domains/**/*.css"
+    - "domains/**/*.json"
+    - "scripts/**/*.mjs"
+    - "scripts/**/*.ts"
+    - "scripts/**/*.js"
+    - "package.json"
+    - "pnpm-lock.yaml"
+    - "pnpm-workspace.yaml"
+    - "tsconfig.base.json"
+    - "turbo.json"
+    - ".oxlintrc.json"
+    - ".oxfmtrc.json"
+    - ".gitlab-ci.yml"
+  py: &py_changes
+    - "services/**/*"
+    - "packages/feishu-bitable/**/*"
+    - "domains/**/*.py"
+    - "domains/**/*.json"
+    - "scripts/**/*.py"
+    - "scripts/cbictl"
+    - "scripts/cbictl-lib/**/*"
+    - "scripts/tests/*.py"
+    - "deploy/**/*"
+    - "infra/**/*"
+    - "pyproject.toml"
+    - "uv.lock"
+    - ".gitlab-ci.yml"
+  boundary: &boundary_changes
+    - "packages/**/*"
+    - "apps/**/*"
+    - "domains/**/*"
+    - "services/**/*"
+    - "scripts/**/*"
+    - "db/**/*"
+    - "policies/**/*"
+    - "deploy/**/*"
+    - "infra/**/*"
+    - "package.json"
+    - "pnpm-lock.yaml"
+    - "pnpm-workspace.yaml"
+    - "pyproject.toml"
+    - "uv.lock"
+    - "tsconfig.base.json"
+    - "turbo.json"
+    - ".oxlintrc.json"
+    - ".oxfmtrc.json"
+    - ".gitlab-ci.yml"
+  web_build: &web_build_changes
+    - "packages/contracts/**/*"
+    - "packages/i18n/**/*"
+    - "packages/analytics-core/**/*"
+    - "packages/bi-shell/**/*"
+    - "packages/app-shell/**/*"
+    - "packages/ui-kit/**/*"
+    - "packages/logs/**/*"
+    - "packages/notifications/**/*"
+    - "packages/mcp-bridge/**/*"
+    - "apps/web/**/*"
+    - "apps/status-page/**/*"
+    - "domains/**/web/**/*"
+    - "domains/**/contracts/**/*"
+    - "domains/**/domain.manifest.json"
+    - "domains/**/package.json"
+    - "package.json"
+    - "pnpm-lock.yaml"
+    - "pnpm-workspace.yaml"
+    - "tsconfig.base.json"
+    - "turbo.json"
+    - ".gitlab-ci.yml"
+
+.pnpm_bootstrap: &pnpm_bootstrap
+  - |
+    if [ "$(pnpm --version 2>/dev/null || true)" != "12.16.1" ]; then
+      if command -v corepack >/dev/null 2>&1; then
+        corepack enable && corepack prepare pnpm@12.16.1 --activate
+      else
+        echo "ERROR: pnpm 12.16.1 required for workspace catalog/lockfile, found $(pnpm --version 2>/dev/null || echo none) and corepack is unavailable" >&2
+        exit 1
+      fi
+    fi
+  - pnpm install --frozen-lockfile --store-dir "${PNPM_STORE_DIR}"
+
 variables:
   CBI_REGISTRY: "registry.example.internal"
   CBI_HARBOR_REGISTRY: "registry.example.internal/app-base"
@@ -41,35 +179,130 @@ stages:
   - rollback-prod
   - publish-harbor
 
-lint-and-test:
+ci-ts-quality:
   extends: .ci_runner
   stage: lint-and-test
   variables:
-    LANG: "en_US.UTF-8"
-    LC_ALL: "en_US.UTF-8"
-    KUBECONFIG: "/dev/null"
-    CONTROL_PLANE_DRIVER: "memory"
-    COOKIE_SECURE: "false"
-    CERBOS_MODE: "v3"
-    REPORT_SCHEDULER_ENABLED: "false"
-    NO_PROXY: "127.0.0.1,localhost"
-    no_proxy: "127.0.0.1,localhost"
+    <<: *ci_env
+    GIT_DEPTH: "0"
+  cache:
+    - *pnpm_cache
+    - *turbo_cache
+  rules:
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+    - if: '$CI_COMMIT_BRANCH =~ /^release\/.*/'
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      changes: *ts_changes
+  before_script: *pnpm_bootstrap
+  script:
+    - |
+      if [ "${CI_PIPELINE_SOURCE:-}" = "merge_request_event" ] && \
+         [ -n "${CI_MERGE_REQUEST_DIFF_BASE_SHA:-}" ] && \
+         git rev-parse --verify "${CI_MERGE_REQUEST_DIFF_BASE_SHA}^{commit}" >/dev/null 2>&1; then
+        TURBO_SCM_BASE="${CI_MERGE_REQUEST_DIFF_BASE_SHA}" pnpm exec turbo run typecheck lint:ox --affected
+      else
+        pnpm run typecheck:workspace && pnpm run lint:ox
+      fi
+    - pnpm run format:check
+
+ci-ts-tests:
+  extends: .ci_runner
+  stage: lint-and-test
+  variables: *ci_env
+  cache:
+    - *pnpm_cache
+    - *turbo_cache
+  rules:
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+    - if: '$CI_COMMIT_BRANCH =~ /^release\/.*/'
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      changes: *ts_changes
+  before_script: *pnpm_bootstrap
+  script:
+    - pnpm run test:ts
+
+ci-py-tests:
+  extends: .ci_runner
+  stage: lint-and-test
+  variables: *ci_env
+  cache:
+    - *uv_cache
+  rules:
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+    - if: '$CI_COMMIT_BRANCH =~ /^release\/.*/'
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      changes: *py_changes
+  script:
+    - |
+      PY_TEST_CMD='import pathlib, subprocess, sys; dirs = [p for p in [pathlib.Path("packages/feishu-bitable/tests"), pathlib.Path("services/etl-core/tests"), *sorted(pathlib.Path("domains").glob("*/tests")), pathlib.Path("services/pipeline/tests")] if p.is_dir() and any(p.rglob("test_*.py"))]; sys.exit(next((rc for d in dirs if (rc := subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", str(d), "-p", "test_*.py"]).returncode) != 0), 0))'
+      export PYTHONPATH="packages/feishu-bitable/src:services/etl-core/src:services/pipeline/src:."
+      if command -v uv >/dev/null 2>&1 && [ -f uv.lock ]; then
+        uv run --frozen --cache-dir "${UV_CACHE_DIR}" python -c "${PY_TEST_CMD}"
+      else
+        python3 -c "${PY_TEST_CMD}"
+      fi
+
+ci-boundary-gates:
+  extends: .ci_runner
+  stage: lint-and-test
+  variables: *ci_env
+  cache:
+    - *pnpm_cache
+  rules:
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+    - if: '$CI_COMMIT_BRANCH =~ /^release\/.*/'
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      changes: *boundary_changes
+  before_script: *pnpm_bootstrap
+  script:
+    - pnpm run check:boundaries
+
+ci-web-builds:
+  extends: .ci_runner
+  stage: lint-and-test
+  variables: *ci_env
+  cache:
+    - *pnpm_cache
+    - *turbo_cache
+  rules:
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+    - if: '$CI_COMMIT_BRANCH =~ /^release\/.*/'
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      changes: *web_build_changes
+  before_script: *pnpm_bootstrap
+  script:
+    - VITE_BI_DOMAIN="${VITE_BI_DOMAIN:-template-demo}" pnpm run build:web
+    - pnpm run build:status-page
+
+# Lightweight aggregator gate for the parallel lint-and-test checks.
+# Keeps build-images cleanly gated on all scheduled verification jobs while
+# allowing path-pruned merge requests (including docs-only MRs) to succeed.
+lint-and-test:
+  extends: .ci_runner
+  stage: lint-and-test
+  variables: *ci_env
+  needs:
+    - job: ci-ts-quality
+      optional: true
+      artifacts: false
+    - job: ci-ts-tests
+      optional: true
+      artifacts: false
+    - job: ci-py-tests
+      optional: true
+      artifacts: false
+    - job: ci-boundary-gates
+      optional: true
+      artifacts: false
+    - job: ci-web-builds
+      optional: true
+      artifacts: false
   rules:
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
     - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
     - if: '$CI_COMMIT_BRANCH =~ /^release\/.*/'
   script:
-    - |
-      if [ "$(pnpm --version 2>/dev/null || true)" != "12.16.1" ]; then
-        if command -v corepack >/dev/null 2>&1; then
-          corepack enable && corepack prepare pnpm@12.16.1 --activate
-        else
-          echo "ERROR: pnpm 12.16.1 required for workspace catalog/lockfile, found $(pnpm --version 2>/dev/null || echo none) and corepack is unavailable" >&2
-          exit 1
-        fi
-      fi
-    - pnpm install --frozen-lockfile
-    - pnpm run verify:foundation
+    - echo "All scheduled lint-and-test verification gates passed for pipeline ${CI_PIPELINE_ID:-local}."
 
 build-images:
   extends: .deploy_runner
