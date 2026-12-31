@@ -1,0 +1,26 @@
+{
+  "name": "@local-bi/data-model",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": "./src/index.ts",
+    "./capabilities": "./src/capabilities.ts",
+    "./identity-directory": "./src/identity-directory.ts",
+    "./collaboration": "./src/collaboration.ts",
+    "./workflow": "./src/workflow.ts",
+    "./dynamic-registry": "./src/dynamic-registry.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "lint:ox": "oxlint --config ../../.oxlintrc.json ."
+  },
+  "dependencies": {
+    "zod": "catalog:"
+  },
+  "devDependencies": {
+    "@types/node": "catalog:",
+    "typescript": "catalog:"
+  }
+}

@@ -1,116 +1,121 @@
-# Enterprise App Base
+# Enterprise app base
 
-A 100% domain-agnostic, modular enterprise application and analytics foundation.
-Build read-heavy analytics workbenches, writable operational apps, or hybrid BI + CRUD domains on top of a shared platform core, V3 policy authorization, DuckDB-WASM query runtime, Streamable HTTP + stdio MCP tooling, and Kubernetes/Docker deployment assets.
+Enterprise app base is a domain-agnostic foundation for operational web applications, read-heavy analytics workbenches, and hybrid domains that combine transactional writes with Parquet queries. By default, it runs the `template-demo` reference domain with `DEPLOYMENT_TOPOLOGY=single-node`, memory or file control-plane drivers, local object storage, and mock authentication without Docker.
 
-## Architecture
+## Repository layout
 
-| Layer | Path | Responsibility |
-| --- | --- | --- |
-| **Contracts & SPI** | `packages/contracts` | 3-Tier Domain SPI (`domain.manifest.json`, `BiDomainPlugin` / `CoreAppDomainPlugin`, `ApiDomainExtension`, V3 permissions, writable domain routes & MCP tool contracts). |
-| **Structured Logging** | `packages/logs` | Zero-dependency JSON logger (`@local-bi/logs`) with child bindings, log levels, fail-safe serialization, and mandatory secret/PII redaction. |
-| **Platform Core** | `packages/platform-core` | Auth & SSO (mock, OIDC, Feishu OAuth/H5), org directory sync, control-plane stores (memory / file / PostgreSQL), universal PostgreSQL & in-memory Triple-Store (`EntityTripleStore`), native V3 PDP + optional Cerbos ABAC, generic SQL/JS RLS compiler, writable domain route dispatcher, saved views, report routines + lease locks, Streamable HTTP MCP server, and Agent Guide generator. |
-| **Analytics Core** | `packages/analytics-core` | DuckDB-WASM worker engine, progressive wave slice loader, server-side slice pruner, integrity checks, query compiler, and cache/purge coordination. |
-| **UI Kit & Shells** | `packages/ui-kit`, `packages/bi-shell`, `packages/app-shell` | Accessible Radix-based design system (`ui-kit`), workbench chrome, V3 permissions studio & simulator, report studio, and domain-neutral app shell. |
-| **MCP Bridge** | `packages/mcp-bridge` | Local stdio-to-HTTP MCP bridge CLI (`bi-mcp-bridge`) with Device Flow login, `0600` credential persistence, and silent token refresh. |
-| **Ingestion & ETL Core** | `packages/feishu-bitable`, `services/etl-core`, `services/pipeline` | Generic upstream source SDK, immutable Parquet lakehouse publisher, quality gates, incremental watermarks, 3-tier warmup orchestrator, and auto-discovering pipeline composition root. |
-| **Host Applications** | `apps/api`, `apps/web`, `apps/status-page` | Thin API server, Vite SPA host (auto-discovering domains via `BI_ACTIVE_DOMAIN` / `VITE_BI_DOMAIN`, defaulting to `template-demo`), and zero-domain standalone availability status page. |
-| **Reference Domain** | `domains/_template` | Working `template-demo` reference domain demonstrating writable CRUD routes, V3 permissions, 10 Starter MCP tools, analytics slices, and Python ETL pack. |
-| **Database & Deployment** | `db/migrations`, `db/domain-migrations`, `policies/cerbos`, `deploy`, `scripts/cbictl` | Control-plane PostgreSQL migrations (`db/migrations`), isolated domain OLTP Triple-Store migrations (`db/domain-migrations`), optional Cerbos policies, Dockerfiles, Kustomize base/overlays/blue-green manifests, and K3s operations CLI. |
+| Path | Responsibility |
+| --- | --- |
+| `apps/api` | HTTP API host mounting platform routes, domain extensions, and `POST /mcp`. |
+| `apps/web` | Vite React host loading the active domain from `VITE_BI_DOMAIN`. |
+| `apps/status-page` | Standalone availability status page decoupled from `domains/`. |
+| `packages/contracts` | Domain SPI contracts, V3 permission types, data engine specs, and event schemas. |
+| `packages/data-model` | Enterprise capability profile, identity and directory contracts, workflow contracts, and `DynamicSchemaRegistry`. |
+| `packages/logs` | Zero-dependency JSON logger (`@local-bi/logs`) with mandatory secret redaction. |
+| `packages/i18n` | Compile-time checked `zh` and `en` translation namespace registry (`@local-bi/i18n`). |
+| `packages/ui-kit` | Tokenized Radix UI components and page layouts (`@local-bi/ui-kit`). |
+| `packages/bi-shell` | Analytics workbench chrome, permissions studio, and report studio (`@local-bi/bi-shell`). |
+| `packages/app-shell` | Domain-facing shell facade and layout exports (`@local-bi/app-shell`). |
+| `packages/data-core` | Multi-engine query runtime, `DataEngineRouter`, DuckDB-WASM worker, and server pushdown executor. |
+| `packages/analytics-core` | Backward-compatible pass-through re-export of `@local-bi/data-core`. |
+| `packages/platform-core` | Auth, org sync, control-plane stores, `EntityTripleStore`, V3 PDP, locks, events, and MCP server. |
+| `packages/notifications` | Unified notification providers (Feishu, SMTP, Resend, webhook, console, noop) with SSRF guards. |
+| `packages/mcp-bridge` | Local stdio-to-HTTP MCP CLI (`app-mcp-bridge` and legacy alias `bi-mcp-bridge`). |
+| `packages/feishu-bitable` | Optional Python Feishu Bitable OpenAPI client and schema binding kit. |
+| `services/etl-core` | Format-neutral Python `dlt` ETL kernel, quality gates, and atomic pointer publisher. |
+| `services/pipeline` | Pipeline CLI composition root with pluggable operational commands. |
+| `domains/_template` | Reference `template-demo` domain with CRUD routes, V3 rules, MCP tools, and ETL pack. |
+| `db/migrations` | Additive PostgreSQL migrations for `auth`, `control`, and `cerbos_policies` schemas. |
+| `db/domain-migrations` | Additive PostgreSQL migrations for isolated `domain_oltp` tables and grants. |
+| `deploy` | Dockerfiles, Nginx configs, and Kustomize manifests for Kubernetes deployments. |
 
-## Quickstart
+## Run the reference domain locally
 
-### 1. Install Dependencies
+Install these prerequisites before starting: **Node.js >= 24**, **`pnpm` 12.16.1**, **`Bun` >= 1.3**, **Python >= 3.13** (`pyproject.toml` supports `>= 3.12`), and **required `uv` >= 0.9**.
 
-Requires Node.js >= 20, `pnpm`, `bun`, and Python 3.12+.
+1. Install workspace packages and create a local environment file.
+
+	```bash
+	pnpm install
+	cp .env.example .env
+	```
+
+	`pnpm install` links all workspace packages with zero errors, and `.env` sets `BI_ACTIVE_DOMAIN=template-demo`, `VITE_BI_DOMAIN=template-demo`, and `AUTH_PROVIDER=mock`.
+
+2. Start the API server in a terminal and check its health and OpenAPI endpoints.
+
+	```bash
+	BI_ACTIVE_DOMAIN=template-demo pnpm run dev:api
+	curl -s http://127.0.0.1:3001/healthz
+	curl -s http://127.0.0.1:3001/api/openapi.json | head -c 200
+	```
+
+	`/healthz` returns `{"ok":true,"status":"ok","domainId":"template-demo",...}`. In development, `GET /api/openapi.json` returns an OpenAPI 3.1 JSON document merging platform routes and domain `typedRoute` handlers.
+
+3. Start the web workbench in a second terminal.
+
+	```bash
+	VITE_BI_DOMAIN=template-demo pnpm run dev
+	```
+
+	Vite prints the local URL `http://127.0.0.1:3000`. Opening that URL shows the `template-demo` workbench with mock persona login enabled.
+
+4. Optional: start the local Docker stack (PostgreSQL 16 and SeaweedFS S3), run migrations, and seed synthetic fixtures.
+
+	```bash
+	pnpm run dev:stack:up
+	pnpm run dev:db:migrate
+	pnpm run dev:seed
+	```
+
+	`dev:stack:up` starts PostgreSQL on `127.0.0.1:5432` and SeaweedFS S3 on `127.0.0.1:8333`. `dev:db:migrate` applies `db/migrations` and `db/domain-migrations` and provisions `app_control_rw` and `app_domain_rw`. `dev:seed` writes synthetic organization, policy, and lake release fixtures.
+
+5. Build production frontend bundles.
+
+	```bash
+	VITE_BI_DOMAIN=template-demo pnpm run build:web
+	pnpm run build:status-page
+	```
+
+	Vite writes the production assets to `apps/web/dist` and `apps/status-page/dist`.
+
+## Create a new domain
+
+Generate a compliant domain pack under `domains/<domain-id>` or run an isolated CRM writable-app drill in a temporary directory:
 
 ```bash
-pnpm install
-cp .env.example .env
-```
-
-`.env.example` defaults both `BI_ACTIVE_DOMAIN` and `VITE_BI_DOMAIN` to `template-demo` with local mock authentication enabled for development.
-
-### 2. Run the Reference Domain (`template-demo`)
-
-Start the API and Web workbench in separate terminals:
-
-```bash
-# Terminal 1: API server (default http://127.0.0.1:3001)
-BI_ACTIVE_DOMAIN=template-demo pnpm run dev:api
-
-# Terminal 2: Web SPA (default http://127.0.0.1:3000)
-VITE_BI_DOMAIN=template-demo pnpm run dev
-```
-
-Build production web and status-page bundles:
-
-```bash
-VITE_BI_DOMAIN=template-demo pnpm run build:web
-pnpm run build:status-page
-```
-
-### 3. Scaffold a New Domain Pack
-
-Use `scripts/scaffold-domain.mjs` to bootstrap a compliant domain package under `domains/<domain-id>` or run an isolated end-to-end CRM writable-app drill:
-
-```bash
-# Run an isolated writable CRM domain drill (cleans up temp workspace automatically)
-node scripts/scaffold-domain.mjs --drill --crm-demo --json
-
-# Create a new domain pack in this workspace
 pnpm run scaffold:domain -- --domain-id my-crm --display-en "My CRM" --display-zh "我的 CRM"
+node scripts/scaffold-domain.mjs --drill --crm-demo --json
 ```
 
-### 4. Standalone Status Page (`apps/status-page`)
+## Core capabilities
 
-`apps/status-page` is completely decoupled from `domains/` and monitors `/healthz` / `/readyz` endpoints configured via `status-config.json`:
+- **Multi-engine data runtime.** `@local-bi/data-core` routes queries through `DataEngineRouter` across `InteractiveDataEngine` (zero-WASM mutable tables), lazy `LocalOlapDataEngine` (browser DuckDB-WASM initialized on first analytical query), and `ServerOlapDataEngine` backed by `POST /api/analytics/query`.
+- **Authorization and dual-database isolation.** The native V3 PDP enforces page access, row-level filters, column masks, and action permissions, with optional external Cerbos delegation (`CERBOS_MODE=http`). Runtime database access separates `app_control_rw` (`auth`, `control`, `cerbos_policies`) from `app_domain_rw` (`domain_oltp`), with schema definitions in [packages/platform-core/src/control-plane/schema/](packages/platform-core/src/control-plane/schema/index.ts) and [packages/data-model/](packages/data-model/src/index.ts).
+- **Topology-guarded locks and leases.** `packages/platform-core/src/locks/` provides `memory`, `file`, and `postgres` lock providers implementing `DistributedLeaseManager` and `TransactionLockManager`. `assertLockTopologyCompatibility` fails closed when `DEPLOYMENT_TOPOLOGY=multi-replica` receives a single-process or single-host lock driver.
+- **Event outbox, inbox SSE, webhooks, and notifications.** `createPlatformEventsSubsystem` wires `control.event_outbox` and `domain_oltp.event_outbox` into `OutboxRelay`, `PlatformEventBus`, `/api/inbox` with `SseHub` (`GET /api/inbox/stream`), inbound webhooks (`POST /api/webhooks/in/:hookId`), and `WebhookEgressDispatcher`. Outbound delivery runs through `@local-bi/notifications`.
+- **MCP server and local bridge.** Domains expose read and write tools over Streamable HTTP (`POST /mcp`) with OAuth Device Flow and generated setup guides at `/agent-guide/mcp.md`. Local stdio clients connect through `app-mcp-bridge` (with `bi-mcp-bridge` kept as a legacy alias).
+- **Format-neutral ETL.** `services/etl-core` wraps `dlt` (`DltPipelineConfig`) with quality gates, object storage adapters, and atomic release pointers, while keeping `packages/feishu-bitable` optional and isolated from the ETL kernel.
 
-```bash
-pnpm --filter @local-bi/status-page dev
-pnpm run build:status-page
-```
+## Verify changes
 
-## V3 Permissions, Writable Routes & MCP
-
-- **V3 Policy Authorization**: Native V3 PDP evaluates page access, row-level filters (generic SQL & JS RLS compiler supporting string, number, boolean, date, array, and org-tree operators), column masks, and action permissions out of the box, with optional Cerbos PDP delegation (`CERBOS_MODE=http`).
-- **Writable Domain Routes**: Domains register typed read/write HTTP handlers via `ApiDomainExtension.registerRoutes` backed by `EntityTripleStore` (`PgTripleStore` via `APP_DOMAIN_DATABASE_URL` or automatic `MemoryTripleStore` fallback), automatically protected by session auth, CSRF origin validation, audit logging, and V3 action + row-level guards.
-- **MCP Server & Bridge**: Every domain can expose read-only or write-scoped MCP tools over Streamable HTTP (`POST /mcp`) with OAuth Device Flow authentication and human-readable setup instructions at `/agent-guide/mcp.md`. Local stdio MCP hosts connect through `packages/mcp-bridge` (`bi-mcp-bridge`).
-
-## Universal PostgreSQL Triple-Store (Zero-DDL Domain CRUD)
-
-New operational domains and custom fields do **not** need hand-written flat table DDL. `@local-bi/platform-core` provides a unified `EntityTripleStore` abstraction (`PgTripleStore` + `MemoryTripleStore`) backed by a single isolated domain OLTP table:
-
-- **Migration Path**: Apply [`db/domain-migrations/0001_domain_triples.sql`](db/domain-migrations/0001_domain_triples.sql) to the dedicated domain database configured via `APP_DOMAIN_DATABASE_URL`:
-  ```bash
-  psql "$APP_DOMAIN_DATABASE_URL" -f db/domain-migrations/0001_domain_triples.sql
-  ```
-- **Strict Control-Plane Isolation**: The table lives in `domain_oltp.entity_triples`, completely separated from control-plane schemas (`auth`, `control`, `cerbos_policies`) and enforced by `domain-db.ts` SQL table guards.
-- **Schema & Typing**: Primary key `(domain_id, entity_type, subject_id, predicate)` with typed value slots (`object_type` in `text | num | bool | json | ref`, `object_text`, `object_num`, `object_bool`, `object_json`, `object_ref`), optimistic locking `version`, audit columns (`created_at`, `updated_at`, `updated_by`), and composite indexes on `(domain_id, entity_type, predicate, object_text)`, `(domain_id, entity_type, predicate, object_ref)`, and `(domain_id, entity_type, updated_at DESC)`.
-- **Security & Concurrency**:
-  - Strict regex validation on every predicate (`/^[a-z][a-z0-9_]{0,63}$/`, blocking SQL injection and prototype keys) and fully parameterized queries.
-  - Hard `(domain_id, entity_type)` scoping on every read/write/delete.
-  - Transactional `createSubject`, `patchSubject`, and `deleteSubject` with `expectedVersion` optimistic locking (`409 CONFLICT` on stale writes) and generic V3 RLS row predicates.
-- **CRM Starter & Template Reuse**: Both `domains/_template` and `scripts/scaffold-domain.mjs --crm-demo` wire `GET/POST/PATCH/DELETE /api/domain/records` (plus `/api/domain/accounts*` for CRM and `GET /api/domain/records/:id/triples`), writable MCP tools, and `@local-bi/app-shell` CRUD views directly onto `EntityTripleStore`, reporting `storageMode: "pg_triple_store"` when `APP_DOMAIN_DATABASE_URL` is configured or `"memory_triple"` otherwise.
-
-## Verification & Guardrails
+Run the full foundation verification gate before opening a pull request:
 
 ```bash
-# Workspace TypeScript typecheck
-pnpm run typecheck:workspace
-
-# TypeScript test suites (contracts, logs, analytics, platform, shells, mcp-bridge, ui-kit, api, status-page, domains, scripts)
-pnpm run test:ts
-
-# Python ETL & SPI test suites
-pnpm run test:py
-
-# Architectural boundaries, 3-Tier SPI conformance, scrollbar lint, and cleanliness audit
-pnpm run check:boundaries
-
-# Standalone cleanliness audit gate
-pnpm run audit:cleanliness
-
-# Full foundation verification
 pnpm run verify:foundation
 ```
+
+Run targeted checks while iterating:
+
+- `pnpm run typecheck:workspace` runs TypeScript checks across every workspace package.
+- `pnpm run test:ts` runs Bun test suites across packages, apps, domains, and scripts.
+- `pnpm run test:py` runs Python unit tests across `packages/feishu-bitable`, `services/etl-core`, `services/pipeline`, and domains.
+- `pnpm run check:boundaries` runs production leakage checks, Domain SPI verification, `lint:scrollbars`, `lint:single-line-cells`, `lint:ui-layers`, `lint:design-tokens`, `lint:ui-i18n`, `lint:ui-copy-and-nav`, and `audit:cleanliness`.
+- `pnpm run lint:ox` and `pnpm run format:check` check linting and formatting with `oxlint` and `oxfmt`.
+
+## Documentation
+
+- **How-to guides:** [Digital employee onboarding](docs/how-to/digital-employees-onboarding.md)
+- **Reference:** [Configuration reference](docs/reference/configuration.md), [Domain triple-store reference](docs/reference/domain-triple-store.md), [Data model contracts](packages/data-model/src/index.ts), [Control-plane Drizzle schemas](packages/platform-core/src/control-plane/schema/index.ts)
+- **Explanation:** [Platform architecture](docs/explanation/architecture.md)
+- **Architecture RFCs and roadmap:** [ESM workflow engine RFC](docs/architecture/esm-workflow-engine-rfc.md), [Next-phase roadmap](docs/architecture/next-phase-roadmap.md)

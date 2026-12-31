@@ -14,6 +14,7 @@ COPY packages/app-shell/package.json ./packages/app-shell/package.json
 COPY packages/bi-shell/package.json ./packages/bi-shell/package.json
 COPY packages/contracts/package.json ./packages/contracts/package.json
 COPY packages/data-core/package.json ./packages/data-core/package.json
+COPY packages/data-model/package.json ./packages/data-model/package.json
 COPY packages/i18n/package.json ./packages/i18n/package.json
 COPY packages/logs/package.json ./packages/logs/package.json
 COPY packages/mcp-bridge/package.json ./packages/mcp-bridge/package.json
